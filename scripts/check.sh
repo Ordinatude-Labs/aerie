@@ -5,11 +5,33 @@
 # Usage: scripts/check.sh [--fix] [--full]
 #   --fix   format instead of checking the format
 #   --full  also run the TPM backend in its container, which takes minutes
+#
+# Running it on a machine somebody is using: this gate compiles the whole workspace and runs every
+# test binary, and by default cargo and the test harness each take every core. On a laptop that is
+# the difference between a background job and a machine that stops answering. Two variables bound it,
+# and both are read from the environment so CI is unchanged:
+#
+#   AERIE_CHECK_JOBS=2      cargo's parallel build jobs (passed as -j)
+#   AERIE_CHECK_THREADS=2   test threads per binary (passed as --test-threads)
+#
+#     AERIE_CHECK_JOBS=2 AERIE_CHECK_THREADS=2 bash scripts/check.sh
+#
+# Halving the parallelism roughly doubles the wall time; on a busy machine that is a bargain.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 fix=0
 full=0
+
+# The two bounds above. Empty means "let cargo decide", which is what CI and an idle machine want.
+jobs_args=()
+if [[ -n "${AERIE_CHECK_JOBS:-}" ]]; then
+  jobs_args=(-j "$AERIE_CHECK_JOBS")
+fi
+test_args=()
+if [[ -n "${AERIE_CHECK_THREADS:-}" ]]; then
+  test_args=(-- --test-threads "$AERIE_CHECK_THREADS")
+fi
 for argument in "$@"; do
   case "$argument" in
     --fix) fix=1 ;;
@@ -57,14 +79,14 @@ echo "== clippy =="
 # --all-features is not used: the `tpm` feature needs the TSS 2.0 libraries and
 # a TPM. It has its own job in .github/workflows/tpm.yml and runs in
 # devcontainer/tpm.
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy "${jobs_args[@]}" --workspace --all-targets -- -D warnings
 
 echo "== build =="
 # The steps below run the binaries — smoke, drill, failover, capture, audio, video, portal — and
 # `cargo test` builds test binaries rather than these. Without this step the gate runs whatever
 # `target/debug` last held: it failed on correct code once, and the reverse is worse, because a
 # green run of a binary nobody rebuilt is a gate that passes code it never ran.
-cargo build --workspace --bins
+cargo build "${jobs_args[@]}" --workspace --bins
 
 echo "== documented commands =="
 # A command named in a guide or drawn by the window is a promise: a wrong word is a refusal a
@@ -82,7 +104,7 @@ echo "== test =="
 # name was cut off by a pipe is a run nobody learns from. On failure the log is
 # kept and its path printed.
 test_log="$(mktemp -t aerie-test-XXXXXX.log)"
-if ! cargo test --workspace 2>&1 | tee "$test_log"; then
+if ! cargo test "${jobs_args[@]}" --workspace "${test_args[@]}" 2>&1 | tee "$test_log"; then
   echo "check: the test step failed; the full output is in $test_log" >&2
   exit 1
 fi

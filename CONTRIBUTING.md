@@ -71,6 +71,19 @@ local run.
 - `scripts/check.sh` runs the stale-process guard, format, clippy, the workspace
   tests, `cargo deny`, `cargo audit`, the keystore tests, the identity check, the
   findings check, and the UI lint, test, and build.
+- **On a machine somebody is using, bound its parallelism.** By default cargo and
+  the test harness each take every core, and the gate then competes with the
+  person sitting in front of it:
+
+  ```bash
+  AERIE_CHECK_JOBS=2 AERIE_CHECK_THREADS=2 bash scripts/check.sh
+  ```
+
+  `AERIE_CHECK_JOBS` is cargo's `-j` for clippy, the build, and the tests;
+  `AERIE_CHECK_THREADS` is `--test-threads` for every test binary. Both are read
+  from the environment, so CI and an idle machine are unchanged. Halving the
+  parallelism roughly doubles the wall time, and that is the right trade when the
+  alternative is a laptop that stops answering.
 - The stale-process guard runs first. `smoke.sh`, `drill.sh`, and the desktop
   scripts start a hub and an agent with a temporary data directory, and a run that
   dies can leave one alive; a leaked hub holds a SQLite lock, and the next gate
