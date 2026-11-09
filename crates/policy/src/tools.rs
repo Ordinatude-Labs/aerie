@@ -60,6 +60,25 @@ pub fn risk_of(tool: &str) -> Why {
             class: RiskClass::R0,
             reason: "reads the bot's own scheduled tasks",
         },
+        // Memory is the bot's own rows too, and a recall only reads them. It is R0 even though the
+        // result reaches a model, because what leaves the box is already governed by the
+        // conversation's memory switch — and a class is about what the call touches, not about where
+        // its answer is later quoted.
+        "recall" => Why {
+            class: RiskClass::R0,
+            reason: "reads the bot's own memory entries",
+        },
+        // Remembering and forgetting change what the bot will say in a later conversation, which is a
+        // write with nobody watching that conversation. `remember` also goes through the gate: the
+        // tool asks for a card even though R1 does not require one.
+        "remember" => Why {
+            class: RiskClass::R1,
+            reason: "writes a memory entry the bot will see in later conversations",
+        },
+        "forget" => Why {
+            class: RiskClass::R1,
+            reason: "removes a memory entry from what the bot will see later",
+        },
         _ => Why {
             class: RiskClass::R2,
             reason: "is not a tool this policy knows, and a name nobody has classified is asked about",
@@ -105,8 +124,11 @@ mod tests {
             ("read_file", RiskClass::R0),
             ("list_files", RiskClass::R0),
             ("schedule_list", RiskClass::R0),
+            ("recall", RiskClass::R0),
             ("write_file", RiskClass::R1),
             ("run", RiskClass::R1),
+            ("remember", RiskClass::R1),
+            ("forget", RiskClass::R1),
             ("run_host", RiskClass::R2),
             ("schedule_create", RiskClass::R2),
         ] {
@@ -134,6 +156,9 @@ mod tests {
             "write_file",
             "run",
             "schedule_list",
+            "recall",
+            "remember",
+            "forget",
         ] {
             assert!(!risk_of(tool).needs_a_person(), "{tool} is inside the box");
         }
