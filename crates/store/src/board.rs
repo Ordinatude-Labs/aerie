@@ -318,11 +318,7 @@ pub async fn first_board(pool: &AnyPool, squad: &str) -> Result<Option<Board>> {
 ///
 /// Returns [`AerieError::Storage`] when the row cannot be read.
 pub async fn first_squad(pool: &AnyPool) -> Result<Option<String>> {
-    Ok(
-        sqlx::query_scalar("SELECT id FROM squads ORDER BY created_at, id LIMIT 1")
-            .fetch_optional(pool)
-            .await?,
-    )
+    crate::squads::first(pool).await
 }
 
 /// Puts one task on a board.
@@ -463,19 +459,52 @@ async fn check_wip(pool: &AnyPool, bot: &crate::bots::Bot) -> Result<()> {
     Ok(())
 }
 
+/// Refuses an owner that is not in the board's squad, naming the squad.
+///
+/// §7.15's squad is "a named set of bots that share a task board"; a board that gave its work to a
+/// bot outside the squad would be a board any bot could take work from. The comparison is by
+/// **membership**, not by role: no role is read here, and none grants anything.
+///
+/// A bot in no squad is not a member of this board's squad, so it is refused too. That is right:
+/// the solo product has the board off, and a bot that a person wants on a squad's board is put on
+/// the squad (`crates/store/src/membership.rs`).
+async fn check_member(pool: &AnyPool, board: &str, bot: &crate::bots::Bot) -> Result<()> {
+    let row = sqlx::query(
+        "SELECT s.id, s.name FROM boards b JOIN squads s ON s.id = b.squad_id WHERE b.id = $1",
+    )
+    .bind(board)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AerieError::NotFound(format!("no board with identifier {board:?}")))?;
+    let squad_id = row.get::<String, _>("id");
+    if bot.squad != squad_id {
+        let name = row.get::<String, _>("name");
+        return Err(AerieError::PolicyDenied(format!(
+            "{} is not in squad {name:?}, and a squad's board only gives its work to its own bots; \
+             add {} to the squad first",
+            bot.name, bot.name
+        )));
+    }
+    Ok(())
+}
+
 /// Claims an unowned task for one bot.
 ///
 /// The task becomes [`ASSIGNED`], never [`ACTIVE`]: §7.15 says a task moves to active only when
 /// the owner reports work started, and this is the claim, not the report.
 ///
+/// The claiming bot must be **in the board's squad**: the squad's bots are the only owners its
+/// board accepts, and [`check_member`] refuses anyone else in a sentence naming the squad.
+///
 /// # Errors
 ///
-/// Returns [`AerieError::PolicyDenied`] when the task already has an owner, when it is not [`OPEN`],
-/// or when the bot is at its WIP limit; [`AerieError::NotFound`] when the bot or the task does not
-/// exist.
+/// Returns [`AerieError::PolicyDenied`] when the bot is not in the board's squad, when the task
+/// already has an owner, when it is not [`OPEN`], or when the bot is at its WIP limit;
+/// [`AerieError::NotFound`] when the bot or the task does not exist.
 pub async fn claim(pool: &AnyPool, task_id: &str, bot_name: &str) -> Result<Task> {
     let bot = crate::bots::resolve(pool, bot_name).await?;
     let task = get(pool, task_id).await?;
+    check_member(pool, &task.board, &bot).await?;
     if let Some(owner) = task.owner.as_deref() {
         let name = if task.owner_name.is_empty() {
             owner.to_owned()
@@ -522,11 +551,16 @@ pub async fn claim(pool: &AnyPool, task_id: &str, bot_name: &str) -> Result<Task
 /// This is the only way an owner changes. The reason is required: a reassignment without one is a
 /// silent handoff, and §7.15 asks for an explicit event.
 ///
+/// The **new owner** must be in the board's squad, for the same reason a claim must be: a squad's
+/// board only gives its work to its own bots. The bot that moves it is the caller and is not
+/// required to be a member — a supervisor reassigning out of the squad is the sentence §7.15 asks
+/// for, and it is the operator's problem to put the work somewhere it can be done.
+///
 /// # Errors
 ///
-/// Returns [`AerieError::Invalid`] for an empty reason or a task that is already closed,
-/// [`AerieError::PolicyDenied`] when the task already belongs to the named bot, and
-/// [`AerieError::NotFound`] when the bot or the task does not exist.
+/// Returns [`AerieError::PolicyDenied`] when the new owner is not in the board's squad or already
+/// owns the task, [`AerieError::Invalid`] for an empty reason or a task that is already closed,
+/// and [`AerieError::NotFound`] when a bot or the task does not exist.
 pub async fn assign(
     pool: &AnyPool,
     task_id: &str,
@@ -543,6 +577,7 @@ pub async fn assign(
     let to = crate::bots::resolve(pool, to_name).await?;
     let mover = crate::bots::resolve(pool, moved_by).await?;
     let task = get(pool, task_id).await?;
+    check_member(pool, &task.board, &to).await?;
     if task.state == DONE || task.state == CANCELLED {
         return Err(AerieError::Invalid(format!(
             "{} is {} and is not reassigned; a closed task stays with what it did",
@@ -902,6 +937,15 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // A board only gives its work to the squad's bots (§7.15), so every bot these tests make
+        // joins the one squad the fixture made.
+        let squad = crate::squads::first(store.pool())
+            .await
+            .unwrap()
+            .expect("the fixture makes a squad");
+        crate::membership::join(store.pool(), &squad, name)
+            .await
+            .unwrap();
         crate::bots::resolve(store.pool(), name).await.unwrap().id
     }
 
@@ -1144,5 +1188,53 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_bot_from_another_squad_cannot_claim_or_be_assigned_this_boards_work() {
+        let (store, _squad, board) = setup().await;
+        bot(&store, "coordinator", "coordinator").await;
+        bot(&store, "worker-a", "worker").await;
+        // A second squad, and a bot in it. Nothing about the bot is wrong; it is simply not in
+        // this board's squad.
+        let other = crate::squads::add(store.pool(), "owner", "beta")
+            .await
+            .unwrap();
+        crate::bots::add(store.pool(), "outsider", "", "")
+            .await
+            .unwrap();
+        crate::membership::join(store.pool(), &other, "outsider")
+            .await
+            .unwrap();
+        let task = add_task(store.pool(), &board, "Sort the logs", "", "normal")
+            .await
+            .unwrap();
+        let refused = claim(store.pool(), &task, "outsider").await.unwrap_err();
+        let said = refused.message();
+        assert!(said.contains("not in squad"), "{said}");
+        assert!(
+            said.contains("alpha"),
+            "the sentence names the board's squad: {said}"
+        );
+        let moved = assign(
+            store.pool(),
+            &task,
+            "outsider",
+            "coordinator",
+            "the other squad has capacity",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            moved.message().contains("not in squad"),
+            "{}",
+            moved.message()
+        );
+        assert!(moved.message().contains("alpha"), "{}", moved.message());
+        // The refusal changed nothing: the task is still open and unowned.
+        assert_eq!(get(store.pool(), &task).await.unwrap().owner, None);
+        // A bot that is in the squad is accepted, which is what makes the refusal about membership
+        // and not about the bot.
+        claim(store.pool(), &task, "worker-a").await.unwrap();
     }
 }

@@ -113,6 +113,58 @@ pub async fn list(pool: &AnyPool, owner: &str) -> Result<Vec<Squad>> {
         .collect())
 }
 
+/// Returns the installation's first squad, or `None` before a squad exists.
+///
+/// "First" is creation order, and it is the squad the board route and the window draw when no squad
+/// is named. It is also the installation's default squad: the one migration `0120` made for bots
+/// that existed before membership, and the one a profile's bots join.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read.
+pub async fn first(pool: &AnyPool) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM squads ORDER BY created_at, id LIMIT 1")
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
+/// Returns the installation's default squad, creating it when there is none.
+///
+/// The default squad is the first squad: the one the board route draws when no squad is named, the
+/// one migration `0120` gives the bots an existing installation already had, and the one a profile
+/// with squads on puts its bots in. It is **not** counted against a person's cap when it is made
+/// here — it is the installation's first squad, and a cap of one still has room for one — and it is
+/// made once: two callers racing produce one row, because the insert is a statement that writes
+/// nothing when a squad already exists.
+///
+/// `owner` is the installation's owner when one exists. An empty owner is honest for a store opened
+/// before the first run: nobody has claimed the squad yet, and the row does not pretend otherwise.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read or written.
+pub async fn ensure_default(pool: &AnyPool, owner: &str) -> Result<String> {
+    if let Some(squad) = first(pool).await? {
+        return Ok(squad);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO squads (id, owner_user_id, name, created_at) \
+         SELECT $1, $2, 'Default', $3 \
+         WHERE NOT EXISTS (SELECT 1 FROM squads)",
+    )
+    .bind(&id)
+    .bind(owner.trim())
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    first(pool)
+        .await?
+        .ok_or_else(|| AerieError::Storage("the default squad could not be read back".to_owned()))
+}
+
 /// Creates one squad for one person, if the cap allows it.
 ///
 /// The count and the insert are one statement, so two writes racing each other cannot both see two

@@ -22,7 +22,7 @@ pub const DEFAULT_NAME: &str = "Aerie";
 /// They used to be spelled out in four places, and a column added to the row and forgotten in one of
 /// them did not fail to compile: it panicked with `ColumnNotFound` the first time that read ran.
 const COLUMNS: &str = "id, name, model, instructions, enabled, permissions, image, computer_state, \
-     container_id, computer_started_at, color, workspace, network, network_hosts, role";
+     container_id, computer_started_at, color, workspace, network, network_hosts, role, squad_id";
 
 /// One bot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -69,6 +69,13 @@ pub struct Bot {
     /// container reads it. ADR 0028's sentence — a role never grants a capability — is what keeps
     /// it that way, and ADR 0047 keeps the sentence.
     pub role: String,
+    /// The squad it is in, or empty for a bot in no squad (§7.15's solo case).
+    ///
+    /// Membership decides **who may be assigned the squad's work** and nothing else: it is never
+    /// read when a tool is deciding what it may do, and a role still grants no capability. A bot in
+    /// one squad is the model §7.15 writes — one role, *its* squad — so this is one column and not
+    /// a table of memberships.
+    pub squad: String,
 }
 
 /// Every role §7.15 names.
@@ -871,6 +878,7 @@ fn row_to_bot(row: &sqlx::any::AnyRow) -> Bot {
         network: row.get::<String, _>("network"),
         network_hosts: row.get::<String, _>("network_hosts"),
         role: row.get::<String, _>("role"),
+        squad: row.get::<String, _>("squad_id"),
     }
 }
 

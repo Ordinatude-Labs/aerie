@@ -442,6 +442,42 @@ pub async fn apply(pool: &AnyPool, name: &str) -> Result<Applied> {
     // the profile does not name, and a bot this profile just made is not one of them.
     let mut named: Vec<&String> = present.iter().collect();
     named.extend(created.iter());
+    // A profile with squads on names a squad's bots, so those bots join the installation's
+    // squad — the first one, creating it when there is none. A bot that is already in a squad stays
+    // where a person put it: a template is not a lock, and moving a bot out of its squad would be
+    // the template changing a decision a person made. Solo names no squad and joins nobody.
+    if profile.squads {
+        // The squad belongs to the installation's owner when there is one. A store opened before
+        // the first run has no owner yet, and the default squad is made with an empty owner rather
+        // than refusing a profile a person is about to choose.
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM users WHERE role = 'owner' AND disabled = 0 LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await?;
+        let squad = crate::squads::ensure_default(pool, owner.as_deref().unwrap_or("")).await?;
+        for name in &named {
+            let bot = bots::resolve(pool, name).await?;
+            if bot.squad.is_empty() {
+                crate::membership::join(pool, &squad, name).await?;
+            }
+        }
+        // §7.15: a squad has exactly one supervisor, and the release squad names one. A profile
+        // that names a coordinator sets it when the squad has none; an existing supervisor is not
+        // replaced, because that is a person's choice and not a template's.
+        if crate::membership::supervisor_of(pool, &squad)
+            .await?
+            .is_empty()
+        {
+            for name in &named {
+                let bot = bots::resolve(pool, name).await?;
+                if bot.role == "coordinator" {
+                    crate::membership::set_supervisor(pool, &squad, name).await?;
+                    break;
+                }
+            }
+        }
+    }
     let kept = bots::list(pool)
         .await?
         .into_iter()
@@ -578,6 +614,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_squad_profile_puts_its_bots_in_the_squad_and_names_one_supervisor() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let applied = apply(store.pool(), RELEASE_SQUAD).await.unwrap();
+        let squad = crate::squads::first(store.pool())
+            .await
+            .unwrap()
+            .expect("a squad profile makes the installation's squad");
+        let members = crate::membership::members(store.pool(), &squad)
+            .await
+            .unwrap();
+        assert_eq!(
+            members.len(),
+            applied.created.len(),
+            "every bot the profile named is in the squad"
+        );
+        assert!(members.iter().all(|member| !member.role.is_empty()));
+        let supervisors: Vec<&crate::membership::Member> =
+            members.iter().filter(|member| member.supervisor).collect();
+        assert_eq!(supervisors.len(), 1, "§7.15: exactly one supervisor");
+        assert_eq!(supervisors[0].name, "Supervisor");
+        assert_eq!(supervisors[0].role, "coordinator");
+    }
+
+    #[tokio::test]
+    async fn solo_joins_no_squad_and_a_bot_in_a_squad_is_not_moved_by_a_template() {
+        let store = crate::Store::open_memory().await.unwrap();
+        apply(store.pool(), SMALL_TEAM).await.unwrap();
+        let squad = crate::squads::first(store.pool()).await.unwrap().unwrap();
+        // A person moves Implementer to a squad of their own.
+        let mine = crate::squads::add(store.pool(), "owner", "mine")
+            .await
+            .unwrap();
+        crate::membership::join(store.pool(), &mine, "Implementer")
+            .await
+            .unwrap();
+        // Re-applying the template does not move it back: a profile is not a lock.
+        apply(store.pool(), SMALL_TEAM).await.unwrap();
+        assert_eq!(
+            crate::membership::squad_of(store.pool(), "Implementer")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(mine.as_str())
+        );
+        assert!(
+            crate::membership::is_member(store.pool(), &squad, "Verifier")
+                .await
+                .unwrap()
+        );
+        // Solo names no squad's bots, so it moves nobody.
+        apply(store.pool(), SOLO).await.unwrap();
+        assert_eq!(
+            crate::membership::squad_of(store.pool(), "Verifier")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(squad.as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn a_small_team_creates_an_implementer_and_a_verifier_once() {
         let store = crate::Store::open_memory().await.unwrap();
         let first = apply(store.pool(), SMALL_TEAM).await.unwrap();
@@ -698,6 +795,12 @@ mod tests {
             .unwrap();
         bots::add(store.pool(), "Planner", "", "").await.unwrap();
         bots::add(store.pool(), "Worker", "", "").await.unwrap();
+        crate::membership::join(store.pool(), &squad, "Planner")
+            .await
+            .unwrap();
+        crate::membership::join(store.pool(), &squad, "Worker")
+            .await
+            .unwrap();
         let task = crate::board::add_task(store.pool(), &board, "Sort the logs", "", "normal")
             .await
             .unwrap();
