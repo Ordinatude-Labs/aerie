@@ -275,10 +275,10 @@ pub fn catalogue() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "remember".to_owned(),
-            description: "Propose one thing to remember in later conversations: a fact, a \
-                          preference, a procedure, a decision, or a lesson. It needs the person's \
-                          permission, and a claim you cannot cite should say so by leaving `source` \
-                          empty. Secrets are removed before the entry is stored."
+            description: "Propose one thing to keep in this bot's memory for later conversations: \
+                          a fact, a preference, a procedure, a decision, or a lesson. It needs the \
+                          person's permission, and a claim you cannot cite should say so by leaving \
+                          `source` empty. Secrets are removed before the entry is stored."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -318,10 +318,10 @@ pub fn catalogue() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "recall".to_owned(),
-            description: "Search what this bot was asked to remember. Each result carries the \
-                          source it came from; a result with no source says so, and is a claim to \
-                          weigh rather than a fact. Only available when a person has turned memory \
-                          on for the conversation."
+            description: "Search this bot's memory for what it was asked to remember. Each result \
+                          carries the source it came from; a result with no source says so, and is a \
+                          claim to weigh rather than a fact. Only available when a person has \
+                          turned memory on for the conversation."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -1886,16 +1886,20 @@ mod tests {
         let tools = catalogue();
         assert_eq!(
             tools.len(),
-            7,
-            "four in the container, one on this machine, and two that schedule work"
+            10,
+            "four in the container, one on this machine, two that schedule work, and three \
+             that touch memory"
         );
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(
             names,
             vec![
+                "forget",
                 "list_files",
                 "read_file",
+                "recall",
+                "remember",
                 "run",
                 "run_host",
                 "schedule_create",
@@ -1908,10 +1912,11 @@ mod tests {
             // Each says where it acts, and the host one says the opposite on purpose: it is the tool
             // that is **not** in the workspace, and a model that cannot tell them apart will pick the
             // wrong one every time.
-            let where_it_acts = if tool.name == "run_host" {
-                "this machine"
-            } else {
-                "workspace"
+            let where_it_acts = match tool.name.as_str() {
+                "run_host" => "this machine",
+                // A memory is not a file: it is a row the bot owns, and the sentence says so.
+                "remember" | "recall" | "forget" => "memory",
+                _ => "workspace",
             };
             assert!(
                 tool.description.contains(where_it_acts),
@@ -1922,7 +1927,10 @@ mod tests {
             assert_eq!(tool.parameters["type"], "object", "{}", tool.name);
             // A tool with nothing to require says so by having no `required` key at all, which is
             // different from a schema that forgot one.
-            let takes_nothing = matches!(tool.name.as_str(), "list_files" | "schedule_list");
+            let takes_nothing = matches!(
+                tool.name.as_str(),
+                "list_files" | "schedule_list" | "recall"
+            );
             assert!(
                 tool.parameters.get("required").is_some() || takes_nothing,
                 "{} names its required arguments",
