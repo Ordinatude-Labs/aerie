@@ -164,14 +164,50 @@ pub fn run() -> Result<(), slint::PlatformError> {
         // child, its state changes without the window doing anything, and a line that only moved
         // when a person clicked something would be a line that lied.
         let local = start_local_agent(&window, &data_dir, &address);
+        let privileges = start_privilege_watch(&window, &address, &workspace);
         let outcome = window.run();
         // The agent is a child of this process, so the window closing is what ends it. A session left
         // behind would keep dialling a hub that is going away.
+        drop(privileges);
         local.stop();
         outcome
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     window.run()
+}
+
+/// Starts the timer that watches for privilege requests.
+///
+/// The turn runs in the hub: a call is held there and its card appears here, with nothing happening in
+/// the window. So the window asks, twice a second, and stops asking when the hub is not there. The
+/// timer is returned because a Slint timer stops when it is dropped.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn start_privilege_watch(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) -> std::rc::Rc<slint::Timer> {
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    {
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(500),
+            move || {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                let address = slot.lock().expect("the address lock").address.clone();
+                if address.is_empty() {
+                    return;
+                }
+                load_privileges(&window, &address, &workspace);
+            },
+        );
+    }
+    timer
 }
 
 /// The agent supervisor and the timer that reads it, kept together because the window owns neither.
@@ -1462,6 +1498,50 @@ fn wire_workspace(
         }
     });
 
+    // One of the four answers to a privilege card. The id is the only thing sent, because the hub
+    // keys the decision on the request it wrote rather than on anything the window claims.
+    window.on_privilege_answer({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |id, answer| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match block_on(hub::decide_privilege(
+                &address,
+                id.as_str(),
+                answer.as_str(),
+            )) {
+                Ok(rows) => {
+                    let selected = {
+                        let state = workspace.lock().expect("the workspace lock");
+                        state
+                            .bots
+                            .get(state.selected)
+                            .map(|bot| bot.name.clone())
+                            .unwrap_or_default()
+                    };
+                    paint_privileges(&window, &rows, &selected);
+                    window.set_privilege_message(
+                        match answer.as_str() {
+                            "allow-once" => "Allowed, once.",
+                            "allow-session" => "Allowed until this hub stops.",
+                            "allow-always" => "Allowed from now on. It can be revoked in Settings.",
+                            _ => "Refused. The assistant was told so in one sentence.",
+                        }
+                        .into(),
+                    );
+                }
+                Err(error) => window.set_privilege_message(error.message().into()),
+            }
+        }
+    });
+
     // A schedule's switch in the right column. Pausing is the safety: a schedule a person cannot stop
     // is work they started by accident.
     window.on_schedule_toggle({
@@ -2214,6 +2294,52 @@ fn load_bots(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
         }
         // A hub with no owner has no bots to list, and the window is on the first-run form anyway.
         Err(error) => window.set_chat_message(error.message().into()),
+    }
+}
+
+/// Draws the calls waiting for an answer, for the selected bot first.
+///
+/// A card is only ever drawn from a pending request row, which the hub writes when it *holds* a call.
+/// That is why a model cannot raise one: text is drawn in the transcript, and this is not the
+/// transcript.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_privileges(window: &AppWindow, rows: &[hub::PrivilegeInfo], selected: &str) {
+    let mut ordered: Vec<&hub::PrivilegeInfo> =
+        rows.iter().filter(|row| row.subject == selected).collect();
+    ordered.extend(rows.iter().filter(|row| row.subject != selected));
+    let drawn: Vec<PrivilegeRow> = ordered
+        .into_iter()
+        .map(|row| PrivilegeRow {
+            id: row.id.clone().into(),
+            subject: row.subject.clone().into(),
+            tool: row.tool.clone().into(),
+            action: row.action.clone().into(),
+            scope: row.scope.clone().into(),
+        })
+        .collect();
+    window.set_privilege_rows(slint::ModelRc::new(slint::VecModel::from(drawn)));
+}
+
+/// Reads the waiting requests and paints them.
+///
+/// The turn runs in the hub, so a request can appear at any moment with nothing happening in the
+/// window: this is called from a timer as well as after an answer, which is what makes the card show
+/// up while the composer is still waiting.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_privileges(window: &AppWindow, address: &str, workspace: &Arc<Mutex<Workspace>>) {
+    let selected = {
+        let state = workspace.lock().expect("the workspace lock");
+        state
+            .bots
+            .get(state.selected)
+            .map(|bot| bot.name.clone())
+            .unwrap_or_default()
+    };
+    match block_on(hub::privileges(address)) {
+        Ok(rows) => paint_privileges(window, &rows, &selected),
+        // A hub that cannot be asked is not an error worth a sentence every half second: the card is
+        // simply absent, and the next tick tries again.
+        Err(_) => paint_privileges(window, &[], &selected),
     }
 }
 

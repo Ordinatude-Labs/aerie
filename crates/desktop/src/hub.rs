@@ -1218,6 +1218,32 @@ mod tests {
     }
 
     #[test]
+    fn an_action_is_drawn_as_the_line_a_person_decides_about() {
+        // A model's arguments are a JSON object, and showing that object would be asking somebody to
+        // approve a document rather than a command. A command is its argv, a file is its path, and
+        // anything else is honestly shown as the shape nobody translated.
+        assert_eq!(
+            action_line(&serde_json::json!({"argv": ["git", "push", "origin", "main"]})),
+            "git push origin main"
+        );
+        assert_eq!(
+            action_line(&serde_json::json!({"path": "src/main.rs"})),
+            "src/main.rs"
+        );
+        assert_eq!(action_line(&serde_json::json!(null)), "");
+        assert_eq!(
+            action_line(&serde_json::json!({"host": "example.com"})),
+            "{\"host\":\"example.com\"}"
+        );
+        // An argv with a non-string in it keeps only the words: a number or an object in an argv is
+        // not something a shell would run, and drawing it would be a command nobody typed.
+        assert_eq!(
+            action_line(&serde_json::json!({"argv": ["echo", 1, "hi"]})),
+            "echo hi"
+        );
+    }
+
+    #[test]
     fn a_conversation_with_no_files_is_unchanged() {
         let messages = vec![user("hello")];
         assert_eq!(compose(&messages, &[]), messages);
@@ -1390,6 +1416,114 @@ pub async fn set_bot_appearance(address: &str, name: &str, color: &str) -> Resul
         return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
     }
     bots(address).await
+}
+
+/// One call waiting for a person's answer.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PrivilegeInfo {
+    /// The request's identifier, which is the only thing an answer sends.
+    pub id: String,
+    /// The bot that asked.
+    pub subject: String,
+    /// The tool it wants to run.
+    pub tool: String,
+    /// The action as the card shows it: a command's argv as one line, a path as a path.
+    pub action: String,
+    /// `once`, `session`, or `always`: what kind of grant the row is.
+    pub scope: String,
+}
+
+/// Reads the privilege requests waiting and the grants that stand.
+///
+/// The card is drawn from this and never from a message: a row exists because the hub held a call, so
+/// nothing a model says can raise a card.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn privileges(address: &str) -> Result<Vec<PrivilegeInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::privileges::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    Ok(privilege_rows(&answer.body))
+}
+
+/// Answers one request, and returns the requests still waiting.
+///
+/// `answer` is `allow-once`, `allow-session`, `allow-always`, or `refuse`.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the reason.
+pub async fn decide_privilege(address: &str, id: &str, answer: &str) -> Result<Vec<PrivilegeInfo>> {
+    let body = serde_json::json!({ "id": id, "answer": answer });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the answer: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::privileges::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let reply =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if reply.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&reply.body)));
+    }
+    Ok(privilege_rows(&reply.body))
+}
+
+/// Reads the waiting requests out of a privileges answer.
+fn privilege_rows(body: &[u8]) -> Vec<PrivilegeInfo> {
+    let parsed: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    parsed["pending"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| PrivilegeInfo {
+                    id: row["id"].as_str().unwrap_or_default().to_owned(),
+                    subject: row["subject"].as_str().unwrap_or_default().to_owned(),
+                    tool: row["tool"].as_str().unwrap_or_default().to_owned(),
+                    // The action is sent as the JSON the hub recorded. A command's argv is drawn as
+                    // one line, because that is what a person is deciding about.
+                    action: action_line(&row["action"]),
+                    scope: row["scope"].as_str().unwrap_or_default().to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Draws an action as the one line a person reads.
+///
+/// A model's arguments are a JSON object, and showing that object would be asking somebody to approve
+/// a document rather than a command. So an `argv` is joined, a `path` is drawn as it is, and anything
+/// else falls back to the compact JSON — which is at least honest about being a shape nobody
+/// translated.
+#[must_use]
+pub fn action_line(action: &serde_json::Value) -> String {
+    if let Some(argv) = action["argv"].as_array() {
+        let words: Vec<&str> = argv.iter().filter_map(serde_json::Value::as_str).collect();
+        if !words.is_empty() {
+            return words.join(" ");
+        }
+    }
+    if let Some(path) = action["path"].as_str() {
+        return path.to_owned();
+    }
+    if action.is_null() {
+        return String::new();
+    }
+    action.to_string()
 }
 
 /// One bot's computer, as the right column draws it.

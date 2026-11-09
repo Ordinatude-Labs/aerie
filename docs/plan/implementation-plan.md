@@ -4518,6 +4518,7 @@ notification channel, and where fuzzing runs — are decided in
 | 305 | The gate failed for about one minute a day: the quiet-hours smoke step used a window of `00:00-23:59`, which does not cover the last minute of the UTC day, so it saw a notification sent when it expected one held. | The window is built around the current minute (`-2` to `+2`), so the step no longer depends on the hour it runs at — which the comment beside it already claimed and the code did not do. Found at 00:00 UTC. | 7.49.263 |
 | 306 | The loop could not be used from the chat route: the hub had no way to know which bot a message was for, so it had no workspace and no image to give the executor. | Built: `x-aerie-bot`, honoured only from loopback; `tools_turn` runs the turn through the loop when there is a bot, a data directory and an **active machine**, and returns `None` — forward it unchanged — otherwise; `messages_of` reads only the shapes the loop can continue. The window sends the header, and its settings test proves the fallback with no machine enrolled. ADR 0044 amended. | 7.49.264 |
 | 307 | The gate failed a second way that had nothing to do with the change: after the agent was restarted mid-smoke, the script waited ten seconds for it to reconnect, and on a loaded machine that is a coin toss. It now waits thirty, prints the agent log, and says so when it gives up, instead of a later step failing with no reason beside it. | A second flake found by running the gate, recorded rather than absorbed. | 7.49.264 |
+| 308 | The hub could hold a privilege request and the window had no card: no way to see one, and no way to answer it. | Built: `hub::{privileges, decide_privilege, action_line}` and a **card** above the composer drawn from pending request rows — the bot, the tool, and the action as one line — with the four answers (once, session, always, refuse) and no default. A half-second timer reads the list, because the turn runs in the hub. Proven end to end by `crates/desktop/tests/privilege_card.rs`: read, answer, once and refuse leaving nothing standing, always leaving a grant, and a wrong word refused. The loop does not raise a card yet — its calls all run in the bot's container, which needs none. | 7.49.265 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12273,6 +12274,41 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.265 The card, in the conversation
+
+The hub could hold a request and answer it, and the window could do neither: `GET`/`POST /privileges`
+existed with no card to send to them.
+
+**The card is drawn from a row, never from a message.** `paint_privileges` takes the pending requests the
+hub wrote when it held a call, for the selected bot first. A model that writes "allow me to run rm -rf"
+gets a line in the transcript, because the transcript is not what this is drawn from. That is the whole
+of ADR 0044's "a model cannot raise a card", and it is structural rather than a rule somebody remembers.
+
+**One line per request.** The tool, the bot that asked, and the action as a **line**: an `argv` is
+joined, a `path` is drawn as it is, and anything else falls back to compact JSON — which is at least
+honest about being a shape nobody translated. A JSON object on a card is asking a person to approve a
+document rather than a command.
+
+**Four answers, shortest grant first.** Allow once, This session, Always, Refuse — with the refusal last
+so it is never the one under the cursor, and no default and no timeout: a card that could expire into
+"allow" would be a permission nobody gave. The answer sends the request's **id** and nothing else, so the
+hub keys the decision on the row it wrote.
+
+**The window asks, twice a second.** The turn runs in the hub, so a card can appear with nothing
+happening in the window; a timer reads the pending list and paints it, and a hub that cannot be reached
+simply has no cards to draw.
+
+**The evidence is the round trip.** `crates/desktop/tests/privilege_card.rs` starts the embedded hub,
+writes a pending row the way the hub does, reads it through the window's own client, and answers it
+through the window's own client: the card names the argv on one line, **once** and **refuse** leave
+nothing standing, **always** leaves a standing grant, and a word that is not one of the four is refused
+rather than guessed at. `action_line` has its own test for the shapes it must draw and must not.
+
+**Not claimed:** the loop does not raise a card yet. Every call it makes today runs in the bot's own
+container, which needs no permission (ADR 0045) — the card is for the **host** target, and that target
+does not exist. The window's half is built and proven against real routes; the half that asks is the
+next slice, and it is the one that gives the card something to interrupt.
 
 #### 7.49.264 Saying which bot is answering
 

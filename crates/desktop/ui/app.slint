@@ -55,6 +55,23 @@ export struct ColorChip {
     icon: image,
 }
 
+// One privilege request waiting for an answer (ADR 0044). The card draws the tool, the exact action
+// it will run, and what kind of grant is being asked for — never a model's sentence about them: the
+// row is written by the hub when a call is held, so a message cannot raise a card.
+export struct PrivilegeRow {
+    id: string,
+    subject: string,
+    tool: string,
+    action: string,
+    scope: string,
+}
+
+// One answer a privilege card offers: the words a person reads, and the word the hub is sent.
+export struct PrivilegeAnswer {
+    label: string,
+    value: string,
+}
+
 // One team in settings: what it is called, and who is in it.
 export struct TeamRow {
     name: string,
@@ -833,6 +850,20 @@ export component AppWindow inherits Window {
     in-out property <bool> chat-busy: false;
     // A refusal from the hub, or why the reply did not arrive.
     in-out property <string> chat-message: "";
+    // The calls waiting for an answer. Empty is the ordinary state; a card is drawn only from a
+    // pending request row the hub wrote, so nothing a model says can raise one.
+    in-out property <[PrivilegeRow]> privilege-rows: [];
+    in-out property <string> privilege-message: "";
+    // The four, in the order they are drawn: the shortest grant first, and the refusal last so it is
+    // never the one under the cursor.
+    in-out property <[PrivilegeAnswer]> privilege-answers: [
+        { label: "Allow once", value: "allow-once" },
+        { label: "This session", value: "allow-session" },
+        { label: "Always", value: "allow-always" },
+        { label: "Refuse", value: "refuse" },
+    ];
+    // `allow-once`, `allow-session`, `allow-always`, or `refuse`. The four the card offers.
+    callback privilege-answer(id: string, answer: string);
     // How many messages are waiting behind the reply that is on its way.
     in-out property <int> chat-queued: 0;
     // What the conversation is estimated to cost in context tokens, and the model's window when the
@@ -1794,6 +1825,61 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                }
+
+                // The privilege card, above the composer where the conversation is waiting on it.
+                // Four answers and no default: a card that could time out into "allow" would be a
+                // permission nobody gave.
+                for privilege[i] in root.privilege-rows : Rectangle {
+                    border-radius: 10px;
+                    background: #241f18;
+                    border-width: 1px;
+                    border-color: #4a3a22;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: privilege.subject + " wants to run " + privilege.tool;
+                            color: #e8eaed;
+                            font-size: 13px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: privilege.action;
+                            color: #e8b4b4;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            // The four answers, shortest grant first, and the refusal last so it is
+                            // never the one under the cursor.
+                            for answer[aidx] in root.privilege-answers : Rectangle {
+                                width: 104px;
+                                height: 30px;
+                                border-radius: 6px;
+                                background: answer-area.has-hover ? #3a3128 : #2b2620;
+                                Text {
+                                    text: answer.label;
+                                    color: #e8eaed;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                answer-area := TouchArea {
+                                    clicked => { root.privilege-answer(privilege.id, answer.value); }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.privilege-message != "" : Text {
+                    text: root.privilege-message;
+                    color: #9aa4b2;
+                    font-size: 11px;
+                    wrap: word-wrap;
                 }
 
                 // The composer: one box that holds a message, the files it carries, and the model
