@@ -1371,6 +1371,165 @@ impl BotInfo {
     }
 }
 
+/// One squad a person can pick, as `/squad` names it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SquadName {
+    /// The identifier that `?squad=` carries and a change names.
+    pub id: String,
+    /// The name a person gave it.
+    pub name: String,
+}
+
+/// One bot in a squad, with the role it carries there and whether it supervises the squad.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SquadMember {
+    /// The identifier.
+    pub id: String,
+    /// The name a person reads.
+    pub name: String,
+    /// Its §7.15 role, or empty. A label: it decides nothing.
+    pub role: String,
+    /// Whether it is the squad's supervisor.
+    pub supervisor: bool,
+}
+
+/// The members of the selected squad, and the squads a person can pick.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SquadInfo {
+    /// Whether the profile lets the window draw it.
+    pub on: bool,
+    /// The selected squad's identifier, or empty when there is no squad.
+    pub id: String,
+    /// The selected squad's name, or empty.
+    pub name: String,
+    /// Every squad, in creation order.
+    pub squads: Vec<SquadName>,
+    /// The selected squad's bots.
+    pub members: Vec<SquadMember>,
+    /// The roles §7.15 names, for the role control.
+    pub roles: Vec<String>,
+    /// What the hub says about the surface — a hidden squad's sentence, or an empty one's.
+    pub message: String,
+}
+
+/// Reads the selected squad's members.
+///
+/// An empty identifier asks for the installation's first squad, which is what the window draws
+/// before anybody picks one.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn squad(address: &str, id: &str) -> Result<SquadInfo> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = if id.is_empty() {
+        aerie_hub::squad::PATH.to_owned()
+    } else {
+        format!(
+            "{}?squad={}",
+            aerie_hub::squad::PATH,
+            id.replace(' ', "%20")
+        )
+    };
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the squad: {e}")))?;
+    Ok(squad_in(&parsed))
+}
+
+/// Reports one membership action and returns the squad as it now stands.
+///
+/// The action is `join`, `role`, `supervisor`, or `remove`; the hub's refusal is its own sentence.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the body cannot be built, the hub refuses, or it cannot
+/// be reached.
+pub async fn save_squad(
+    address: &str,
+    id: &str,
+    action: &str,
+    bot: &str,
+    role: &str,
+) -> Result<SquadInfo> {
+    let mut body = serde_json::json!({
+        "action": action,
+        "bot": bot,
+        "squad": id,
+    });
+    if !role.is_empty() {
+        body["role"] = serde_json::Value::String(role.to_owned());
+    }
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the squad action: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::squad::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the squad answer: {e}")))?;
+    Ok(squad_in(&parsed))
+}
+
+/// One squad out of the hub's answer.
+fn squad_in(value: &serde_json::Value) -> SquadInfo {
+    SquadInfo {
+        on: value["on"].as_bool().unwrap_or(false),
+        id: value["squad"]["id"].as_str().unwrap_or_default().to_owned(),
+        name: value["squad"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        squads: value["squads"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| SquadName {
+                        id: row["id"].as_str().unwrap_or_default().to_owned(),
+                        name: row["name"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        members: value["members"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| SquadMember {
+                        id: row["id"].as_str().unwrap_or_default().to_owned(),
+                        name: row["name"].as_str().unwrap_or_default().to_owned(),
+                        role: row["role"].as_str().unwrap_or_default().to_owned(),
+                        supervisor: row["supervisor"].as_bool().unwrap_or(false),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        roles: value["roles"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|role| role.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        message: value["message"].as_str().unwrap_or_default().to_owned(),
+    }
+}
+
 /// One secret in a vault, without its value.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VaultEntry {

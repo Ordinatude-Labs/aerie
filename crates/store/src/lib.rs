@@ -57,6 +57,7 @@ pub mod leases;
 pub mod mail;
 pub mod mailbox;
 pub mod master_key;
+pub mod membership;
 pub mod memory;
 pub mod message_queue;
 pub mod model_fit;
