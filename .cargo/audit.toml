@@ -21,4 +21,28 @@
 # stanza has no matching identity and is refused before any p256 arithmetic
 # runs. The advisory is therefore linked but unreachable from Aerie's own
 # operations. Remove this ignore when age accepts p256 0.14 or newer.
-ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387"]
+# RUSTSEC-2026-0459 (libsqlite3-sys 0.30.1, CVE-2026-119375, SQLite before 3.54.0).
+#
+# sqlx 0.8 builds libsqlite3-sys with its `bundled` feature, so Aerie ships the
+# affected SQLite. The advisory is a **memory exposure**, not a code execution:
+# a database file opened beside a `-wal` whose page size differs from the file's
+# makes ordinary queries return stale bytes of the process's own memory.
+#
+# It is ignored here for a time, and this entry is the argument, not a shrug:
+# the crafted pair has to be written into the directory the hub opens, and the
+# data directory is the operator's own (`/var/lib/aerie`, `~/.local/share/aerie`,
+# an agent's 0700 directory). A local attacker with write access there can
+# already rewrite the store, the audit chain, and every sealed row, so the extra
+# reach this advisory gives them is process memory rather than authority. What
+# it would expose to someone **without** that access is nothing, because opening
+# the file is what triggers it.
+#
+# The real fix is the sqlx 0.9 upgrade, which brings libsqlite3-sys 0.39 and
+# SQLite 3.54: issue #66 tracks it. Remove this ignore when that lands — and if
+# the owner or Security would rather not carry the risk for that long, the
+# upgrade moves up the queue rather than the ignore staying.
+ignore = [
+    "RUSTSEC-2023-0071",
+    "RUSTSEC-2026-0387",
+    "RUSTSEC-2026-0459",
+]
