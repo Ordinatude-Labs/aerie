@@ -687,6 +687,7 @@ fn refresh(
             if !status.needs_setup {
                 load_bots(window, slot, workspace);
                 load_schedules(window, slot, workspace);
+                load_messages(window, slot, workspace);
             }
             window.set_app_name(status.name.clone().into());
             window.set_form_name(status.name.into());
@@ -2706,6 +2707,66 @@ fn load_schedules(
         Ok(list) => paint_schedules(window, &list, &selected),
         // A hub that cannot be asked is a line on the surface, not a silent empty list.
         Err(error) => window.set_schedules_message(error.message().into()),
+    }
+}
+
+/// Draws the messages addressed to the selected bot.
+///
+/// The list is a mailbox and not a chat: a row says who wrote it, what it asks, and **the origin the
+/// hub stamped**, which is the badge a person uses to tell a bot's words from their own. An urgent
+/// message is marked, because a `blocking` one is the reason the bot stopped.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_messages(window: &AppWindow, messages: &[hub::MessageInfo], selected_bot: &str) {
+    let rows: Vec<MessageRow> = messages
+        .iter()
+        .map(|message| MessageRow {
+            from: message.from.clone().into(),
+            // One line: a message can be several, and a list row that grew to eight lines would push
+            // the rest of the column off the screen.
+            body: message.body.replace('\n', " ").into(),
+            kind: format!(
+                "{} · {}",
+                message.kind,
+                if message.is_for_a_person() {
+                    format!("to you from {}", message.from)
+                } else {
+                    format!("to {}", message.to)
+                }
+            )
+            .into(),
+            origin: message.origin.clone().into(),
+            urgent: message.is_urgent(),
+        })
+        .collect();
+    window.set_message_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_messages_for(selected_bot.into());
+    window.set_messages_message(slint::SharedString::default());
+}
+
+/// Reads the selected bot's mailbox and paints it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_messages(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let selected = {
+        let state = workspace.lock().expect("the workspace lock");
+        state
+            .bots
+            .get(state.selected)
+            .map(|bot| bot.name.clone())
+            .unwrap_or_default()
+    };
+    match block_on(hub::messages(&address, &selected)) {
+        Ok(list) => paint_messages(window, &list, &selected),
+        // A hub that cannot be asked says so, rather than drawing an empty mailbox that looks like
+        // one nobody has written to.
+        Err(error) => window.set_messages_message(error.message().into()),
     }
 }
 

@@ -175,8 +175,9 @@ async fn a_turn_that_ran_tools_reports_what_it_did() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_surfaces_read_the_hub_with_no_key() {
-    // Security, Teams, and Secrets are the window's own reads and hold no key (ADR 0032). A hub
-    // with an owner and no team answers all three; the point is that none of them is refused.
+    // Security, Teams, Secrets, and the mailbox are the window's own reads and hold no key
+    // (ADR 0032). A hub with an owner and no team answers all of them; the point is that none is
+    // refused.
     let scratch = Scratch::new("surfaces");
     let base_url = start_provider("unused").await;
     let running = started(&scratch, &base_url).await;
@@ -204,6 +205,53 @@ async fn the_surfaces_read_the_hub_with_no_key() {
             .is_err()
     );
     assert!(hub::window_view(&running.address, "").await.is_err());
+
+    // The mailbox is the window's own read and relay, and neither holds a key either. The relay is
+    // a loopback POST and the hub stamps the origin it witnessed.
+    assert!(
+        hub::messages(&running.address, "Aerie")
+            .await
+            .expect("an empty mailbox over loopback")
+            .is_empty(),
+        "a fresh installation has no messages"
+    );
+
+    let body = serde_json::to_vec(&serde_json::json!({
+        "to": "Aerie",
+        "body": "please check the build",
+        "kind": "relay",
+    }))
+    .expect("a relay body");
+    let target = aerie_hub::http::Target::parse(&running.address).expect("the hub address");
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::MESSAGES,
+        &[],
+        "application/json",
+        &body,
+    )
+    .expect("a request");
+    let answer = aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request)
+        .await
+        .expect("the hub answers the relay without a key");
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+
+    let list = hub::messages(&running.address, "Aerie")
+        .await
+        .expect("the mailbox over loopback");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].origin, "human", "the hub's stamp, not the caller's");
+    assert_eq!(list[0].body, "please check the build");
+    assert!(list[0].is_for_a_person() || list[0].to == "Aerie");
+    assert!(
+        !list[0].is_urgent(),
+        "a relay is normal priority by default"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

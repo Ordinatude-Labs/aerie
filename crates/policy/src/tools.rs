@@ -79,6 +79,17 @@ pub fn risk_of(tool: &str) -> Why {
             class: RiskClass::R1,
             reason: "removes a memory entry from what the bot will see later",
         },
+        // A message another bot will act on: a write, inside the mailbox rather than the filesystem,
+        // and gated because the recipient acts on it without having seen the sender.
+        "send_message" => Why {
+            class: RiskClass::R1,
+            reason: "sends a message another bot will act on",
+        },
+        // Reading the mailbox addressed to this bot is a read of its own rows.
+        "read_messages" => Why {
+            class: RiskClass::R0,
+            reason: "reads the messages addressed to this bot",
+        },
         _ => Why {
             class: RiskClass::R2,
             reason: "is not a tool this policy knows, and a name nobody has classified is asked about",
@@ -125,10 +136,12 @@ mod tests {
             ("list_files", RiskClass::R0),
             ("schedule_list", RiskClass::R0),
             ("recall", RiskClass::R0),
+            ("read_messages", RiskClass::R0),
             ("write_file", RiskClass::R1),
             ("run", RiskClass::R1),
             ("remember", RiskClass::R1),
             ("forget", RiskClass::R1),
+            ("send_message", RiskClass::R1),
             ("run_host", RiskClass::R2),
             ("schedule_create", RiskClass::R2),
         ] {
@@ -159,6 +172,8 @@ mod tests {
             "recall",
             "remember",
             "forget",
+            "read_messages",
+            "send_message",
         ] {
             assert!(!risk_of(tool).needs_a_person(), "{tool} is inside the box");
         }

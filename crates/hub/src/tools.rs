@@ -370,6 +370,96 @@ pub fn catalogue() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
         },
+        ToolSpec {
+            name: "send_message".to_owned(),
+            description: "Send a message to another bot in this installation, or to the person \
+                          by addressing it to \"human\". Direct only: there is no squad, role, or \
+                          broadcast in this build, so `to` is one bot's name or \"human\". The \
+                          recipient acts on it, so it is offered as a permission request. A body \
+                          is at most 8 KiB and never carries a secret; attach paths instead. Keep \
+                          the same `message_id` when you retry, so one request stays one message."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "One bot's name, or \"human\" for the person at this hub."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "What to say. At most 8192 bytes, and no secrets."
+                    },
+                    "message_id": {
+                        "type": "string",
+                        "description": "Your own identifier for this message; the same one on a retry is the same message. Generated when omitted."
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "The conversation. Defaults to the message it replies to, or this message's own identifier."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["request", "response", "inform", "handoff", "relay", "escalation"],
+                        "description": "What the message asks of the recipient. Defaults to inform."
+                    },
+                    "priority": {
+                        "type": "string",
+                        "enum": ["low", "normal", "high", "blocking"],
+                        "description": "How urgent it is. Defaults to normal."
+                    },
+                    "reply_to": {
+                        "type": "string",
+                        "description": "The message_id this one answers."
+                    },
+                    "correlation_id": {
+                        "type": "string",
+                        "description": "The wider piece of work this belongs to."
+                    },
+                    "visibility": {
+                        "type": "string",
+                        "enum": ["private", "squad", "human_visible"],
+                        "description": "Who may see it. Defaults to private."
+                    },
+                    "ttl_secs": {
+                        "type": "integer",
+                        "description": "How long it stays deliverable, in seconds. Omitted means it does not expire."
+                    },
+                    "deadline": {
+                        "type": "integer",
+                        "description": "When the sender needs it by, in Unix seconds."
+                    },
+                    "attachments": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "References only: paths inside your workspace or artefact identifiers. Never file content."
+                    }
+                },
+                "required": ["to", "body"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "read_messages".to_owned(),
+            description: "Read the messages addressed to this bot in this installation, newest \
+                          first. One message per line with its sender, kind, priority, and origin; \
+                          a `thread_id` returns that conversation oldest first."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "How many messages to return. Defaults to 20."
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Return this conversation in order instead of the inbox."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -830,6 +920,187 @@ impl Admin {
         }
     }
 
+    /// Sends one message to another bot, or to the person, through the gate.
+    ///
+    /// The recipient will act on it, so it is a gated write — but it is **R1** and not R2: the message
+    /// stays inside the mailbox, so the class is not that of a host command, even though the same
+    /// gate answers it.
+    ///
+    /// `origin` is `bot` and nothing the model writes can change that. There is no squad or role to
+    /// address: this build has no squads (ADR 0028), and a message the tool pretended to route would
+    /// be a message nobody receives.
+    async fn send_message(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused(
+                "this hub has no store to record a permission in, so a message cannot be sent",
+            );
+        };
+        let Some(to) = arguments["to"]
+            .as_str()
+            .map(str::trim)
+            .filter(|to| !to.is_empty())
+        else {
+            return Outcome::refused("send_message needs `to`, one bot's name or \"human\"");
+        };
+        let Some(body) = arguments["body"].as_str() else {
+            return Outcome::refused("send_message needs `body`");
+        };
+        if let Err(error) = aerie_store::mailbox::validate_body(body) {
+            return Outcome::refused(error.message().to_owned());
+        }
+        // One recipient, and it has to exist. This is the scope sentence: a squad or a role has no
+        // row to resolve, so the refusal says so rather than writing a message no one will read.
+        if to != aerie_store::mailbox::HUMAN {
+            match aerie_store::bots::resolve(&gate.pool, to).await {
+                Ok(bot) if bot.name == gate.subject => {
+                    return Outcome::refused(
+                        "a message to itself is a loop; address another bot or \"human\"",
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return Outcome::refused(format!(
+                        "there is no bot named {to:?} on this hub; this build addresses one bot or \
+                         \"human\" and does not route to a squad, group, or role"
+                    ));
+                }
+            }
+        }
+        let mut attachments = Vec::new();
+        if let Some(items) = arguments["attachments"].as_array() {
+            for item in items {
+                match item.as_str() {
+                    Some(reference) => attachments.push(reference.to_owned()),
+                    None => {
+                        return Outcome::refused("every attachment is a reference, as a string");
+                    }
+                }
+            }
+        }
+        let message_id = arguments["message_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+        let thread_id = match arguments["thread_id"].as_str() {
+            Some(thread) if !thread.trim().is_empty() => thread.trim().to_owned(),
+            // A reply joins its parent's thread; anything else starts one named for itself.
+            _ => match arguments["reply_to"].as_str() {
+                Some(parent) => aerie_store::mailbox::thread_of(&gate.pool, parent)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| message_id.clone()),
+                None => message_id.clone(),
+            },
+        };
+        let kind = arguments["kind"].as_str().unwrap_or("inform");
+        let priority = arguments["priority"].as_str().unwrap_or("normal");
+        let visibility = arguments["visibility"].as_str().unwrap_or("private");
+        if aerie_store::mailbox::Kind::parse(kind).is_none() {
+            return Outcome::refused(format!("{kind:?} is not a message kind"));
+        }
+        if aerie_store::mailbox::Priority::parse(priority).is_none() {
+            return Outcome::refused(format!("{priority:?} is not a priority"));
+        }
+        if aerie_store::mailbox::Visibility::parse(visibility).is_none() {
+            return Outcome::refused(format!("{visibility:?} is not a visibility"));
+        }
+        let action = serde_json::json!({
+            "tool": "send_message",
+            "to": to,
+            "kind": kind,
+            "body": body,
+        });
+        match gate
+            .decide_with(
+                &ToolCall {
+                    id: String::new(),
+                    name: "send_message".to_owned(),
+                    arguments: action.to_string(),
+                },
+                &action,
+                "R1",
+            )
+            .await
+        {
+            Outcome {
+                decision: Decision::Allowed,
+                ..
+            } => {}
+            refused => return refused,
+        }
+        let new = aerie_store::mailbox::New {
+            message_id: &message_id,
+            thread_id: &thread_id,
+            from: &gate.subject,
+            to,
+            kind,
+            priority,
+            reply_to: arguments["reply_to"].as_str(),
+            correlation_id: arguments["correlation_id"].as_str(),
+            origin: aerie_store::mailbox::Origin::Bot,
+            deadline: arguments["deadline"].as_i64(),
+            ttl: arguments["ttl_secs"].as_i64(),
+            visibility,
+            body,
+            attachments: &attachments,
+        };
+        match aerie_store::mailbox::send(&gate.pool, &new).await {
+            Ok(row) => Outcome::ran(format!(
+                "sent message {} to {} in thread {} ({} · {})",
+                row.message_id, row.to, row.thread_id, row.kind, row.priority
+            )),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// Reads the messages addressed to this bot, or one thread in order.
+    async fn read_messages(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused("this hub has no store to read a mailbox from");
+        };
+        let limit = arguments["limit"].as_i64().unwrap_or(20).clamp(1, 100);
+        let rows = match arguments["thread_id"].as_str() {
+            Some(thread) if !thread.trim().is_empty() => {
+                match aerie_store::mailbox::thread_for(&gate.pool, thread.trim(), &gate.subject)
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(error) => return Outcome::refused(error.message().to_owned()),
+                }
+            }
+            _ => match aerie_store::mailbox::read(&gate.pool, &gate.subject, limit).await {
+                Ok(rows) => rows,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            },
+        };
+        if rows.is_empty() {
+            return Outcome::ran("no messages");
+        }
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|message| {
+                let attachments = if message.attachments.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", message.attachments.join(", "))
+                };
+                format!(
+                    "{} → {} · {} · {} · origin {} · {}:{attachments} {}",
+                    message.from,
+                    message.to,
+                    message.kind,
+                    message.priority,
+                    message.origin,
+                    message.message_id,
+                    message.body
+                )
+            })
+            .collect();
+        Outcome::ran(lines.join("\n"))
+    }
+
     /// Runs one command **on this machine**, through the gate.
     ///
     /// The difference from [`run_command`](Self::run_command) is the whole of ADR 0045: this one runs
@@ -1085,17 +1356,42 @@ pub struct Gate {
 
 impl Gate {
     /// Decides whether one host call may run, asking a person when it has to.
+    ///
+    /// The class of **the action about to run** comes from the same classifier the machine uses when
+    /// it queues the job, so the card and the run agree about what is dangerous. It is not a constant:
+    /// `ls` on the host is not `curl | sh` on the host, and a gate that called them both R2 taught
+    /// nobody anything.
     async fn decide(&self, call: &ToolCall, action: &serde_json::Value) -> Outcome {
-        // The class of **the action about to run**, from the same classifier the machine uses when it
-        // queues the job, so the card and the run agree about what is dangerous. It is not a constant:
-        // `ls` on the host is not `curl | sh` on the host, and a gate that called them both R2 taught
-        // nobody anything.
         let risk = action_risk(call, action);
+        self.decide_with(call, action, risk.as_str()).await
+    }
+
+    /// The same decision, recorded under `risk`.
+    ///
+    /// The class is a string because two callers know it differently. A host call passes the
+    /// classifier's answer. A tool the gate guards for a reason of its own passes its own class:
+    /// `send_message` is R1 because the message stays inside the mailbox, and inheriting the host's
+    /// R2 would make a card appear for ordinary work. The class never lowers one the executor has
+    /// already attached; it is the class this decision is audited under.
+    async fn decide_with(
+        &self,
+        call: &ToolCall,
+        action: &serde_json::Value,
+        risk: &str,
+    ) -> Outcome {
+        let class = match risk {
+            "R0" => aerie_policy::RiskClass::R0,
+            "R1" => aerie_policy::RiskClass::R1,
+            "R2" => aerie_policy::RiskClass::R2,
+            // An unreadable class is treated as the most careful one, exactly as an unclassified
+            // tool is.
+            _ => aerie_policy::RiskClass::R3,
+        };
         let why = aerie_policy::tools::Why {
-            class: risk,
+            class,
             reason: aerie_policy::tools::risk_of(&call.name).reason,
         };
-        let refused = |reason: String| Outcome::refused(reason).with_risk(risk.as_str());
+        let refused = |reason: String| Outcome::refused(reason).with_risk(risk);
         // A bot that answers its own requests is not asked — for an action the policy crate says does
         // not need a person. That is a preference, not a grant: a refusal is still a refusal, and the
         // network and the sandbox are untouched (ADR 0044, amended).
@@ -1111,7 +1407,7 @@ impl Gate {
                 match aerie_store::privileges::spend(&self.pool, &self.subject, &call.name, action)
                     .await
                 {
-                    Ok(_) => return Outcome::ran(String::new()).with_risk(risk.as_str()),
+                    Ok(_) => return Outcome::ran(String::new()).with_risk(risk),
                     Err(error) => return refused(error.message().to_owned()),
                 }
             }
@@ -1120,7 +1416,7 @@ impl Gate {
         }
         let hash = aerie_store::privileges::action_hash(action).unwrap_or_default();
         match crate::privileges::allowed_in_session(&self.subject, &call.name, &hash) {
-            Ok(true) => return Outcome::ran(String::new()).with_risk(risk.as_str()),
+            Ok(true) => return Outcome::ran(String::new()).with_risk(risk),
             Ok(false) => {}
             Err(error) => return refused(error.message().to_owned()),
         }
@@ -1129,7 +1425,7 @@ impl Gate {
         // mode changes that, and `Why::needs_a_person` is the same rule asked about this action. An
         // R2 or R3 host action still raises the card for a full bot.
         if bot.is_full() && !why.needs_a_person() {
-            return Outcome::ran(String::new()).with_risk(risk.as_str());
+            return Outcome::ran(String::new()).with_risk(risk);
         }
         // Nothing covers it, so the card goes up and the loop waits.
         let id =
@@ -1143,7 +1439,7 @@ impl Gate {
         loop {
             match answered(&self.pool, &id).await {
                 Ok(Answered::Allowed) => {
-                    return Outcome::ran(String::new()).with_risk(risk.as_str());
+                    return Outcome::ran(String::new()).with_risk(risk);
                 }
                 Ok(Answered::Refused) => {
                     return refused("the person at this machine refused that command".to_owned());
@@ -1394,6 +1690,8 @@ impl Admin {
             "remember" => self.remember(&arguments).await,
             "recall" => self.recall(&arguments).await,
             "forget" => self.forget(&arguments).await,
+            "send_message" => self.send_message(&arguments).await,
+            "read_messages" => self.read_messages(&arguments).await,
             // Listing is a second request shape on the wire, and pretending otherwise by running
             // `ls` would give the model an answer it cannot rely on. Refused in a sentence until the
             // protocol has it.
@@ -1990,6 +2288,176 @@ mod tests {
         store.close().await;
     }
 
+    #[tokio::test]
+    async fn a_message_from_a_bot_is_gated_and_a_retry_is_still_one_message() {
+        // `send_message` writes a row another bot acts on, so it goes through the same gate as a
+        // host command — under its own R1 class — and nothing exists while the card is waiting.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let sender = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::bots::add(store.pool(), "Builder", "", "build things")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: sender.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "send_message".to_owned(),
+            arguments: serde_json::json!({
+                "to": "Builder",
+                "body": "run the test suite",
+                "message_id": "m-1",
+                "kind": "request",
+                "priority": "high"
+            })
+            .to_string(),
+        };
+
+        let executor = admin.clone_for_test();
+        let first = call.clone();
+        let waiting = tokio::spawn(async move { Executor::run(&executor, &first).await });
+        let id = wait_for_request(store.pool()).await;
+        assert!(
+            aerie_store::mailbox::read(store.pool(), "Builder", 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a message waiting for an answer does not exist yet"
+        );
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Always,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let sent = waiting.await.unwrap();
+        assert_eq!(sent.decision, Decision::Allowed, "{}", sent.content);
+        assert_eq!(sent.risk, "R1", "a mailbox write is not a host command");
+
+        let rows = aerie_store::mailbox::read(store.pool(), "Builder", 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].from, sender.name, "the hub knows who sent it");
+        assert_eq!(rows[0].origin, "bot", "a tool never claims to be the human");
+        assert_eq!(rows[0].kind, "request");
+        assert_eq!(rows[0].priority, "high");
+        assert_eq!(
+            rows[0].thread_id, "m-1",
+            "a new message starts its own thread"
+        );
+
+        // The same call again — the same message_id — is the same message. The standing grant covers
+        // the exact action, so it does not park, and the store's key makes it one row.
+        let again = Executor::run(&admin, &call).await;
+        assert_eq!(again.decision, Decision::Allowed, "{}", again.content);
+        assert_eq!(
+            aerie_store::mailbox::read(store.pool(), "Builder", 10)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "a retry with the same identifier is one message"
+        );
+
+        // A bot in full-permissions mode is not asked, because `send_message` is R1 and the full
+        // preference answers ordinary work. That is the gate's rule for every R1 tool, and it is
+        // asserted here so a later class change cannot quietly make a message a privilege.
+        aerie_store::bots::set_permissions(store.pool(), &sender.name, "full")
+            .await
+            .unwrap();
+        let without_a_card = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c4".to_owned(),
+                name: "send_message".to_owned(),
+                arguments: serde_json::json!({
+                    "to": "Builder",
+                    "body": "no card for this one",
+                    "message_id": "m-4"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            without_a_card.decision,
+            Decision::Allowed,
+            "{}",
+            without_a_card.content
+        );
+        assert!(
+            aerie_store::privileges::pending(store.pool())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a full-permissions bot sends an R1 message without a card"
+        );
+
+        // Reading it back is a tool too, and it says who wrote it and where it came from. The
+        // recipient reads it: `read_messages` is the mailbox addressed to the bot running the turn.
+        let mut reader = admin.clone_for_test();
+        reader.gate = Some(Gate {
+            subject: "Builder".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        let read_back = Executor::run(
+            &reader,
+            &ToolCall {
+                id: "c2".to_owned(),
+                name: "read_messages".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(read_back.decision, Decision::Allowed);
+        assert!(
+            read_back.content.contains("run the test suite"),
+            "{}",
+            read_back.content
+        );
+        assert!(
+            read_back.content.contains("origin bot"),
+            "{}",
+            read_back.content
+        );
+        assert_eq!(read_back.risk, "R0");
+
+        // A name with no bot behind it is refused in a sentence rather than written to a squad this
+        // build does not have.
+        let nowhere = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c3".to_owned(),
+                name: "send_message".to_owned(),
+                arguments: serde_json::json!({
+                    "to": "reviewers",
+                    "body": "please look",
+                    "message_id": "m-2"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(nowhere.decision, Decision::Refused);
+        assert!(
+            nowhere.content.contains("does not route to a squad"),
+            "{}",
+            nowhere.content
+        );
+        store.close().await;
+    }
+
     #[test]
     fn every_offered_tool_names_itself_and_what_it_touches() {
         // The description is the model's whole instruction for choosing, so a tool with no schema or
@@ -1998,9 +2466,9 @@ mod tests {
         let tools = catalogue();
         assert_eq!(
             tools.len(),
-            10,
-            "four in the container, one on this machine, two that schedule work, and three \
-             that touch memory"
+            12,
+            "four in the container, one on this machine, two that schedule work, three that \
+             touch memory, and two in the mailbox"
         );
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         names.sort_unstable();
@@ -2010,12 +2478,14 @@ mod tests {
                 "forget",
                 "list_files",
                 "read_file",
+                "read_messages",
                 "recall",
                 "remember",
                 "run",
                 "run_host",
                 "schedule_create",
                 "schedule_list",
+                "send_message",
                 "write_file"
             ]
         );
@@ -2028,6 +2498,9 @@ mod tests {
                 "run_host" => "this machine",
                 // A memory is not a file: it is a row the bot owns, and the sentence says so.
                 "remember" | "recall" | "forget" => "memory",
+                // The mailbox is the installation, not the filesystem: a message names a bot or the
+                // person, and the workspace only appears as a reference.
+                "send_message" | "read_messages" => "installation",
                 _ => "workspace",
             };
             assert!(
@@ -2041,7 +2514,7 @@ mod tests {
             // different from a schema that forgot one.
             let takes_nothing = matches!(
                 tool.name.as_str(),
-                "list_files" | "schedule_list" | "recall"
+                "list_files" | "schedule_list" | "recall" | "read_messages"
             );
             assert!(
                 tool.parameters.get("required").is_some() || takes_nothing,

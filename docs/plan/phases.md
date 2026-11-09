@@ -467,13 +467,13 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 
 ## Phase 7 status
 
-Status: dropped for 1.0, by decision ([ADR 0028](../decisions/0028-phase-7-track-dropped.md)). Two packages were built under other phases and stay, and four are partly built. Last update 2026-11-08.
+Status: dropped for 1.0, by decision ([ADR 0028](../decisions/0028-phase-7-track-dropped.md)). Two packages were built under other phases and stay, and five are partly built. Last update 2026-11-08.
 
 | Work package | State | Evidence |
 |---|---|---|
 | Usage profiles and feature toggles | not built | no profile, toggle, or onboarding question; `crates/hub/src/setup.rs` asks for an owner, a password, and a workspace name |
 | Squad and bot model | not built | no bot, squad, or squad-role row in any migration, and no per-bot grant or budget; the `users.role` of Version 2 teams is a person's role, not a bot's |
-| Agent messaging | not built | `crates/protocol/src/messages.rs` has no agent-to-agent frame; the only envelope is a signed message between hubs (§7.45) |
+| Agent messaging | partly built (in this build) | a mailbox one machine can honour: `mailbox_messages` (migration `0116`) and `crates/store/src/mailbox.rs` hold §7.26's envelope, idempotent on the sender's `message_id`; `send_message` (R1, through the gate) and `read_messages` (R0) are in the catalogue; direct bot-to-bot, notify-the-person, and a human relay whose origin stays `human` work, and `GET /messages` draws the selected bot's list in the window. Missing by decision or by scope: squads, roles, and broadcast (ADR 0028), supervisor-mediated routing, loop detection, hop caps, a 90-day retention job, and any agent-to-agent frame in `crates/protocol/src/messages.rs` — the only other envelope is a signed message between hubs (§7.45) |
 | Supervisor loop and task board | not built | `crates/hub/src/planner.rs` is one bot, and `tasks` (migration `0014`) is a dispatch queue with a claim, not a board with WIP limits, start events, or blocked reasons |
 | Shared workspace | not built | `crates/agent/src/fsops.rs` locks one path and writes it atomically; there is no versioned file store, diff, or history |
 | Memory | partly built | the row, the store, and three tools: `memory` (migration `0115`), `crates/store/src/memory.rs` with add, list, search, forget, pin, and edit over one `COLUMNS` constant, kind and scope validated in code, and redaction with `aerie_core::Redactor` before storage. `remember` is R1 and goes through the gate, `recall` is R0 and cites the source on every line, `forget` is R1, and a per-conversation switch keeps entries out of every external request unless it is on. Missing: embeddings, peer sync, an expiry sweep, a window surface, and tools for pin and edit |

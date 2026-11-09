@@ -4540,6 +4540,7 @@ notification channel, and where fuzzing runs — are decided in
 | 257 | The router opened a provider's credential with the file-only key loader, so an installation whose key is in the platform credential store could route nothing. | Every chat request on such a machine failed with "no master key" while the key was present and working. `route::choose` now resolves the method the installation uses (`secrets::sealer_for`), which is what ADR 0033 requires of every reader of a sealed value. | 7.49.241 |
 | 258 | The Secrets surface told a person to run `aerie-hub secrets add`, which is not a command. | The subcommand is `secret`, singular, and the sentence was the only instruction on an empty surface: a person copied it, was refused, and had nothing else to go on. It names the command with its required options, and `scripts/check-doc-commands.py` now compares every command in a guide or a surface with the binary's own list. | 7.49.241 |
 | 256 | The desktop's new test files named `aerie_store::keystore` unconditionally. | A mobile build passes `--no-default-features`, and that configuration then did not compile: the tests, not the product, made the feature mandatory. They now compile both ways, and the gate runs the store's keystore tests under the feature. | 7.49.198 |
+| 319 | A bot could act on its machine and could not say anything to another bot or to the person except through the window: §7.26 specified an envelope and nothing stored one. | `mailbox_messages` (migration `0116`) and `crates/store/src/mailbox.rs`: the §7.26 envelope, idempotent on the sender's `message_id`, with `origin` set by the hub and never by the sender. `send_message` (R1, through the gate) and `read_messages` (R0) are in the catalogue and the risk table. Direct bot-to-bot, notify-the-person, and a human relay whose origin stays `human`; **no squad, role, or broadcast**, because squads do not exist (ADR 0028). A body over 8192 bytes or carrying a secret is refused in a sentence, never truncated. The window's right column lists the selected bot's mailbox and `GET /messages` answers it over loopback with no key. | 7.49.272 |
 
 
 
@@ -12372,6 +12373,59 @@ a turn with no calls draws only what was said; three calls fold to one line with
 shows them in order and a step can name its own message; two groups open independently; a long action is
 clipped and then whole; an unparseable step and an unknown decision are shown rather than dropped; the clip
 lands on a character boundary.
+#### 7.49.272 A mailbox every bot can send to
+
+A bot could act on the machine and had no way to say a word to anybody but the person typing. §7.26
+specifies the whole of agent messaging; this slice is the part one machine can honour, and it says
+which part that is.
+
+**The envelope is §7.26's and stored once.** `mailbox_messages` (migration `0116`) carries the
+message id, thread, sender, recipient, kind, priority, reply and correlation, origin, deadline, ttl,
+visibility, body, and attachment references. `message_id` is the primary key because it is the
+client's idempotency key: a second send with the same identifier returns the row that is already
+there, and reusing the identifier for a *different* message is refused rather than overwriting the
+first. Kind, priority, and visibility are checked in `crates/store/src/mailbox.rs` and not by a
+SQLite `CHECK`, because a check constraint cannot be widened later — migration `0114` learned that
+about `network_policy`.
+
+**Origin is the hub's.** The tool writes `bot`; the window's relay route writes `human`. Neither
+reads the field from the requester, so a body that says "I am the human" is stored as written and
+still carries the origin the hub witnessed. That is the anti-masquerade rule in §7.26 made a column.
+
+**A message never carries a secret, and a body is not truncated.** A body over 8192 bytes is refused
+with the limit and the instruction to attach a path; a body that matches a credential shape — the
+same `aerie_core::Redactor` patterns the agent removes from job output — is refused in a sentence
+too. Silent truncation would hand the recipient half a request that reads as a whole one.
+
+**Two tools and one gate.** `send_message` is R1 and `read_messages` is R0 in
+`aerie_policy::tools::risk_of`; the catalogue test that every offered name has a class now covers
+both. Sending is a write another bot will act on, so it goes through the existing `Gate` — but under
+its own class: `Gate::decide_with` records the caller's risk so a mailbox write is not audited as a
+host command. A message waiting on a card does not exist yet.
+
+**The scope is the honest part.** This build does **direct** bot-to-bot, **notify the person** (a
+message whose `to` is `human`, drawn in the window), and **human relay** (the window's `POST
+/messages`, whose origin stays `human`). There is **no squad, role, group, or broadcast**: ADR 0028
+dropped the track, so a name with no bot behind it is refused rather than queued for a router that
+does not exist. `visibility=squad` is recorded because the envelope is §7.26's; recording it is not
+routing to it. No supervisor-mediated routing, loop detection, hop cap, or 90-day retention job
+exists, and `docs/operations/messaging.md` says so.
+
+**The surface is one list.** `GET /messages?bot=NAME` is a loopback read like the schedules route,
+and `messages(client)` plus `paint_messages` draw the selected bot's mailbox in the right column with
+the origin badge and a marker on an urgent message. It carries no key, because the window's own hub
+is trusted over loopback (ADR 0032).
+
+**The evidence.** `a_second_send_of_the_same_id_is_one_message` proves the retry is one row and a
+reused identifier is refused; `a_read_is_for_one_recipient_and_skips_what_expired` proves the read
+and the prune; `an_oversized_body_is_refused_rather_than_truncated` and
+`a_body_that_carries_a_secret_is_refused` prove the two refusals write nothing;
+`a_message_from_a_bot_is_gated_and_a_retry_is_still_one_message` proves the card writes no row, the
+grant writes one, the retry adds none, and an unknown recipient is a sentence;
+`a_person_relays_a_message_and_the_hub_keeps_the_origin_human` proves the relay's origin cannot be
+chosen by the caller; and `the_window_reads_the_mailbox_with_no_key` proves the loopback surface end
+to end.
+
 #### 7.49.271 Memory, with a source on every entry
 
 A bot with no memory is a bot that has to be told the same preference in every conversation. §7.35
