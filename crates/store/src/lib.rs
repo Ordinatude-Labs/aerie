@@ -87,6 +87,7 @@ pub mod secret_store;
 pub mod secrets;
 pub mod settings;
 pub mod setup_tokens;
+pub mod squad_workspace;
 pub mod squads;
 pub mod tailnet;
 pub mod tasks;
