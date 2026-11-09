@@ -173,9 +173,9 @@ pub async fn current(pool: &AnyPool) -> Result<Profile> {
 
 /// Reads the row, or `None` when this database has never stored one.
 async fn read(pool: &AnyPool) -> Result<Option<Profile>> {
-    Ok(sqlx::query(&format!(
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM usage_profile WHERE singleton = 1"
-    ))
+    )))
     .fetch_optional(pool)
     .await?
     .as_ref()
@@ -232,7 +232,7 @@ pub async fn set_toggles(pool: &AnyPool, profile: &Profile) -> Result<Profile> {
 }
 
 async fn write(pool: &AnyPool, profile: &Profile) -> Result<Profile> {
-    sqlx::query(&format!("UPDATE usage_profile SET {WRITE}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE usage_profile SET {WRITE}")))
         .bind(&profile.name)
         .bind(i64::from(profile.squads))
         .bind(i64::from(profile.board))

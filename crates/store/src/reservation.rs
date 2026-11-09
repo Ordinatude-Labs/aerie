@@ -273,7 +273,7 @@ fn require_url(url: &str) -> Result<()> {
 
 /// Reads one reservation inside a transaction.
 async fn get_in_tx(conn: &mut AnyConnection, id: &str) -> Result<Reservation> {
-    let row = sqlx::query(&format!("{SELECT} WHERE r.id = $1"))
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE r.id = $1")))
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?
@@ -288,7 +288,7 @@ async fn get_in_tx(conn: &mut AnyConnection, id: &str) -> Result<Reservation> {
 /// Returns [`AerieError::NotFound`] when no reservation has that identifier,
 /// and [`AerieError::Storage`] when the query fails.
 pub async fn get(pool: &AnyPool, id: &str) -> Result<Reservation> {
-    let row = sqlx::query(&format!("{SELECT} WHERE r.id = $1"))
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE r.id = $1")))
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -312,18 +312,18 @@ pub async fn list(pool: &AnyPool, state: Option<State>, limit: i64) -> Result<Ve
     }
     let rows = match state {
         Some(state) => {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{SELECT} WHERE r.state = $1 ORDER BY r.created_at DESC, r.id DESC LIMIT $2"
-            ))
+            )))
             .bind(state.as_str())
             .bind(limit)
             .fetch_all(pool)
             .await?
         }
         None => {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{SELECT} ORDER BY r.created_at DESC, r.id DESC LIMIT $1"
-            ))
+            )))
             .bind(limit)
             .fetch_all(pool)
             .await?

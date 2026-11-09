@@ -467,9 +467,9 @@ pub async fn record_finding(
 /// Returns [`AerieError::Integrity`] when a stored class is not one that the
 /// schema allows, and [`AerieError::Storage`] when the query fails.
 pub async fn candidates(pool: &AnyPool) -> Result<Vec<Candidate>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {CANDIDATE_COLUMNS} FROM guardrail_candidate ORDER BY mechanism ASC"
-    ))
+    )))
     .fetch_all(pool)
     .await?;
     rows.iter().map(candidate_from_row).collect()
@@ -486,9 +486,9 @@ pub async fn candidates(pool: &AnyPool) -> Result<Vec<Candidate>> {
 /// schema allows, and [`AerieError::Storage`] when the query fails.
 pub async fn retrospective(pool: &AnyPool, id: &str) -> Result<Option<(Record, Vec<Finding>)>> {
     require(id, "retrospective identifier")?;
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {RECORD_COLUMNS} FROM retrospective WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -496,10 +496,10 @@ pub async fn retrospective(pool: &AnyPool, id: &str) -> Result<Option<(Record, V
         return Ok(None);
     };
     let record = record_from_row(&row)?;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {FINDING_COLUMNS} FROM finding WHERE retrospective_id = $1 \
          ORDER BY created_at ASC, rowid ASC"
-    ))
+    )))
     .bind(id)
     .fetch_all(pool)
     .await?;

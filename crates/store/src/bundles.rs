@@ -91,7 +91,7 @@ async fn record(
     let sql = format!(
         "INSERT INTO {table} (id, name, version, manifest_sha256, status) VALUES ($1, $2, $3, $4, $5)"
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&id)
         .bind(name)
         .bind(version)
@@ -124,7 +124,7 @@ async fn applied(pool: &AnyPool, table: &str, name: &str) -> Result<BundleRef> {
     let sql = format!(
         "SELECT id, name, version, manifest_sha256 FROM {table} WHERE name = $1 AND status = 'applied' ORDER BY applied_at DESC LIMIT 1"
     );
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(name)
         .fetch_optional(pool)
         .await?
