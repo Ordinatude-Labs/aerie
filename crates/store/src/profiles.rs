@@ -381,10 +381,14 @@ pub async fn apply(pool: &AnyPool, name: &str) -> Result<Applied> {
             }
         }
     }
+    // Everyone this profile named — created now or already there — is not "kept": kept is the bots
+    // the profile does not name, and a bot this profile just made is not one of them.
+    let mut named: Vec<&String> = present.iter().collect();
+    named.extend(created.iter());
     let kept = bots::list(pool)
         .await?
         .into_iter()
-        .filter(|bot| !present.contains(&bot.name))
+        .filter(|bot| !named.iter().any(|name| **name == bot.name))
         .map(|bot| bot.name)
         .collect();
     Ok(Applied {
