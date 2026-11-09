@@ -1119,4 +1119,61 @@ mod tests {
         assert!(tick(&context).await.unwrap().is_empty());
         store.close().await;
     }
+
+    #[tokio::test]
+    async fn a_routine_timing_row_fires_the_assistant_and_not_a_task() {
+        let (context, store) = context().await;
+        // The bot the routine names; the routine fires the assistant, not a command.
+        aerie_store::bots::add(store.pool(), "planner", "", "")
+            .await
+            .unwrap();
+        let owner = aerie_store::bootstrap::current_owner(store.pool())
+            .await
+            .unwrap()
+            .user_id
+            .to_string();
+        let routine = aerie_store::routines::add(
+            store.pool(),
+            &aerie_store::routines::NewRoutine {
+                name: "digest",
+                owner: &owner,
+                bot: "planner",
+                prompt: "Summarise yesterday",
+                scope: "",
+                write_scope: "",
+                budget_micros: 1_000_000,
+                spec: Spec::Every { interval_secs: 60 },
+                window: Window::default(),
+                missed_run: "skip",
+                next_run_at: 0,
+            },
+        )
+        .await
+        .unwrap();
+        aerie_store::routines::run_now(store.pool(), "digest")
+            .await
+            .unwrap();
+
+        let fired = tick(&context).await.unwrap();
+        // The tick returns the **run** identifier, not a task identifier.
+        assert_eq!(fired.len(), 1);
+        let run = aerie_store::routines::run(store.pool(), &fired[0])
+            .await
+            .unwrap();
+        assert_eq!(run.routine_id, routine.id);
+        // With no machine connected the assistant cannot read, and the run says why instead of
+        // pretending. What the test proves is the path: no task was created at all.
+        assert_eq!(run.state, "failed");
+        assert!(run.error.contains("no machine"), "{}", run.error);
+        let tasks = aerie_store::tasks::list(store.pool(), None, None).await.unwrap();
+        assert!(tasks.is_empty(), "a routine creates no task: {tasks:?}");
+
+        // The engine advanced the window, so the same planned time cannot fire twice.
+        let after = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert!(after.next_run_at > 0);
+        assert!(after.last_task_id.is_none());
+        store.close().await;
+    }
 }
