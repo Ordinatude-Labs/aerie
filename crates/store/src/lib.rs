@@ -83,6 +83,7 @@ pub mod reviewer_bindings;
 pub mod reviews;
 pub mod routines;
 pub mod routing;
+pub mod rules;
 pub mod schedules;
 pub mod secret_leases;
 pub mod secret_store;
