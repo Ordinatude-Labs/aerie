@@ -2228,9 +2228,13 @@ fn persist_report(
                 })
                 .collect(),
             // The kept history is hashes and approvals, and the copies stay here: an owner sees
-            // what can be rolled back to without the hub holding any file (ADR 0035).
+            // what can be rolled back to without the hub holding any file (ADR 0035). A history
+            // that cannot be read is a warning and not a failed report, like the baseline above.
             history: crate::persist::read_history(data_dir)
-                .unwrap_or_default()
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "the kept persistence history could not be read");
+                    Vec::new()
+                })
                 .into_iter()
                 .map(|version| aerie_protocol::messages::PersistVersion {
                     path: version.path,

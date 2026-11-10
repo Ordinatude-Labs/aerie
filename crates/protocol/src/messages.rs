@@ -1453,6 +1453,12 @@ mod tests {
                     summary: None,
                 },
             ],
+            history: vec![PersistVersion {
+                path: "/etc/ssh/sshd_config".to_owned(),
+                version_hash: "cc".to_owned(),
+                replaced_at: 0,
+                replaced_by: "approval-1".to_owned(),
+            }],
         }));
         round_trip(Payload::PersistStatus(PersistStatus::default()));
         round_trip(Payload::PersistGrants(PersistGrants::default()));

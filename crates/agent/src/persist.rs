@@ -336,22 +336,9 @@ pub fn read_baseline(data_dir: &Path) -> Result<Vec<Entry>> {
 
 /// Writes the baseline with mode `0600`.
 fn write_baseline(data_dir: &Path, entries: &[Entry]) -> Result<()> {
-    let path = baseline_path(data_dir);
     let text = serde_json::to_string_pretty(entries)
         .map_err(|e| AerieError::Internal(format!("render the baseline: {e}")))?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| AerieError::Storage(format!("open {}: {e}", path.display())))?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
-    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600))
-        .map_err(|e| AerieError::Storage(format!("set the mode of {}: {e}", path.display())))?;
-    Ok(())
+    write_private(&baseline_path(data_dir), text.as_bytes())
 }
 
 /// Records a baseline for every path, and returns how many files it holds.
