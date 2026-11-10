@@ -12772,7 +12772,8 @@ async fn run_standing_rule(
 async fn run_pack(pool: &sqlx::AnyPool, action: PackAction, actor: &str) -> Result<()> {
     match action {
         PackAction::List => {
-            for row in aerie_store::packs::list(pool).await? {
+            let rows = aerie_store::packs::list(pool).await?;
+            for row in &rows {
                 println!(
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     row.id,
@@ -12781,24 +12782,21 @@ async fn run_pack(pool: &sqlx::AnyPool, action: PackAction, actor: &str) -> Resu
                     row.source,
                     row.state,
                     if row.enabled { "on" } else { "off" },
-                    row.approved_by.unwrap_or_default()
+                    row.approved_by.as_deref().unwrap_or_default()
                 );
             }
             let (_, pack) = crate::packs::built_in(crate::packs::GENERIC)?;
+            let installed = rows.iter().any(|row| row.pack_id == pack.id);
             println!(
-                "built-in\t{}\t{}\t{}\t{}",
+                "built-in\t{}\t{}\t\t{}\t{}",
                 pack.id,
                 pack.version,
-                pack.name,
-                if aerie_store::packs::list(pool)
-                    .await?
-                    .iter()
-                    .any(|row| row.pack_id == pack.id)
-                {
+                if installed {
                     "installed"
                 } else {
                     "not installed"
-                }
+                },
+                pack.name
             );
             Ok(())
         }
