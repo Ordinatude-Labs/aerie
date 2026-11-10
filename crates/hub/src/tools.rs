@@ -1866,9 +1866,6 @@ impl Admin {
                 .map(str::trim)
                 .filter(|scope| !scope.is_empty()),
             scope_key: (!key.is_empty()).then_some(key.as_str()),
-            // **This bot's** rows. The scope key is the bot's workspace, but two bots can be pointed
-            // at one directory, and a shared scope must not make one bot's entry another's to read.
-            author: Some(gate.subject.as_str()),
             limit: arguments["limit"].as_i64().unwrap_or(10),
         };
         match aerie_store::memory::search(&gate.pool, &filter).await {
@@ -1880,11 +1877,12 @@ impl Admin {
         }
     }
 
-    /// Forgets one entry by identifier, and only when this bot wrote it.
+    /// Forgets one entry by identifier, and only when it is in this bot's own scope.
     ///
-    /// The author is part of the key: an identifier is a name, and a name another bot could have been
-    /// told is not permission to hide its memory. An id that belongs to another bot answers the same
-    /// way as an id that does not exist — the tool cannot be used to ask who wrote what.
+    /// The scope is part of the key: an identifier is a name, and a name another bot could have been
+    /// told is not permission to hide its memory. An id filed under another bot's workspace answers
+    /// the same way as an id that does not exist. The author is deliberately not the test — a person
+    /// writes a note into a bot's workspace, and the bot must still be able to remove it.
     ///
     /// Forgetting is not deleting: the row stays and every read stops returning it. The model is
     /// told whether anything changed, because "forgotten" and "there was no such entry" are two
@@ -1899,7 +1897,9 @@ impl Admin {
         if id.is_empty() {
             return Outcome::refused("forget needs `id`, the entry to remove");
         }
-        match aerie_store::memory::forget(&gate.pool, id, &gate.subject).await {
+        // The caller's own scope, not the entry's author: a person's note in this bot's workspace is
+        // the bot's to forget, and another bot's entry is not reachable through this key.
+        match aerie_store::memory::forget(&gate.pool, id, &self.memory_key()).await {
             Ok(true) => Outcome::ran(format!(
                 "forgot {id}; it is out of search and out of prompts"
             )),
@@ -4826,7 +4826,7 @@ mod tests {
         // `recall` accepted any key, and `forget` took any id, while search and forget filtered on
         // the key or the id and never on the author. A bot — or a prompt-injected model — could read,
         // poison and hide another bot's memory. The scope key is now the caller's own workspace, a
-        // foreign key is refused, recall filters on the author, and forget names it.
+        // foreign key is refused, and forget is scoped to that key.
         let dir = tempfile::tempdir().unwrap();
         let store = aerie_store::Store::open_memory().await.unwrap();
         aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
@@ -4923,7 +4923,9 @@ mod tests {
         .await;
         assert_eq!(named.decision, Decision::Refused, "{}", named.content);
 
-        // Forget: the identifier is Builder's, and this bot cannot hide it.
+        // Forget: the identifier is filed under Builder's workspace scope, and this bot cannot hide
+        // it. The author is not the test, so a person's note in this bot's own workspace stays
+        // forgettable (the older memory tests cover that).
         let forget = Executor::run(
             &mine,
             &ToolCall {

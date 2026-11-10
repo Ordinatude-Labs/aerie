@@ -100,12 +100,6 @@ pub struct Filter<'a> {
     pub scope: Option<&'a str>,
     /// The thing the scope names, or `None`.
     pub scope_key: Option<&'a str>,
-    /// The bot that wrote the entry, or `None` for every author.
-    ///
-    /// The tools set this to the calling bot: a workspace key is the bot's directory, but two bots
-    /// can be pointed at one directory by hand, and a shared scope must not turn one bot's entry into
-    /// another's. A window or a supervisor listing memory passes `None`, because it is not a bot.
-    pub author: Option<&'a str>,
     /// The most rows to return.
     pub limit: i64,
 }
@@ -117,7 +111,6 @@ impl Default for Filter<'_> {
             kind: None,
             scope: None,
             scope_key: None,
-            author: None,
             limit: 20,
         }
     }
@@ -276,9 +269,8 @@ pub async fn search(pool: &AnyPool, filter: &Filter<'_>) -> Result<Vec<Entry>> {
            AND ($3 = '' OR scope = $3) \
            AND ($4 = '' OR scope_key = $4) \
            AND ($5 = '' OR entry LIKE $6 ESCAPE '\\') \
-           AND ($7 = '' OR author = $7) \
          ORDER BY pinned DESC, created_at DESC, id \
-         LIMIT $8"
+         LIMIT $7"
     )))
     .bind(now_unix())
     .bind(kind)
@@ -286,7 +278,6 @@ pub async fn search(pool: &AnyPool, filter: &Filter<'_>) -> Result<Vec<Entry>> {
     .bind(filter.scope_key.unwrap_or_default().trim())
     .bind(words)
     .bind(&pattern)
-    .bind(filter.author.unwrap_or_default().trim())
     .bind(limit)
     .fetch_all(pool)
     .await?;
@@ -302,16 +293,17 @@ pub async fn search(pool: &AnyPool, filter: &Filter<'_>) -> Result<Vec<Entry>> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the row cannot be written.
-pub async fn forget(pool: &AnyPool, id: &str, author: &str) -> Result<bool> {
-    // The author is part of the identifier: an entry is forgotten by the bot that wrote it, and an
-    // id alone is a name another bot could have been told. An empty author is nobody and changes
-    // nothing, the same as an id that matches no row.
+pub async fn forget(pool: &AnyPool, id: &str, scope_key: &str) -> Result<bool> {
+    // The scope is part of the identifier: an entry is forgotten from the scope it was filed in, and
+    // an id alone is a name another bot could have been told. An empty scope is nobody and changes
+    // nothing, the same as an id that matches no row. The author is not the test: a person writes
+    // "the code word is X" into a bot's workspace, and the bot must be able to remove it.
     let changed = sqlx::query(
-        "UPDATE memory SET forgotten = 1, updated_at = $3 WHERE id = $1 AND author = $2 \
+        "UPDATE memory SET forgotten = 1, updated_at = $3 WHERE id = $1 AND scope_key = $2 \
          AND forgotten = 0",
     )
     .bind(id.trim())
-    .bind(author.trim())
+    .bind(scope_key.trim())
     .bind(now_unix())
     .execute(pool)
     .await?
@@ -810,9 +802,9 @@ mod memory_tests {
         );
 
         // Forgetting removes it from every read, and it stays forgotten.
-        assert!(forget(store.pool(), &forgot, "owner").await.unwrap());
+        assert!(forget(store.pool(), &forgot, "this-one").await.unwrap());
         assert!(
-            !forget(store.pool(), &forgot, "owner").await.unwrap(),
+            !forget(store.pool(), &forgot, "this-one").await.unwrap(),
             "forgetting twice is not an error and changes nothing"
         );
         let live = list(store.pool(), None, None).await.unwrap();
@@ -856,7 +848,7 @@ mod memory_tests {
             .unwrap();
         assert!(list(store.pool(), None, None).await.unwrap().is_empty());
         // It is not forgotten; it is expired, and forgetting still records the removal.
-        assert!(forget(store.pool(), &id, "owner").await.unwrap());
+        assert!(forget(store.pool(), &id, "aerie").await.unwrap());
         store.close().await;
     }
 }
