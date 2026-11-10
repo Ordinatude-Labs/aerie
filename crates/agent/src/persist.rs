@@ -229,6 +229,22 @@ fn keep(data_dir: &Path, entry: &Entry, replaced_by: &str) -> Result<Version> {
     })
 }
 
+/// Adds one kept version to the list, replacing the record for the same content.
+///
+/// One path holds one record per content hash. A second record for the same hash would offer a
+/// rollback to a version the machine already lists, and would spend one of the retention slots on
+/// a copy it is not keeping twice.
+fn push_version(history: &mut Vec<Version>, version: Version) {
+    if let Some(held) = history
+        .iter_mut()
+        .find(|held| held.path == version.path && held.sha256 == version.sha256)
+    {
+        *held = version;
+    } else {
+        history.push(version);
+    }
+}
+
 /// Drops the oldest versions of each path past `keep`, and never the newest one.
 ///
 /// The newest previous copy is the one a rollback needs, so the floor is one however low the
@@ -373,7 +389,7 @@ pub fn record(data_dir: &Path, paths: &[String], keep_limit: u64) -> Result<Vec<
         if let Some(old) = previous.iter().find(|entry| entry.path == *path)
             && old.sha256 != sha256
         {
-            history.push(keep(data_dir, old, "baseline")?);
+            push_version(&mut history, keep(data_dir, old, "baseline")?);
         }
         let copy = base.join(&sha256);
         write_private(&copy, &bytes)?;
@@ -613,7 +629,7 @@ pub fn approve(data_dir: &Path, path: &str, approval_id: &str, keep_limit: u64) 
     if let Some(old) = entries.iter().find(|entry| entry.path == path)
         && old.sha256 != sha256
     {
-        history.push(keep(data_dir, old, approval_id)?);
+        push_version(&mut history, keep(data_dir, old, approval_id)?);
     }
     write_private(&base.join(&sha256), &bytes)?;
     let entry = Entry {
@@ -693,7 +709,7 @@ pub fn rollback(
     // The version is the baseline again, so it stops being a previous copy: a history entry for
     // the content that is live would offer a rollback that changes nothing.
     history.retain(|held| !(held.path == path && held.sha256 == version));
-    history.push(keep(data_dir, &current, approval_id)?);
+    push_version(&mut history, keep(data_dir, &current, approval_id)?);
     let base = dir(data_dir);
     std::fs::create_dir_all(&base)
         .map_err(|e| AerieError::Storage(format!("create {}: {e}", base.display())))?;
