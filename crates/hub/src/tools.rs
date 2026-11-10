@@ -3410,9 +3410,10 @@ mod tests {
         let tools = catalogue();
         assert_eq!(
             tools.len(),
-            19,
+            22,
             "four in the container, one on this machine, two that schedule work, three that \
-             touch memory, two in the mailbox, four on the board, and three in the shared workspace"
+             touch memory, two in the mailbox, four on the board, three in the shared workspace, \
+             and three on a connector"
         );
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         names.sort_unstable();
@@ -3423,6 +3424,9 @@ mod tests {
                 "board_claim",
                 "board_list",
                 "board_update",
+                "connector_list",
+                "connector_read",
+                "connector_write",
                 "forget",
                 "list_files",
                 "read_file",
@@ -3454,6 +3458,9 @@ mod tests {
                 "send_message" | "read_messages" => "installation",
                 // The board is the installation's own state, not a file in a workspace.
                 _ if tool.name.starts_with("board_") => "board",
+                // A connector reaches a system that is not this installation, and the description
+                // says so: the one thing the model must not confuse with a workspace write.
+                _ if tool.name.starts_with("connector_") => "external",
                 _ => "workspace",
             };
             assert!(
@@ -3473,6 +3480,7 @@ mod tests {
                     | "read_messages"
                     | "board_list"
                     | "workspace_list"
+                    | "connector_list"
             );
             assert!(
                 tool.parameters.get("required").is_some() || takes_nothing,
