@@ -78,6 +78,10 @@ struct Workspace {
     files: Vec<attach::Attachment>,
     /// The models the picker offers. Index 0 is always "Auto".
     models: Vec<String>,
+    /// What the picker knows about those models: prices, the chosen one, and a suggestion.
+    fit: Option<hub::ModelFit>,
+    /// The suggestion the window is showing, kept so a click answers the one that was drawn.
+    suggestion: Option<hub::Suggestion>,
     /// One conversation per bot, keyed by the bot's name. A persona with a different instruction set
     /// is a different conversation, and switching to look at another one must not send the first
     /// one's turns to the second.
@@ -1169,6 +1173,200 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_chat_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
 }
 
+/// Renders an amount in millionths of a dollar, short enough for a picker.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn usd(micros: i64) -> String {
+    let dollars = micros as f64 / 1_000_000.0;
+    if dollars >= 0.01 {
+        format!("${dollars:.2}")
+    } else {
+        format!("${dollars:.4}")
+    }
+}
+
+/// Renders a price per million tokens.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn per_million(micros: i64) -> String {
+    let dollars = micros as f64 / 1_000_000.0;
+    if dollars >= 0.01 {
+        format!("${dollars:.2}/M")
+    } else {
+        format!("${dollars:.4}/M")
+    }
+}
+
+/// The picker's label for one model: its name and what it costs, or just the name when nobody has
+/// priced it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn model_label(name: &str, fit: Option<&hub::ModelFit>) -> String {
+    let Some(model) = fit.and_then(|fit| fit.models.iter().find(|model| model.model == name))
+    else {
+        return name.to_owned();
+    };
+    if model.local || model.free {
+        return format!("{name} · free");
+    }
+    match model.input_micros_per_million {
+        Some(micros) => format!("{name} · {}", per_million(micros)),
+        None => format!("{name} · unpriced"),
+    }
+}
+
+/// What the router chose, or why nothing can answer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn chosen_line(fit: &hub::ModelFit) -> String {
+    match &fit.chosen {
+        Some(choice) => {
+            let mut line = format!(
+                "Router: {}/{} · {}",
+                choice.provider, choice.model, choice.reason
+            );
+            if let Some(estimate) = choice.estimate_micros {
+                line.push_str(&format!(" · {} per call", usd(estimate)));
+            }
+            line
+        }
+        None if !fit.refused.is_empty() => {
+            format!("No model can answer: {}", fit.refused.join("; "))
+        }
+        None => "No model can answer right now".to_owned(),
+    }
+}
+
+/// What one named model costs and what it claims, so a choice is made with the facts beside it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn model_line(fit: &hub::ModelFit, name: &str) -> String {
+    let Some(model) = fit.models.iter().find(|model| model.model == name) else {
+        return format!("{name} · not admitted by this installation's policy");
+    };
+    let mut parts = vec![format!("{}/{}", model.provider, model.model)];
+    if model.local || model.free {
+        parts.push("free".to_owned());
+    } else {
+        if let Some(input) = model.input_micros_per_million {
+            parts.push(format!("{} in", per_million(input)));
+        }
+        if let Some(output) = model.output_micros_per_million {
+            parts.push(format!("{} out", per_million(output)));
+        }
+    }
+    if let Some(estimate) = model.estimate_micros {
+        parts.push(format!("{} per call", usd(estimate)));
+    }
+    if model.quality > 0 {
+        parts.push(format!("quality {}", model.quality));
+    }
+    if !model.capabilities.is_empty() {
+        parts.push(model.capabilities.join(", "));
+    }
+    parts.push("your choice".to_owned());
+    parts.join(" · ")
+}
+
+/// The sentence above the three answers, or empty when there is nothing to suggest.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn suggestion_line(suggestion: &hub::Suggestion) -> String {
+    let saving = match suggestion.saving_micros {
+        Some(micros) => format!("saves {} per call", usd(micros)),
+        None => "costs less".to_owned(),
+    };
+    format!(
+        "Cheaper: {}/{} {}",
+        suggestion.provider, suggestion.model, saving
+    )
+}
+
+/// Draws what the hub said about the picker: the labels, the reason, and a cheaper model.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_fit(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    let mut state = workspace.lock().expect("the workspace lock");
+    let Some(fit) = state.fit.clone() else {
+        window.set_chat_model_reason(slint::SharedString::default());
+        window.set_chat_suggestion(slint::SharedString::default());
+        return;
+    };
+    let selected = window
+        .get_chat_model()
+        .try_into()
+        .ok()
+        .and_then(|index: usize| state.models.get(index).cloned())
+        .filter(|name| name != AUTO_LABEL);
+    let reason = match &selected {
+        Some(name) => model_line(&fit, name),
+        None => chosen_line(&fit),
+    };
+    state.suggestion = fit.suggestion.clone();
+    let suggestion = fit
+        .suggestion
+        .as_ref()
+        .map_or_else(String::new, suggestion_line);
+    drop(state);
+    window.set_chat_model_reason(reason.into());
+    window.set_chat_suggestion(suggestion.into());
+}
+
+/// Asks the hub again for the selected model's facts, after a picker change.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn refresh_fit(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let (model, provider) = {
+        let state = workspace.lock().expect("the workspace lock");
+        let model = window
+            .get_chat_model()
+            .try_into()
+            .ok()
+            .and_then(|index: usize| state.models.get(index).cloned())
+            .filter(|name| name != AUTO_LABEL)
+            .unwrap_or_default();
+        let provider = state
+            .fit
+            .as_ref()
+            .and_then(|fit| fit.models.iter().find(|entry| entry.model == model))
+            .map_or_else(String::new, |entry| entry.provider.clone());
+        (model, provider)
+    };
+    match block_on(hub::model_fit(&address, &model, &provider)) {
+        Ok(fit) => {
+            workspace.lock().expect("the workspace lock").fit = Some(fit);
+            paint_fit(window, workspace);
+        }
+        Err(error) => window.set_chat_model_reason(error.message().into()),
+    }
+}
+
+/// Answers a right-sizing suggestion without changing the model: `deny` applies this time, and
+/// `deny-always` silences the task class.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn answer_suggestion(
+    weak: &slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    decision: &str,
+    message: &str,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let address = slot.lock().expect("the address lock").address.clone();
+    let task_class = {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.suggestion = None;
+        state
+            .fit
+            .as_ref()
+            .map(|fit| fit.task_class.clone())
+            .unwrap_or_default()
+    };
+    window.set_chat_suggestion(slint::SharedString::default());
+    if !address.is_empty() && !task_class.is_empty() {
+        let _ = block_on(hub::remember_preference(&address, &task_class, decision));
+    }
+    window.set_chat_message(message.into());
+}
+
 /// Connects the window's three columns: the bots, the selected bot's files and secrets, and the
 /// composer's attachments and model list.
 ///
@@ -1646,10 +1844,90 @@ fn wire_workspace(
         }
     });
 
-    // The picker's index is already bound to the property; this is the hook for what choosing a
-    // model means beyond the index, which today is nothing. It stays a callback because a later
-    // per-bot default needs somewhere to land.
-    window.on_chat_model_chosen(|_| {});
+    // The picker's index is already bound to the property; this asks the hub what the model costs
+    // and whether a cheaper one could do the same work, so the sentence beside the picker is about
+    // the model a person just chose rather than the one the bot was saved with.
+    window.on_chat_model_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |_| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            refresh_fit(&window, &slot, &workspace);
+        }
+    });
+
+    // The three answers to a right-sizing suggestion. "Use" asks for the suggested model for this
+    // conversation and records the answer; the other two keep the current model, and "Never" is the
+    // answer that stops the question for this kind of work.
+    window.on_chat_suggestion_use({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let (suggestion, task_class, index) = {
+                let state = workspace.lock().expect("the workspace lock");
+                let suggestion = state.suggestion.clone();
+                let task_class = state
+                    .fit
+                    .as_ref()
+                    .map(|fit| fit.task_class.clone())
+                    .unwrap_or_default();
+                let index = suggestion
+                    .as_ref()
+                    .and_then(|suggestion| {
+                        state
+                            .models
+                            .iter()
+                            .position(|model| model == &suggestion.model)
+                    })
+                    .and_then(|index| i32::try_from(index).ok());
+                (suggestion, task_class, index)
+            };
+            let Some(suggestion) = suggestion else {
+                return;
+            };
+            if let Some(index) = index {
+                window.set_chat_model(index);
+            }
+            if !task_class.is_empty() {
+                let _ = block_on(hub::remember_preference(&address, &task_class, "allow"));
+            }
+            refresh_fit(&window, &slot, &workspace);
+            window.set_chat_message(
+                format!("right-sized to {} for this conversation", suggestion.model).into(),
+            );
+        }
+    });
+    window.on_chat_suggestion_dismiss({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || answer_suggestion(&weak, &slot, &workspace, "deny", "kept the current model")
+    });
+    window.on_chat_suggestion_never({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            answer_suggestion(
+                &weak,
+                &slot,
+                &workspace,
+                "deny-always",
+                "no more suggestions for this kind of work",
+            );
+        }
+    });
 
     // Folding a turn's steps is the window's own business: it changes nothing the hub knows, and a
     // round trip for it would be a round trip for a click on a chevron.
@@ -3711,15 +3989,31 @@ fn refresh_selected(
             {
                 offered.push(bot.model.clone());
             }
-            let names: Vec<slint::SharedString> =
-                offered.iter().map(|name| name.clone().into()).collect();
+            // What each model costs and what the router picked. A read that fails leaves the picker
+            // with plain names rather than with an empty list, because naming a model is still
+            // possible when its price is not known.
+            let selected = bot
+                .as_ref()
+                .map(|bot| bot.model.clone())
+                .filter(|model| !model.is_empty())
+                .unwrap_or_default();
+            let fit = block_on(hub::model_fit(&address, &selected, "")).ok();
+            let labels: Vec<slint::SharedString> = offered
+                .iter()
+                .map(|name| model_label(name, fit.as_ref()).into())
+                .collect();
             let index = bot
                 .as_ref()
                 .and_then(|bot| offered.iter().position(|model| model == &bot.model))
                 .unwrap_or(0);
-            workspace.lock().expect("the workspace lock").models = offered;
-            window.set_chat_models(slint::ModelRc::new(slint::VecModel::from(names)));
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.models = offered;
+                state.fit = fit;
+            }
+            window.set_chat_models(slint::ModelRc::new(slint::VecModel::from(labels)));
             window.set_chat_model(i32::try_from(index).unwrap_or(0));
+            paint_fit(window, workspace);
         }
         Err(error) => window.set_chat_file_message(error.message().into()),
     }
@@ -4206,5 +4500,102 @@ mod conversation_tests {
         // column of bots that cannot take this squad's work.
         let (on, empty) = squad(true, true, &[]);
         assert!(drawn_bots(bots, &on, &empty).is_empty());
+    }
+
+    fn priced(name: &str, input: i64, output: i64) -> hub::FitModel {
+        hub::FitModel {
+            provider: "provider".to_owned(),
+            model: name.to_owned(),
+            input_micros_per_million: Some(input),
+            output_micros_per_million: Some(output),
+            estimate_micros: Some(1_500),
+            quality: 7,
+            capabilities: vec!["tools".to_owned()],
+            ..hub::FitModel::default()
+        }
+    }
+
+    #[test]
+    fn a_picker_label_says_what_the_model_costs() {
+        let fit = hub::ModelFit {
+            models: vec![priced("big", 10_000_000, 30_000_000)],
+            ..hub::ModelFit::default()
+        };
+        assert_eq!(
+            model_label("big", Some(&fit)),
+            "big · $10.00/M",
+            "the label is the name and the input price, which is what a person compares"
+        );
+        // A model nobody priced says so rather than showing a zero, and a model missing from the
+        // answer keeps its plain name: the picker is still usable before a price row exists.
+        let mut unpriced = priced("mystery", 0, 0);
+        unpriced.input_micros_per_million = None;
+        let fit = hub::ModelFit {
+            models: vec![unpriced],
+            ..hub::ModelFit::default()
+        };
+        assert_eq!(model_label("mystery", Some(&fit)), "mystery · unpriced");
+        assert_eq!(model_label("unheard-of", Some(&fit)), "unheard-of");
+    }
+
+    #[test]
+    fn a_free_model_is_labelled_free_and_a_local_one_too() {
+        let mut local = priced("local", 0, 0);
+        local.local = true;
+        let fit = hub::ModelFit {
+            models: vec![local],
+            ..hub::ModelFit::default()
+        };
+        assert_eq!(model_label("local", Some(&fit)), "local · free");
+    }
+
+    #[test]
+    fn the_reason_line_says_which_router_answer_and_what_it_costs() {
+        let fit = hub::ModelFit {
+            chosen: Some(hub::ModelChoice {
+                provider: "provider".to_owned(),
+                model: "small".to_owned(),
+                reason: "cheapest".to_owned(),
+                estimate_micros: Some(2_000),
+            }),
+            ..hub::ModelFit::default()
+        };
+        assert_eq!(
+            chosen_line(&fit),
+            "Router: provider/small · cheapest · $0.0020 per call"
+        );
+        // A named model is drawn with its own facts, and the words say a person chose it.
+        let fit = hub::ModelFit {
+            models: vec![priced("big", 10_000_000, 30_000_000)],
+            ..hub::ModelFit::default()
+        };
+        let line = model_line(&fit, "big");
+        assert!(line.contains("$10.00/M in"), "{line}");
+        assert!(line.contains("quality 7"), "{line}");
+        assert!(line.ends_with("your choice"), "{line}");
+    }
+
+    #[test]
+    fn a_suggestion_says_what_it_saves() {
+        let suggestion = hub::Suggestion {
+            provider: "provider".to_owned(),
+            model: "small".to_owned(),
+            saving_micros: Some(3_000),
+            ..hub::Suggestion::default()
+        };
+        assert_eq!(
+            suggestion_line(&suggestion),
+            "Cheaper: provider/small saves $0.0030 per call"
+        );
+        // One side unpriced still names the model; it does not invent a saving.
+        let suggestion = hub::Suggestion {
+            provider: "provider".to_owned(),
+            model: "small".to_owned(),
+            ..hub::Suggestion::default()
+        };
+        assert_eq!(
+            suggestion_line(&suggestion),
+            "Cheaper: provider/small costs less"
+        );
     }
 }

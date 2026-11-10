@@ -1200,12 +1200,20 @@ export component AppWindow inherits Window {
     in-out property <string> chat-file-message: "";
     in-out property <[string]> chat-models: ["Auto"];
     in-out property <int> chat-model: 0;
+    // Why the router picked the model it did, and what it would cost. Empty until the hub answers.
+    in-out property <string> chat-model-reason: "";
+    // A cheaper model that could do the same work, or empty. "Not now" and "Never" are different
+    // answers: the first applies once, the second silences the task class until the row changes.
+    in-out property <string> chat-suggestion: "";
     // False in a session with no desktop portal, where the attach button cannot open a dialog.
     in-out property <bool> picker-available: true;
     callback chat-send(prompt: string);
     callback chat-attach();
     callback chat-detach(index: int);
     callback chat-model-chosen(index: int);
+    callback chat-suggestion-use();
+    callback chat-suggestion-dismiss();
+    callback chat-suggestion-never();
     // Folding a turn's steps, and opening one of them to see all of its action. Both are the
     // window's own state: no hub call and no permission, because nothing about the machine changes.
     callback steps-toggle(group: int);
@@ -2508,7 +2516,7 @@ export component AppWindow inherits Window {
                             ComboBox {
                                 model: root.chat-models;
                                 current-index <=> root.chat-model;
-                                width: 220px;
+                                width: 260px;
                                 enabled: root.chat-models.length > 1;
                                 selected(value) => { root.chat-model-chosen(root.chat-model); }
                             }
@@ -2570,6 +2578,76 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        if root.chat-model-reason != "" : Text {
+                            text: root.chat-model-reason;
+                            color: #6f7885;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+
+                        // A suggestion is a question, and the three answers are the three a person
+                        // can mean: do it, not this time, or never for this kind of work.
+                        if root.chat-suggestion != "" : HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Text {
+                                text: root.chat-suggestion;
+                                color: #9aa4b2;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Rectangle {
+                                height: 24px;
+                                border-radius: 6px;
+                                background: use-area.has-hover ? #2b313b : transparent;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: "Use";
+                                        color: #6ea8fe;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                use-area := TouchArea { clicked => { root.chat-suggestion-use(); } }
+                            }
+                            Rectangle {
+                                height: 24px;
+                                border-radius: 6px;
+                                background: dismiss-area.has-hover ? #2b313b : transparent;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: "Not now";
+                                        color: #9aa4b2;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                dismiss-area := TouchArea { clicked => { root.chat-suggestion-dismiss(); } }
+                            }
+                            Rectangle {
+                                height: 24px;
+                                border-radius: 6px;
+                                background: never-area.has-hover ? #2b313b : transparent;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: "Never";
+                                        color: #9aa4b2;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                never-area := TouchArea { clicked => { root.chat-suggestion-never(); } }
                             }
                         }
 

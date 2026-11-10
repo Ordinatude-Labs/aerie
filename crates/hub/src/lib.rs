@@ -42,6 +42,7 @@ pub mod imap;
 pub mod inject;
 pub mod keepass;
 pub mod lab;
+pub mod model_choice;
 pub mod notify;
 pub mod notify_rules;
 pub mod onepassword;

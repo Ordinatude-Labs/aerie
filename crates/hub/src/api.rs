@@ -1006,6 +1006,9 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::provider_config::MODELS_PATH {
         return provider_models_route(state, method, raw, end, options, peer).await;
     }
+    if path == crate::model_choice::PATH {
+        return model_choice_route(state, method, target, raw, end, peer).await;
+    }
     if path == crate::privileges::PATH || path == crate::privileges::REVOKE_PATH {
         return privileges_route(state, method, path, raw, end, peer).await;
     }
@@ -2325,6 +2328,92 @@ async fn provider_models_route<A: Api>(
         Ok(answer) => json_response(answer.status, &answer.body),
         Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
     }
+}
+
+/// Answers the model picker: the admitted models and their prices, the reason one was chosen, and a
+/// cheaper model that could have done the same work.
+///
+/// Loopback only, and for the same reason the provider route is: it names what this installation
+/// would spend and what it may use, which is a fact for the person at the machine. `POST` remembers
+/// one right-sizing answer and changes no route by itself.
+async fn model_choice_route<A: Api>(
+    state: &A,
+    method: &str,
+    target: &str,
+    raw: &[u8],
+    end: usize,
+    peer: SocketAddr,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "the model picker is read at the machine the hub runs on",
+        );
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no model providers");
+    };
+    if method == "GET" {
+        let query = path_query(target);
+        let model = query_value(query, "model").map_or_else(String::new, decode_query);
+        let provider = query_value(query, "provider").map_or_else(String::new, decode_query);
+        let task_class = query_value(query, "task_class").map_or_else(
+            || crate::model_choice::DEFAULT_TASK_CLASS.to_owned(),
+            decode_query,
+        );
+        return match crate::model_choice::snapshot(pool, &model, &provider, &task_class).await {
+            Ok(body) => json_response(200, &body),
+            Err(error) => {
+                tracing::error!(%error, "the model fit read failed");
+                error_response(ApiErrorCode::Internal, "the read failed")
+            }
+        };
+    }
+    if method != "POST" {
+        return method_not_allowed("use GET or POST for the model picker");
+    }
+    match crate::model_choice::decide(pool, raw.get(end..).unwrap_or_default()).await {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
+/// Decodes one query value: `%XX` bytes and `+` as a space.
+///
+/// Model names carry `/` and sometimes `:` and `@`, which a client must encode in a query string.
+/// The identifiers this build issues never need it, which is why [`query_value`] does not decode;
+/// this is the one surface where the value is a name a provider chose rather than one this build
+/// wrote.
+fn decode_query(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+                match hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                    Some(byte) => {
+                        out.push(byte);
+                        index += 3;
+                    }
+                    None => {
+                        out.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Answers the first-run route, which is the one route that works before an owner exists.

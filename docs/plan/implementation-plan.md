@@ -4553,6 +4553,7 @@ notification channel, and where fuzzing runs — are decided in
 | 339 | The design's Phase 4 acceptance reads "reverts it in one click", and a rollback of an *approved* persistence change could not be built: approving makes the live content the new baseline and replaces the baseline copy, so there was no previous content to restore, and ADR 0035 had answered where a file's lines may be read and never where its old content may live. | The agent keeps each replaced baseline as `<data-dir>/persist-history/<sha256>` (mode `0600`) with `persist-history.json` naming the approval that replaced it, prunes by `persist.history_keep` without ever dropping the newest previous copy, and `persist::rollback` re-hashes the kept copy before writing it back and keeps the baseline it replaced, so a rollback can be rolled back. The hub indexes hashes and approvals only (`persist_versions`, migration `0126`; `persist.status` protocol 2.5) — no content column, by ADR 0035's note of 2026-11-10. `aerie-hub persist rollback --machine --path --version --reason` refuses a version the hub never heard of, issues the *same* single-use grant an approval does (`persist_argv(path, version)`, so no new grant kind and no second verifier), and records `persist.rollback_issued` with the reason; the agent spends it through the same ledger and writes `persist.rolled_back` with the approval and version and no content. `aerie-agent persist history`, `aerie-hub persist versions`, `/admin/persist`, and a Security line name what is kept; there is no window button, and the plan and the guide say so. `a_rollback_to_a_version_the_hub_has_not_heard_of_is_refused`, `a_rollback_issues_the_grant_an_approval_would_and_records_the_reason`, `a_rollback_without_a_reason_is_refused`, `a_rollback_grant_restores_the_previous_copy_and_audits_without_content`, `a_rollback_grant_naming_an_edited_kept_copy_is_refused_and_the_guard_still_runs`, `a_rollback_can_itself_be_rolled_back`, `a_rollback_to_a_kept_copy_that_was_edited_is_refused`, `retention_never_drops_the_only_rollback_point`, `a_version_the_hub_never_heard_of_is_not_a_rollback_point`, `the_persist_route_names_the_kept_versions_and_their_command`, `a_kept_version_is_a_line_that_names_the_rollback_command`. | 7.49.293 |
 | 340 | The six domain packs §7.19 names were never authored, so a person choosing Software development or Support at first run got Generic's templates and nothing that knew what a diff or a ticket was. | Seven documents compiled into the binary — software development, IT operations, electrical engineering and lab, security operations, support, research and data — each with roles and aliases, task types with §7.19's evidence, workspace templates, prompt fragments, checklists, a sandbox preset, and one connector preset and one example routine **off**. Nothing activates: install proposes, a person approves, a person enables, and a file pack still must be signed. `every_built_in_pack_ships_unsigned_proposed_and_with_its_proposals_off` parses and checks all seven. | 7.49.294 |
 | 341 | A phase with four non-done rows named no tracker after its tracker was closed, and the Windows row's stated blocker was out of date: the target installs now and the build stops earlier, in `libsqlite3-sys`, which needs a cross C compiler. | The Phase 11 status line names issue #47, so the plan's own rule — every non-done row has an issue, every phase with remaining work has a tracker — is visible in the document. The Windows row records the larger blocker: no `x86_64-w64-mingw32-gcc`, so SQLite cannot be compiled for the target. Proved by running the check and reading its failure. | 7.49.295 |
+| 344 | The Phase 3 acceptance asks for a picker that shows price and the routing reason and for right-sizing suggestions a person can answer, and the window's picker drew model names alone: `price` appeared zero times in `crates/desktop/ui/app.slint`, and `provider rightsize` answered only at the command line. | `GET /models/fit` (`crates/hub/src/model_choice.rs`, loopback only) asks the router's own `admitted`/`choose`/`suggest` and answers each admitted model's price per million, free/local flag, confidence, quality, capabilities and estimated call cost, plus the chosen model and its reason. The picker is `big · $10.00/M`, `local · free`, or `mystery · unpriced`; a line above the composer names the reason and the per-call estimate; a suggestion offers **Use**, **Not now**, and **Never**, and `POST /models/fit` remembers the answer at the owner's scope with one `model.preference` audit row. `a_remembered_never_stops_the_question` proves the stored answer silences the question, and the label and sentence functions have their own tests. No window test is claimed for the Slint properties. §7.49.298. | 7.49.298 |
 | 342 | An independent review of the tree found nine defects, and two were reproduced: one `once` grant could be spent by two concurrent tool calls, and `x-aerie-bot` was honoured from a non-loopback peer, letting any key drive the tool loop as any bot. Seven more were found by reading: memory tools unbound from the calling bot, grants that never expired, action content in the audit chain, `send_message` bypassing standing rules, board tools reaching other squads, a `deny.toml` that denied the tree's own sqlx git source, an approved R2 `run_host` that could not run, and two docs that claimed checks the code did not make. | All nine are fixed on `security-fixes`, one commit each, and each has a test that failed before it: `one_single_use_grant_lets_exactly_one_of_two_concurrent_calls_run`, `a_grant_expires_by_the_class_it_was_decided_under`, `a_remote_peer_cannot_name_a_bot_to_drive_the_tool_loop`, `a_bot_cannot_read_write_or_forget_another_bots_memory`, `an_audit_row_never_holds_a_secret_from_the_action`, `a_standing_rule_refuses_send_message_like_any_other_gated_tool`, `a_bot_in_one_squad_cannot_read_or_claim_another_squads_board`, and `an_approved_destructive_host_command_runs_with_the_approval_the_queue_wants`. The two documentation findings cannot fail a test before the change; the sentences are corrected and the behaviour they now describe is asserted. `cargo deny check sources` failed with the old `allow-git = []` and prints `sources ok` with the entry, which is the evidence for the supply-chain finding. | 7.49.296 |
 
 
@@ -12288,6 +12289,42 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.298 The model picker that showed a name and nothing else
+
+The design's Phase 3 acceptance asks for a picker that shows price, tier, quota, capabilities and the
+reason, and for right-sizing suggestions a person can allow or deny, scoped and remembered. The tree
+had the decision and no surface: `routing::choose` and `routing::suggest` answered at the command line,
+`model_prices` and `model_traits` held the facts, and the window's picker drew model names alone —
+`price` appeared zero times in `crates/desktop/ui/app.slint`.
+
+**One route, and it does not decide anything twice.** `GET /models/fit` (`crates/hub/src/model_choice.rs`,
+loopback only) asks `routing::admitted` and `routing::choose`, applies `routing::apply_policy`, and
+answers the admitted models with their input and output price per million, a free/local flag, the
+price's confidence, the recorded quality and capability words, and an estimate for a stated call of a
+thousand tokens in and five hundred out. A named model adds `routing::suggest` against it, unless
+`model_fit::preference_for` records `deny-always` for the task class — a question already answered is
+not asked again. A model two providers serve is not suggested against, because the window would be
+guessing a provider.
+
+**The window shows the facts where the choice is made.** Each picker entry is the model and its input
+price (`big · $10.00/M`, `local · free`, `mystery · unpriced`), and the line above the composer says
+`Router: provider/model · cheapest · $0.0020 per call` for Auto, or the model's own price, quality and
+capabilities for a named one. A suggestion is one sentence — `Cheaper: provider/small saves $0.0030
+per call` — with three answers: **Use** asks for the suggested model for this conversation and records
+`allow`; **Not now** records `deny`; **Never** records `deny-always`, which is the row that stops the
+question for that task class. `POST /models/fit` writes the answer at the owner's scope through
+`model_fit::remember` and appends one `model.preference` audit row naming the task class and the
+answer, and nothing else.
+
+**What is not claimed.** The estimate is the route's assumption and is labelled a price per call, not
+a bill; the audit chain still holds the tokens actually spent. The window has no automated test for a
+Slint property — this build does not claim one — so the arithmetic and wording are pure functions with
+unit tests (`a_picker_label_says_what_the_model_costs`, `the_reason_line_says_which_router_answer_and_
+what_it_costs`, `a_suggestion_says_what_it_saves`), and the route's behaviour is proved against a real
+in-memory store (`the_cheapest_model_is_chosen_and_a_dearer_choice_gets_a_suggestion`,
+`a_remembered_never_stops_the_question`, `an_unknown_answer_is_refused_before_anything_is_written`).
+Project-fit detection and the setup checklist from the same issue are still not built.
 
 #### 7.49.295 A tracker for the rows that have none
 

@@ -434,19 +434,20 @@ named after the table. Last update 2026-11-10.
 
 | Queue reachable from the product, and the context meter | done | `/v1/queue` (list, enqueue, steer, cancel) and `/v1/queue/next` (the claim that marks a message `sent`) carry the queue to the window: the second message is **enqueued** rather than refused, `chat-queued` counts what waits, `drain_queue` sends one at a time after each reply, and the button reads **Steer** during a turn. `paint_context` shows the conversation's estimated tokens, red at 90 % of a window once one is stated. [§7.49.240](implementation-plan.md#749240-the-queue-that-had-no-route-and-the-window-that-had-no-meter) |
 
-Not built, from the same design, and tracked in #45: rightsizing **suggestions in the window** (the
-command answers, the chat surface does not offer them), project-fit detection and its card, provider
-presets, custom headers, and model roles, key pools with per-key cost attribution, latency classes and
-a deferred queue, subtask delegation with typed input and output, a model picker that shows price and
-the routing reason, and the setup security checklist. Each is a package rather than a defect, and none
-of them is claimed by a row above.
+| A model picker with the price and the reason, and a suggestion a person can answer | done | `GET`/`POST /models/fit` (`crates/hub/src/model_choice.rs`, loopback): each picker entry is the model and its input price (`big · $10.00/M`, `local · free`, `mystery · unpriced`), a line above the composer names the router's answer and the per-call estimate, and a cheaper model is offered with **Use**, **Not now**, and **Never** — the last two remembered at the owner's scope as `deny` and `deny-always` with one `model.preference` audit row. The route asks `routing::admitted`, `choose`, and `suggest`, so it makes no second decision. [§7.49.298](implementation-plan.md#749298-the-model-picker-that-showed-a-name-and-nothing-else) |
 
-Six of #45's sixteen packages have been built since it was written and are claimed by rows above:
+Not built, from the same design, and tracked in #45: project-fit detection and its card, provider
+presets, custom headers, and model roles, key pools with per-key cost attribution, latency classes and
+a deferred queue, subtask delegation with typed input and output, and the setup security checklist.
+Each is a package rather than a defect, and none of them is claimed by a row above.
+
+Eight of #45's sixteen packages have been built since it was written and are claimed by rows above:
 cost anomaly detection, provider residency, context hygiene, the message queue, capability/quality/
-pins/budgets in routing, and pricing metadata (§7.49.233 to §7.49.239). The seven domain packs ship
-(§7.49.294, Phase 7's row), though the wizard's question, a pack panel, and a task that resolves its
-type to a template are not built; long-term memory is partly built under Phase 7. #45's body is the
-view of what is left, not of what was missing in 2026-11-07.
+pins/budgets in routing, pricing metadata, the model picker with its reason, and right-sizing
+suggestions (§7.49.233 to §7.49.239, §7.49.298). The seven domain packs ship (§7.49.294, Phase 7's
+row), though the wizard's question, a pack panel, and a task that resolves its type to a template are
+not built; long-term memory is partly built under Phase 7. #45's body is the view of what is left, not
+of what was missing in 2026-11-07.
 
 ## Phase 2 status
 

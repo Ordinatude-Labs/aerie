@@ -761,6 +761,153 @@ pub async fn models(address: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// One model the picker can draw, with what it costs and what it claims.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct FitModel {
+    /// The provider that serves it.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// Input price, in millionths of a dollar per million tokens.
+    pub input_micros_per_million: Option<i64>,
+    /// Output price, in millionths of a dollar per million tokens.
+    pub output_micros_per_million: Option<i64>,
+    /// A discount in whole percent.
+    pub discount_percent: i64,
+    /// True when the price row says the model costs nothing.
+    pub free: bool,
+    /// True when the provider is on loopback, where a call costs the operator nothing.
+    pub local: bool,
+    /// How well evidenced the price is: `reported`, `published`, or `unknown`.
+    pub confidence: String,
+    /// The quality score a person recorded, or zero when none was.
+    pub quality: i64,
+    /// The capability words the model claims.
+    pub capabilities: Vec<String>,
+    /// What one assumed call would cost, or `None` when the model is unpriced.
+    pub estimate_micros: Option<i64>,
+}
+
+/// The model the router would choose now, and why.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ModelChoice {
+    /// The provider.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// `cheapest`, `only-candidate`, `unpriced`, or `pinned`.
+    pub reason: String,
+    /// What one assumed call would cost.
+    pub estimate_micros: Option<i64>,
+}
+
+/// A cheaper model that could do the same work.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Suggestion {
+    /// The provider of the cheaper model.
+    pub provider: String,
+    /// The cheaper model.
+    pub model: String,
+    /// What it would cost.
+    pub estimate_micros: Option<i64>,
+    /// What the current model would cost.
+    pub current_micros: Option<i64>,
+    /// The difference, when both sides have a price.
+    pub saving_micros: Option<i64>,
+    /// Why the cheaper one is admissible.
+    pub reason: String,
+}
+
+/// The picker's facts: the admitted models, the chosen one, and a suggestion.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ModelFit {
+    /// The task class the answer is about.
+    pub task_class: String,
+    /// Every model the owner may route to, with its price and claims.
+    pub models: Vec<FitModel>,
+    /// What the router would choose now.
+    pub chosen: Option<ModelChoice>,
+    /// A cheaper model, unless a person answered `deny-always` for the class.
+    pub suggestion: Option<Suggestion>,
+    /// Models that were listed and refused, each as `provider/model: why`.
+    pub refused: Vec<String>,
+}
+
+/// Reads what the model picker shows: prices, the chosen model, and a right-sizing suggestion.
+///
+/// `model` empty asks what the router would choose now. `provider` may stay empty; a model two
+/// providers serve is not suggested against, because the window would be guessing.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn model_fit(address: &str, model: &str, provider: &str) -> Result<ModelFit> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let mut path = format!(
+        "{}?task_class={}",
+        aerie_hub::model_choice::PATH,
+        encode_query(aerie_hub::model_choice::DEFAULT_TASK_CLASS)
+    );
+    if !model.is_empty() {
+        path.push_str("&model=");
+        path.push_str(&encode_query(model));
+    }
+    if !provider.is_empty() {
+        path.push_str("&provider=");
+        path.push_str(&encode_query(provider));
+    }
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the model fit answer: {e}")))
+}
+
+/// Remembers one answer to a right-sizing suggestion.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn remember_preference(address: &str, task_class: &str, decision: &str) -> Result<()> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = serde_json::json!({ "task_class": task_class, "decision": decision });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the answer: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::model_choice::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    Ok(())
+}
+
+/// Percent-encodes one query value, keeping only the unreserved characters.
+fn encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// Reads one of the hub's read-only surfaces for the window.
 ///
 /// The window is not an administrator and holds no key: the hub answers a loopback peer on its
