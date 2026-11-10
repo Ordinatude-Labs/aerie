@@ -2227,6 +2227,18 @@ fn persist_report(
                     summary: change.summary,
                 })
                 .collect(),
+            // The kept history is hashes and approvals, and the copies stay here: an owner sees
+            // what can be rolled back to without the hub holding any file (ADR 0035).
+            history: crate::persist::read_history(data_dir)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|version| aerie_protocol::messages::PersistVersion {
+                    path: version.path,
+                    version_hash: version.sha256,
+                    replaced_at: version.replaced_at,
+                    replaced_by: version.replaced_by,
+                })
+                .collect(),
         }),
         Err(error) => {
             tracing::warn!(%error, "the persistence report could not be built");

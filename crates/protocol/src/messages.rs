@@ -1143,6 +1143,10 @@ pub struct SecretUsed {
 /// need the keys to ask the owner whether the change was meant. Since protocol 2.4 each entry
 /// also carries a [`aerie_core::persist::Summary`], which is line counts and line classes and
 /// never a line of the file.
+///
+/// Since protocol 2.5 the report also names the baselines this machine replaced, so an owner can
+/// choose one to roll back to. A kept version is a hash and the approval that replaced it: the
+/// copies stay on the machine (ADR 0035's note of 2026-11-10).
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistStatus {
@@ -1150,6 +1154,23 @@ pub struct PersistStatus {
     /// every file matches.
     #[serde(default)]
     pub pending: Vec<PersistPending>,
+    /// The baselines this machine kept when it replaced them, newest last per path.
+    #[serde(default)]
+    pub history: Vec<PersistVersion>,
+}
+
+/// One baseline a machine replaced and still holds a copy of.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistVersion {
+    /// The absolute path on the machine.
+    pub path: String,
+    /// The SHA-256 of the bytes the kept copy holds, in hex.
+    pub version_hash: String,
+    /// When the baseline was replaced, in Unix seconds.
+    pub replaced_at: i64,
+    /// The approval that replaced it, or `baseline` when the command did.
+    pub replaced_by: String,
 }
 
 /// One protected file that differs from its baseline.

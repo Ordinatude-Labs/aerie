@@ -32,11 +32,15 @@ use serde::{Deserialize, Serialize};
 /// for a protected file that differs, so an approver sees more than a hash and still sees no
 /// content. The field is additive and optional, and an agent that omits it is answered normally.
 ///
+/// Version 2.5 adds the kept history to `persist.status`: the baselines a machine replaced, each
+/// with its hash and the approval that replaced it, so an owner can choose one to roll back to.
+/// The copies stay on the machine. The field is additive and optional.
+///
 /// An additive bump is not free in the other direction. [`Version::is_compatible_with`]
 /// refuses a peer whose minor is newer, because that peer may send a field this
 /// side rejects, so a 2.0 agent refuses a 2.1 hub at the hello. The order of a
 /// rolling upgrade is therefore the agents first, and then the hub.
-pub const PROTOCOL_VERSION: Version = Version::new(2, 4);
+pub const PROTOCOL_VERSION: Version = Version::new(2, 5);
 
 /// A protocol version.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -77,7 +81,7 @@ mod tests {
 
     #[test]
     fn the_build_speaks_the_version_it_documents() {
-        assert_eq!(PROTOCOL_VERSION, Version::new(2, 4));
+        assert_eq!(PROTOCOL_VERSION, Version::new(2, 5));
     }
 
     #[test]

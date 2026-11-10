@@ -1703,6 +1703,27 @@ where
         // below are read from their own table.
         tracing::warn!(%error, "the persistence report could not be stored");
     }
+    // The kept history is a snapshot too, and it holds no content: hashes and the approval that
+    // replaced each baseline (ADR 0035).
+    let kept: Vec<aerie_store::persist_approvals::Kept> = report
+        .history
+        .iter()
+        .map(|entry| aerie_store::persist_approvals::Kept {
+            path: entry.path.clone(),
+            version_hash: entry.version_hash.clone(),
+            replaced_at: entry.replaced_at,
+            replaced_by: entry.replaced_by.clone(),
+        })
+        .collect::<Vec<_>>();
+    if let Err(error) = aerie_store::persist_approvals::record_history(
+        context.store.pool(),
+        &handle.machine_id,
+        &kept,
+    )
+    .await
+    {
+        tracing::warn!(%error, "the persistence history could not be stored");
+    }
     let mut grants = Vec::new();
     for grant in
         aerie_store::persist_approvals::usable(context.store.pool(), &handle.machine_id).await?
@@ -2949,6 +2970,7 @@ mod integration {
                             truncated: false,
                         }),
                     }],
+                    history: Vec::new(),
                 },
             ))))
             .await
