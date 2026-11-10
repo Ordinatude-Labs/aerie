@@ -30,6 +30,8 @@ use crate::persist;
 pub struct Settled {
     /// The changes a grant covered. Each became the new baseline.
     pub approved: Vec<persist::Change>,
+    /// The baselines a grant put back. Each is a kept version that became the baseline again.
+    pub rolled_back: Vec<persist::RolledBack>,
     /// The changes that were put back.
     pub reverted: Vec<persist::Change>,
 }
@@ -38,7 +40,7 @@ impl Settled {
     /// Returns true when nothing changed on either side.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.approved.is_empty() && self.reverted.is_empty()
+        self.approved.is_empty() && self.rolled_back.is_empty() && self.reverted.is_empty()
     }
 }
 
@@ -47,9 +49,15 @@ impl Settled {
 /// The three callers — the watch, the check after a job, and the command — write the same
 /// rows, so the shape is decided here and not three times. `approved` names the approval,
 /// because the question an auditor asks about a change that was allowed is who allowed it.
+///
+/// A rollback names the approval, the version it restored, and the version it replaced, and no
+/// line of either. The reason it was asked for is on the hub's own row, written when the grant was
+/// issued, and the approval identifier is how the two are read together.
 #[must_use]
 pub fn audit_rows(settled: &Settled) -> Vec<(&'static str, serde_json::Value)> {
-    let mut rows = Vec::with_capacity(settled.approved.len() + settled.reverted.len());
+    let mut rows = Vec::with_capacity(
+        settled.approved.len() + settled.rolled_back.len() + settled.reverted.len(),
+    );
     for change in &settled.approved {
         rows.push((
             "persist.approved",
@@ -60,6 +68,17 @@ pub fn audit_rows(settled: &Settled) -> Vec<(&'static str, serde_json::Value)> {
                 "approval_id": change.approved,
                 // Line counts and line classes, never a line of the file.
                 "summary": change.summary,
+            }),
+        ));
+    }
+    for rollback in &settled.rolled_back {
+        rows.push((
+            "persist.rolled_back",
+            serde_json::json!({
+                "path": rollback.path,
+                "version": rollback.to,
+                "replaced": rollback.from,
+                "approval_id": rollback.approval_id,
             }),
         ));
     }
@@ -123,7 +142,12 @@ pub fn settle(config: &AgentConfig, machine_id: &str, data_dir: &Path) -> Result
             if crate::transport::pty::grant_used(config, &approval_id)? {
                 continue;
             }
-            persist::approve(data_dir, &change.path)?;
+            persist::approve(
+                data_dir,
+                &change.path,
+                &approval_id,
+                config.persist.history_keep,
+            )?;
             crate::transport::pty::record_grant(config, &approval_id)?;
             persist::forget_grant(data_dir, &approval_id)?;
             approved.push(persist::Change {
@@ -132,10 +156,51 @@ pub fn settle(config: &AgentConfig, machine_id: &str, data_dir: &Path) -> Result
             });
         }
     }
+    // A grant that names a kept version is a rollback. It is the same signed grant as an
+    // approval and it is spent the same way, because a rollback writes the same file: the
+    // authorization is content with this SHA-256 may become the protected content of this path,
+    // and where those bytes are read from — the live file or the kept copy — is not a difference
+    // in privilege. A separate grant kind would be a second verifier for one decision.
+    let mut rolled_back = Vec::new();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for entry in persist::read_baseline(data_dir)? {
+        for version in persist::versions(data_dir, &entry.path)? {
+            candidates.push((entry.path.clone(), version.sha256));
+        }
+    }
+    for grant in &held {
+        let approval_id = grant.body.approval_id.clone();
+        let Some((path, version)) = candidates.iter().find(|(path, version)| {
+            let argv = aerie_policy::grant::persist_argv(path, version);
+            grant.body.machine_id == machine_id
+                && grant.body.action_hash == aerie_policy::grant::action_hash(&argv)
+        }) else {
+            continue;
+        };
+        let argv = aerie_policy::grant::persist_argv(path, version);
+        if let Err(error) = crate::transport::pty::verify_grant(config, machine_id, &argv, grant) {
+            tracing::warn!(%error, path = %path, "a persistence rollback grant was refused");
+            continue;
+        }
+        if crate::transport::pty::grant_used(config, &approval_id)? {
+            continue;
+        }
+        if let Some(done) =
+            persist::rollback(data_dir, path, version, &approval_id, config.persist.history_keep)?
+        {
+            crate::transport::pty::record_grant(config, &approval_id)?;
+            persist::forget_grant(data_dir, &approval_id)?;
+            rolled_back.push(done);
+        }
+    }
     // Everything a grant did not cover, which now includes every approved path only if
     // the baseline write above failed, and it did not.
     let reverted = persist::check(data_dir)?;
-    Ok(Settled { approved, reverted })
+    Ok(Settled {
+        approved,
+        rolled_back,
+        reverted,
+    })
 }
 
 #[cfg(test)]
@@ -158,6 +223,7 @@ mod tests {
         };
         let settled = Settled {
             approved: vec![change],
+            rolled_back: Vec::new(),
             reverted: Vec::new(),
         };
         let rows = audit_rows(&settled);
@@ -215,7 +281,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = protected(dir.path().join("data").as_path());
         let data = dir.path().join("data");
-        persist::record(&data, &[file.display().to_string()]).unwrap();
+        persist::record(&data, &[file.display().to_string()], persist::DEFAULT_HISTORY_KEEP).unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA colleague\n").unwrap();
 
         let key = SigningKey::generate(&mut OsRng);
@@ -250,7 +316,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = protected(dir.path().join("data").as_path());
         let data = dir.path().join("data");
-        persist::record(&data, &[file.display().to_string()]).unwrap();
+        persist::record(&data, &[file.display().to_string()], persist::DEFAULT_HISTORY_KEEP).unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA intruder\n").unwrap();
 
         let key = SigningKey::generate(&mut OsRng);
@@ -281,7 +347,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = protected(dir.path().join("data").as_path());
         let data = dir.path().join("data");
-        persist::record(&data, &[file.display().to_string()]).unwrap();
+        persist::record(&data, &[file.display().to_string()], persist::DEFAULT_HISTORY_KEEP).unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA intruder\n").unwrap();
 
         let pinned = SigningKey::generate(&mut OsRng);
@@ -305,7 +371,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = protected(dir.path().join("data").as_path());
         let data = dir.path().join("data");
-        persist::record(&data, &[file.display().to_string()]).unwrap();
+        persist::record(&data, &[file.display().to_string()], persist::DEFAULT_HISTORY_KEEP).unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA colleague\n").unwrap();
 
         let key = SigningKey::generate(&mut OsRng);
@@ -327,7 +393,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = protected(dir.path().join("data").as_path());
         let data = dir.path().join("data");
-        persist::record(&data, &[file.display().to_string()]).unwrap();
+        persist::record(&data, &[file.display().to_string()], persist::DEFAULT_HISTORY_KEEP).unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA colleague\n").unwrap();
 
         let key = SigningKey::generate(&mut OsRng);
@@ -359,7 +425,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = protected(dir.path().join("data").as_path());
         let data = dir.path().join("data");
-        persist::record(&data, &[file.display().to_string()]).unwrap();
+        persist::record(&data, &[file.display().to_string()], persist::DEFAULT_HISTORY_KEEP).unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA intruder\n").unwrap();
         let key = SigningKey::generate(&mut OsRng);
         let config = config_with_key(&data, &key, "key-1");

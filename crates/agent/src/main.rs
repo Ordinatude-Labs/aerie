@@ -622,7 +622,11 @@ fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -
                         .to_owned(),
                 ));
             }
-            let entries = persist::record(&data_dir, &config.persist.paths)?;
+            let entries = persist::record(
+                &data_dir,
+                &config.persist.paths,
+                config.persist.history_keep,
+            )?;
             for entry in &entries {
                 println!("{}\t{}", entry.sha256, entry.path);
             }
@@ -653,6 +657,12 @@ fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -
                     change.approved.as_deref().unwrap_or("no approval")
                 );
             }
+            for rollback in &settled.rolled_back {
+                println!(
+                    "{}\trolled back\t{} -> {}\t{}",
+                    rollback.path, rollback.from, rollback.to, rollback.approval_id
+                );
+            }
             for change in &settled.reverted {
                 println!(
                     "{}\t{}\t{}",
@@ -680,6 +690,20 @@ fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -
             // machine protects, and a typo should say so instead of reading any file.
             let text = persist::describe_change(&data_dir, &path)?;
             print!("{text}");
+            Ok(())
+        }
+        PersistAction::History { path } => {
+            let versions = persist::versions(&data_dir, &path)?;
+            if versions.is_empty() {
+                println!("{path} has no kept version; nothing has replaced its baseline");
+                return Ok(());
+            }
+            for version in versions {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    version.sha256, version.replaced_at, version.replaced_by, version.path
+                );
+            }
             Ok(())
         }
         PersistAction::Status => {
@@ -762,6 +786,14 @@ enum PersistAction {
     /// content (ADR 0035). Run this where the file is, read it, then decide whether to
     /// approve.
     Diff {
+        /// The absolute path of the protected file.
+        path: String,
+    },
+    /// List the baselines this machine replaced, newest first.
+    ///
+    /// Each line is the hash of a copy that is still on this machine and the approval that
+    /// replaced it. `aerie-hub persist rollback` names one of these hashes.
+    History {
         /// The absolute path of the protected file.
         path: String,
     },

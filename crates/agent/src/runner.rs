@@ -3332,13 +3332,14 @@ mod tests {
         let protected = dir.path().join("authorized_keys");
         std::fs::write(&protected, "ssh-ed25519 AAAA owner\n").unwrap();
         let path = protected.to_string_lossy().into_owned();
-        crate::persist::record(dir.path(), std::slice::from_ref(&path)).unwrap();
+        crate::persist::record(dir.path(), std::slice::from_ref(&path), crate::persist::DEFAULT_HISTORY_KEEP).unwrap();
         let config = AgentConfig {
             allowed_roots: vec![root],
             data_dir: Some(dir.path().to_path_buf()),
             persist: crate::config::PersistConfig {
                 paths: vec![path.clone()],
                 interval_secs: 5,
+                history_keep: crate::persist::DEFAULT_HISTORY_KEEP,
             },
             ..AgentConfig::default()
         };

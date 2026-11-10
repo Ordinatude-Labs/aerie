@@ -3022,7 +3022,7 @@ mod watch_tests {
         std::fs::create_dir_all(&data).unwrap();
         let protected = dir.path().join("authorized_keys");
         std::fs::write(&protected, b"ssh-ed25519 AAAA owner\n").unwrap();
-        crate::persist::record(&data, &[protected.display().to_string()]).unwrap();
+        crate::persist::record(&data, &[protected.display().to_string()], crate::persist::DEFAULT_HISTORY_KEEP).unwrap();
 
         let store = aerie_store::Store::open(&dir.path().join("aerie.db"))
             .await
