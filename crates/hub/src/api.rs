@@ -7200,7 +7200,11 @@ mod tests {
         // --bind <non-loopback>` listener let any key name any bot and drive tools as it. The
         // remote answer is None, which is what sends the request down plain pass-through.
         let headers = ["content-type: application/json", "x-aerie-bot: Builder"];
-        assert_eq!(named_bot(&headers, false), None, "a remote peer names nobody");
+        assert_eq!(
+            named_bot(&headers, false),
+            None,
+            "a remote peer names nobody"
+        );
         assert_eq!(
             named_bot(&headers, true).as_deref(),
             Some("Builder"),

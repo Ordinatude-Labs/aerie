@@ -844,9 +844,9 @@ impl Admin {
                 }
             };
             if let Some(existing) = existing {
-                let real = existing.canonicalize().map_err(|e| {
-                    format!("{} could not be resolved: {e}", existing.display())
-                })?;
+                let real = existing
+                    .canonicalize()
+                    .map_err(|e| format!("{} could not be resolved: {e}", existing.display()))?;
                 if !real.starts_with(&root) {
                     return Err(format!(
                         "{path:?} resolves to {}, which is outside the bot's workspace",
@@ -3559,7 +3559,11 @@ mod tests {
         )
         .await;
         assert_eq!(outcome.decision, Decision::Refused, "{}", outcome.content);
-        assert!(outcome.content.contains("no messages"), "{}", outcome.content);
+        assert!(
+            outcome.content.contains("no messages"),
+            "{}",
+            outcome.content
+        );
         let sent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mailbox_messages")
             .fetch_one(store.pool())
             .await
@@ -3872,8 +3876,11 @@ mod tests {
         let admin = admin(dir.path());
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
         std::fs::create_dir_all(dir.path().join("outside")).unwrap();
-        std::os::unix::fs::symlink(dir.path().join("outside"), dir.path().join("workspace/escape"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("outside"),
+            dir.path().join("workspace/escape"),
+        )
+        .unwrap();
         let refused = admin.resolve("escape/passwd").unwrap_err();
         assert!(refused.contains("outside the bot's workspace"), "{refused}");
         // A link that stays inside is still a path the bot may use.
@@ -4043,7 +4050,11 @@ mod tests {
         let found = aerie_store::approvals::find_unconsumed(
             store.pool(),
             MACHINE,
-            &aerie_policy::grant::action_hash(&["rm".to_owned(), "-rf".to_owned(), "/tmp/x".to_owned()]),
+            &aerie_policy::grant::action_hash(&[
+                "rm".to_owned(),
+                "-rf".to_owned(),
+                "/tmp/x".to_owned(),
+            ]),
         )
         .await
         .unwrap()
@@ -5006,12 +5017,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(leaked, 0, "no audit row holds the secret");
-        let uses = sqlx::query(
-            "SELECT detail_json FROM audit_events WHERE action = 'privilege.use'",
-        )
-        .fetch_all(store.pool())
-        .await
-        .unwrap();
+        let uses =
+            sqlx::query("SELECT detail_json FROM audit_events WHERE action = 'privilege.use'")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
         assert_eq!(uses.len(), 1, "the grant covering the call is a use");
         let detail: serde_json::Value =
             serde_json::from_str(&sqlx::Row::get::<String, _>(&uses[0], "detail_json")).unwrap();
@@ -5338,10 +5348,15 @@ mod tests {
         aerie_store::membership::join(store.pool(), &beta, "WorkerB")
             .await
             .unwrap();
-        let beta_task =
-            aerie_store::board::add_task(store.pool(), &beta_board, "Beta's secret work", "", "high")
-                .await
-                .unwrap();
+        let beta_task = aerie_store::board::add_task(
+            store.pool(),
+            &beta_board,
+            "Beta's secret work",
+            "",
+            "high",
+        )
+        .await
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut actor = admin(dir.path());
         actor.gate = Some(Gate {
@@ -5358,7 +5373,11 @@ mod tests {
         // Reading the caller's own squad's board still works.
         let own = Executor::run(&actor, &say("board_list", serde_json::json!({}))).await;
         assert_eq!(own.decision, Decision::Allowed, "{}", own.content);
-        assert!(!own.content.contains("Beta's secret work"), "{}", own.content);
+        assert!(
+            !own.content.contains("Beta's secret work"),
+            "{}",
+            own.content
+        );
 
         // Naming the other squad's board is refused in a sentence.
         let theirs = Executor::run(
@@ -5793,15 +5812,11 @@ mod tests {
             .await
             .unwrap();
         let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
-        let action = serde_json::json!({"tool": "run_host", "argv": ["systemctl", "restart", "sshd"]});
-        let id = aerie_store::privileges::request(
-            store.pool(),
-            &bot.name,
-            "run_host",
-            &action,
-        )
-        .await
-        .unwrap();
+        let action =
+            serde_json::json!({"tool": "run_host", "argv": ["systemctl", "restart", "sshd"]});
+        let id = aerie_store::privileges::request(store.pool(), &bot.name, "run_host", &action)
+            .await
+            .unwrap();
         aerie_store::privileges::decide(
             store.pool(),
             &id,
@@ -5820,7 +5835,8 @@ mod tests {
             name: "run_host".to_owned(),
             arguments: action.to_string(),
         };
-        let (first, second) = tokio::join!(gate.decide(&call, &action), gate.decide(&call, &action));
+        let (first, second) =
+            tokio::join!(gate.decide(&call, &action), gate.decide(&call, &action));
         let allowed = [&first, &second]
             .iter()
             .filter(|outcome| outcome.decision == Decision::Allowed)

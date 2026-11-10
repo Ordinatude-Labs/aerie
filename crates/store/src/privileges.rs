@@ -277,14 +277,13 @@ pub async fn spend(pool: &AnyPool, subject: &str, tool: &str, action: &Value) ->
     let Some(id) = id else {
         return Ok(false);
     };
-    let changed = sqlx::query(
-        "UPDATE privileges SET consumed_at = $1 WHERE id = $2 AND consumed_at IS NULL",
-    )
-    .bind(now)
-    .bind(&id)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    let changed =
+        sqlx::query("UPDATE privileges SET consumed_at = $1 WHERE id = $2 AND consumed_at IS NULL")
+            .bind(now)
+            .bind(&id)
+            .execute(pool)
+            .await?
+            .rows_affected();
     Ok(changed == 1)
 }
 
