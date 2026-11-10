@@ -361,8 +361,8 @@ and each names its evidence.
 
 ## Phase 3 status
 
-Status: started. The twenty packages below are built; the rest of the design's packages are not, and
-are named after the table. Last update 2026-11-07.
+Status: started. The packages below are built; the rest of the design's packages are not, and are
+named after the table. Last update 2026-11-10.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -409,9 +409,9 @@ are named after the table. Last update 2026-11-07.
 | Upcoming schedules in the right column, per bot | done | migration `0108` adds `schedules.bot` (empty is the installation's own); `GET`/`POST /schedules` lists and changes them (`create`, `pause`, `resume`, `run`), with `kind: "once"` as a one-run schedule; the right column lists the selected bot's first, each row with a switch that pauses or resumes, read once the hub answers. [§7.49.257](implementation-plan.md#749257-what-is-coming-up) |
 | The model is offered tools and its calls are read back | done | `aerie_llm::Config.tools` (name, description, JSON Schema) is sent as the provider's `tools` array only when non-empty; `message_json` is the one place that speaks the provider's dialect (`[{id, type, function:{name, arguments}}]`, `null` content beside calls, tool results as their own message); `complete_with_tool_calls` returns `Assistant { content, tool_calls }` with the arguments as the text a caller validates. [§7.49.256](implementation-plan.md#749256-the-assistant-that-could-only-talk) |
 | Full permissions is a saved preference, changeable and always shown | done | migration `0107` adds `bots.permissions` (`ask` by default); `POST /bots/permissions` changes one field of one bot without touching the model or the instructions; the composer draws **Ask / Allow all** beside the model picker whichever way it is set, and changing it writes the preference and says so in the chat line. It never writes a grant and never lifts a refusal. [§7.49.256](implementation-plan.md#749256-the-assistant-that-could-only-talk), [#54](https://github.com/Ordinatude-Labs/aerie/issues/54) |
-| The assistant works in its own container | planned | ADR 0045: a bot has an image and a workspace directory; tool calls default to the container and raise no card, because the sandbox is the boundary; the card returns for host and remote targets, and the container's network is the bot's policy (`off` by default). Issues [#55](https://github.com/Ordinatude-Labs/aerie/issues/55), [#56](https://github.com/Ordinatude-Labs/aerie/issues/56). [§7.49.256](implementation-plan.md#749256-the-assistant-that-could-only-talk) |
+| The assistant works in its own container | done | ADR 0045: a bot has an image and a workspace directory (migrations `0109`, `0112`); tool calls default to the container and raise no card, because the sandbox is the boundary; the card returns for `run_host` and remote targets, and the container's network is the bot's policy (`off` by default, migration `0113`, `jobs.network_egress`). `POST /bots/computer` starts and stops the bot's container on the machine (proved by `scripts/container-lifecycle.sh`), and `tools_turn` runs through the loop when a bot, a data directory, and an active machine are present. Issues [#55](https://github.com/Ordinatude-Labs/aerie/issues/55), [#56](https://github.com/Ordinatude-Labs/aerie/issues/56), [§7.49.256](implementation-plan.md#749256-the-assistant-that-could-only-talk), [§7.49.258](implementation-plan.md#749258-a-bots-computer-asleep) |
 | A privilege is a scoped grant | done | migration `0106` and `crates/store/src/privileges.rs`: a grant is keyed on a hash of the exact action, not the tool's name, and answers `once` (spent by the call it allowed), `session` (the hub's memory; never written as a grant), or `always` (a row, revocable); `refused` is kept so a refusal is not asked again immediately. `crates/hub/src/privileges.rs` holds the session grants and `GET`/`POST /privileges` is what the card reads and answers, loopback only. A session answer is listed in Settings while its memory stands and can be revoked (§7.49.276), and a decision is three audit events of its own — `privilege.request`, `privilege.decision`, `privilege.use` — carrying the subject, the tool, the action's hash, the action as the card drew it, and the answer, never the result. [§7.49.256](implementation-plan.md#749256-the-assistant-that-could-only-talk), [#49](https://github.com/Ordinatude-Labs/aerie/issues/49) |
-| Tools, OS access, and network — planned | planned | ADR 0044 and §7.49.256: the model gets a tool catalogue, the hub runs the loop (40 turns, 8 parallel calls), every call is gated and executed as a job on an enrolled machine, a privilege is granted **once**, **for the session**, or **always** and is bound to a hash of the exact action, and a bot's network policy (`off` / `allowlist` / `on`) is the job's egress rule. Six slices: local machine, scoped grants, the loop, the tools, the card, the rules. [§7.49.256](implementation-plan.md#749256-the-assistant-that-could-only-talk) |
+| Tools, OS access, and network | done | ADR 0044 and §7.49.256: the model gets a tool catalogue, the hub runs the loop (40 turns, 8 parallel calls), every call is gated and executed as a job on an enrolled machine, a privilege is granted **once**, **for the session**, or **always** and is bound to a hash of the exact action, and a bot's network policy (`off` / `allowlist` / `on`) is the job's egress rule. All six slices are closed: local machine ([#48](https://github.com/Ordinatude-Labs/aerie/issues/48)), scoped grants ([#49](https://github.com/Ordinatude-Labs/aerie/issues/49)), the loop ([#50](https://github.com/Ordinatude-Labs/aerie/issues/50)), the tools ([#51](https://github.com/Ordinatude-Labs/aerie/issues/51)), the card ([#52](https://github.com/Ordinatude-Labs/aerie/issues/52)), and the rules ([#53](https://github.com/Ordinatude-Labs/aerie/issues/53)). [§7.49.256](implementation-plan.md#749256-the-assistant-that-could-only-talk) |
 | A reply is drawn, and the first pass waits for the hub | done | `refresh` loads the bots once the embedded hub answers (the read used to run before it bound and was never retried, leaving the bot, file, secret and model columns empty), and the conversation key is one function shared by the send path and `paint_chat`. [§7.49.255](implementation-plan.md#749255-the-reply-that-arrived-and-was-never-drawn) |
 | One Authorization header, sent once | done | the pass-through built `Authorization: Bearer …` and handed it to a sender that writes `name: value`, so the provider saw `Authorization: Authorization: Bearer …` and refused every chat. The value is now just `Bearer …`, and the test asserts a whole header line. [§7.49.254](implementation-plan.md#749254-the-header-that-said-its-own-name) |
 | Fetch models uses the stored key | done | `POST /providers/models` (loopback only): the hub opens the provider's sealed credential when the body names one and no new key, and sends no `Authorization` header when there is no key. Opening Settings also reads the provider list, so the panel no longer says "No provider yet" about a hub that has one. [§7.49.253](implementation-plan.md#749253-fetch-models-sent-an-empty-bearer) |
@@ -435,11 +435,18 @@ are named after the table. Last update 2026-11-07.
 | Queue reachable from the product, and the context meter | done | `/v1/queue` (list, enqueue, steer, cancel) and `/v1/queue/next` (the claim that marks a message `sent`) carry the queue to the window: the second message is **enqueued** rather than refused, `chat-queued` counts what waits, `drain_queue` sends one at a time after each reply, and the button reads **Steer** during a turn. `paint_context` shows the conversation's estimated tokens, red at 90 % of a window once one is stated. [§7.49.240](implementation-plan.md#749240-the-queue-that-had-no-route-and-the-window-that-had-no-meter) |
 
 Not built, from the same design, and tracked in #45: rightsizing **suggestions in the window** (the
-command answers, the chat surface does not offer them), project-fit detection and its card, long-term
-memory, provider presets and model roles, domain packs, key pools with per-key cost attribution,
-latency classes and a deferred queue, subtask delegation with typed input and output, a model picker
-that shows price and the routing reason, and the setup security checklist. Each is a package rather
-than a defect, and none of them is claimed by a row above.
+command answers, the chat surface does not offer them), project-fit detection and its card, provider
+presets, custom headers, and model roles, key pools with per-key cost attribution, latency classes and
+a deferred queue, subtask delegation with typed input and output, a model picker that shows price and
+the routing reason, and the setup security checklist. Each is a package rather than a defect, and none
+of them is claimed by a row above.
+
+Six of #45's sixteen packages have been built since it was written and are claimed by rows above:
+cost anomaly detection, provider residency, context hygiene, the message queue, capability/quality/
+pins/budgets in routing, and pricing metadata (§7.49.233 to §7.49.239). The seven domain packs ship
+(§7.49.294, Phase 7's row), though the wizard's question, a pack panel, and a task that resolves its
+type to a template are not built; long-term memory is partly built under Phase 7. #45's body is the
+view of what is left, not of what was missing in 2026-11-07.
 
 ## Phase 2 status
 
@@ -470,7 +477,9 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 
 ## Phase 7 status
 
-Status: **resumed** by the owner on 2026-11-09 ([ADR 0047](../decisions/0047-phase-7-is-resumed.md)), after [ADR 0028](../decisions/0028-phase-7-track-dropped.md) dropped it. Work is taken one slice at a time: the usage profile (issue [#63](https://github.com/Ordinatude-Labs/aerie/issues/63)), the task board ([#64](https://github.com/Ordinatude-Labs/aerie/issues/64)), then routines, the shared workspace, lab locks, connectors, standing rules, and domain packs. Memory and the mailbox are already built (§7.49.271, §7.49.272). Phase 7 is still not a release condition. Last update 2026-11-09.
+Status: **resumed** by the owner on 2026-11-09 ([ADR 0047](../decisions/0047-phase-7-is-resumed.md)), after [ADR 0028](../decisions/0028-phase-7-track-dropped.md) dropped it. Work is taken one slice at a time: the usage profile (issue [#63](https://github.com/Ordinatude-Labs/aerie/issues/63)), the task board ([#64](https://github.com/Ordinatude-Labs/aerie/issues/64)), then routines, the shared workspace, lab locks, connectors, standing rules, and domain packs. Memory and the mailbox are already built (§7.49.271, §7.49.272). All seven slices are closed; the rows
+below that are still `partly built` or `not built` are tracked by [#69](https://github.com/Ordinatude-Labs/aerie/issues/69).
+Phase 7 is still not a release condition. Last update 2026-11-10.
 
 | Work package | State | Evidence |
 |---|---|---|
