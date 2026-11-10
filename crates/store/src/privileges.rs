@@ -196,7 +196,7 @@ pub async fn decide(pool: &AnyPool, id: &str, answer: Answer, by: &str) -> Resul
         )));
     }
     // The grant lasts as long as the class it was decided under allows, and not forever. A row from
-    // before migration 0126 has no class; R2 is what the policy crate gives an action nobody
+    // before migration 0127 has no class; R2 is what the policy crate gives an action nobody
     // classified, so the older row gets the more careful limit rather than no limit at all.
     let class = match row.get::<Option<String>, _>("risk").as_deref() {
         Some("R0") => aerie_policy::RiskClass::R0,
