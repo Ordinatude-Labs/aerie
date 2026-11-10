@@ -2150,9 +2150,65 @@ impl Admin {
             timeout: self.timeout,
         };
         // `None` and not the empty image: this is the tool that means the host.
-        host.run_words_in(None, words)
+        // An R2/R3 host command needs a per-action approval when it reaches the machine's queue, and
+        // the privilege card is the person's consent — so the gate mints the one the queue asks for,
+        // bound to this exact argv and this machine, and hands it over. Without it a person could
+        // approve a destructive host command and it could still not run.
+        let approval = if risk_always_needs_approval(risk.as_str()) {
+            match self.mint_approval(gate, &words, risk.as_str()).await {
+                Ok(id) => Some(id),
+                Err(said) => return Outcome::refused(said).with_risk(risk.as_str()),
+            }
+        } else {
+            None
+        };
+        host.run_words_in(None, words, approval)
             .await
             .with_risk(risk.as_str())
+    }
+
+    /// Mints the per-action approval that `admin::queue` requires for an R2/R3 command.
+    ///
+    /// The approval is signed by the hub's approval key, bound to the machine and to the **exact**
+    /// argv the gate just allowed, and lasts only as long as the class allows. `queue` consumes it
+    /// atomically with the job insert, so one consent is one run. The approver is the installation's
+    /// owner: the card's `by` is a label, and the owner is the account whose key signs approvals on
+    /// this machine.
+    ///
+    /// This does not weaken "R2 always asks": the mint happens only after [`Gate::decide`] returned
+    /// `Allowed`, which for R2/R3 means a person answered a card or a standing grant exists.
+    async fn mint_approval(
+        &self,
+        gate: &Gate,
+        words: &[String],
+        risk: &str,
+    ) -> std::result::Result<String, String> {
+        let ttl = match risk {
+            "R3" => aerie_policy::RiskClass::R3.max_grant_secs(),
+            _ => aerie_policy::RiskClass::R2.max_grant_secs(),
+        };
+        if self.machine.trim().is_empty() {
+            return Err(
+                "this hub did not name a machine for the host command, so it cannot bind the \
+                 approval the queue needs"
+                    .to_owned(),
+            );
+        }
+        let master = aerie_store::MasterKey::load_or_create(&self.data_dir.join("master.key"))
+            .map_err(|error| error.message().to_owned())?;
+        let owner = aerie_store::current_owner(&gate.pool)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+        aerie_store::approvals::issue(
+            &gate.pool,
+            &master,
+            self.machine.trim(),
+            &aerie_policy::grant::action_hash(words),
+            &owner.user_id.to_string(),
+            ttl,
+        )
+        .await
+        .map_err(|error| error.message().to_owned())
     }
 
     /// Dispatches one argv to the bot's container, and waits for it.
@@ -2162,7 +2218,7 @@ impl Admin {
     /// no container at all. The host has its own door, [`run_words_in`](Self::run_words_in) with
     /// `None`, and the only caller that passes it is `run_host`, which is gated.
     async fn run_words(&self, words: Vec<String>) -> Outcome {
-        self.run_words_in(self.container(), words).await
+        self.run_words_in(self.container(), words, None).await
     }
 
     /// Dispatches one argv with an explicit container choice, and waits for it.
@@ -2170,7 +2226,12 @@ impl Admin {
     /// `Some(image)` is a container and `None` is the host. Inside the boundary nothing may pass
     /// `None`: a bot with no image still gets `Some("")`, which the agent resolves to its own default
     /// and refuses in a sentence when it has none.
-    async fn run_words_in(&self, container: Option<String>, words: Vec<String>) -> Outcome {
+    async fn run_words_in(
+        &self,
+        container: Option<String>,
+        words: Vec<String>,
+        approval: Option<String>,
+    ) -> Outcome {
         let seconds = self.timeout.as_secs().max(1);
         let queued = self
             .ask(&crate::admin::Request::Run {
@@ -2178,7 +2239,7 @@ impl Admin {
                 argv: words,
                 cwd: self.workspace.display().to_string(),
                 timeout_secs: seconds,
-                approval: None,
+                approval,
                 secrets: Vec::new(),
                 container,
                 network: self.network.clone(),
@@ -2627,6 +2688,22 @@ fn argv_of(arguments: &serde_json::Value) -> std::result::Result<Vec<String>, Ou
         return Err(Outcome::refused("`argv` is empty; there is nothing to run"));
     }
     Ok(words)
+}
+
+/// Whether the class a decision was recorded under is one the machine's queue requires an approval
+/// for.
+///
+/// The queue asks `RiskClass::always_needs_approval`, so this asks the same question through the same
+/// crate rather than restating "R2 or R3" in a second place.
+fn risk_always_needs_approval(risk: &str) -> bool {
+    match risk {
+        "R0" => aerie_policy::RiskClass::R0,
+        "R1" => aerie_policy::RiskClass::R1,
+        "R2" => aerie_policy::RiskClass::R2,
+        // The same answer `decide_with` gives an unreadable class: the most careful one.
+        _ => aerie_policy::RiskClass::R3,
+    }
+    .always_needs_approval()
 }
 
 /// The class of the action about to run, answered the way the machine's own job path answers it.
@@ -3904,6 +3981,109 @@ mod tests {
             run.contains("\"container\":\"example/dev:1\""),
             "the refusal is a container job, not a host one: {run}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_approved_destructive_host_command_runs_with_the_approval_the_queue_wants() {
+        // The gate spent the privilege card and then sent `approval: None`; admin::queue classifies
+        // the argv R2/R3 and requires an unconsumed approvals row for the exact action, which the
+        // card never created. A person could approve a destructive host command and it still could
+        // not run. The gate now mints the row the queue asks for, bound to this argv and machine.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        const MACHINE: &str = "00000000-0000-4000-8000-0000000000a1";
+        aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = serve_fake_admin(dir.path(), std::sync::Arc::clone(&seen));
+        let mut admin = admin(dir.path());
+        admin.machine = MACHINE.to_owned();
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(5),
+        });
+        let argv = vec!["rm".to_owned(), "-rf".to_owned(), "/tmp/x".to_owned()];
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: serde_json::json!({"argv": argv}).to_string(),
+        };
+
+        // Before anybody answers, an R2 call is a card: the gate refuses without one.
+        let executor = admin.clone_for_test();
+        let unanswered = tokio::spawn(async move { Executor::run(&executor, &call).await });
+        let id = wait_for_request(store.pool()).await;
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Once,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let approved = unanswered.await.unwrap();
+        assert_eq!(approved.decision, Decision::Allowed, "{}", approved.content);
+        assert_eq!(approved.risk, "R2", "the action's class, not the tool's");
+
+        // The run the machine received carries an approval, and it is the unconsumed row the
+        // queue's own lookup would find for this machine and this exact argv.
+        let requests = seen.lock().unwrap().clone();
+        let run = requests
+            .iter()
+            .find(|request| request.contains("\"request\":\"run\""))
+            .expect("the approved command was sent to the machine");
+        assert!(
+            !run.contains("\"approval\":null"),
+            "the queue refuses a null approval for R2: {run}"
+        );
+        let found = aerie_store::approvals::find_unconsumed(
+            store.pool(),
+            MACHINE,
+            &aerie_policy::grant::action_hash(&["rm".to_owned(), "-rf".to_owned(), "/tmp/x".to_owned()]),
+        )
+        .await
+        .unwrap()
+        .expect("an approvals row exists for the exact action");
+        assert!(
+            run.contains(&found),
+            "the run carries the same approval the queue would find: {run}"
+        );
+
+        // The other half of the invariant: an R2 command nobody granted is still refused, and no
+        // job is asked for at all. The mint happens only after the gate said Allowed.
+        let mut impatient = admin.clone_for_test();
+        if let Some(gate) = impatient.gate.as_mut() {
+            gate.patience = std::time::Duration::from_millis(150);
+        }
+        let unapproved = Executor::run(
+            &impatient,
+            &ToolCall {
+                id: "c2".to_owned(),
+                name: "run_host".to_owned(),
+                arguments: serde_json::json!({"argv": ["rm", "-rf", "/tmp/y"]}).to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            unapproved.decision,
+            Decision::Refused,
+            "{}",
+            unapproved.content
+        );
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.contains("/tmp/y")),
+            "an unapproved R2 command never reaches the machine"
+        );
+        listener.abort();
+        store.close().await;
     }
 
     #[tokio::test]
