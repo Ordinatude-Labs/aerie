@@ -56,7 +56,7 @@ CREATE TABLE connectors (
     scope_id          TEXT NOT NULL,
     -- One host and one port. A target outside them is refused before the request is built.
     host              TEXT NOT NULL,
-    port              INTEGER NOT NULL,
+    port              BIGINT NOT NULL,
     -- Newline-separated path prefixes the connector may reach, matched on a path boundary and
     -- case-insensitively.
     path_prefixes     TEXT NOT NULL,
@@ -70,13 +70,13 @@ CREATE TABLE connectors (
     write_credential  TEXT NOT NULL DEFAULT '',
     -- Whether this connector may reach a private or loopback address. Off by default: a bot that
     -- could be talked into a request should not be able to reach the installation's own network.
-    allow_private     INTEGER NOT NULL DEFAULT 0,
+    allow_private     BIGINT NOT NULL DEFAULT 0,
     -- Whether a DELETE may run through this connector at all. Off by default, and a delete is R2
     -- besides: no connector setting replaces the card.
-    allow_delete      INTEGER NOT NULL DEFAULT 0,
-    rate_limit        INTEGER NOT NULL,
-    rate_window       INTEGER NOT NULL,
-    enabled           INTEGER NOT NULL DEFAULT 1,
+    allow_delete      BIGINT NOT NULL DEFAULT 0,
+    rate_limit        BIGINT NOT NULL,
+    rate_window       BIGINT NOT NULL,
+    enabled           BIGINT NOT NULL DEFAULT 1,
     created_by        TEXT,
     created_at        BIGINT NOT NULL
 );
@@ -90,8 +90,8 @@ CREATE TABLE connectors (
 CREATE TABLE connector_assignments (
     connector_id  TEXT NOT NULL REFERENCES connectors (id),
     bot_id        TEXT NOT NULL REFERENCES bots (id),
-    may_read      INTEGER NOT NULL,
-    may_write     INTEGER NOT NULL,
+    may_read      BIGINT NOT NULL,
+    may_write     BIGINT NOT NULL,
     assigned_by   TEXT,
     assigned_at   BIGINT NOT NULL,
     PRIMARY KEY (connector_id, bot_id)
@@ -128,9 +128,9 @@ CREATE TABLE connector_requests (
     method        TEXT NOT NULL,
     url           TEXT NOT NULL,
     request       TEXT NOT NULL,
-    idempotent    INTEGER NOT NULL,
+    idempotent    BIGINT NOT NULL,
     state         TEXT NOT NULL,
-    status        INTEGER,
+    status        BIGINT,
     response      TEXT NOT NULL DEFAULT '',
     refusal       TEXT NOT NULL DEFAULT '',
     approval      TEXT NOT NULL DEFAULT '',
