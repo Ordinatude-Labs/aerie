@@ -1036,6 +1036,12 @@ pub struct NewCall<'a> {
 /// Returns [`AerieError::Storage`] when the row cannot be written.
 pub async fn begin(pool: &AnyPool, call: &NewCall<'_>) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
+    // The row names the bot's **identifier**: a name is what a person types and a bot can be renamed,
+    // and a log that lost its author to a rename is a log that cannot say who made the call.
+    let bot_id = match call.bot_id {
+        Some(bot) => Some(crate::bots::resolve(pool, bot).await?.id),
+        None => None,
+    };
     let state = if call.op.is_write() {
         "queued"
     } else {
@@ -1049,7 +1055,7 @@ pub async fn begin(pool: &AnyPool, call: &NewCall<'_>) -> Result<String> {
     )
     .bind(&id)
     .bind(call.connector_id)
-    .bind(call.bot_id)
+    .bind(bot_id.as_deref())
     .bind(call.op.as_str())
     .bind(call.op.method())
     .bind(call.url)

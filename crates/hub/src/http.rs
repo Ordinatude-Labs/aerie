@@ -112,6 +112,39 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+/// Builds one request with an explicit method, for a caller the connector interface has.
+///
+/// `get_request` and `post_request` are the shapes the hub's own protocols use. A connector needs
+/// `PUT` and `DELETE` as well, so the one builder is exposed rather than a fourth copy of it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the method, a header name or value, or the path holds a
+/// character it cannot carry, or when a body is given with a content type that is empty.
+pub fn request(
+    method: &str,
+    target: &Target,
+    path: &str,
+    headers: &[(&str, &str)],
+    content_type: &str,
+    body: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    if method.is_empty() || method.chars().any(char::is_control) {
+        return Err(AerieError::Invalid(
+            "a request method is a name without a control character".to_owned(),
+        ));
+    }
+    if let Some(body) = body {
+        if content_type.is_empty() || content_type.chars().any(char::is_control) {
+            return Err(AerieError::Invalid(
+                "a content type holds a character it cannot carry".to_owned(),
+            ));
+        }
+        return build_request(method, target, path, headers, Some((content_type, body)));
+    }
+    build_request(method, target, path, headers, None)
+}
+
 /// Builds one `GET` request with no body.
 ///
 /// # Errors

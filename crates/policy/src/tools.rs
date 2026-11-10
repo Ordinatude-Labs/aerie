@@ -124,6 +124,24 @@ pub fn risk_of(tool: &str) -> Why {
             class: RiskClass::R1,
             reason: "writes one version of a file in the squad's shared workspace",
         },
+        // A connector read is the **hub** making one request to one host the owner configured, inside
+        // the connector's scope. The bot's box is not opened: its container still has no network, and
+        // nothing runs on this machine. That is why a read is R1 and not R2 — R2 is a command on the
+        // host or work that runs later, and a read is neither. §7.15: "Reads are allowed by role."
+        "connector_list" => Why {
+            class: RiskClass::R0,
+            reason: "lists the connectors this bot is assigned to, from its own rows",
+        },
+        "connector_read" => Why {
+            class: RiskClass::R1,
+            reason: "reads one target the connector is scoped to, through the connector's allowlist",
+        },
+        // A write changes somebody else's system and leaves this one: exactly the R2 line, and the
+        // gate raises a card bound to the request that will be sent.
+        "connector_write" => Why {
+            class: RiskClass::R2,
+            reason: "writes to an external system, outside this installation and outside the bot's box",
+        },
         _ => Why {
             class: RiskClass::R2,
             reason: "is not a tool this policy knows, and a name nobody has classified is asked about",
@@ -179,10 +197,13 @@ mod tests {
             ("workspace_list", RiskClass::R0),
             ("workspace_read", RiskClass::R0),
             ("workspace_write", RiskClass::R1),
+            ("connector_list", RiskClass::R0),
+            ("connector_read", RiskClass::R1),
             ("run", RiskClass::R1),
             ("remember", RiskClass::R1),
             ("forget", RiskClass::R1),
             ("send_message", RiskClass::R1),
+            ("connector_write", RiskClass::R2),
             ("run_host", RiskClass::R2),
             ("schedule_create", RiskClass::R2),
         ] {
@@ -222,10 +243,12 @@ mod tests {
             "workspace_list",
             "workspace_read",
             "workspace_write",
+            "connector_list",
+            "connector_read",
         ] {
             assert!(!risk_of(tool).needs_a_person(), "{tool} is inside the box");
         }
-        for tool in ["run_host", "schedule_create"] {
+        for tool in ["connector_write", "run_host", "schedule_create"] {
             assert!(risk_of(tool).needs_a_person(), "{tool} leaves it");
         }
     }

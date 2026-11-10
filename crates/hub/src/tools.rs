@@ -660,6 +660,86 @@ pub fn catalogue() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
         },
+        ToolSpec {
+            name: "connector_list".to_owned(),
+            description: "List the external connectors this bot is assigned to, with what each is \
+                          scoped to, which host it may reach, the path prefixes it may reach, and \
+                          whether this bot may read or write through it. A connector this bot is \
+                          not assigned to is not listed and cannot be called."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "connector_read".to_owned(),
+            description: "Read from an external system through a connector: `read` fetches one \
+                          thing and `query` asks a question. The request is built from the \
+                          connector's own template with your `values`, and only a host and path \
+                          the connector is scoped to can be reached. The credential is a reference \
+                          the hub resolves; it is never in the URL and never in your arguments."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "connector": {
+                        "type": "string",
+                        "description": "The connector's name, as connector_list gives it."
+                    },
+                    "op": {
+                        "type": "string",
+                        "enum": ["read", "query"],
+                        "description": "`read` for one thing, `query` for a search."
+                    },
+                    "values": {
+                        "type": "object",
+                        "description": "The `{name}` placeholders in the connector's path template, as strings. A value may not contain `/`, `?`, or `..`."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "An optional query string beginning with `?`. A parameter whose name is a credential is refused."
+                    }
+                },
+                "required": ["connector", "op"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "connector_write".to_owned(),
+            description: "Create, update, or delete something in an external system through a \
+                          connector. A write leaves this machine and changes somebody else's \
+                          system, so it needs a person's permission bound to this exact request, \
+                          and only a bot the connector was assigned to for writing may ask. Writes \
+                          are queued, one at a time per connector, paced, and logged in the squad \
+                          workspace's requests.md."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "connector": {
+                        "type": "string",
+                        "description": "The connector's name."
+                    },
+                    "op": {
+                        "type": "string",
+                        "enum": ["create", "update", "delete"],
+                        "description": "`create` makes one, `update` changes one, `delete` removes one."
+                    },
+                    "values": {
+                        "type": "object",
+                        "description": "The `{name}` placeholders in the connector's path template, as strings."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "The JSON body to send, as a string. Omitted for a delete."
+                    }
+                },
+                "required": ["connector", "op"],
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -1283,6 +1363,283 @@ impl Admin {
                 ))
             }
             Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// Returns the gate, the connector, and what this bot may do with it.
+    ///
+    /// The **assignment** is the authority, not a role: ADR 0047 forbids a role from deciding what a
+    /// tool may do, and §7.15's "only the integrator holds write tokens" is satisfied by the token
+    /// being attached to a connector this bot was assigned to write with. A bot with no row here is
+    /// offered nothing, whatever its squad calls it.
+    async fn connector_for(
+        &self,
+        arguments: &serde_json::Value,
+        write: bool,
+    ) -> std::result::Result<(Gate, aerie_store::connectors::Connector), String> {
+        let Some(gate) = self.gate.as_ref() else {
+            return Err(
+                "this hub has no store to record a connector call in, so none is made".to_owned(),
+            );
+        };
+        let Some(name) = arguments["connector"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            return Err("a connector call needs `connector`, the connector's name".to_owned());
+        };
+        let connector = aerie_store::connectors::get(&gate.pool, name)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+        let (may_read, may_write) =
+            aerie_store::connectors::assignment(&gate.pool, &connector.id, &gate.subject)
+                .await
+                .map_err(|error| error.message().to_owned())?;
+        if write && !may_write {
+            return Err(format!(
+                "{name:?} is not assigned to this bot for writing, so it is offered no write \
+                 credential; ask the integrator to make the change, or the owner to assign it"
+            ));
+        }
+        if !write && !(may_read || may_write) {
+            return Err(format!(
+                "{name:?} is not assigned to this bot, so it cannot be called"
+            ));
+        }
+        Ok((gate.clone(), connector))
+    }
+
+    /// Builds the path one connector call asks for, from the template and the caller's values.
+    fn connector_path(
+        connector: &aerie_store::connectors::Connector,
+        arguments: &serde_json::Value,
+    ) -> std::result::Result<String, String> {
+        let mut values = Vec::new();
+        if let Some(given) = arguments["values"].as_object() {
+            for (key, value) in given {
+                let Some(value) = value.as_str() else {
+                    return Err(format!("the value for {key:?} has to be a string"));
+                };
+                values.push((key.clone(), value.to_owned()));
+            }
+        }
+        let path = aerie_store::connectors::render(&connector.request_template, &values)
+            .map_err(|error| error.message().to_owned())?;
+        let query = arguments["query"].as_str().map(str::trim).unwrap_or("");
+        if query.is_empty() {
+            return Ok(path);
+        }
+        if !query.starts_with('?') || query.contains('#') || query.chars().any(char::is_control) {
+            return Err("`query` begins with `?` and holds no `#` or control character".to_owned());
+        }
+        Ok(format!("{path}{query}"))
+    }
+
+    /// Lists the connectors this bot is assigned to.
+    async fn connector_list(&self) -> Outcome {
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused("this hub has no store, so there are no connectors to list");
+        };
+        let connectors = match aerie_store::connectors::list(&gate.pool).await {
+            Ok(connectors) => connectors,
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        };
+        let mut lines = Vec::new();
+        for connector in connectors {
+            let (may_read, may_write) =
+                match aerie_store::connectors::assignment(&gate.pool, &connector.id, &gate.subject)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(error) => return Outcome::refused(error.message().to_owned()),
+                };
+            if !(may_read || may_write) {
+                continue;
+            }
+            lines.push(format!(
+                "{} — {} {} {:?} — {}:{} — may reach {} — {}",
+                connector.name,
+                connector.scope_kind,
+                connector.scope_id,
+                connector.path_prefixes,
+                connector.host,
+                connector.port,
+                if may_write {
+                    "read and write"
+                } else {
+                    "read only"
+                },
+                if connector.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+            ));
+        }
+        if lines.is_empty() {
+            return Outcome::ran(
+                "no connector is assigned to this bot; an owner assigns one, and a connector is \
+                 never offered by default",
+            );
+        }
+        Outcome::ran(lines.join("\n"))
+    }
+
+    /// Reads from one connector.
+    async fn connector_read(&self, arguments: &serde_json::Value) -> Outcome {
+        let (gate, connector) = match self.connector_for(arguments, false).await {
+            Ok(pair) => pair,
+            Err(said) => return Outcome::refused(said),
+        };
+        let op = match arguments["op"].as_str().map(str::trim) {
+            Some(operation) => match aerie_store::connectors::Op::parse(operation) {
+                Ok(op) if !op.is_write() && op != aerie_store::connectors::Op::Webhook => op,
+                Ok(_) => {
+                    return Outcome::refused(
+                        "connector_read takes `read` or `query`; a write is connector_write",
+                    );
+                }
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            },
+            None => aerie_store::connectors::Op::Read,
+        };
+        let path = match Self::connector_path(&connector, arguments) {
+            Ok(path) => path,
+            Err(said) => return Outcome::refused(said),
+        };
+        match crate::connector::call(
+            &gate.pool,
+            &self.data_dir,
+            &connector,
+            &gate.subject,
+            op,
+            &path,
+            None,
+        )
+        .await
+        {
+            Ok(answer) => Outcome::ran(format!(
+                "{} {} — request {} — {} bytes\n{}",
+                op.method(),
+                path,
+                answer.request_id,
+                answer.body.len(),
+                answer.body
+            )),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// Writes to one connector: through the gate, then the queue, then the log.
+    async fn connector_write(&self, arguments: &serde_json::Value) -> Outcome {
+        let (gate, connector) = match self.connector_for(arguments, true).await {
+            Ok(pair) => pair,
+            Err(said) => return Outcome::refused(said),
+        };
+        let op = match arguments["op"].as_str().map(str::trim) {
+            Some(operation) => match aerie_store::connectors::Op::parse(operation) {
+                Ok(op) if op.is_write() => op,
+                Ok(_) => {
+                    return Outcome::refused(
+                        "connector_write takes `create`, `update`, or `delete`; a read is \
+                         connector_read",
+                    );
+                }
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            },
+            None => {
+                return Outcome::refused("connector_write needs `op`: create, update, or delete");
+            }
+        };
+        let path = match Self::connector_path(&connector, arguments) {
+            Ok(path) => path,
+            Err(said) => return Outcome::refused(said),
+        };
+        let body = match op {
+            aerie_store::connectors::Op::Delete => None,
+            _ => match arguments["body"].as_str() {
+                Some(body) if !body.trim().is_empty() => Some(body),
+                _ => {
+                    return Outcome::refused(
+                        "connector_write needs `body`, the JSON to send, for a create or an update",
+                    );
+                }
+            },
+        };
+        // The card is bound to **this request**: the connector, the operation, the path, and the
+        // body's hash. A grant for one publish does not authorise another.
+        let action = serde_json::json!({
+            "connector": connector.name,
+            "op": op.as_str(),
+            "path": path,
+            "body": body.map(|body| aerie_core::hash::sha256_hex(body.as_bytes())),
+        });
+        let call = ToolCall {
+            id: String::new(),
+            name: "connector_write".to_owned(),
+            arguments: action.to_string(),
+        };
+        let risk = match gate.decide(&call, &action).await {
+            Outcome {
+                decision: Decision::Allowed,
+                risk,
+                ..
+            } => risk,
+            refused => return refused,
+        };
+        let result = crate::connector::call(
+            &gate.pool,
+            &self.data_dir,
+            &connector,
+            &gate.subject,
+            op,
+            &path,
+            body,
+        )
+        .await;
+        if let Ok(answer) = &result {
+            let approval = aerie_store::privileges::action_hash(&action).unwrap_or_default();
+            if let Err(error) =
+                aerie_store::connectors::approved(&gate.pool, &answer.request_id, &approval).await
+            {
+                tracing::warn!(%error, "a connector write ran but its approval was not recorded");
+            }
+        }
+        // §7.15 puts the log in the squad workspace. A bot outside a squad still gets the row in the
+        // store — the log is a convenience on top of the record, not the record itself.
+        if let Ok(squad) = aerie_store::membership::squad_of(&gate.pool, &gate.subject).await
+            && let Some(squad) = squad
+            && let Err(error) = crate::connector::log_request(
+                &gate.pool,
+                &self.data_dir,
+                &squad,
+                &gate.subject,
+                &connector,
+                op,
+                &result,
+            )
+            .await
+        {
+            tracing::warn!(%error, "the connector call was made but requests.md was not updated");
+        }
+        match result {
+            Ok(answer) => Outcome::ran(format!(
+                "{} {} — status {} — request {}\n{}",
+                op.method(),
+                path,
+                answer.status,
+                answer.request_id,
+                answer.body
+            ))
+            .with_risk(risk),
+            Err(error) => Outcome::refused(format!(
+                "{} {} was not completed: {}",
+                op.method(),
+                path,
+                error.message()
+            ))
+            .with_risk(risk),
         }
     }
 
@@ -2264,6 +2621,9 @@ impl Admin {
             "workspace_list" => self.workspace_list().await,
             "workspace_read" => self.workspace_read(&arguments).await,
             "workspace_write" => self.workspace_write(&arguments).await,
+            "connector_list" => self.connector_list().await,
+            "connector_read" => self.connector_read(&arguments).await,
+            "connector_write" => self.connector_write(&arguments).await,
             // Listing is a second request shape on the wire, and pretending otherwise by running
             // `ls` would give the model an answer it cannot rely on. Refused in a sentence until the
             // protocol has it.
@@ -4518,6 +4878,102 @@ mod tests {
                 refused.content
             );
         }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_connector_write_needs_an_assignment_and_then_a_person() {
+        // §7.15: "Only the `integrator` role holds external write tokens." ADR 0047: a role grants
+        // nothing. The test is the resolution: the **assignment** is what offers the write, and the
+        // write is then R2 and carded like a host command.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bots::add(store.pool(), "Worker", "", "")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "Integrator", "", "")
+            .await
+            .unwrap();
+        aerie_store::connectors::add(
+            store.pool(),
+            &aerie_store::connectors::NewConnector {
+                name: "ci",
+                scope_kind: "project",
+                scope_id: "aerie",
+                host: "127.0.0.1",
+                port: 9,
+                path_prefixes: "/repos/aerie",
+                request_template: "/repos/aerie/issues/{number}",
+                response_schema: "",
+                credential: "secret://ci/api-read",
+                write_credential: "secret://ci/api-write",
+                allow_private: true,
+                allow_delete: false,
+                rate_limit: 30,
+                rate_window: 60,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut actor = admin(dir.path());
+        actor.gate = Some(Gate {
+            subject: "Worker".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(2),
+        });
+        let write = || ToolCall {
+            id: "c".to_owned(),
+            name: "connector_write".to_owned(),
+            arguments: serde_json::json!({
+                "connector": "ci",
+                "op": "create",
+                "values": {"number": "7"},
+                "body": "{\"title\":\"one\"}"
+            })
+            .to_string(),
+        };
+
+        // No assignment at all: refused before a card, and the refusal names the integrator.
+        let unassigned = Executor::run(&actor, &write()).await;
+        assert_eq!(unassigned.decision, Decision::Refused);
+        assert!(
+            unassigned.content.contains("ask the integrator"),
+            "{}",
+            unassigned.content
+        );
+
+        // A read-only assignment does not offer a write either.
+        aerie_store::connectors::assign(store.pool(), "ci", "Worker", true, false, None)
+            .await
+            .unwrap();
+        let read_only = Executor::run(&actor, &write()).await;
+        assert_eq!(read_only.decision, Decision::Refused);
+        assert!(
+            read_only.content.contains("not assigned"),
+            "{}",
+            read_only.content
+        );
+
+        // With the write assignment the call reaches the gate, which is R2 and cards: nobody answers
+        // in the test, so it is refused with the sentence a person's absence deserves.
+        aerie_store::connectors::assign(store.pool(), "ci", "Worker", true, true, None)
+            .await
+            .unwrap();
+        let gated = Executor::run(&actor, &write()).await;
+        assert_eq!(gated.decision, Decision::Refused, "{}", gated.content);
+        assert_eq!(gated.risk, "R2", "a write that leaves the box is R2");
+        assert!(
+            gated.content.contains("nobody answered"),
+            "{}",
+            gated.content
+        );
+        // No request row was made: the card was refused, so nothing was sent.
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connector_requests")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "a refused card sends nothing and logs no call");
         store.close().await;
     }
 }

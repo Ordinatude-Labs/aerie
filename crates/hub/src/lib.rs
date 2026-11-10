@@ -27,6 +27,7 @@ pub mod broker;
 pub mod caldav;
 pub mod captures;
 pub mod cli;
+pub mod connector;
 pub mod cron;
 pub mod dispatch;
 pub mod escalation;
