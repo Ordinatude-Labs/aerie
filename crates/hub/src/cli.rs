@@ -105,6 +105,18 @@ pub enum Command {
         #[command(subcommand)]
         action: ArtefactAction,
     },
+    /// Standing rule commands: the owner's explicit "never do this".
+    StandingRule {
+        /// The standing rule action.
+        #[command(subcommand)]
+        action: StandingRuleAction,
+    },
+    /// Domain pack commands: a proposal, a person's approval, and then a switch.
+    Pack {
+        /// The pack action.
+        #[command(subcommand)]
+        action: PackAction,
+    },
     /// Report what is wrong right now, without changing anything.
     Doctor {
         /// Print the report as JSON, for a script.
@@ -2651,6 +2663,110 @@ pub enum ArtefactAction {
     },
 }
 
+/// Standing rule actions.
+///
+/// A rule is a record, not a policy: `add` writes one, `enable` and `disable` change whether the
+/// gate reads it, and `remove` deletes it. There is no `allow` action and no verdict option,
+/// because a standing rule can only ever refuse (§7.15, `docs/operations/rules.md`).
+#[derive(Debug, Subcommand)]
+pub enum StandingRuleAction {
+    /// Add one rule.
+    ///
+    /// `pattern` is a glob over the tool name (`connector_write`, `run_host`, `*`); `condition` is
+    /// a glob over the action as the permission card draws it, and an empty one matches every
+    /// action of that tool. Both use `*` as their only wildcard.
+    Add {
+        /// The name, which is how a refusal names the rule; unique in the installation.
+        #[arg(long)]
+        name: String,
+        /// `installation`, `squad`, or `bot`.
+        #[arg(long, default_value = "installation")]
+        scope: String,
+        /// The squad or bot identifier, and absent for an installation rule.
+        #[arg(long)]
+        scope_id: Option<String>,
+        /// A glob over the tool name.
+        #[arg(long)]
+        pattern: String,
+        /// A glob over the action, or absent for every action of that tool.
+        #[arg(long, default_value = "")]
+        condition: String,
+    },
+    /// List every rule, narrowest scope first.
+    List,
+    /// Make a rule apply again.
+    Enable {
+        /// The rule's name.
+        #[arg(long)]
+        name: String,
+    },
+    /// Stop a rule applying without deleting it.
+    Disable {
+        /// The rule's name.
+        #[arg(long)]
+        name: String,
+    },
+    /// Delete a rule.
+    Remove {
+        /// The rule's name.
+        #[arg(long)]
+        name: String,
+    },
+}
+
+/// Domain pack actions.
+///
+/// The three verbs are kept apart on purpose. `install` writes a **proposal**, `approve` is the act
+/// of a named person, and `enable` is the third. There is no action that installs and approves in
+/// one step, because a pack that took effect by being installed would be a configuration nobody
+/// agreed to (§7.19, `docs/operations/packs.md`).
+#[derive(Debug, Subcommand)]
+pub enum PackAction {
+    /// List every installed pack, and the packs this build ships.
+    List,
+    /// Install a pack as a proposal, from this binary or from a signed file.
+    Install {
+        /// The built-in pack to install. The one this build ships is `generic`.
+        #[arg(long = "built-in", conflicts_with = "file", required_unless_present = "file")]
+        builtin: Option<String>,
+        /// A signed pack document.
+        #[arg(long, conflicts_with = "builtin", required_unless_present = "builtin")]
+        file: Option<PathBuf>,
+        /// A public key to trust the pack from, in hex. Repeat to trust more than one.
+        ///
+        /// The pack's `key_id` has to be the identifier this key derives, which is the same naming
+        /// rule `aerie-hub key` uses, so a key id means one thing in this product.
+        #[arg(long = "key")]
+        keys: Vec<String>,
+        /// The content hash the pack is expected to have, in hex.
+        ///
+        /// Optional, because the signature already covers the document. When it is given, a
+        /// different hash is refused: the document is not the one that was pinned.
+        #[arg(long)]
+        sha256: Option<String>,
+    },
+    /// Approve an installed pack. This is the person's act, and nothing runs before it.
+    Approve {
+        /// The row id the install printed.
+        id: String,
+    },
+    /// Turn an approved pack on, so its templates are the ones a task resolves.
+    Enable {
+        /// The row id the install printed.
+        id: String,
+    },
+    /// Turn a pack off without removing it.
+    Disable {
+        /// The row id the install printed.
+        id: String,
+    },
+    /// Remove an installed pack and the templates it supplied.
+    Remove {
+        /// The row id the install printed.
+        id: String,
+    },
+}
+
 /// Task actions.
 #[derive(Debug, Subcommand)]
 pub enum TaskAction {
@@ -3764,6 +3880,14 @@ impl Cli {
             }
             Command::Policy { action } => run_policy(store.pool(), action).await,
             Command::Artefact { action } => run_artefact(store.pool(), action).await,
+            Command::StandingRule { action } => {
+                let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
+                run_standing_rule(store.pool(), action, &actor.id.to_string()).await
+            }
+            Command::Pack { action } => {
+                let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
+                run_pack(store.pool(), action, &actor.id.to_string()).await
+            }
             Command::Cancel { job } => {
                 match crate::admin::call(
                     &data_dir,
@@ -12529,6 +12653,262 @@ async fn run_artefact(pool: &sqlx::AnyPool, action: ArtefactAction) -> Result<()
     }
 }
 
+/// Switches one standing rule on or off and records the change.
+///
+/// A rule is switched off rather than deleted, so the audit chain keeps naming the rule that made
+/// an earlier refusal and a person can see who turned it back on.
+async fn set_standing_rule_enabled(
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    name: &str,
+    enabled: bool,
+) -> Result<()> {
+    let rule = aerie_store::rules::set_enabled(pool, name, enabled).await?;
+    append_audit(
+        pool,
+        Some(actor),
+        None,
+        if rule.enabled {
+            "rule.enabled"
+        } else {
+            "rule.disabled"
+        },
+        &json!({"name": rule.name}),
+    )
+    .await?;
+    tracing::info!(name = %rule.name, enabled = rule.enabled, "rule changed");
+    Ok(())
+}
+
+async fn run_standing_rule(
+    pool: &sqlx::AnyPool,
+    action: StandingRuleAction,
+    actor: &str,
+) -> Result<()> {
+    match action {
+        StandingRuleAction::Add {
+            name,
+            scope,
+            scope_id,
+            pattern,
+            condition,
+        } => {
+            let rule = aerie_store::rules::add(
+                pool,
+                &aerie_store::rules::NewRule {
+                    name: &name,
+                    scope: &scope,
+                    scope_id: scope_id.as_deref(),
+                    pattern: &pattern,
+                    condition: &condition,
+                    owner: actor,
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "rule.added",
+                &json!({
+                    "name": rule.name,
+                    "scope": rule.scope,
+                    "scope_id": rule.scope_id,
+                    "pattern": rule.pattern,
+                    "condition": rule.condition,
+                }),
+            )
+            .await?;
+            println!("{}", rule.name);
+            Ok(())
+        }
+        StandingRuleAction::List => {
+            for rule in aerie_store::rules::list(pool).await? {
+                let scope = match rule.scope_id.as_deref() {
+                    Some(id) => format!("{}:{}", rule.scope, id),
+                    None => rule.scope.clone(),
+                };
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    rule.name,
+                    scope,
+                    rule.pattern,
+                    if rule.condition.is_empty() {
+                        "*"
+                    } else {
+                        &rule.condition
+                    },
+                    if rule.enabled { "on" } else { "off" },
+                    rule.owner,
+                    rule.created_at
+                );
+            }
+            Ok(())
+        }
+        StandingRuleAction::Enable { name } => {
+            set_standing_rule_enabled(pool, actor, &name, true).await
+        }
+        StandingRuleAction::Disable { name } => {
+            set_standing_rule_enabled(pool, actor, &name, false).await
+        }
+        StandingRuleAction::Remove { name } => {
+            if !aerie_store::rules::remove(pool, &name).await? {
+                return Err(AerieError::NotFound(format!(
+                    "no standing rule called {name:?}"
+                )));
+            }
+            append_audit(pool, Some(actor), None, "rule.removed", &json!({"name": name})).await?;
+            tracing::info!(name = %name, "rule removed");
+            Ok(())
+        }
+    }
+}
+
+/// Runs one pack action, and writes the row it changed into the audit chain.
+///
+/// The three verbs stay three: `install` writes a proposal and prints the row id a person needs to
+/// approve it, `approve` names the account doing it, and `enable` is refused by the store until the
+/// row is approved. Nothing here reads a pack to decide anything.
+async fn run_pack(pool: &sqlx::AnyPool, action: PackAction, actor: &str) -> Result<()> {
+    match action {
+        PackAction::List => {
+            let rows = aerie_store::packs::list(pool).await?;
+            for row in &rows {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    row.id,
+                    row.pack_id,
+                    row.version,
+                    row.source,
+                    row.state,
+                    if row.enabled { "on" } else { "off" },
+                    row.approved_by.as_deref().unwrap_or_default()
+                );
+            }
+            let (_, pack) = crate::packs::built_in(crate::packs::GENERIC)?;
+            let installed = rows.iter().any(|row| row.pack_id == pack.id);
+            println!(
+                "built-in\t{}\t{}\t\t{}\t{}",
+                pack.id,
+                pack.version,
+                if installed {
+                    "installed"
+                } else {
+                    "not installed"
+                },
+                pack.name
+            );
+            Ok(())
+        }
+        PackAction::Install {
+            builtin,
+            file,
+            keys,
+            sha256,
+        } => {
+            let row = match (builtin, file) {
+                (Some(id), None) => crate::packs::install_built_in(pool, &id).await?,
+                (None, Some(path)) => {
+                    let text = std::fs::read_to_string(&path).map_err(|error| {
+                        AerieError::Config(format!("read {}: {error}", path.display()))
+                    })?;
+                    let keyring = crate::packs::Keyring::new(&keys)?;
+                    if keyring.is_empty() {
+                        return Err(AerieError::Integrity(format!(
+                            "the pack file {} is installed only through the key that signed it, \
+                             and no --key was named; the key is the only thing that has to arrive \
+                             by a channel you already trust",
+                            path.display()
+                        )));
+                    }
+                    crate::packs::install_file(pool, &text, &keyring, sha256.as_deref()).await?
+                }
+                _ => {
+                    return Err(AerieError::Invalid(
+                        "install takes exactly one of --built-in <id> or --file <path>".to_owned(),
+                    ));
+                }
+            };
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "pack.installed",
+                &json!({
+                    "pack_id": &row.pack_id,
+                    "version": &row.version,
+                    "source": &row.source,
+                    "sha256": &row.sha256,
+                    "key_id": &row.key_id,
+                    "state": &row.state,
+                    "enabled": row.enabled,
+                }),
+            )
+            .await?;
+            println!("{}", row.id);
+            eprintln!(
+                "the pack {} {} is proposed and off; approve it with `aerie-hub pack approve {}`",
+                row.pack_id, row.version, row.id
+            );
+            Ok(())
+        }
+        PackAction::Approve { id } => {
+            let row = aerie_store::packs::approve(pool, &id, actor).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "pack.approved",
+                &json!({"pack_id": &row.pack_id, "version": &row.version, "row": &row.id}),
+            )
+            .await?;
+            println!("{}", crate::packs::sentence(&row));
+            Ok(())
+        }
+        PackAction::Enable { id } => run_pack_enabled(pool, actor, &id, true).await,
+        PackAction::Disable { id } => run_pack_enabled(pool, actor, &id, false).await,
+        PackAction::Remove { id } => {
+            if !aerie_store::packs::remove(pool, &id).await? {
+                return Err(AerieError::NotFound(format!("the pack row {id}")));
+            }
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "pack.removed",
+                &json!({"row": &id}),
+            )
+            .await?;
+            println!("{id}");
+            Ok(())
+        }
+    }
+}
+
+/// Turns one approved pack on or off, and records the change.
+async fn run_pack_enabled(
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    id: &str,
+    enabled: bool,
+) -> Result<()> {
+    let row = aerie_store::packs::set_enabled(pool, id, enabled).await?;
+    append_audit(
+        pool,
+        Some(actor),
+        None,
+        if row.enabled {
+            "pack.enabled"
+        } else {
+            "pack.disabled"
+        },
+        &json!({"pack_id": &row.pack_id, "version": &row.version, "row": &row.id}),
+    )
+    .await?;
+    println!("{}", crate::packs::sentence(&row));
+    Ok(())
+}
+
 async fn run_key(data_dir: &std::path::Path, action: KeyAction, store: &Store) -> Result<()> {
     {
         match action {
@@ -14458,6 +14838,208 @@ mod tests {
 
         // An unknown state is not a command, so a typo cannot move a plugin.
         assert!(Cli::try_parse_from(["aerie-hub", "plugin", "disable", "--id", "row-1"]).is_err());
+    }
+
+    #[test]
+    fn the_standing_rule_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "standing-rule",
+            "add",
+            "--name",
+            "never force-push",
+            "--pattern",
+            "run_host",
+            "--condition",
+            "*--force*",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::StandingRule {
+                action:
+                    StandingRuleAction::Add {
+                        name,
+                        scope,
+                        scope_id,
+                        pattern,
+                        condition,
+                    },
+            } => {
+                assert_eq!(name, "never force-push");
+                assert_eq!(scope, "installation", "an unscoped rule covers the hub");
+                assert_eq!(scope_id, None);
+                assert_eq!(pattern, "run_host");
+                assert_eq!(condition, "*--force*");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // The scope is stated, and a squad rule carries the squad.
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "standing-rule",
+            "add",
+            "--name",
+            "no publish",
+            "--scope",
+            "squad",
+            "--scope-id",
+            "release",
+            "--pattern",
+            "connector_write",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::StandingRule {
+                action: StandingRuleAction::Add { scope, scope_id, condition, .. },
+            } => {
+                assert_eq!(scope, "squad");
+                assert_eq!(scope_id.as_deref(), Some("release"));
+                assert_eq!(condition, "", "an absent condition matches every action");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // The four actions, and nothing that could widen a rule: there is no `allow`.
+        for (word, expected) in [
+            ("list", "list"),
+            ("enable", "enable"),
+            ("disable", "disable"),
+            ("remove", "remove"),
+        ] {
+            let mut argv = vec!["aerie-hub", "standing-rule", word];
+            if word != "list" {
+                argv.extend(["--name", "never force-push"]);
+            }
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let seen = match cli.command {
+                Command::StandingRule { action } => match action {
+                    StandingRuleAction::List => "list",
+                    StandingRuleAction::Enable { name } => {
+                        assert_eq!(name, "never force-push");
+                        "enable"
+                    }
+                    StandingRuleAction::Disable { name } => {
+                        assert_eq!(name, "never force-push");
+                        "disable"
+                    }
+                    StandingRuleAction::Remove { name } => {
+                        assert_eq!(name, "never force-push");
+                        "remove"
+                    }
+                    other => panic!("unexpected action: {other:?}"),
+                },
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(seen, expected);
+        }
+        assert!(
+            Cli::try_parse_from(["aerie-hub", "standing-rule", "allow", "--name", "x"]).is_err(),
+            "a rule cannot be an allow"
+        );
+    }
+
+    #[test]
+    fn the_pack_commands_parse_and_install_names_one_source() {
+        let cli = Cli::try_parse_from(["aerie-hub", "pack", "install", "--built-in", "generic"])
+            .unwrap();
+        match cli.command {
+            Command::Pack {
+                action: PackAction::Install {
+                    builtin,
+                    file,
+                    keys,
+                    sha256,
+                },
+            } => {
+                assert_eq!(builtin.as_deref(), Some("generic"));
+                assert!(file.is_none());
+                assert!(keys.is_empty());
+                assert!(sha256.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "pack",
+            "install",
+            "--file",
+            "lab.json",
+            "--key",
+            "aa",
+            "--key",
+            "bb",
+            "--sha256",
+            "cc",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Pack {
+                action: PackAction::Install { builtin, file, keys, sha256 },
+            } => {
+                assert!(builtin.is_none());
+                assert_eq!(file.unwrap().to_string_lossy(), "lab.json");
+                assert_eq!(keys, vec!["aa".to_owned(), "bb".to_owned()]);
+                assert_eq!(sha256.as_deref(), Some("cc"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["aerie-hub", "pack", "install"]).is_err(),
+            "an install names a built-in or a file"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "aerie-hub", "pack", "install", "--built-in", "generic", "--file", "x.json"
+            ])
+            .is_err(),
+            "the two sources are not both"
+        );
+
+        // Three verbs, and no action that does two of them: installing is not approving.
+        for (word, expected) in [
+            ("list", "list"),
+            ("approve", "approve"),
+            ("enable", "enable"),
+            ("disable", "disable"),
+            ("remove", "remove"),
+        ] {
+            let mut argv = vec!["aerie-hub", "pack", word];
+            if word != "list" {
+                argv.push("row-1");
+            }
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let seen = match cli.command {
+                Command::Pack { action } => match action {
+                    PackAction::List => "list",
+                    PackAction::Approve { id } => {
+                        assert_eq!(id, "row-1");
+                        "approve"
+                    }
+                    PackAction::Enable { id } => {
+                        assert_eq!(id, "row-1");
+                        "enable"
+                    }
+                    PackAction::Disable { id } => {
+                        assert_eq!(id, "row-1");
+                        "disable"
+                    }
+                    PackAction::Remove { id } => {
+                        assert_eq!(id, "row-1");
+                        "remove"
+                    }
+                    other => panic!("unexpected action: {other:?}"),
+                },
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(seen, expected);
+        }
+        assert!(
+            Cli::try_parse_from(["aerie-hub", "pack", "activate", "row-1"]).is_err(),
+            "there is no action that switches a pack on without approving it"
+        );
     }
 
     #[test]

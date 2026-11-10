@@ -1009,6 +1009,9 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::privileges::PATH || path == crate::privileges::REVOKE_PATH {
         return privileges_route(state, method, path, raw, end, peer).await;
     }
+    if path == crate::packs::PATH {
+        return packs_route(state, method, raw, end, peer).await;
+    }
     if path == crate::workspace::BOTS
         || path == crate::workspace::BOT_PERMISSIONS
         || path == crate::workspace::COMPUTER
@@ -2155,6 +2158,50 @@ async fn workspace_route<A: Api>(
     match answer {
         Ok(answer) => json_response(answer.status, &answer.body),
         Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
+/// Answers the pack route: what is installed, and the three acts that install, approve, and enable.
+///
+/// Loopback only, for the reason `/profile` is: a pack is the installation's, and approving one is a
+/// person's act at the machine the hub runs on. The read shows what this build ships and what is
+/// installed; the write takes no key, because a pack from a file is installed from the command line
+/// where the key that trusts it is named.
+///
+/// The status distinguishes a refusal from a bad request: a signature that does not verify, or an
+/// enable before approval, is `policy_denied` (403), not `invalid_request`, because the request was
+/// well formed and the answer is no.
+async fn packs_route<A: Api>(
+    state: &A,
+    method: &str,
+    raw: &[u8],
+    end: usize,
+    peer: SocketAddr,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "a pack is approved at the machine the hub runs on",
+        );
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no store");
+    };
+    if method != "GET" && method != "POST" {
+        return method_not_allowed("use GET or POST");
+    }
+    let body = (method == "POST").then(|| raw.get(end..).unwrap_or_default());
+    match crate::packs::answer(pool, body).await {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => {
+            let code = match error.code() {
+                "policy_denied" | "integrity" => ApiErrorCode::PolicyDenied,
+                "not_found" => ApiErrorCode::NotFound,
+                "invalid" => ApiErrorCode::InvalidRequest,
+                _ => ApiErrorCode::Internal,
+            };
+            error_response(code, error.message())
+        }
     }
 }
 

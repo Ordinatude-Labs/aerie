@@ -2233,6 +2233,16 @@ impl Admin {
 /// The wait is bounded. A card nobody answers is not a yes: when the deadline passes the call is
 /// refused with a sentence saying it went unanswered, because an assistant holding a queue forever is
 /// an assistant nobody can use.
+///
+/// # The second question this asks
+///
+/// The gate answers "may a person be asked, and does a grant cover this?" — and then, only when the
+/// answer is yes, it asks the owner's standing rules whether they forbid it anyway ([`decide`] and
+/// [`Gate::apply_rules`]). That is two questions and one decision. It is here rather than in the
+/// executor because this is the only point that is both after the decision and before the action;
+/// [`crate::rules`] explains the trade, and the rule half can only ever narrow.
+///
+/// [`decide`]: Gate::decide
 #[derive(Clone, Debug)]
 pub struct Gate {
     /// The bot asking.
@@ -2252,7 +2262,59 @@ impl Gate {
     /// nobody anything.
     async fn decide(&self, call: &ToolCall, action: &serde_json::Value) -> Outcome {
         let risk = action_risk(call, action);
-        self.decide_with(call, action, risk.as_str()).await
+        let outcome = self.decide_with(call, action, risk.as_str()).await;
+        self.apply_rules(call, action, outcome).await
+    }
+
+    /// Applies the owner's standing rules to a decision the gate has already made.
+    ///
+    /// This is the second half of the gate and the last step before an action runs. It is here, and
+    /// not in the executor, because the gate is the only point that is both *after* the decision and
+    /// *before* the action: `Admin::run` returns only once `dispatch` has run the command, and each
+    /// handler below calls the gate and then acts. One check here covers every gated tool, including
+    /// the connector write, which raises its own card.
+    ///
+    /// It can only narrow. A refused outcome is returned untouched before the rules are even read,
+    /// so a rule can never make an action run; [`crate::rules::settle`] is the function that cannot
+    /// produce an `Allowed`.
+    ///
+    /// An error reading the rules refuses the action: an installation whose rule table cannot be
+    /// read has not decided that the action is fine. The audit row is written whether the action was
+    /// allowed or refused, whenever the installation has a rule in scope.
+    async fn apply_rules(
+        &self,
+        call: &ToolCall,
+        action: &serde_json::Value,
+        outcome: Outcome,
+    ) -> Outcome {
+        if outcome.decision != Decision::Allowed {
+            return outcome;
+        }
+        let matched = match crate::rules::blocking(&self.pool, &self.subject, &call.name, action)
+            .await
+        {
+            Ok(matched) => matched,
+            Err(error) => {
+                return Outcome::refused(format!(
+                    "the standing rules could not be read, so this was refused rather than risked: \
+                     {}",
+                    error.message()
+                ))
+                .with_risk(outcome.risk);
+            }
+        };
+        let text = crate::rules::action_text(action);
+        let settled = crate::rules::settle(outcome, matched.as_ref(), &text);
+        crate::rules::audit(
+            &self.pool,
+            &self.subject,
+            &call.name,
+            action,
+            settled.decision,
+            matched.as_ref(),
+        )
+        .await;
+        settled
     }
 
     /// The same decision, recorded under `risk`.
@@ -4982,6 +5044,161 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 0, "a refused card sends nothing and logs no call");
+        store.close().await;
+    }
+
+    /// A standing rule sits below the gate: it turns an allowed action into a refusal, and it cannot
+    /// do anything at all to an action the gate refused.
+    ///
+    /// The first half is proved the hard way — a **standing grant** for the exact action, so the gate
+    /// answers `Allowed` without a card — and then an owner's rule over the top of it. The second
+    /// half is a wildcard rule against an action nobody granted: the gate's own refusal is what the
+    /// model reads, and the rule is not consulted at all.
+    #[tokio::test]
+    async fn a_standing_rule_refuses_an_allowed_action_and_cannot_rescue_a_refused_one() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let gate = Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        };
+
+        // A standing grant for this exact action: the gate answers `Allowed` and raises no card.
+        let allowed_action = serde_json::json!({
+            "tool": "run_host",
+            "argv": ["git", "push", "--force", "origin", "main"]
+        });
+        let id = aerie_store::privileges::request(
+            store.pool(),
+            &bot.name,
+            "run_host",
+            &allowed_action,
+        )
+        .await
+        .unwrap();
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Always,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: allowed_action.to_string(),
+        };
+        let before = gate.decide(&call, &allowed_action).await;
+        assert_eq!(
+            before.decision,
+            Decision::Allowed,
+            "the grant covers it: {}",
+            before.content
+        );
+
+        // The owner writes the rule the brief names.
+        aerie_store::rules::add(
+            store.pool(),
+            &aerie_store::rules::NewRule {
+                name: "never force-push",
+                scope: aerie_store::rules::SCOPE_INSTALLATION,
+                scope_id: None,
+                pattern: "run_host",
+                condition: "*--force*",
+                owner: "owner",
+            },
+        )
+        .await
+        .unwrap();
+        let after = gate.decide(&call, &allowed_action).await;
+        assert_eq!(after.decision, Decision::Refused, "{}", after.content);
+        assert!(after.content.contains("never force-push"), "{}", after.content);
+        assert!(after.content.contains("git push --force"), "{}", after.content);
+        assert_eq!(after.risk, "R2", "the class the gate decided is kept");
+
+        // Every decision is a row: one allowed before the rule and one refused after it.
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'rule.decision'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(rows, 2, "one row per gated decision, allow or refuse");
+        let refused_rule: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'rule.decision' \
+             ORDER BY ts DESC, id DESC LIMIT 1",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(refused_rule.contains("never force-push"), "{refused_rule}");
+        assert!(refused_rule.contains("refused"), "{refused_rule}");
+
+        // Now the other direction: a rule that matches everything, over an action nobody granted.
+        aerie_store::rules::add(
+            store.pool(),
+            &aerie_store::rules::NewRule {
+                name: "everything",
+                scope: aerie_store::rules::SCOPE_INSTALLATION,
+                scope_id: None,
+                pattern: "*",
+                condition: "",
+                owner: "owner",
+            },
+        )
+        .await
+        .unwrap();
+        let ungranted = serde_json::json!({"tool": "run_host", "argv": ["rm", "-rf", "/"]});
+        let ungranted_call = ToolCall {
+            id: "c2".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: ungranted.to_string(),
+        };
+        let still = gate.decide(&ungranted_call, &ungranted).await;
+        assert_eq!(still.decision, Decision::Refused, "{}", still.content);
+        assert!(
+            still.content.contains("nobody answered"),
+            "the gate's own refusal is what stands, not the rule's: {}",
+            still.content
+        );
+        assert!(
+            !still.content.contains("everything"),
+            "a rule cannot rescue a refusal: {}",
+            still.content
+        );
+
+        // A disabled rule is not consulted: the wildcard is switched off, and the gate's allow
+        // stands again.
+        aerie_store::rules::set_enabled(store.pool(), "everything", false)
+            .await
+            .unwrap();
+        let narrowed = serde_json::json!({
+            "tool": "run_host",
+            "argv": ["git", "push", "origin", "main"]
+        });
+        let narrowed_id =
+            aerie_store::privileges::request(store.pool(), &bot.name, "run_host", &narrowed)
+                .await
+                .unwrap();
+        aerie_store::privileges::decide(
+            store.pool(),
+            &narrowed_id,
+            aerie_store::privileges::Answer::Always,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let narrowed_call = ToolCall {
+            id: "c3".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: narrowed.to_string(),
+        };
+        let plain = gate.decide(&narrowed_call, &narrowed).await;
+        assert_eq!(plain.decision, Decision::Allowed, "{}", plain.content);
         store.close().await;
     }
 }
