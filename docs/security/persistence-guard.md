@@ -161,7 +161,8 @@ where the quote opens.
 - **It does not survive a determined root.** A process that can write the file can
   also write the baseline and its copies. The guard detects an edit by something
   that is not the agent; it is not a defence against the agent's own user being
-  compromised, and the copy sits on the same disk as the file.
+  compromised. The baseline, its copies, and the kept history all sit on the same disk as
+  the file, and a root that can write the file can write them.
 - **It does not cover Windows.** The module is built on Unix only, because the
   mode bits and the locking are Unix.
 
