@@ -139,61 +139,28 @@ pub async fn credential(
     }
 }
 
-/// Makes one call through one connector, resolving the credential itself.
+/// The checks every call passes **before** a credential is resolved or a socket is opened.
 ///
-/// This is the tool path. [`call_with`] is the same call with the credential already in hand.
-///
-/// # Errors
-///
-/// Returns the refusals [`aerie_store::connectors::authorise`] makes, the resolver's errors, and the
-/// transport's.
-#[allow(clippy::too_many_arguments)]
-pub async fn call(
-    pool: &AnyPool,
-    data_dir: &Path,
-    connector: &Connector,
-    bot: &str,
-    op: Op,
-    path: &str,
-    body: Option<&str>,
-) -> Result<Answer> {
-    if op == Op::Webhook {
-        return Err(AerieError::Invalid(
-            "a webhook is an inbound call: this build receives them through `crates/hub/src/hooks.rs` \
-             and never sends one"
-                .to_owned(),
-        ));
-    }
-    let reference = if op.is_write() {
-        &connector.write_credential
-    } else {
-        &connector.credential
-    };
-    let secret = credential(pool, data_dir, reference, bot).await?;
-    call_with(pool, connector, bot, op, path, body, &secret).await
-}
-
-/// Makes one call, with the credential already resolved.
-///
-/// The order is the rule: the deny list and the scope are checked first, then the URL is checked for
-/// a credential, then the request is built, and only then is a row written and a socket opened.
+/// The order matters: the deny list and the scope are decided first, so a denied target never makes
+/// the secret store resolve a value it will not send, and a refusal is written as a row before the
+/// caller is told. The private-address check asks the resolver, which is why it is here and not in
+/// the store: a store that had to reach the network to decide would be a store that blocks on a name
+/// server.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::PolicyDenied`] for a denied target, a target outside the connector's scope, a
-/// URL that would carry a credential, a private address the connector may not reach, a disabled
-/// connector, a delete the connector does not allow, a rate limit, or a refused approval;
-/// [`AerieError::Busy`] for a write that waited too long behind another; and the transport's errors.
+/// Returns [`AerieError::PolicyDenied`] for a denied target, a target outside the connector's scope,
+/// a URL that would carry a credential, a private address the connector may not reach, a disabled
+/// connector, or a delete the connector does not allow; and [`AerieError::Invalid`] for a webhook,
+/// which is inbound, or a path that is not one.
 #[allow(clippy::too_many_arguments)]
-pub async fn call_with(
+async fn precheck(
     pool: &AnyPool,
     connector: &Connector,
     bot: &str,
     op: Op,
     path: &str,
-    body: Option<&str>,
-    secret: &Secret,
-) -> Result<Answer> {
+) -> Result<()> {
     if op == Op::Webhook {
         return Err(AerieError::Invalid(
             "a webhook is an inbound call: this build receives them through `crates/hub/src/hooks.rs` \
@@ -257,10 +224,81 @@ pub async fn call_with(
     // A name that resolves to a private address is refused here, where a resolver can be asked
     // without making the store reach the network. A literal address was already checked.
     refuse_private_resolution(connector).await?;
+    Ok(())
+}
+
+/// Makes one call through one connector, resolving the credential itself.
+///
+/// This is the tool path. [`call_with`] is the same call with the credential already in hand.
+///
+/// # Errors
+///
+/// Returns the refusals [`aerie_store::connectors::authorise`] makes, the resolver's errors, and the
+/// transport's.
+#[allow(clippy::too_many_arguments)]
+pub async fn call(
+    pool: &AnyPool,
+    data_dir: &Path,
+    connector: &Connector,
+    bot: &str,
+    op: Op,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Answer> {
+    precheck(pool, connector, bot, op, path).await?;
+    let reference = if op.is_write() {
+        &connector.write_credential
+    } else {
+        &connector.credential
+    };
+    let secret = credential(pool, data_dir, reference, bot).await?;
+    send(pool, connector, bot, op, path, body, &secret).await
+}
+
+/// Makes one call, with the credential already resolved.
+///
+/// The order is the rule: the deny list and the scope are checked first, then the URL is checked for
+/// a credential, then the request is built, and only then is a row written and a socket opened.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] for a denied target, a target outside the connector's scope, a
+/// URL that would carry a credential, a private address the connector may not reach, a disabled
+/// connector, a delete the connector does not allow, a rate limit, or a refused approval;
+/// [`AerieError::Busy`] for a write that waited too long behind another; and the transport's errors.
+#[allow(clippy::too_many_arguments)]
+pub async fn call_with(
+    pool: &AnyPool,
+    connector: &Connector,
+    bot: &str,
+    op: Op,
+    path: &str,
+    body: Option<&str>,
+    secret: &Secret,
+) -> Result<Answer> {
+    precheck(pool, connector, bot, op, path).await?;
     if op.is_write() {
         connectors::pace(pool, connector).await?;
     }
+    send(pool, connector, bot, op, path, body, secret).await
+}
 
+/// Builds one request and sends it, after [`precheck`] and the pace check have passed.
+#[allow(clippy::too_many_arguments)]
+async fn send(
+    pool: &AnyPool,
+    connector: &Connector,
+    bot: &str,
+    op: Op,
+    path: &str,
+    body: Option<&str>,
+    secret: &Secret,
+) -> Result<Answer> {
+    let reference = if op.is_write() {
+        &connector.write_credential
+    } else {
+        &connector.credential
+    };
     let target = crate::http::Target::parse(&format!("{}:{}", connector.host, connector.port))?;
     let authorization = match secret {
         Secret::Value(value) if !value.is_empty() => Some(format!("Bearer {}", value.expose())),
