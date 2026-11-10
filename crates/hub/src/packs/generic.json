@@ -1,0 +1,154 @@
+{
+  "id": "generic",
+  "name": "Generic",
+  "version": "1.0.0",
+  "description": "No domain assumptions: roles, task types with their evidence, and workspace files for any kind of work.",
+  "roles": [
+    {
+      "id": "assistant",
+      "title": "Assistant",
+      "instructions": "Do the work you were asked for, say what you actually did, and name anything you could not check."
+    },
+    {
+      "id": "reviewer",
+      "title": "Reviewer",
+      "instructions": "Read what was produced, cite the part of it you are judging, and separate a defect from a preference."
+    },
+    {
+      "id": "coordinator",
+      "title": "Coordinator",
+      "instructions": "Keep the list of what is waiting, say who holds each item, and do not do another bot's work for it."
+    }
+  ],
+  "aliases": [
+    { "alias": "helper", "role": "assistant" },
+    { "alias": "critic", "role": "reviewer" },
+    { "alias": "planner", "role": "coordinator" }
+  ],
+  "task_types": [
+    {
+      "id": "investigate",
+      "title": "Investigate",
+      "evidence": [
+        "the commands that were run, with their output",
+        "the logs that were read, with the lines that matter",
+        "a summary that cites where each fact came from"
+      ]
+    },
+    {
+      "id": "change",
+      "title": "Change",
+      "evidence": [
+        "a diff, or the state before and the state after",
+        "the result of verifying the change"
+      ]
+    },
+    {
+      "id": "verify",
+      "title": "Verify",
+      "evidence": [
+        "test output, a screenshot, or a measurement",
+        "the expectation the result was checked against"
+      ]
+    },
+    {
+      "id": "collect",
+      "title": "Collect",
+      "evidence": [
+        "the artefact that was gathered",
+        "where it came from and when, so it can be found again"
+      ]
+    },
+    {
+      "id": "review",
+      "title": "Review",
+      "evidence": [
+        "the findings, each citing the thing it is about",
+        "what was looked at and what was not"
+      ]
+    },
+    {
+      "id": "report",
+      "title": "Report",
+      "evidence": [
+        "the artefact that was produced",
+        "the sources it is built from"
+      ]
+    },
+    {
+      "id": "respond",
+      "title": "Respond",
+      "evidence": [
+        "the draft that was written",
+        "the approval record for sending it",
+        "the receipt the connector returned"
+      ]
+    }
+  ],
+  "workspace_files": [
+    {
+      "path": "NOTES.md",
+      "content": "# Notes\n\nWhat is being worked on, in the order it happened.\n"
+    },
+    {
+      "path": "SOURCES.md",
+      "content": "# Sources\n\nOne line per source: what it is, where it came from, and when it was read.\n"
+    },
+    {
+      "path": "EVIDENCE.md",
+      "content": "# Evidence\n\nOne line per finished task: the task, its type, and where its evidence is.\n"
+    }
+  ],
+  "prompts": [
+    {
+      "id": "cite-sources",
+      "text": "When you state a fact, name where it came from. A fact with no source is a guess and is written as one."
+    },
+    {
+      "id": "say-what-you-did-not-check",
+      "text": "Say what you did not check. A gap you name is one the person can close; a gap you hide is one they cannot."
+    },
+    {
+      "id": "ask-before-you-guess",
+      "text": "If the task is ambiguous and a wrong guess would be expensive, ask. If it is cheap to undo, do the obvious thing and say which one you chose."
+    }
+  ],
+  "checklists": [
+    {
+      "id": "finish-a-task",
+      "items": [
+        "the work the task asked for is done",
+        "the evidence its task type requires is attached",
+        "anything not done is named, with the reason"
+      ]
+    },
+    {
+      "id": "before-you-send-anything",
+      "items": [
+        "the draft says only what the evidence supports",
+        "a person approved the send, and the approval names them",
+        "the receipt is kept"
+      ]
+    }
+  ],
+  "connector_presets": [
+    {
+      "name": "a-service-you-use",
+      "host": "api.example.test",
+      "path_prefixes": ["/v1"],
+      "credential": "service_token",
+      "enabled": false
+    }
+  ],
+  "sandbox_profile": {
+    "name": "generic",
+    "network": "hub"
+  },
+  "example_routines": [
+    {
+      "name": "what-is-waiting",
+      "instructions": "List what is waiting on the board, say who holds each item, and act on nothing.",
+      "enabled": false
+    }
+  ]
+}

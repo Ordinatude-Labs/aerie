@@ -45,6 +45,7 @@ pub mod lab;
 pub mod notify;
 pub mod notify_rules;
 pub mod onepassword;
+pub mod packs;
 pub mod planner;
 pub mod poll;
 pub mod privileges;
