@@ -535,9 +535,32 @@ async fn persist(pool: &AnyPool) -> Result<Answer> {
             })
         })
         .collect();
+    // The versions a machine kept when it replaced a baseline, so the surface can say what a
+    // rollback would restore and how to ask for it. Each names the exact command, because this
+    // route cannot issue the grant: an approval is a person's act with a signed grant, and a
+    // button that minted one would be a second way to write a protected file.
+    let versions: Vec<serde_json::Value> = aerie_store::persist_approvals::all_versions(pool)
+        .await?
+        .into_iter()
+        .map(|(machine, version)| {
+            json!({
+                "machine": machine,
+                "path": version.path,
+                "version_hash": version.version_hash,
+                "replaced_at": version.replaced_at,
+                "replaced_age_secs": now.saturating_sub(version.replaced_at),
+                "replaced_by": version.replaced_by,
+                "rollback": format!(
+                    "aerie-hub persist rollback --machine {machine} --path {} --version {} \
+                     --reason '<why>'",
+                    version.path, version.version_hash
+                ),
+            })
+        })
+        .collect();
     Ok(Answer {
         status: 200,
-        body: json!({ "changes": rows }),
+        body: json!({ "changes": rows, "versions": versions }),
     })
 }
 
@@ -1372,6 +1395,44 @@ mod tests {
         assert_eq!(rows[0]["viewer"], "owner");
         assert_eq!(rows[0]["input"], true);
         assert!(rows[0]["started_at"].is_number());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_persist_route_names_the_kept_versions_and_their_command() {
+        let store = Store::open_memory().await.unwrap();
+        let version = aerie_core::hash::sha256_hex(b"ssh-ed25519 AAAA owner\n");
+        aerie_store::persist_approvals::record_history(
+            store.pool(),
+            "m-1",
+            &[aerie_store::persist_approvals::Kept {
+                path: "/home/owner/.ssh/authorized_keys".to_owned(),
+                version_hash: version.clone(),
+                replaced_at: aerie_core::now_unix() - 30,
+                replaced_by: "approval-1".to_owned(),
+            }],
+        )
+        .await
+        .unwrap();
+        let answer = route(store.pool(), PERSIST, None).await.unwrap().unwrap();
+        assert_eq!(answer.status, 200);
+        let versions = answer.body["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0]["version_hash"], version.as_str());
+        assert_eq!(versions[0]["replaced_by"], "approval-1");
+        assert_eq!(versions[0]["machine"], "m-1");
+        // The surface can say exactly how to ask for it, because this route cannot issue the
+        // grant: an approval is a person's act with a signed grant.
+        let command = versions[0]["rollback"].as_str().unwrap();
+        assert!(
+            command.starts_with("aerie-hub persist rollback"),
+            "{command}"
+        );
+        assert!(command.contains(&version), "{command}");
+        // Nothing here is a line of the file.
+        let body = answer.body.to_string();
+        assert!(!body.contains("ssh-ed25519"), "{body}");
+        assert!(!body.contains("AAAA"), "{body}");
         store.close().await;
     }
 }

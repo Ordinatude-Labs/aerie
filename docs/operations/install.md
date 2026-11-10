@@ -255,6 +255,54 @@ approves it from the hub with `aerie-hub persist approve --machine <id> --path
 [docs/security/persistence-guard.md](../security/persistence-guard.md) for the
 latency it does not hide.
 
+### Rolling an approved change back
+
+An approval replaces the baseline, so the agent keeps the copy it replaced:
+
+| What | Where |
+| --- | --- |
+| The kept copies | `<data-dir>/persist-history/<sha256>`, mode `0600`, one file per version |
+| The list, with the approval that replaced each | `<data-dir>/persist-history.json`, mode `0600` |
+| How many are kept per path | `persist.history_keep`, default 10, floor 1 |
+
+The copies never leave the machine. The hub is told each version's hash, when it
+was replaced, and which approval replaced it, and nothing else — the same rule
+as the diff ([ADR 0035](../decisions/0035-the-content-of-a-protected-file-is-read-where-the-file-is.md)),
+in the other direction.
+
+`persist.history_keep` is the retention rule and the only place it is set. When a
+path holds more versions than the limit, the oldest are dropped and their copies
+deleted. The newest previous copy — the one a rollback restores — is never
+dropped, however low the limit goes: lowering it to `0` still keeps one. Nobody
+on the hub can lower it, because the hub holds no copy and no authority over the
+machine's files.
+
+```sh
+# what this machine is holding, newest first
+aerie-agent persist history /home/owner/.ssh/authorized_keys
+
+# what the hub heard, for every machine or one path
+aerie-hub persist versions --machine <id> [--path <path>]
+
+# put a version back, with a reason
+aerie-hub persist rollback --machine <id> --path /home/owner/.ssh/authorized_keys \
+  --version <sha256> --reason "the key was added by mistake"
+```
+
+A rollback issues the same signed single-use grant an approval does, bound to the
+path and to the hash of the version being restored; the agent verifies it with
+the key it pinned, re-hashes its kept copy before writing it, and records
+`persist.rolled_back`. The hub records `persist.rollback_issued` with the reason,
+and the approval identifier joins the two rows. A rollback to a version the hub
+never heard of is refused before a grant exists, and so is a kept copy whose
+bytes no longer hash to the version it is filed under. The baseline a rollback
+replaces is kept in turn, so a rollback can be rolled back.
+
+The Security panel lists each kept version and the exact command; it does not
+have a rollback button. A click would have to mint the grant, and a window is the
+easiest thing in this system to leave open, so the one click is the command above
+([ADR 0018](../decisions/0018-persistence-approval-by-hash.md), plan §7.49.293).
+
 ## What is not automated
 
 - The group, the service user, and the service unit. The packages install the

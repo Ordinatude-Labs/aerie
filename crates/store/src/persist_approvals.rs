@@ -184,6 +184,125 @@ pub async fn reported(pool: &AnyPool, machine_id: &str, path: &str) -> Result<Op
         .find(|entry| entry.path == path))
 }
 
+/// One baseline a machine replaced and still holds a copy of.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Kept {
+    /// The absolute path on the machine.
+    pub path: String,
+    /// The SHA-256 of the copy that was kept, in hex.
+    pub version_hash: String,
+    /// When the baseline was replaced, in Unix seconds.
+    pub replaced_at: i64,
+    /// The approval that replaced it, or `baseline` when the command did.
+    pub replaced_by: String,
+}
+
+/// Replaces one machine's kept history with what its last report said.
+///
+/// The report is a snapshot like `persist_pending`: the machine prunes its own copies, so a
+/// version it no longer holds must stop being offered. Nothing here names content — only the
+/// hash, the time, and the approval (ADR 0035).
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the write fails.
+pub async fn record_history(pool: &AnyPool, machine_id: &str, kept: &[Kept]) -> Result<usize> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query("DELETE FROM persist_versions WHERE machine_id = $1")
+        .bind(machine_id)
+        .execute(&mut *transaction)
+        .await?;
+    for version in kept {
+        sqlx::query(
+            "INSERT INTO persist_versions (machine_id, path, version_hash, replaced_at, \
+             replaced_by) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(machine_id)
+        .bind(&version.path)
+        .bind(&version.version_hash)
+        .bind(version.replaced_at)
+        .bind(&version.replaced_by)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(kept.len())
+}
+
+/// Returns the versions one machine kept for one path, newest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the read fails.
+pub async fn versions(pool: &AnyPool, machine_id: &str, path: &str) -> Result<Vec<Kept>> {
+    let rows = sqlx::query(
+        "SELECT path, version_hash, replaced_at, replaced_by FROM persist_versions \
+         WHERE machine_id = $1 AND path = $2 ORDER BY replaced_at DESC, version_hash",
+    )
+    .bind(machine_id)
+    .bind(path)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(kept_from_row).collect())
+}
+
+/// Returns every version every machine kept, newest first.
+///
+/// The window draws this so an owner can see what a rollback would offer without naming a machine
+/// first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the read fails.
+pub async fn all_versions(pool: &AnyPool) -> Result<Vec<(String, Kept)>> {
+    let rows = sqlx::query(
+        "SELECT machine_id, path, version_hash, replaced_at, replaced_by FROM persist_versions \
+         ORDER BY machine_id, path, replaced_at DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get("machine_id"), kept_from_row(row)))
+        .collect())
+}
+
+/// Returns true when this hub heard that the machine kept this version of this path.
+///
+/// A rollback names a version, and a version the hub never heard of is refused before a grant is
+/// issued: there is nothing the machine could restore, and an approval nobody can spend is worse
+/// than a sentence that says so.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the read fails.
+pub async fn kept(
+    pool: &AnyPool,
+    machine_id: &str,
+    path: &str,
+    version_hash: &str,
+) -> Result<bool> {
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT version_hash FROM persist_versions \
+         WHERE machine_id = $1 AND path = $2 AND version_hash = $3",
+    )
+    .bind(machine_id)
+    .bind(path)
+    .bind(version_hash)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
+fn kept_from_row(row: sqlx::any::AnyRow) -> Kept {
+    Kept {
+        path: row.get("path"),
+        version_hash: row.get("version_hash"),
+        replaced_at: row.get("replaced_at"),
+        replaced_by: row.get("replaced_by"),
+    }
+}
+
 /// Records that one approval row is a persistence approval for this path and hash.
 ///
 /// # Errors
@@ -513,5 +632,107 @@ mod tests {
         .unwrap();
         assert!(usable(store.pool(), "m-1").await.unwrap().is_empty());
         assert_eq!(list(store.pool(), "m-1").await.unwrap().len(), 1);
+    }
+
+    fn version(path: &str, hash: &str, replaced_at: i64, replaced_by: &str) -> Kept {
+        Kept {
+            path: path.to_owned(),
+            version_hash: hash.to_owned(),
+            replaced_at,
+            replaced_by: replaced_by.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_machines_history_is_what_its_last_report_kept() {
+        let store = store().await;
+        record_history(
+            store.pool(),
+            "m-1",
+            &[
+                version("/etc/ssh/authorized_keys", "aa", 10, "approval-1"),
+                version("/etc/ssh/authorized_keys", "bb", 20, "approval-2"),
+                version("/etc/cron.d/x", "cc", 5, "baseline"),
+            ],
+        )
+        .await
+        .unwrap();
+        let kept_versions = versions(store.pool(), "m-1", "/etc/ssh/authorized_keys")
+            .await
+            .unwrap();
+        assert_eq!(kept_versions.len(), 2);
+        assert_eq!(kept_versions[0].version_hash, "bb", "newest first");
+        assert_eq!(kept_versions[1].replaced_by, "approval-1");
+        assert_eq!(all_versions(store.pool()).await.unwrap().len(), 3);
+
+        // Retention on the machine dropped the oldest version, so the report does not name it and
+        // the hub must stop offering it.
+        record_history(
+            store.pool(),
+            "m-1",
+            &[version("/etc/ssh/authorized_keys", "bb", 20, "approval-2")],
+        )
+        .await
+        .unwrap();
+        let kept_versions = versions(store.pool(), "m-1", "/etc/ssh/authorized_keys")
+            .await
+            .unwrap();
+        assert_eq!(kept_versions.len(), 1);
+        assert_eq!(kept_versions[0].version_hash, "bb");
+        assert!(
+            !kept(store.pool(), "m-1", "/etc/ssh/authorized_keys", "aa")
+                .await
+                .unwrap(),
+            "a version the machine no longer holds was still offered"
+        );
+
+        // A machine's history does not touch another machine's.
+        record_history(
+            store.pool(),
+            "m-2",
+            &[version("/etc/shadow", "dd", 1, "approval-9")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            versions(store.pool(), "m-2", "/etc/shadow")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_version_the_hub_never_heard_of_is_not_a_rollback_point() {
+        let store = store().await;
+        assert!(
+            !kept(store.pool(), "m-1", "/etc/ssh/authorized_keys", "aa")
+                .await
+                .unwrap()
+        );
+        record_history(
+            store.pool(),
+            "m-1",
+            &[version("/etc/ssh/authorized_keys", "aa", 10, "approval-1")],
+        )
+        .await
+        .unwrap();
+        assert!(
+            kept(store.pool(), "m-1", "/etc/ssh/authorized_keys", "aa")
+                .await
+                .unwrap()
+        );
+        // The hash alone is not enough: it must be a version of this path on this machine.
+        assert!(
+            !kept(store.pool(), "m-1", "/etc/ssh/other", "aa")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !kept(store.pool(), "m-2", "/etc/ssh/authorized_keys", "aa")
+                .await
+                .unwrap()
+        );
     }
 }

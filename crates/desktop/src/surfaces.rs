@@ -168,6 +168,29 @@ pub fn security(status: &Value, approvals: &Value, persist: &Value) -> Vec<Panel
         });
     }
 
+    // A baseline the machine kept when it replaced one. This is what a rollback would restore, and
+    // the line names the command because this window cannot issue the grant: a rollback is a
+    // change to a live file and takes the same signed single-use grant an approval does
+    // (plan §7.49.293). The hash is the whole of what the window knows; the copy stays on the
+    // machine (ADR 0035).
+    for version in persist["versions"].as_array().cloned().unwrap_or_default() {
+        rows.push(PanelRow {
+            title: format!("Rollback available: {}", text(version.get("path"))).into(),
+            detail: format!(
+                "on {}, version {} · replaced {} ago by {} · {}",
+                text(version.get("machine")),
+                text(version.get("version_hash"))
+                    .chars()
+                    .take(12)
+                    .collect::<String>(),
+                plural(count(&version["replaced_age_secs"]), "second", "seconds"),
+                text(version.get("replaced_by")),
+                text(version.get("rollback"))
+            )
+            .into(),
+        });
+    }
+
     // A command a model proposed and a person has to answer. It is first on the list of things to
     // do and last on the list of facts, so it reads as an item and not as a statistic.
     let waiting = approvals["approvals"]
@@ -426,6 +449,30 @@ mod tests {
         // A guard list with nothing changed says so rather than showing a blank panel.
         let empty = details(&security(&json!({}), &json!({}), &json!({})));
         assert!(empty.contains("No protected file has changed"), "{empty}");
+    }
+
+    #[test]
+    fn a_kept_version_is_a_line_that_names_the_rollback_command() {
+        let persist = json!({ "versions": [{
+            "machine": "m-1",
+            "path": "/home/owner/.ssh/authorized_keys",
+            "version_hash": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "replaced_at": 0,
+            "replaced_age_secs": 90,
+            "replaced_by": "approval-1",
+            "rollback": "aerie-hub persist rollback --machine m-1 --path /home/owner/.ssh/authorized_keys --version abc --reason '<why>'",
+        }]});
+        let text = details(&security(&json!({}), &json!({}), &persist));
+        assert!(
+            text.contains("Rollback available: /home/owner/.ssh/authorized_keys"),
+            "{text}"
+        );
+        assert!(text.contains("version abcdef012345"), "{text}");
+        assert!(
+            text.contains("replaced 90 seconds ago by approval-1"),
+            "{text}"
+        );
+        assert!(text.contains("aerie-hub persist rollback"), "{text}");
     }
 
     #[test]

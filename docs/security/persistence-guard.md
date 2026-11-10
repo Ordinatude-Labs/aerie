@@ -18,8 +18,9 @@ Design source: [7.14 Approved persistence changes](../plan/implementation-plan.m
 | The baseline and the copies | `<data-dir>/persist-baseline.json` and `<data-dir>/persist-baseline/<sha256>`, both mode `0600` |
 | The check | `crates/agent/src/persist.rs`, `check` |
 | When it runs | after every job the agent finishes, and on demand |
-| The commands | `aerie-agent persist baseline`, `persist check`, `persist status` |
-| The audit row | `persist.reverted`, with the path, the expected hash, the found hash, whether the revert worked, and why not; `persist.approved` adds the approval identifier and the change summary |
+| The commands | `aerie-agent persist baseline`, `persist check`, `persist status`, `persist diff`, `persist history`; `aerie-hub persist list`, `grants`, `approve`, `versions`, `rollback` |
+| The kept history | the baselines a change replaced: `<data-dir>/persist-history/<sha256>` and `persist-history.json`, both mode `0600`, pruned by `persist.history_keep` (default 10, floor 1) |
+| The audit row | `persist.reverted`, with the path, the expected hash, the found hash, whether the revert worked, and why not; `persist.approved` adds the approval identifier and the change summary; `persist.rolled_back` adds the approval, the restored version, and the version it replaced; the hub's `persist.rollback_issued` carries the reason |
 | The change summary | `aerie_core::persist::Summary`: added and removed line counts, the class of each changed line, and the size of each side, with no line text |
 
 ## How a check decides
@@ -63,6 +64,45 @@ built:
 
 The grant is single use and expires with every other approval. A file that changes again
 after approval is a new change and needs a new grant; there is no standing allowlist in 1.0.
+
+## Rolling an approved change back
+
+An approval replaces the baseline, so the content it replaced is kept rather than overwritten
+(plan §7.49.293). Both an approval and a rollback file the entry they are about to replace as
+`<data-dir>/persist-history/<sha256>`, mode `0600`, and append the hash, the time, and the
+approval that replaced it to `persist-history.json`. `aerie-agent persist baseline` files the
+same way and records `baseline`, because nobody signed it.
+
+`persist.history_keep` (default 10, floor 1) is the retention rule. It drops the oldest versions
+of each path beyond the limit and deletes a copy no record names any more. It never drops the
+newest previous copy at any setting — that is the one a rollback restores — so a limit of `0`
+still keeps one. The value is the machine owner's own config; the hub has no copy and cannot
+lower it.
+
+`aerie-hub persist versions --machine <id> [--path <path>]` lists what the hub heard, and
+`aerie-hub persist rollback --machine <id> --path <path> --version <sha256> --reason <why>`
+puts one back:
+
+- a version the hub never heard of is refused before a grant exists, because there is nothing
+  to restore (and a change that was never approved replaced no baseline, so the guard refuses
+  the change itself);
+- the grant is the same signed single-use grant an approval takes, for
+  `persist_argv(path, version)`: the authorization is "content with this hash may become the
+  protected content of this path", and the agent only decides that the bytes come from the kept
+  copy rather than the live file. There is no second grant kind;
+- the agent re-hashes the kept copy and refuses one that does not hash to the version it is
+  filed under, writes the file through the locked atomic write, and keeps the baseline it
+  replaced, so a rollback can be rolled back;
+- the hub writes `persist.rollback_issued` with the path, the version, the approval, and the
+  reason, and the agent writes `persist.rolled_back` with the path, the approval, the restored
+  version, and the replaced version. Neither row holds a line of either file;
+- a refused rollback is logged and the grant is left to expire: it does not stop the guard, and
+  the baseline is untouched.
+
+The Security surface lists each kept version with the exact command. It has no rollback button,
+and that is the decision rather than an omission: the admin surface is read-only, an approval is
+a person's act with a signed grant, and a window is the easiest thing in this system to leave
+open.
 
 ## What the approver sees
 
@@ -121,7 +161,8 @@ where the quote opens.
 - **It does not survive a determined root.** A process that can write the file can
   also write the baseline and its copies. The guard detects an edit by something
   that is not the agent; it is not a defence against the agent's own user being
-  compromised, and the copy sits on the same disk as the file.
+  compromised. The baseline, its copies, and the kept history all sit on the same disk as
+  the file, and a root that can write the file can write them.
 - **It does not cover Windows.** The module is built on Unix only, because the
   mode bits and the locking are Unix.
 

@@ -2227,6 +2227,22 @@ fn persist_report(
                     summary: change.summary,
                 })
                 .collect(),
+            // The kept history is hashes and approvals, and the copies stay here: an owner sees
+            // what can be rolled back to without the hub holding any file (ADR 0035). A history
+            // that cannot be read is a warning and not a failed report, like the baseline above.
+            history: crate::persist::read_history(data_dir)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "the kept persistence history could not be read");
+                    Vec::new()
+                })
+                .into_iter()
+                .map(|version| aerie_protocol::messages::PersistVersion {
+                    path: version.path,
+                    version_hash: version.sha256,
+                    replaced_at: version.replaced_at,
+                    replaced_by: version.replaced_by,
+                })
+                .collect(),
         }),
         Err(error) => {
             tracing::warn!(%error, "the persistence report could not be built");
@@ -3022,7 +3038,12 @@ mod watch_tests {
         std::fs::create_dir_all(&data).unwrap();
         let protected = dir.path().join("authorized_keys");
         std::fs::write(&protected, b"ssh-ed25519 AAAA owner\n").unwrap();
-        crate::persist::record(&data, &[protected.display().to_string()]).unwrap();
+        crate::persist::record(
+            &data,
+            &[protected.display().to_string()],
+            crate::persist::DEFAULT_HISTORY_KEEP,
+        )
+        .unwrap();
 
         let store = aerie_store::Store::open(&dir.path().join("aerie.db"))
             .await

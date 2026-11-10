@@ -275,11 +275,24 @@ pub struct PersistConfig {
     /// existed.
     #[serde(default = "default_persist_interval")]
     pub interval_secs: u64,
+    /// How many replaced baselines one path keeps, at least one.
+    ///
+    /// The newest previous copy is the one a rollback restores, so the floor is one however low
+    /// this is set: a retention rule that removed the only rollback point would be worse than no
+    /// retention. Raising it is the machine owner's decision here and nowhere else — the hub keeps
+    /// no copy and cannot lower it.
+    #[serde(default = "default_persist_history_keep")]
+    pub history_keep: u64,
 }
 
 /// The default watch interval: five seconds.
 fn default_persist_interval() -> u64 {
     5
+}
+
+/// The default number of replaced baselines one path keeps.
+fn default_persist_history_keep() -> u64 {
+    crate::persist::DEFAULT_HISTORY_KEEP
 }
 
 impl Default for PersistConfig {
@@ -290,6 +303,7 @@ impl Default for PersistConfig {
         Self {
             paths: Vec::new(),
             interval_secs: default_persist_interval(),
+            history_keep: default_persist_history_keep(),
         }
     }
 }
@@ -526,6 +540,7 @@ mod tests {
             persist: PersistConfig {
                 paths: vec!["/etc/ssh/sshd_config".to_owned()],
                 interval_secs: 5,
+                history_keep: 10,
             },
             containers: ContainerConfig {
                 desktop_image: None,
