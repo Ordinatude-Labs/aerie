@@ -305,6 +305,9 @@ pub async fn pending(pool: &AnyPool) -> Result<Vec<Privilege>> {
 
 /// Every standing grant, oldest first, for the listing a person revokes from.
 ///
+/// A spent `once`, and any grant past the expiry its class allowed, is not standing and is not
+/// listed: a row a person is asked to revoke that no longer grants anything would make the list lie.
+///
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
@@ -312,8 +315,9 @@ pub async fn standing_grants(pool: &AnyPool) -> Result<Vec<Privilege>> {
     let rows = sqlx::query(
         "SELECT id, subject, tool, action_hash, action_json, scope, granted_by, created_at \
          FROM privileges WHERE scope IN ('once', 'always') AND consumed_at IS NULL \
-         ORDER BY created_at",
+         AND (expires_at IS NULL OR expires_at > $1) ORDER BY created_at",
     )
+    .bind(now_unix())
     .fetch_all(pool)
     .await?;
     rows.iter().map(privilege_of).collect()
@@ -536,6 +540,10 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "an `always` past its class's limit is not a grant"
+        );
+        assert!(
+            standing_grants(store.pool()).await.unwrap().is_empty(),
+            "an expired grant is not listed as one a person should revoke"
         );
         store.close().await;
     }
