@@ -105,6 +105,12 @@ pub enum Command {
         #[command(subcommand)]
         action: ArtefactAction,
     },
+    /// Standing rule commands: the owner's explicit "never do this".
+    StandingRule {
+        /// The standing rule action.
+        #[command(subcommand)]
+        action: StandingRuleAction,
+    },
     /// Report what is wrong right now, without changing anything.
     Doctor {
         /// Print the report as JSON, for a script.
@@ -2651,6 +2657,57 @@ pub enum ArtefactAction {
     },
 }
 
+/// Standing rule actions.
+///
+/// A rule is a record, not a policy: `add` writes one, `enable` and `disable` change whether the
+/// gate reads it, and `remove` deletes it. There is no `allow` action and no verdict option,
+/// because a standing rule can only ever refuse (§7.15, `docs/operations/rules.md`).
+#[derive(Debug, Subcommand)]
+pub enum StandingRuleAction {
+    /// Add one rule.
+    ///
+    /// `pattern` is a glob over the tool name (`connector_write`, `run_host`, `*`); `condition` is
+    /// a glob over the action as the permission card draws it, and an empty one matches every
+    /// action of that tool. Both use `*` as their only wildcard.
+    Add {
+        /// The name, which is how a refusal names the rule; unique in the installation.
+        #[arg(long)]
+        name: String,
+        /// `installation`, `squad`, or `bot`.
+        #[arg(long, default_value = "installation")]
+        scope: String,
+        /// The squad or bot identifier, and absent for an installation rule.
+        #[arg(long)]
+        scope_id: Option<String>,
+        /// A glob over the tool name.
+        #[arg(long)]
+        pattern: String,
+        /// A glob over the action, or absent for every action of that tool.
+        #[arg(long, default_value = "")]
+        condition: String,
+    },
+    /// List every rule, narrowest scope first.
+    List,
+    /// Make a rule apply again.
+    Enable {
+        /// The rule's name.
+        #[arg(long)]
+        name: String,
+    },
+    /// Stop a rule applying without deleting it.
+    Disable {
+        /// The rule's name.
+        #[arg(long)]
+        name: String,
+    },
+    /// Delete a rule.
+    Remove {
+        /// The rule's name.
+        #[arg(long)]
+        name: String,
+    },
+}
+
 /// Task actions.
 #[derive(Debug, Subcommand)]
 pub enum TaskAction {
@@ -3764,6 +3821,10 @@ impl Cli {
             }
             Command::Policy { action } => run_policy(store.pool(), action).await,
             Command::Artefact { action } => run_artefact(store.pool(), action).await,
+            Command::StandingRule { action } => {
+                let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
+                run_standing_rule(store.pool(), action, &actor.id.to_string()).await
+            }
             Command::Cancel { job } => {
                 match crate::admin::call(
                     &data_dir,
@@ -12529,6 +12590,117 @@ async fn run_artefact(pool: &sqlx::AnyPool, action: ArtefactAction) -> Result<()
     }
 }
 
+/// Switches one standing rule on or off and records the change.
+///
+/// A rule is switched off rather than deleted, so the audit chain keeps naming the rule that made
+/// an earlier refusal and a person can see who turned it back on.
+async fn set_standing_rule_enabled(
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    name: &str,
+    enabled: bool,
+) -> Result<()> {
+    let rule = aerie_store::rules::set_enabled(pool, name, enabled).await?;
+    append_audit(
+        pool,
+        Some(actor),
+        None,
+        if rule.enabled {
+            "rule.enabled"
+        } else {
+            "rule.disabled"
+        },
+        &json!({"name": rule.name}),
+    )
+    .await?;
+    tracing::info!(name = %rule.name, enabled = rule.enabled, "rule changed");
+    Ok(())
+}
+
+async fn run_standing_rule(
+    pool: &sqlx::AnyPool,
+    action: StandingRuleAction,
+    actor: &str,
+) -> Result<()> {
+    match action {
+        StandingRuleAction::Add {
+            name,
+            scope,
+            scope_id,
+            pattern,
+            condition,
+        } => {
+            let rule = aerie_store::rules::add(
+                pool,
+                &aerie_store::rules::NewRule {
+                    name: &name,
+                    scope: &scope,
+                    scope_id: scope_id.as_deref(),
+                    pattern: &pattern,
+                    condition: &condition,
+                    owner: actor,
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "rule.added",
+                &json!({
+                    "name": rule.name,
+                    "scope": rule.scope,
+                    "scope_id": rule.scope_id,
+                    "pattern": rule.pattern,
+                    "condition": rule.condition,
+                }),
+            )
+            .await?;
+            println!("{}", rule.name);
+            Ok(())
+        }
+        StandingRuleAction::List => {
+            for rule in aerie_store::rules::list(pool).await? {
+                let scope = match rule.scope_id.as_deref() {
+                    Some(id) => format!("{}:{}", rule.scope, id),
+                    None => rule.scope.clone(),
+                };
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    rule.name,
+                    scope,
+                    rule.pattern,
+                    if rule.condition.is_empty() {
+                        "*"
+                    } else {
+                        &rule.condition
+                    },
+                    if rule.enabled { "on" } else { "off" },
+                    rule.owner,
+                    rule.created_at
+                );
+            }
+            Ok(())
+        }
+        StandingRuleAction::Enable { name } => {
+            set_standing_rule_enabled(pool, actor, &name, true).await
+        }
+        StandingRuleAction::Disable { name } => {
+            set_standing_rule_enabled(pool, actor, &name, false).await
+        }
+        StandingRuleAction::Remove { name } => {
+            if !aerie_store::rules::remove(pool, &name).await? {
+                return Err(AerieError::NotFound(format!(
+                    "no standing rule called {name:?}"
+                )));
+            }
+            append_audit(pool, Some(actor), None, "rule.removed", &json!({"name": name})).await?;
+            tracing::info!(name = %name, "rule removed");
+            Ok(())
+        }
+    }
+}
+
 async fn run_key(data_dir: &std::path::Path, action: KeyAction, store: &Store) -> Result<()> {
     {
         match action {
@@ -14458,6 +14630,105 @@ mod tests {
 
         // An unknown state is not a command, so a typo cannot move a plugin.
         assert!(Cli::try_parse_from(["aerie-hub", "plugin", "disable", "--id", "row-1"]).is_err());
+    }
+
+    #[test]
+    fn the_standing_rule_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "standing-rule",
+            "add",
+            "--name",
+            "never force-push",
+            "--pattern",
+            "run_host",
+            "--condition",
+            "*--force*",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::StandingRule {
+                action:
+                    StandingRuleAction::Add {
+                        name,
+                        scope,
+                        scope_id,
+                        pattern,
+                        condition,
+                    },
+            } => {
+                assert_eq!(name, "never force-push");
+                assert_eq!(scope, "installation", "an unscoped rule covers the hub");
+                assert_eq!(scope_id, None);
+                assert_eq!(pattern, "run_host");
+                assert_eq!(condition, "*--force*");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // The scope is stated, and a squad rule carries the squad.
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "standing-rule",
+            "add",
+            "--name",
+            "no publish",
+            "--scope",
+            "squad",
+            "--scope-id",
+            "release",
+            "--pattern",
+            "connector_write",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::StandingRule {
+                action: StandingRuleAction::Add { scope, scope_id, condition, .. },
+            } => {
+                assert_eq!(scope, "squad");
+                assert_eq!(scope_id.as_deref(), Some("release"));
+                assert_eq!(condition, "", "an absent condition matches every action");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // The four actions, and nothing that could widen a rule: there is no `allow`.
+        for (word, expected) in [
+            ("list", "list"),
+            ("enable", "enable"),
+            ("disable", "disable"),
+            ("remove", "remove"),
+        ] {
+            let mut argv = vec!["aerie-hub", "standing-rule", word];
+            if word != "list" {
+                argv.extend(["--name", "never force-push"]);
+            }
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let seen = match cli.command {
+                Command::StandingRule { action } => match action {
+                    StandingRuleAction::List => "list",
+                    StandingRuleAction::Enable { name } => {
+                        assert_eq!(name, "never force-push");
+                        "enable"
+                    }
+                    StandingRuleAction::Disable { name } => {
+                        assert_eq!(name, "never force-push");
+                        "disable"
+                    }
+                    StandingRuleAction::Remove { name } => {
+                        assert_eq!(name, "never force-push");
+                        "remove"
+                    }
+                    other => panic!("unexpected action: {other:?}"),
+                },
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(seen, expected);
+        }
+        assert!(
+            Cli::try_parse_from(["aerie-hub", "standing-rule", "allow", "--name", "x"]).is_err(),
+            "a rule cannot be an allow"
+        );
     }
 
     #[test]
