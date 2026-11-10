@@ -105,6 +105,29 @@ pub fn action_hash(action: &Value) -> Result<String> {
 /// Returns [`AerieError::Invalid`] when the subject or the tool is empty, and
 /// [`AerieError::Storage`] when the row cannot be written.
 pub async fn request(pool: &AnyPool, subject: &str, tool: &str, action: &Value) -> Result<String> {
+    // No class is known here, so the most careful one is recorded: a row with no class is treated
+    // as R2 by [`decide`], and the card's expiry is then the shorter of the two ordinary limits.
+    request_under(pool, subject, tool, action, "R2").await
+}
+
+/// Records a request the gate made under one risk class, and returns its identifier.
+///
+/// The class is what the decision is made under, and [`decide`] turns it into the grant's expiry: a
+/// class whose limit is shorter than another's produces the shorter grant. It is stored with the
+/// request because the class cannot be recovered from the tool and the action afterwards — `run`
+/// with one argv is R1 and with another R3.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the subject or the tool is empty, and
+/// [`AerieError::Storage`] when the row cannot be written.
+pub async fn request_under(
+    pool: &AnyPool,
+    subject: &str,
+    tool: &str,
+    action: &Value,
+    risk: &str,
+) -> Result<String> {
     let subject = subject.trim();
     let tool = tool.trim();
     if subject.is_empty() || tool.is_empty() {
@@ -129,14 +152,15 @@ pub async fn request(pool: &AnyPool, subject: &str, tool: &str, action: &Value) 
     let action_json = serde_json::to_string(action)
         .map_err(|e| AerieError::Invalid(format!("the action is not encodable: {e}")))?;
     sqlx::query(
-        "INSERT INTO privileges (id, subject, tool, action_hash, action_json, scope, created_at) \
-         VALUES ($1, $2, $3, $4, $5, 'pending', $6)",
+        "INSERT INTO privileges (id, subject, tool, action_hash, action_json, scope, risk, \
+         created_at) VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7)",
     )
     .bind(&id)
     .bind(subject)
     .bind(tool)
     .bind(&hash)
     .bind(&action_json)
+    .bind(risk)
     .bind(now_unix())
     .execute(pool)
     .await?;
@@ -145,33 +169,55 @@ pub async fn request(pool: &AnyPool, subject: &str, tool: &str, action: &Value) 
 
 /// Answers one request.
 ///
+/// The answer is written with the **expiry its class allows**: `decide` reads the risk class the card
+/// was raised under and adds [`aerie_policy::RiskClass::max_grant_secs`] to the moment of the answer,
+/// so an `always` grant is a grant until it is revoked *or* its limit passes, and even a `once` that
+/// nobody spent stops being one.
+///
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] when there is no such request, [`AerieError::PolicyDenied`] when
 /// it has already been answered — an answer is not changed by a second one — and
 /// [`AerieError::Storage`] when the row cannot be written.
 pub async fn decide(pool: &AnyPool, id: &str, answer: Answer, by: &str) -> Result<()> {
-    let scope: Option<String> = sqlx::query_scalar("SELECT scope FROM privileges WHERE id = $1")
+    let row = sqlx::query("SELECT scope, risk FROM privileges WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await?;
-    let Some(scope) = scope else {
+    let Some(row) = row else {
         return Err(AerieError::NotFound(format!(
             "a privilege request with the identifier {id:?}"
         )));
     };
+    let scope: String = row.get("scope");
     if scope != "pending" {
         return Err(AerieError::PolicyDenied(format!(
             "that request was already answered ({scope}); a decision is not changed by a second one"
         )));
     }
-    sqlx::query("UPDATE privileges SET scope = $1, granted_by = $2, decided_at = $3 WHERE id = $4")
-        .bind(answer.as_str())
-        .bind(by.trim())
-        .bind(now_unix())
-        .bind(id)
-        .execute(pool)
-        .await?;
+    // The grant lasts as long as the class it was decided under allows, and not forever. A row from
+    // before migration 0126 has no class; R2 is what the policy crate gives an action nobody
+    // classified, so the older row gets the more careful limit rather than no limit at all.
+    let class = match row.get::<Option<String>, _>("risk").as_deref() {
+        Some("R0") => aerie_policy::RiskClass::R0,
+        Some("R1") => aerie_policy::RiskClass::R1,
+        Some("R2") => aerie_policy::RiskClass::R2,
+        Some("R3") => aerie_policy::RiskClass::R3,
+        _ => aerie_policy::RiskClass::R2,
+    };
+    let decided_at = now_unix();
+    let expires_at = decided_at.saturating_add(class.max_grant_secs());
+    sqlx::query(
+        "UPDATE privileges SET scope = $1, granted_by = $2, decided_at = $3, expires_at = $4 \
+         WHERE id = $5",
+    )
+    .bind(answer.as_str())
+    .bind(by.trim())
+    .bind(decided_at)
+    .bind(expires_at)
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -416,6 +462,75 @@ mod tests {
                 .await
                 .unwrap(),
             "it cannot be spent twice"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_grant_expires_by_the_class_it_was_decided_under() {
+        // Migration 0106 promised `expires_at` and `decide` never wrote it, so an `always` was a
+        // grant forever and an unspent `once` never lapsed. The class is the limit: R3 is 120s and
+        // R2 is 300s. This test fails before the change because the column is NULL.
+        let store = store().await;
+        let id = request_under(store.pool(), "Aerie", "run", &action(), "R3")
+            .await
+            .unwrap();
+        let before = now_unix();
+        decide(store.pool(), &id, Answer::Once, "owner")
+            .await
+            .unwrap();
+        let expires: Option<i64> =
+            sqlx::query_scalar("SELECT expires_at FROM privileges WHERE id = $1")
+                .bind(&id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        let expires = expires.expect("a decided grant has an expiry");
+        assert!(
+            (before + 119..=now_unix() + 120).contains(&expires),
+            "an R3 grant lasts at most 120s: {expires} against {before}"
+        );
+
+        // An expired `once` is not a grant.
+        sqlx::query("UPDATE privileges SET expires_at = $2 WHERE id = $1")
+            .bind(&id)
+            .bind(now_unix() - 1)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(
+            standing(store.pool(), "Aerie", "run", &action())
+                .await
+                .unwrap()
+                .is_none(),
+            "a `once` that lapsed before it was spent is not a grant"
+        );
+
+        // And neither is an expired `always`.
+        let id = request_under(store.pool(), "Aerie", "run", &action(), "R2")
+            .await
+            .unwrap();
+        decide(store.pool(), &id, Answer::Always, "owner")
+            .await
+            .unwrap();
+        assert_eq!(
+            standing(store.pool(), "Aerie", "run", &action())
+                .await
+                .unwrap(),
+            Some(Answer::Always)
+        );
+        sqlx::query("UPDATE privileges SET expires_at = $2 WHERE id = $1")
+            .bind(&id)
+            .bind(now_unix() - 1)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(
+            standing(store.pool(), "Aerie", "run", &action())
+                .await
+                .unwrap()
+                .is_none(),
+            "an `always` past its class's limit is not a grant"
         );
         store.close().await;
     }

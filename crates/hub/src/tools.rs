@@ -2445,13 +2445,18 @@ impl Gate {
             return Outcome::ran(String::new()).with_risk(risk);
         }
         // Nothing covers it, so the card goes up and the loop waits.
-        let id =
-            match aerie_store::privileges::request(&self.pool, &self.subject, &call.name, action)
-                .await
-            {
-                Ok(id) => id,
-                Err(error) => return refused(error.message().to_owned()),
-            };
+        let id = match aerie_store::privileges::request_under(
+            &self.pool,
+            &self.subject,
+            &call.name,
+            action,
+            risk,
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(error) => return refused(error.message().to_owned()),
+        };
         crate::privileges::audit_request(&self.pool, &self.subject, &call.name, action, &id).await;
         let deadline = std::time::Instant::now() + self.patience;
         loop {
@@ -5187,13 +5192,14 @@ mod tests {
         );
         assert_eq!(after.risk, "R2", "the class the gate decided is kept");
 
-        // Every decision is a row: one allowed before the rule and one refused after it.
+        // Every allowed decision is a row: one the gate allowed before the rule and one it allowed
+        // and the rule then refused. A decision the gate itself refused writes none.
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'rule.decision'")
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(rows, 2, "one row per gated decision, allow or refuse");
+        assert_eq!(rows, 2, "one row per allowed decision, rule or no rule");
         let refused_rule: String = sqlx::query_scalar(
             "SELECT detail_json FROM audit_events WHERE action = 'rule.decision' \
              ORDER BY ts DESC, id DESC LIMIT 1",
@@ -5235,6 +5241,18 @@ mod tests {
             !still.content.contains("everything"),
             "a rule cannot rescue a refusal: {}",
             still.content
+        );
+        // The corrected sentence in rules::audit and docs/operations/rules.md: a refusal the gate
+        // made is not a rule decision, so no third row is written. Before the doc was corrected it
+        // promised "every gated action, allow or refuse", which this count disproves.
+        let after_refusal: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'rule.decision'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            after_refusal, 2,
+            "a gate refusal writes no rule.decision row; the privilege events are its record"
         );
 
         // A disabled rule is not consulted: the wildcard is switched off, and the gate's allow
