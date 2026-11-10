@@ -65,6 +65,7 @@ pub mod message_queue;
 pub mod model_fit;
 pub mod notification_channels;
 pub mod notification_rules;
+pub mod packs;
 pub mod passkey;
 pub mod persist_approvals;
 pub mod pki;

@@ -347,14 +347,14 @@ impl Pack {
                 )));
             }
         }
-        if let Some(profile) = &self.sandbox_profile {
-            if !matches!(profile.network.as_str(), "none" | "hub" | "allowlist") {
-                return Err(AerieError::Invalid(format!(
-                    "the sandbox profile {:?} names the network {:?}, and the agent's three are \
-                     none, hub, and allowlist",
-                    profile.name, profile.network
-                )));
-            }
+        if let Some(profile) = &self.sandbox_profile
+            && !matches!(profile.network.as_str(), "none" | "hub" | "allowlist")
+        {
+            return Err(AerieError::Invalid(format!(
+                "the sandbox profile {:?} names the network {:?}, and the agent's three are \
+                 none, hub, and allowlist",
+                profile.name, profile.network
+            )));
         }
         let mut seen = std::collections::BTreeSet::new();
         for role in &self.roles {
@@ -846,15 +846,17 @@ mod tests {
     #[tokio::test]
     async fn a_second_install_of_one_version_is_refused_and_another_version_is_a_new_row() {
         let pool = pool().await;
-        for version in ["1.0.0", "1.0.0"] {
-            let text = document("generic", version);
-            let pack = Pack::parse(&text).unwrap();
-            let sha = pack.content_hash().unwrap();
-            let outcome = install(&pool, &pack, SOURCE_BUILT_IN, &sha, &text).await;
-            if version == "1.0.0" && !list(&pool).await.unwrap().is_empty() {
-                assert!(outcome.is_err(), "the same pinned version installs once");
-            }
-        }
+        let text = document("generic", "1.0.0");
+        let pack = Pack::parse(&text).unwrap();
+        let sha = pack.content_hash().unwrap();
+        install(&pool, &pack, SOURCE_BUILT_IN, &sha, &text)
+            .await
+            .unwrap();
+        let error = install(&pool, &pack, SOURCE_BUILT_IN, &sha, &text)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AerieError::Invalid(_)), "{error:?}");
+        assert!(error.message().contains("already installed"), "{}", error.message());
         assert_eq!(list(&pool).await.unwrap().len(), 1);
 
         let text = document("generic", "1.0.1");
