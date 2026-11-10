@@ -99,11 +99,17 @@ pub const USE_EVENT: &str = "privilege.use";
 /// granted but when it stopped being granted.
 pub const REVOKE_EVENT: &str = "privilege.revoke";
 
-/// The detail every privilege event carries: who, which tool, which exact action, and the action
-/// **as the card drew it**.
+/// The detail every privilege event carries: who, which tool, which exact action, and a **redacted,
+/// truncated** form of the action as the card drew it.
 ///
-/// The result is never here, and neither are the arguments beyond what the card showed: the chain is
-/// a record of a decision, not a copy of what a tool returned.
+/// ADR 0044: no audit row holds content, and never a secret. The action can be a memory entry
+/// (`remember`) or a message body (`send_message`); the card shows it to the person who answers,
+/// and the chain records the hash plus [`crate::rules::audited_action_text`], which redacts the
+/// known secret shapes and cuts the rest. The full text is in `privileges.action_json`, where the
+/// card needs it, and nowhere else.
+///
+/// The result is never here, and neither are the arguments beyond what the preview kept: the chain
+/// is a record of a decision, not a copy of what a tool returned.
 fn detail(
     subject: &str,
     tool: &str,
@@ -114,8 +120,8 @@ fn detail(
         "subject": subject,
         "tool": tool,
         "action_hash": action_hash,
-        // The same shape the card draws, which is the thing the person was shown.
-        "action": action,
+        // The same shape the card draws, redacted and truncated — never the raw action.
+        "action_preview": crate::rules::audited_action_text(action),
     })
 }
 

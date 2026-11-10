@@ -4104,10 +4104,10 @@ mod tests {
         assert_eq!(detail["decision"], "once");
         assert_eq!(detail["by"], "owner");
         assert_eq!(
-            detail["action"],
-            serde_json::json!({"argv": ["uptime"]}),
-            "the event carries the action as the card drew it"
+            detail["action_preview"], "uptime",
+            "the event carries the action redacted and truncated, never the raw value"
         );
+        assert!(detail.get("action").is_none(), "no raw action in the chain");
         assert!(
             detail.get("result").is_none() && detail.get("content").is_none(),
             "the chain never carries the result: {detail}"
@@ -4191,7 +4191,8 @@ mod tests {
             assert_eq!(detail["subject"], bot.name);
             assert_eq!(detail["tool"], "run_host");
             assert_eq!(detail["grant"], "always");
-            assert_eq!(detail["action"], action);
+            assert_eq!(detail["action_preview"], "uptime");
+            assert!(detail.get("action").is_none(), "no raw action in the chain");
             assert!(
                 detail.get("result").is_none() && detail.get("content").is_none(),
                 "a use names the action and never the result: {detail}"
@@ -4761,6 +4762,111 @@ mod tests {
                 .any(|entry| entry.id == theirs),
             "the entry is still live: a foreign forget changed nothing"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_audit_row_never_holds_a_secret_from_the_action() {
+        // ADR 0044: no audit row holds content and never a secret. privileges::detail wrote the
+        // whole action into privilege.request/decision/use — for `remember` the memory text before
+        // the store's redactor ran, for `send_message` the message body — and rules::audit wrote
+        // action_text. The chain now gets the hash plus a redacted, truncated preview.
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz";
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::bots::set_permissions(store.pool(), &bot.name, "full")
+            .await
+            .unwrap();
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        admin.memory = true;
+        let remembered = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "remember".to_owned(),
+                arguments: serde_json::json!({
+                    "entry": format!("the deploy key is {secret}"),
+                    "kind": "fact"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            remembered.decision,
+            Decision::Allowed,
+            "{}",
+            remembered.content
+        );
+
+        // The memory's own redaction is unchanged: the row is the redacted text.
+        let entries = aerie_store::memory::list(store.pool(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].text.contains(aerie_core::redact::PLACEHOLDER));
+        assert!(!entries[0].text.contains(secret));
+
+        // The chain holds no row with the secret in it.
+        let leaked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE detail_json LIKE '%sk-abcdefghijklmnop%'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(leaked, 0, "no audit row holds the secret");
+        let uses = sqlx::query(
+            "SELECT detail_json FROM audit_events WHERE action = 'privilege.use'",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(uses.len(), 1, "the grant covering the call is a use");
+        let detail: serde_json::Value =
+            serde_json::from_str(&sqlx::Row::get::<String, _>(&uses[0], "detail_json")).unwrap();
+        assert_eq!(
+            detail["action_hash"].as_str().unwrap().len(),
+            64,
+            "the hash is what a decision is keyed on"
+        );
+        assert!(
+            detail["action_preview"]
+                .as_str()
+                .unwrap()
+                .contains(aerie_core::redact::PLACEHOLDER),
+            "the preview is the redacted form: {detail}"
+        );
+
+        // The rule-decision site is the same rule, tested directly because a matching rule refuses.
+        crate::rules::audit(
+            store.pool(),
+            &bot.name,
+            "send_message",
+            &serde_json::json!({"tool": "send_message", "to": "Builder", "body": secret}),
+            Decision::Allowed,
+            None,
+        )
+        .await;
+        let rule: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'rule.decision' LIMIT 1",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            !rule.contains(secret),
+            "a rule decision carries no secret either: {rule}"
+        );
+        assert!(rule.contains(aerie_core::redact::PLACEHOLDER), "{rule}");
         store.close().await;
     }
 
