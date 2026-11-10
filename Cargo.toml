@@ -64,7 +64,11 @@ sha2 = "0.10"
 # ships in 0.39. Upstream widened the bound on `main` (launchbadge/sqlx#4502) with no release since,
 # so the revision is pinned exactly: a tag that moves would be the supply-chain hole this avoids.
 # ADR 0048 records the decision. Drop this and go back to `version = "0.9"` when 0.9.1 is published.
-sqlx = { git = "https://github.com/launchbadge/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres", "migrate", "macros"] }
+#
+# The `version` beside the revision is not a second source of truth: cargo ignores it while `git`
+# is present. It is there because `cargo deny` calls a git dependency with no version a wildcard
+# dependency, and the tree denies wildcards — 0.9.0 is what the pinned revision says it is.
+sqlx = { version = "0.9.0", git = "https://github.com/launchbadge/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres", "migrate", "macros"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util", "time", "process", "net", "sync"] }
 tokio-tungstenite = "0.27"

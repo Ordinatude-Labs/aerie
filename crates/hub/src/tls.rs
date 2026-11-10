@@ -23,6 +23,7 @@ use rcgen::{
 };
 use sqlx::AnyPool;
 use time::{Duration, OffsetDateTime};
+use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig};
@@ -197,8 +198,8 @@ fn open(path: &Path) -> Result<BufReader<File>> {
 }
 
 fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let mut reader = open(path)?;
-    let certs = rustls_pemfile::certs(&mut reader)
+    let reader = open(path)?;
+    let certs = CertificateDer::pem_reader_iter(reader)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| AerieError::Config(format!("cannot parse {}: {e}", path.display())))?;
     if certs.is_empty() {
@@ -211,12 +212,9 @@ fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
 }
 
 fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-    let mut reader = open(path)?;
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| AerieError::Config(format!("cannot parse {}: {e}", path.display())))?
-        .ok_or_else(|| {
-            AerieError::Config(format!("cannot parse {}: no private key", path.display()))
-        })
+    let reader = open(path)?;
+    PrivateKeyDer::from_pem_reader(reader)
+        .map_err(|e| AerieError::Config(format!("cannot parse {}: {e}", path.display())))
 }
 
 #[cfg(test)]
@@ -232,7 +230,7 @@ mod tests {
     }
 
     fn parse(pem: &str) -> Vec<CertificateDer<'static>> {
-        rustls_pemfile::certs(&mut pem.as_bytes())
+        CertificateDer::pem_slice_iter(pem.as_bytes())
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap()
     }

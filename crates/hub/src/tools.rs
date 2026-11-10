@@ -2442,8 +2442,11 @@ impl Gate {
     /// produce an `Allowed`.
     ///
     /// An error reading the rules refuses the action: an installation whose rule table cannot be
-    /// read has not decided that the action is fine. The audit row is written whether the action was
-    /// allowed or refused, whenever the installation has a rule in scope.
+    /// read has not decided that the action is fine.
+    ///
+    /// The audit row is written only for an action the gate **allowed**, because a refusal returns
+    /// above before the rules are read: [`crate::rules::audit`] records what a rule did to a
+    /// decision, and a decision the gate already made cannot be changed by one.
     async fn apply_rules(
         &self,
         call: &ToolCall,

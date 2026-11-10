@@ -151,14 +151,18 @@ cargo run --quiet -p aerie-eval -- --cases crates/eval/cases/basic.json
 cargo run --quiet -p aerie-eval -- --guardrails crates/eval/guardrails.json
 
 echo "== deny =="
-if command -v cargo-deny >/dev/null 2>&1; then
+# `cargo deny` and not `command -v cargo-deny`: cargo puts `$CARGO_HOME/bin` on the path it gives
+# a subcommand, so `cargo deny` runs on a host whose shell PATH does not hold `cargo-deny`. The
+# check that asked the shell skipped the whole supply-chain policy on exactly those hosts.
+if cargo deny --version >/dev/null 2>&1; then
   cargo deny check
 else
   echo "cargo-deny is not installed; skipping. Install with: cargo install cargo-deny --locked"
 fi
 
 echo "== audit =="
-if command -v cargo-audit >/dev/null 2>&1; then
+# Same reason as the deny step above: ask cargo, not the shell.
+if cargo audit --version >/dev/null 2>&1; then
   cargo audit --db "${AERIE_AUDIT_DB:-$HOME/.cargo/advisory-db-audit}"
 else
   echo "cargo-audit is not installed; skipping. Install with: cargo install cargo-audit --locked"

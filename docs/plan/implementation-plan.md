@@ -4553,8 +4553,9 @@ notification channel, and where fuzzing runs — are decided in
 | 339 | The design's Phase 4 acceptance reads "reverts it in one click", and a rollback of an *approved* persistence change could not be built: approving makes the live content the new baseline and replaces the baseline copy, so there was no previous content to restore, and ADR 0035 had answered where a file's lines may be read and never where its old content may live. | The agent keeps each replaced baseline as `<data-dir>/persist-history/<sha256>` (mode `0600`) with `persist-history.json` naming the approval that replaced it, prunes by `persist.history_keep` without ever dropping the newest previous copy, and `persist::rollback` re-hashes the kept copy before writing it back and keeps the baseline it replaced, so a rollback can be rolled back. The hub indexes hashes and approvals only (`persist_versions`, migration `0126`; `persist.status` protocol 2.5) — no content column, by ADR 0035's note of 2026-11-10. `aerie-hub persist rollback --machine --path --version --reason` refuses a version the hub never heard of, issues the *same* single-use grant an approval does (`persist_argv(path, version)`, so no new grant kind and no second verifier), and records `persist.rollback_issued` with the reason; the agent spends it through the same ledger and writes `persist.rolled_back` with the approval and version and no content. `aerie-agent persist history`, `aerie-hub persist versions`, `/admin/persist`, and a Security line name what is kept; there is no window button, and the plan and the guide say so. `a_rollback_to_a_version_the_hub_has_not_heard_of_is_refused`, `a_rollback_issues_the_grant_an_approval_would_and_records_the_reason`, `a_rollback_without_a_reason_is_refused`, `a_rollback_grant_restores_the_previous_copy_and_audits_without_content`, `a_rollback_grant_naming_an_edited_kept_copy_is_refused_and_the_guard_still_runs`, `a_rollback_can_itself_be_rolled_back`, `a_rollback_to_a_kept_copy_that_was_edited_is_refused`, `retention_never_drops_the_only_rollback_point`, `a_version_the_hub_never_heard_of_is_not_a_rollback_point`, `the_persist_route_names_the_kept_versions_and_their_command`, `a_kept_version_is_a_line_that_names_the_rollback_command`. | 7.49.293 |
 | 340 | The six domain packs §7.19 names were never authored, so a person choosing Software development or Support at first run got Generic's templates and nothing that knew what a diff or a ticket was. | Seven documents compiled into the binary — software development, IT operations, electrical engineering and lab, security operations, support, research and data — each with roles and aliases, task types with §7.19's evidence, workspace templates, prompt fragments, checklists, a sandbox preset, and one connector preset and one example routine **off**. Nothing activates: install proposes, a person approves, a person enables, and a file pack still must be signed. `every_built_in_pack_ships_unsigned_proposed_and_with_its_proposals_off` parses and checks all seven. | 7.49.294 |
 | 341 | A phase with four non-done rows named no tracker after its tracker was closed, and the Windows row's stated blocker was out of date: the target installs now and the build stops earlier, in `libsqlite3-sys`, which needs a cross C compiler. | The Phase 11 status line names issue #47, so the plan's own rule — every non-done row has an issue, every phase with remaining work has a tracker — is visible in the document. The Windows row records the larger blocker: no `x86_64-w64-mingw32-gcc`, so SQLite cannot be compiled for the target. Proved by running the check and reading its failure. | 7.49.295 |
+| 342 | An independent review of the tree found nine defects, and two were reproduced: one `once` grant could be spent by two concurrent tool calls, and `x-aerie-bot` was honoured from a non-loopback peer, letting any key drive the tool loop as any bot. Seven more were found by reading: memory tools unbound from the calling bot, grants that never expired, action content in the audit chain, `send_message` bypassing standing rules, board tools reaching other squads, a `deny.toml` that denied the tree's own sqlx git source, an approved R2 `run_host` that could not run, and two docs that claimed checks the code did not make. | All nine are fixed, one commit each, and each has a test that failed before it: `one_single_use_grant_lets_exactly_one_of_two_concurrent_calls_run`, `a_grant_expires_by_the_class_it_was_decided_under`, `a_remote_peer_cannot_name_a_bot_to_drive_the_tool_loop`, `a_bot_cannot_read_write_or_forget_another_bots_memory`, `an_audit_row_never_holds_a_secret_from_the_action`, `a_standing_rule_refuses_send_message_like_any_other_gated_tool`, `a_bot_in_one_squad_cannot_read_or_claim_another_squads_board`, and `an_approved_destructive_host_command_runs_with_the_approval_the_queue_wants`. The two documentation findings cannot fail a test before the change; the sentences are corrected and the behaviour they now describe is asserted. `cargo deny check sources` failed with the old `allow-git = []` and prints `sources ok` with the entry, which is the evidence for the supply-chain finding. | 7.49.296 |
+| 343 | `scripts/check.sh` asked `command -v cargo-deny`, which is blind on a host where the binary is in `$CARGO_HOME/bin` and not on `PATH`, so the whole supply-chain policy was skipped there — and once it was made to run it failed: Slint's three-way licence was never chosen, four permissive licences were missing, ADR 0048's own git pin counted as a wildcard to `[bans]`, a `RUSTSEC-2023-0071` ignore outlived `rsa`, `async-executor` had been yanked, and `rustls-pemfile` was an unmaintained direct dependency. | The steps ask `cargo deny --version` and `cargo audit --version` instead of the shell, proved by `command -v cargo-deny` printing nothing while `cargo deny --version` prints 0.20.2. `cargo deny check` then reports `advisories ok, bans ok, licenses ok, sources ok`: twelve Slint crates clarified to `LicenseRef-Slint-Royalty-free-2.0` per ADR 0049 with `GPL-3.0-only` still refused, Boost/ISC/CDLA-Permissive-2.0/IJG allowed, `version = "0.9.0"` beside the sqlx revision, the dead ignore deleted, `async-executor` at 1.14.1, and `rustls-pemfile` replaced by `rustls_pki_types::PemObject` at five call sites. | 7.49.297 |
 | 344 | The Phase 3 acceptance asks for a picker that shows price and the routing reason and for right-sizing suggestions a person can answer, and the window's picker drew model names alone: `price` appeared zero times in `crates/desktop/ui/app.slint`, and `provider rightsize` answered only at the command line. | `GET /models/fit` (`crates/hub/src/model_choice.rs`, loopback only) asks the router's own `admitted`/`choose`/`suggest` and answers each admitted model's price per million, free/local flag, confidence, quality, capabilities and estimated call cost, plus the chosen model and its reason. The picker is `big · $10.00/M`, `local · free`, or `mystery · unpriced`; a line above the composer names the reason and the per-call estimate; a suggestion offers **Use**, **Not now**, and **Never**, and `POST /models/fit` remembers the answer at the owner's scope with one `model.preference` audit row. `a_remembered_never_stops_the_question` proves the stored answer silences the question, and the label and sentence functions have their own tests. No window test is claimed for the Slint properties. §7.49.298. | 7.49.298 |
-| 342 | An independent review of the tree found nine defects, and two were reproduced: one `once` grant could be spent by two concurrent tool calls, and `x-aerie-bot` was honoured from a non-loopback peer, letting any key drive the tool loop as any bot. Seven more were found by reading: memory tools unbound from the calling bot, grants that never expired, action content in the audit chain, `send_message` bypassing standing rules, board tools reaching other squads, a `deny.toml` that denied the tree's own sqlx git source, an approved R2 `run_host` that could not run, and two docs that claimed checks the code did not make. | All nine are fixed on `security-fixes`, one commit each, and each has a test that failed before it: `one_single_use_grant_lets_exactly_one_of_two_concurrent_calls_run`, `a_grant_expires_by_the_class_it_was_decided_under`, `a_remote_peer_cannot_name_a_bot_to_drive_the_tool_loop`, `a_bot_cannot_read_write_or_forget_another_bots_memory`, `an_audit_row_never_holds_a_secret_from_the_action`, `a_standing_rule_refuses_send_message_like_any_other_gated_tool`, `a_bot_in_one_squad_cannot_read_or_claim_another_squads_board`, and `an_approved_destructive_host_command_runs_with_the_approval_the_queue_wants`. The two documentation findings cannot fail a test before the change; the sentences are corrected and the behaviour they now describe is asserted. `cargo deny check sources` failed with the old `allow-git = []` and prints `sources ok` with the entry, which is the evidence for the supply-chain finding. | 7.49.296 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12346,11 +12347,56 @@ this workspace: each needs a host with a toolchain this machine has not got, or 
 stays `configured, not executed` and the issue stays open, because closing a tracker for work nobody
 did would be the same lie in a different place.
 
+#### 7.49.297 The supply-chain policy had stopped running, and then failed when it did
+
+Merging the security work put `cargo deny check` in front of the reader, and it failed. Two separate
+defects were behind that, and neither was the code the review had just changed.
+
+**The gate had stopped asking.** `scripts/check.sh` decided whether to run the supply-chain steps
+with `command -v cargo-deny` and `command -v cargo-audit`. Cargo puts `$CARGO_HOME/bin` on the path
+it hands a subcommand and the shell does not, so on this host both binaries live in `~/.cargo/bin`
+with no `PATH` entry and both checks were skipped, printing a line that reads like a missing tool
+rather than a skipped policy. Proved rather than assumed: `command -v cargo-deny` prints nothing,
+`cargo deny --version` prints `cargo-deny 0.20.2`, and `cargo deny check` runs the policy. The steps
+now ask `cargo deny --version` and `cargo audit --version`, so the check runs wherever the tool runs.
+
+**Then the policy itself had four holes.** `cargo deny check` now reports `advisories ok, bans ok,
+licenses ok, sources ok`, from a starting point of `licenses FAILED` and `advisories FAILED`:
+
+1. **Slint's licence was never chosen.** Twelve crates declare
+   `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0` and
+   cargo-deny refuses a `LicenseRef-` until the tree says which branch it takes.
+   `[[licenses.clarify]]` now records the royalty-free branch for all twelve and points at the
+   licence text each crate ships, and **`GPL-3.0-only` stays refused**, so a change that forces it
+   fails the gate. ADR [0049](../decisions/0049-the-slint-licence-is-royalty-free.md) records the
+   decision and the attribution obligation it creates, which nothing in this tree satisfies yet.
+2. **Four permissive licences were missing from the allow-list**: Boost (`clipboard-win`,
+   `error-code`, Windows only), ISC (`ring`, `rustls-webpki`, `untrusted`, `libloading`),
+   CDLA-Permissive-2.0 (`webpki-roots`) and IJG (`jpeg-encoder`). Each is now allowed; none adds a
+   condition beyond keeping its notice.
+3. **The sqlx revision was a wildcard to our own policy.** ADR 0048's pin has a `git` and a `rev`
+   and no `version`, and `cargo deny` calls that a wildcard, which `[bans] wildcards = "deny"`
+   refuses. The workspace line now carries `version = "0.9.0"` beside the revision — cargo ignores it
+   while `git` is present, and the comment on the line says so.
+4. **`RUSTSEC-2023-0071`'s ignore was dead**, and its comment pointed at a note that sqlx 0.9 had
+   already made obsolete. `cargo tree -i rsa` matches no package, so the ignore was deleted rather
+   than left to hide a future `rsa`.
+
+**Two dependencies left the tree for it.** `async-executor 1.14.0` was yanked and 1.14.1 is current,
+so `cargo update -p async-executor` is the whole of that fix. `rustls-pemfile` is unmaintained and
+was a **direct** dependency of both `aerie-agent` and `aerie-hub`, which is the one kind of
+unmaintained advisory this policy still refuses: the five call sites now use
+`rustls_pki_types::PemObject` (`CertificateDer::pem_reader_iter`, `pem_slice_iter`,
+`PrivateKeyDer::from_pem_reader`), so the dependency and its advisory are gone, and the crate that
+replaces it was already in the graph through `rcgen`. `[advisories] unmaintained = "workspace"` then
+states what the remaining ones are: `basic-toml`, `pin-utils` and `ttf-parser` arrive three levels
+down through slint, and the policy errors only where the dependency is one this project chose.
+
 #### 7.49.296 Nine findings, answered
 
 An independent review of the tree at `4364209` was given to the desk with nine findings, two of which
-the reviewer had already reproduced. All nine are fixed on branch `security-fixes`, one commit each plus the
-corrections a first attempt needed, and each fix has a test that failed before it. This section records
+the reviewer had already reproduced. All nine are fixed, one commit each plus the corrections a first attempt needed, and each fix has a
+test that failed before it. This section records
 what changed and what the tests prove; the code comments carry the detail.
 
 **The two that let one consent become two actions.** `spend()` answered `Ok(true)` whatever

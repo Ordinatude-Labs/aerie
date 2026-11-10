@@ -34,7 +34,6 @@ tokio-tungstenite.workspace = true
 # The hub listener can terminate TLS for remote agents.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pemfile = "2"
 # RS256 for a Google service account assertion. The crate is already in every binary as rustls'
 # crypto provider, so naming it here adds no crate to the lock file and no advisory. It is used for
 # one thing: signing an assertion with a service account's RSA key.

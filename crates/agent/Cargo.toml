@@ -51,7 +51,6 @@ tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # The private hub CA arrives as PEM, so the agent parses it with the same crate
 # that the hub uses.
-rustls-pemfile = "2"
 futures-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

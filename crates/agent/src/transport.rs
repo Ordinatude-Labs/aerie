@@ -24,6 +24,8 @@ use aerie_protocol::messages::{
     Payload, PtyClose, PtyError, PtyInput, PtyOpen, PtyResize, Rejected, Welcome,
 };
 use futures_util::{FutureExt as _, SinkExt, StreamExt};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -298,7 +300,7 @@ fn private_ca_config(path: &Path) -> Result<(Arc<ClientConfig>, usize)> {
         .map_err(|e| AerieError::Config(format!("read the hub CA {}: {e}", path.display())))?;
     let mut roots = RootCertStore::empty();
     let mut count = 0;
-    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+    for cert in CertificateDer::pem_slice_iter(&pem) {
         let cert = cert
             .map_err(|e| AerieError::Config(format!("parse the hub CA {}: {e}", path.display())))?;
         roots

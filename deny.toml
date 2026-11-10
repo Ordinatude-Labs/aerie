@@ -10,10 +10,14 @@ version = 2
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
+# An unmaintained crate is an error only when a workspace member uses it directly: that is a
+# dependency we chose and can replace. A crate that arrives three levels down through slint or
+# through the TLS stack cannot be replaced without forking the crate above it, so it is recorded in
+# the plan with the reason and the condition for its removal instead of being ignored here.
+# `basic-toml`, `pin-utils`, `rustls-pemfile`, and `ttf-parser` are the four that are only
+# transitive today; `docs/plan/implementation-plan.md` names each of them with its parent.
+unmaintained = "workspace"
 ignore = [
-    # Marvin attack in rsa, present only as a disabled optional dependency of
-    # sqlx-macros-core. See .cargo/audit.toml for the full note.
-    "RUSTSEC-2023-0071",
     # Timing variability in crypto-bigint 0.5.5, reached through age's default
     # p256/hpke features. Aerie uses age::x25519 only. See .cargo/audit.toml.
     "RUSTSEC-2026-0387",
@@ -31,6 +35,16 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "Unlicense",
+    # Permissive licences that arrive through slint's renderers and through the TLS stack:
+    # Boost (clipboard-win and error-code, Windows only), ISC (ring, rustls-webpki, untrusted,
+    # libloading), CDLA-Permissive-2.0 (webpki-roots), IJG (jpeg-encoder).
+    "BSL-1.0",
+    "ISC",
+    "CDLA-Permissive-2.0",
+    "IJG",
+    # Slint's own licence reference. The `[[licenses.clarify]]` blocks at the end of this file
+    # record which of Slint's three licences this tree relies on and point at its text.
+    "LicenseRef-Slint-Royalty-free-2.0",
 ]
 
 [bans]
@@ -52,3 +66,70 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # still refused. Remove this entry when sqlx 0.9.1 ships on crates.io and the
 # dependency moves back to a version.
 allow-git = ["https://github.com/launchbadge/sqlx"]
+
+# Slint is offered under three licences and cargo-deny cannot choose one for the project, so the
+# choice is written here: **the Slint Royalty-free 2.0 licence**, the only one of the three that
+# lets Aerie ship a closed-source application. The trade is the attribution it asks for: the About
+# panel must say the interface is built with Slint.
+# docs/decisions/0049-the-slint-licence-is-royalty-free.md records the decision.
+# `GPL-3.0-only` and `LicenseRef-Slint-Software-3.0` are therefore refused, not allowed.
+
+[[licenses.clarify]]
+name = "i-slint-backend-android-activity"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
+
+[[licenses.clarify]]
+name = "i-slint-backend-selector"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
+
+[[licenses.clarify]]
+name = "i-slint-backend-winit"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
+
+[[licenses.clarify]]
+name = "i-slint-common"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
+
+[[licenses.clarify]]
+name = "i-slint-compiler"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
+
+[[licenses.clarify]]
+name = "i-slint-core"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
+
+[[licenses.clarify]]
+name = "i-slint-core-macros"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
+
+[[licenses.clarify]]
+name = "i-slint-renderer-skia"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
+
+[[licenses.clarify]]
+name = "i-slint-renderer-software"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
+
+[[licenses.clarify]]
+name = "slint"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
+
+[[licenses.clarify]]
+name = "slint-build"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
+
+[[licenses.clarify]]
+name = "slint-macros"
+expression = "LicenseRef-Slint-Royalty-free-2.0"
+license-files = [{ path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md", hash = 1 }]
