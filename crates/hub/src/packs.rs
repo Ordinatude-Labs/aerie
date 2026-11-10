@@ -390,11 +390,15 @@ struct Request {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aerie_installer::signature::{keygen, sign_bytes, verify_detached, KeyPair};
-    use aerie_store::packs::{approve, enabled, get, list, STATE_PROPOSED};
+    use aerie_installer::signature::{KeyPair, keygen, sign_bytes, verify_detached};
+    use aerie_store::packs::{STATE_PROPOSED, approve, enabled, get, list};
 
     async fn pool() -> AnyPool {
-        let pool = aerie_store::Store::open_memory().await.unwrap().pool().clone();
+        let pool = aerie_store::Store::open_memory()
+            .await
+            .unwrap()
+            .pool()
+            .clone();
         // The route approves in the installation owner's name, because this surface has no session
         // and the person at the machine is the owner. So there has to be one.
         aerie_store::bootstrap_owner(&pool, "owner", "a long enough password", "Aerie")
@@ -468,16 +472,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, AerieError::Integrity(_)), "{error:?}");
-        assert!(error.message().contains("does not verify"), "{}", error.message());
+        assert!(
+            error.message().contains("does not verify"),
+            "{}",
+            error.message()
+        );
         assert!(list(&pool).await.unwrap().is_empty(), "no row was written");
         // The signature really was good before the edit: this is the parser and the canonical
         // form disagreeing, not the fixture being broken.
-        assert!(verify_detached(
-            &to_canonical_bytes(&Pack::parse(&text).unwrap().canonical_value().unwrap()).unwrap(),
-            Pack::parse(&text).unwrap().signature.as_deref().unwrap(),
-            &key.public,
-        )
-        .is_ok());
+        assert!(
+            verify_detached(
+                &to_canonical_bytes(&Pack::parse(&text).unwrap().canonical_value().unwrap())
+                    .unwrap(),
+                Pack::parse(&text).unwrap().signature.as_deref().unwrap(),
+                &key.public,
+            )
+            .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -489,7 +500,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, AerieError::Integrity(_)), "{error:?}");
-        assert!(error.message().contains("not the one that was pinned"), "{}", error.message());
+        assert!(
+            error.message().contains("not the one that was pinned"),
+            "{}",
+            error.message()
+        );
         assert!(list(&pool).await.unwrap().is_empty(), "no row was written");
 
         // The hash that does match installs, so the refusal is about the pin and not the pack.
@@ -507,17 +522,35 @@ mod tests {
 
         let mut unsigned = Pack::parse(&text).unwrap();
         unsigned.signature = None;
-        let error = install_file(&pool, &serde_json::to_string(&unsigned).unwrap(), &keyring(&key), None)
-            .await
-            .unwrap_err();
-        assert!(error.message().contains("carries no signature"), "{}", error.message());
+        let error = install_file(
+            &pool,
+            &serde_json::to_string(&unsigned).unwrap(),
+            &keyring(&key),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message().contains("carries no signature"),
+            "{}",
+            error.message()
+        );
 
         let mut anonymous = Pack::parse(&text).unwrap();
         anonymous.key_id = None;
-        let error = install_file(&pool, &serde_json::to_string(&anonymous).unwrap(), &keyring(&key), None)
-            .await
-            .unwrap_err();
-        assert!(error.message().contains("names no signing key"), "{}", error.message());
+        let error = install_file(
+            &pool,
+            &serde_json::to_string(&anonymous).unwrap(),
+            &keyring(&key),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message().contains("names no signing key"),
+            "{}",
+            error.message()
+        );
 
         assert!(list(&pool).await.unwrap().is_empty(), "no row was written");
     }
@@ -530,7 +563,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, AerieError::Integrity(_)), "{error:?}");
-        assert!(error.message().contains("names no signing key"), "{}", error.message());
+        assert!(
+            error.message().contains("names no signing key"),
+            "{}",
+            error.message()
+        );
         assert!(list(&pool).await.unwrap().is_empty(), "no row was written");
     }
 
@@ -542,8 +579,19 @@ mod tests {
         assert_eq!(pack.id, GENERIC);
         assert!(pack.signature.is_none(), "a built-in pack ships unsigned");
         assert_eq!(
-            pack.task_types.iter().map(|task| task.id.as_str()).collect::<Vec<_>>(),
-            vec!["investigate", "change", "verify", "collect", "review", "report", "respond"],
+            pack.task_types
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "investigate",
+                "change",
+                "verify",
+                "collect",
+                "review",
+                "report",
+                "respond"
+            ],
             "§7.19's seven generic task types, in its order"
         );
         // Nothing in the built-in pack is switched on by itself.
@@ -574,7 +622,10 @@ mod tests {
     async fn the_built_in_pack_is_approved_by_a_person_and_only_then_enabled() {
         let pool = pool().await;
         let row = install_built_in(&pool, GENERIC).await.unwrap();
-        assert!(enabled(&pool).await.unwrap().is_empty(), "nothing is on yet");
+        assert!(
+            enabled(&pool).await.unwrap().is_empty(),
+            "nothing is on yet"
+        );
         assert!(matches!(
             packs::set_enabled(&pool, &row.id, true).await.unwrap_err(),
             AerieError::PolicyDenied(_)
@@ -585,8 +636,14 @@ mod tests {
         let on = enabled(&pool).await.unwrap();
         assert_eq!(on.len(), 1);
         assert_eq!(on[0].id, GENERIC);
-        let change = packs::task_template(&pool, "change").await.unwrap().unwrap();
-        assert!(change.evidence.iter().any(|line| line.contains("diff")), "{change:?}");
+        let change = packs::task_template(&pool, "change")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            change.evidence.iter().any(|line| line.contains("diff")),
+            "{change:?}"
+        );
     }
 
     #[tokio::test]
@@ -605,41 +662,69 @@ mod tests {
         let id = installed.body["pack"]["id"].as_str().unwrap().to_owned();
         assert_eq!(installed.body["pack"]["state"], "proposed");
         assert_eq!(installed.body["pack"]["enabled"], false);
-        assert!(installed.body["message"].as_str().unwrap().contains("approves"));
+        assert!(
+            installed.body["message"]
+                .as_str()
+                .unwrap()
+                .contains("approves")
+        );
 
         let refused = answer(&pool, Some(br#"{"action": "enable", "id": "x"}"#))
             .await
             .unwrap_err();
         assert!(matches!(refused, AerieError::NotFound(_)), "{refused:?}");
 
-        let offered = answer(&pool, Some(format!(r#"{{"action": "enable", "id": "{id}"}}"#).as_bytes()))
-            .await
-            .unwrap_err();
-        assert!(matches!(offered, AerieError::PolicyDenied(_)), "{offered:?}");
+        let offered = answer(
+            &pool,
+            Some(format!(r#"{{"action": "enable", "id": "{id}"}}"#).as_bytes()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(offered, AerieError::PolicyDenied(_)),
+            "{offered:?}"
+        );
 
-        let approved = answer(&pool, Some(format!(r#"{{"action": "approve", "id": "{id}"}}"#).as_bytes()))
-            .await
-            .unwrap();
+        let approved = answer(
+            &pool,
+            Some(format!(r#"{{"action": "approve", "id": "{id}"}}"#).as_bytes()),
+        )
+        .await
+        .unwrap();
         assert_eq!(approved.body["pack"]["state"], "approved");
         assert!(approved.body["pack"]["approved_by"].is_string());
 
-        let on = answer(&pool, Some(format!(r#"{{"action": "enable", "id": "{id}"}}"#).as_bytes()))
-            .await
-            .unwrap();
+        let on = answer(
+            &pool,
+            Some(format!(r#"{{"action": "enable", "id": "{id}"}}"#).as_bytes()),
+        )
+        .await
+        .unwrap();
         assert_eq!(on.body["pack"]["enabled"], true);
 
-        let removed = answer(&pool, Some(format!(r#"{{"action": "remove", "id": "{id}"}}"#).as_bytes()))
-            .await
-            .unwrap();
+        let removed = answer(
+            &pool,
+            Some(format!(r#"{{"action": "remove", "id": "{id}"}}"#).as_bytes()),
+        )
+        .await
+        .unwrap();
         assert_eq!(removed.body["removed"].as_str(), Some(id.as_str()));
 
         let unknown = answer(&pool, Some(br#"{"action": "activate", "id": "x"}"#))
             .await
             .unwrap_err();
-        assert!(unknown.message().contains("approve"), "{}", unknown.message());
+        assert!(
+            unknown.message().contains("approve"),
+            "{}",
+            unknown.message()
+        );
         let file = answer(&pool, Some(br#"{"action": "install"}"#))
             .await
             .unwrap_err();
-        assert!(file.message().contains("command line"), "{}", file.message());
+        assert!(
+            file.message().contains("command line"),
+            "{}",
+            file.message()
+        );
     }
 }

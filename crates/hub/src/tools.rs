@@ -2290,19 +2290,18 @@ impl Gate {
         if outcome.decision != Decision::Allowed {
             return outcome;
         }
-        let matched = match crate::rules::blocking(&self.pool, &self.subject, &call.name, action)
-            .await
-        {
-            Ok(matched) => matched,
-            Err(error) => {
-                return Outcome::refused(format!(
+        let matched =
+            match crate::rules::blocking(&self.pool, &self.subject, &call.name, action).await {
+                Ok(matched) => matched,
+                Err(error) => {
+                    return Outcome::refused(format!(
                     "the standing rules could not be read, so this was refused rather than risked: \
                      {}",
                     error.message()
                 ))
                 .with_risk(outcome.risk);
-            }
-        };
+                }
+            };
         let text = crate::rules::action_text(action);
         let settled = crate::rules::settle(outcome, matched.as_ref(), &text);
         crate::rules::audit(
@@ -5072,14 +5071,10 @@ mod tests {
             "tool": "run_host",
             "argv": ["git", "push", "--force", "origin", "main"]
         });
-        let id = aerie_store::privileges::request(
-            store.pool(),
-            &bot.name,
-            "run_host",
-            &allowed_action,
-        )
-        .await
-        .unwrap();
+        let id =
+            aerie_store::privileges::request(store.pool(), &bot.name, "run_host", &allowed_action)
+                .await
+                .unwrap();
         aerie_store::privileges::decide(
             store.pool(),
             &id,
@@ -5117,8 +5112,16 @@ mod tests {
         .unwrap();
         let after = gate.decide(&call, &allowed_action).await;
         assert_eq!(after.decision, Decision::Refused, "{}", after.content);
-        assert!(after.content.contains("never force-push"), "{}", after.content);
-        assert!(after.content.contains("git push --force"), "{}", after.content);
+        assert!(
+            after.content.contains("never force-push"),
+            "{}",
+            after.content
+        );
+        assert!(
+            after.content.contains("git push --force"),
+            "{}",
+            after.content
+        );
         assert_eq!(after.risk, "R2", "the class the gate decided is kept");
 
         // Every decision is a row: one allowed before the rule and one refused after it.

@@ -34,8 +34,8 @@
 //! task's declared type across every **enabled** pack. A task declares its type; the pack supplies
 //! the template and the evidence rule, and nothing else.
 
-use aerie_core::{AerieError, Result};
 use aerie_core::canonical::canonical_sha256_hex;
+use aerie_core::{AerieError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{AnyPool, Row};
@@ -748,9 +748,8 @@ mod tests {
     #[test]
     fn a_pack_that_names_a_capability_a_risk_class_or_a_policy_is_refused_by_name() {
         for key in ["capabilities", "risk", "policy"] {
-            let text = format!(
-                r#"{{"id": "x", "name": "X", "version": "1.0.0", "{key}": ["anything"]}}"#
-            );
+            let text =
+                format!(r#"{{"id": "x", "name": "X", "version": "1.0.0", "{key}": ["anything"]}}"#);
             let error = Pack::parse(&text).unwrap_err();
             assert!(
                 matches!(error, AerieError::PolicyDenied(_)),
@@ -833,7 +832,10 @@ mod tests {
             .bind(&row.id)
             .execute(&pool)
             .await;
-        assert!(bypass.is_err(), "the CHECK refuses an enabled unapproved pack");
+        assert!(
+            bypass.is_err(),
+            "the CHECK refuses an enabled unapproved pack"
+        );
 
         let approved = approve(&pool, &row.id, "owner").await.unwrap();
         assert_eq!(approved.state, STATE_APPROVED);
@@ -856,7 +858,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, AerieError::Invalid(_)), "{error:?}");
-        assert!(error.message().contains("already installed"), "{}", error.message());
+        assert!(
+            error.message().contains("already installed"),
+            "{}",
+            error.message()
+        );
         assert_eq!(list(&pool).await.unwrap().len(), 1);
 
         let text = document("generic", "1.0.1");
@@ -865,7 +871,11 @@ mod tests {
         install(&pool, &pack, SOURCE_BUILT_IN, &sha, &text)
             .await
             .unwrap();
-        assert_eq!(list(&pool).await.unwrap().len(), 2, "a new version is a new row");
+        assert_eq!(
+            list(&pool).await.unwrap().len(),
+            2,
+            "a new version is a new row"
+        );
     }
 
     #[tokio::test]
@@ -902,7 +912,10 @@ mod tests {
         assert_eq!(enabled(&pool).await.unwrap().len(), 2, "two packs are on");
 
         let change = task_template(&pool, "change").await.unwrap().unwrap();
-        assert_eq!(change.evidence, vec!["a diff".to_owned(), "a test run".to_owned()]);
+        assert_eq!(
+            change.evidence,
+            vec!["a diff".to_owned(), "a test run".to_owned()]
+        );
         let measure = task_template(&pool, "measure").await.unwrap().unwrap();
         assert_eq!(measure.title, "Measure");
         assert!(

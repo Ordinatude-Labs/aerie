@@ -204,9 +204,9 @@ pub async fn add(pool: &AnyPool, rule: &NewRule<'_>) -> Result<Rule> {
     .bind(created_at)
     .execute(pool)
     .await?;
-    get(pool, rule.name.trim())
-        .await?
-        .ok_or_else(|| AerieError::Storage("the rule was written and cannot be read back".to_owned()))
+    get(pool, rule.name.trim()).await?.ok_or_else(|| {
+        AerieError::Storage("the rule was written and cannot be read back".to_owned())
+    })
 }
 
 /// Returns one rule by name.
@@ -292,7 +292,10 @@ pub async fn set_enabled(pool: &AnyPool, name: &str, enabled: bool) -> Result<Ru
         )));
     }
     get(pool, name).await?.ok_or_else(|| {
-        AerieError::Storage(format!("the rule {:?} vanished while it was being changed", name.trim()))
+        AerieError::Storage(format!(
+            "the rule {:?} vanished while it was being changed",
+            name.trim()
+        ))
     })
 }
 
@@ -480,7 +483,11 @@ mod tests {
 
         let off = set_enabled(&pool, "no delete", false).await.unwrap();
         assert!(!off.enabled);
-        assert_eq!(list(&pool).await.unwrap().len(), 1, "switching off keeps the row");
+        assert_eq!(
+            list(&pool).await.unwrap().len(),
+            1,
+            "switching off keeps the row"
+        );
 
         let on = set_enabled(&pool, "no delete", true).await.unwrap();
         assert!(on.enabled);
@@ -535,7 +542,9 @@ mod tests {
 
         // `squad_of` needs a bot row, so the scope query is proved against a bot the store has.
         crate::test_support::insert_machine(&pool, "m1").await;
-        crate::bots::add(&pool, "deployer", "test-model", "").await.unwrap();
+        crate::bots::add(&pool, "deployer", "test-model", "")
+            .await
+            .unwrap();
 
         let rules = applicable(&pool, "deployer").await.unwrap();
         let names: Vec<&str> = rules.iter().map(|rule| rule.name.as_str()).collect();
@@ -559,7 +568,9 @@ mod tests {
             .unwrap();
         set_enabled(&pool, "no delete", false).await.unwrap();
         crate::test_support::insert_machine(&pool, "m1").await;
-        crate::bots::add(&pool, "worker", "test-model", "").await.unwrap();
+        crate::bots::add(&pool, "worker", "test-model", "")
+            .await
+            .unwrap();
         assert!(applicable(&pool, "worker").await.unwrap().is_empty());
     }
 }

@@ -2727,7 +2727,11 @@ pub enum PackAction {
     /// Install a pack as a proposal, from this binary or from a signed file.
     Install {
         /// The built-in pack to install. The one this build ships is `generic`.
-        #[arg(long = "built-in", conflicts_with = "file", required_unless_present = "file")]
+        #[arg(
+            long = "built-in",
+            conflicts_with = "file",
+            required_unless_present = "file"
+        )]
         builtin: Option<String>,
         /// A signed pack document.
         #[arg(long, conflicts_with = "builtin", required_unless_present = "builtin")]
@@ -12757,7 +12761,14 @@ async fn run_standing_rule(
                     "no standing rule called {name:?}"
                 )));
             }
-            append_audit(pool, Some(actor), None, "rule.removed", &json!({"name": name})).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "rule.removed",
+                &json!({"name": name}),
+            )
+            .await?;
             tracing::info!(name = %name, "rule removed");
             Ok(())
         }
@@ -14891,7 +14902,13 @@ mod tests {
         .unwrap();
         match cli.command {
             Command::StandingRule {
-                action: StandingRuleAction::Add { scope, scope_id, condition, .. },
+                action:
+                    StandingRuleAction::Add {
+                        scope,
+                        scope_id,
+                        condition,
+                        ..
+                    },
             } => {
                 assert_eq!(scope, "squad");
                 assert_eq!(scope_id.as_deref(), Some("release"));
@@ -14941,16 +14958,17 @@ mod tests {
 
     #[test]
     fn the_pack_commands_parse_and_install_names_one_source() {
-        let cli = Cli::try_parse_from(["aerie-hub", "pack", "install", "--built-in", "generic"])
-            .unwrap();
+        let cli =
+            Cli::try_parse_from(["aerie-hub", "pack", "install", "--built-in", "generic"]).unwrap();
         match cli.command {
             Command::Pack {
-                action: PackAction::Install {
-                    builtin,
-                    file,
-                    keys,
-                    sha256,
-                },
+                action:
+                    PackAction::Install {
+                        builtin,
+                        file,
+                        keys,
+                        sha256,
+                    },
             } => {
                 assert_eq!(builtin.as_deref(), Some("generic"));
                 assert!(file.is_none());
@@ -14976,7 +14994,13 @@ mod tests {
         .unwrap();
         match cli.command {
             Command::Pack {
-                action: PackAction::Install { builtin, file, keys, sha256 },
+                action:
+                    PackAction::Install {
+                        builtin,
+                        file,
+                        keys,
+                        sha256,
+                    },
             } => {
                 assert!(builtin.is_none());
                 assert_eq!(file.unwrap().to_string_lossy(), "lab.json");
@@ -14992,7 +15016,13 @@ mod tests {
         );
         assert!(
             Cli::try_parse_from([
-                "aerie-hub", "pack", "install", "--built-in", "generic", "--file", "x.json"
+                "aerie-hub",
+                "pack",
+                "install",
+                "--built-in",
+                "generic",
+                "--file",
+                "x.json"
             ])
             .is_err(),
             "the two sources are not both"

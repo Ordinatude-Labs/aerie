@@ -158,8 +158,8 @@ pub async fn audit(
         "rule": matched.map(|rule| rule.name.clone()),
         "scope": matched.map(|rule| rule.scope.clone()),
     });
-    if let Err(error) = aerie_store::audit::append_audit(pool, None, None, "rule.decision", &detail)
-        .await
+    if let Err(error) =
+        aerie_store::audit::append_audit(pool, None, None, "rule.decision", &detail).await
     {
         tracing::error!(%error, tool, "a rule decision could not be audited");
     }
@@ -191,7 +191,10 @@ mod tests {
         let refused = Outcome::refused("the person at this machine said no").with_risk("R2");
         let settled = settle(refused.clone(), Some(&permissive), "rm -rf /");
         assert_eq!(settled.decision, Decision::Refused);
-        assert_eq!(settled.content, refused.content, "the refusal is reported as it was");
+        assert_eq!(
+            settled.content, refused.content,
+            "the refusal is reported as it was"
+        );
         assert_eq!(settled.risk, "R2");
     }
 
@@ -201,7 +204,11 @@ mod tests {
         let allowed = Outcome::ran("wrote 12 bytes").with_risk("R2");
         let settled = settle(allowed, Some(&no_delete), "tracker delete /issues/7");
         assert_eq!(settled.decision, Decision::Refused);
-        assert!(settled.content.starts_with("refused: "), "{}", settled.content);
+        assert!(
+            settled.content.starts_with("refused: "),
+            "{}",
+            settled.content
+        );
         assert!(settled.content.contains("no delete"), "{}", settled.content);
         assert!(
             settled.content.contains("connector_write"),
@@ -223,14 +230,16 @@ mod tests {
 
     #[test]
     fn the_condition_is_matched_against_the_card_s_text_and_the_connector_s_operation() {
-        let action = serde_json::json!({"connector": "tracker", "op": "delete", "path": "/issues/7"});
+        let action =
+            serde_json::json!({"connector": "tracker", "op": "delete", "path": "/issues/7"});
         assert_eq!(action_text(&action), "tracker delete /issues/7");
         let argv = serde_json::json!({"argv": ["git", "push", "--force"]});
         assert_eq!(action_text(&argv), "git push --force");
         let path = serde_json::json!({"path": "notes/plan.md"});
         assert_eq!(action_text(&path), "notes/plan.md");
         // A connector's delete and its comment take the same path, so the operation is in the text.
-        let comment = serde_json::json!({"connector": "tracker", "op": "create", "path": "/issues/7"});
+        let comment =
+            serde_json::json!({"connector": "tracker", "op": "create", "path": "/issues/7"});
         assert_ne!(action_text(&action), action_text(&comment));
     }
 
