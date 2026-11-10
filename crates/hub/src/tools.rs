@@ -2387,26 +2387,52 @@ impl Gate {
         match aerie_store::privileges::standing(&self.pool, &self.subject, &call.name, action).await
         {
             Ok(Some(answer)) => {
-                // A single-use grant is spent before it is relied on, so two calls that race cannot
-                // both spend it. An `always` grant is not spent; the spend is asked anyway and
-                // answers false, which keeps the two in one path.
-                match aerie_store::privileges::spend(&self.pool, &self.subject, &call.name, action)
+                // A single-use grant is spent before it is relied on, and the call runs only when
+                // **this** call is the one that spent it. Two calls that raced past `standing` both
+                // see the unspent row; only one `UPDATE` changes a row, and the other is refused
+                // rather than running the same destructive action twice on one "Allow once".
+                // An `always` grant is not spent: it stands until it is revoked or expires.
+                if answer == aerie_store::privileges::Answer::Once {
+                    match aerie_store::privileges::spend(
+                        &self.pool,
+                        &self.subject,
+                        &call.name,
+                        action,
+                    )
                     .await
-                {
-                    Ok(_) => {
-                        crate::privileges::audit_use(
-                            &self.pool,
-                            &self.subject,
-                            &call.name,
-                            action,
-                            answer.as_str(),
-                            risk,
-                        )
-                        .await;
-                        return Outcome::ran(String::new()).with_risk(risk);
+                    {
+                        Ok(true) => {
+                            crate::privileges::audit_use(
+                                &self.pool,
+                                &self.subject,
+                                &call.name,
+                                action,
+                                answer.as_str(),
+                                risk,
+                            )
+                            .await;
+                            return Outcome::ran(String::new()).with_risk(risk);
+                        }
+                        Ok(false) => {
+                            return refused(
+                                "that single-use grant was spent by another call a moment ago; \
+                                 nothing ran, and a new card is needed for another attempt"
+                                    .to_owned(),
+                            );
+                        }
+                        Err(error) => return refused(error.message().to_owned()),
                     }
-                    Err(error) => return refused(error.message().to_owned()),
                 }
+                crate::privileges::audit_use(
+                    &self.pool,
+                    &self.subject,
+                    &call.name,
+                    action,
+                    answer.as_str(),
+                    risk,
+                )
+                .await;
+                return Outcome::ran(String::new()).with_risk(risk);
             }
             Ok(None) => {}
             Err(error) => return refused(error.message().to_owned()),
@@ -5114,6 +5140,70 @@ mod tests {
         store.close().await;
     }
 
+    /// One "Allow once" authorises exactly one execution, even when the tool loop asks twice at once.
+    ///
+    /// `MAX_PARALLEL` calls are run with `join_all`, so two calls for the same destructive action
+    /// reach `standing` together. Both see the unspent row. The fix is that only the call whose
+    /// `UPDATE` changed a row may run; before it, `spend` answered `true` whatever `rows_affected`
+    /// was and both calls ran. This test runs the two `decide`s concurrently rather than one after
+    /// the other, because the sequential case already could not spend twice.
+    #[tokio::test]
+    async fn one_single_use_grant_lets_exactly_one_of_two_concurrent_calls_run() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let action = serde_json::json!({"tool": "run_host", "argv": ["systemctl", "restart", "sshd"]});
+        let id = aerie_store::privileges::request(
+            store.pool(),
+            &bot.name,
+            "run_host",
+            &action,
+        )
+        .await
+        .unwrap();
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Once,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let gate = Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(100),
+        };
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: action.to_string(),
+        };
+        let (first, second) = tokio::join!(gate.decide(&call, &action), gate.decide(&call, &action));
+        let allowed = [&first, &second]
+            .iter()
+            .filter(|outcome| outcome.decision == Decision::Allowed)
+            .count();
+        assert_eq!(
+            allowed, 1,
+            "one `once` grant is one execution: first={:?} ({}) second={:?} ({})",
+            first.decision, first.content, second.decision, second.content
+        );
+        let refused = if first.decision == Decision::Refused {
+            &first
+        } else {
+            &second
+        };
+        assert!(
+            refused.content.contains("single-use grant was spent"),
+            "the loser says why it did not run: {}",
+            refused.content
+        );
+        store.close().await;
+    }
+
     /// A standing rule sits below the gate: it turns an allowed action into a refusal, and it cannot
     /// do anything at all to an action the gate refused.
     ///
@@ -5283,6 +5373,15 @@ mod tests {
         };
         let plain = gate.decide(&narrowed_call, &narrowed).await;
         assert_eq!(plain.decision, Decision::Allowed, "{}", plain.content);
+        // An `always` grant is not spent: the same action runs again under the same grant, which is
+        // the difference from `once` that the spend path must keep working.
+        let again = gate.decide(&narrowed_call, &narrowed).await;
+        assert_eq!(
+            again.decision,
+            Decision::Allowed,
+            "an `always` grant is not single-use: {}",
+            again.content
+        );
         store.close().await;
     }
 }

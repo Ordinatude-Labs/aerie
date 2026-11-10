@@ -250,10 +250,12 @@ pub async fn standing(
     Ok(row.and_then(|row| Answer::parse(&row.get::<String, _>("scope"))))
 }
 
-/// Spends a `once` grant, and returns whether there was one to spend.
+/// Spends a `once` grant, and returns whether **this call** spent one.
 ///
 /// Called immediately before the action runs, in the same breath: a grant that is checked and then
-/// spent a moment later is a grant two calls could both pass.
+/// spent a moment later is a grant two calls could both pass. The answer is the row count, not "a row
+/// was there when I looked": two calls that race both see the unspent row, and only the one whose
+/// `UPDATE` changed a row may run. The other gets `Ok(false)` and must not run.
 ///
 /// # Errors
 ///
@@ -275,12 +277,15 @@ pub async fn spend(pool: &AnyPool, subject: &str, tool: &str, action: &Value) ->
     let Some(id) = id else {
         return Ok(false);
     };
-    sqlx::query("UPDATE privileges SET consumed_at = $1 WHERE id = $2 AND consumed_at IS NULL")
-        .bind(now)
-        .bind(&id)
-        .execute(pool)
-        .await?;
-    Ok(true)
+    let changed = sqlx::query(
+        "UPDATE privileges SET consumed_at = $1 WHERE id = $2 AND consumed_at IS NULL",
+    )
+    .bind(now)
+    .bind(&id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(changed == 1)
 }
 
 /// Every request that is waiting, newest first.
