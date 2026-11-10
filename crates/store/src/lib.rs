@@ -33,6 +33,7 @@ pub mod bundles;
 pub mod calendar;
 pub mod capabilities;
 pub mod commit_status;
+pub mod connectors;
 pub mod context;
 pub mod conversations;
 pub mod cost_anomaly;
