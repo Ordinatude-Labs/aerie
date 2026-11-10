@@ -162,41 +162,52 @@ pub fn settle(config: &AgentConfig, machine_id: &str, data_dir: &Path) -> Result
     // and where those bytes are read from — the live file or the kept copy — is not a difference
     // in privilege. A separate grant kind would be a second verifier for one decision.
     let mut rolled_back = Vec::new();
-    let mut candidates: Vec<(String, String)> = Vec::new();
-    for entry in persist::read_baseline(data_dir)? {
-        for version in persist::versions(data_dir, &entry.path)? {
-            candidates.push((entry.path.clone(), version.sha256));
-        }
-    }
-    for grant in &held {
-        let approval_id = grant.body.approval_id.clone();
-        let Some((path, version)) = candidates.iter().find(|(path, version)| {
-            let argv = aerie_policy::grant::persist_argv(path, version);
-            grant.body.machine_id == machine_id
-                && grant.body.action_hash == aerie_policy::grant::action_hash(&argv)
-        }) else {
-            continue;
-        };
-        let argv = aerie_policy::grant::persist_argv(path, version);
-        if let Err(error) = crate::transport::pty::verify_grant(config, machine_id, &argv, grant) {
-            tracing::warn!(%error, path = %path, "a persistence rollback grant was refused");
-            continue;
-        }
-        if crate::transport::pty::grant_used(config, &approval_id)? {
-            continue;
-        }
-        // A refused rollback is logged and the grant is left alone: the baseline is untouched, so
-        // the client that asked still has its approval and the next check is the guard's own.
-        match persist::rollback(data_dir, path, version, &approval_id, config.persist.history_keep)
-        {
-            Ok(Some(done)) => {
-                crate::transport::pty::record_grant(config, &approval_id)?;
-                persist::forget_grant(data_dir, &approval_id)?;
-                rolled_back.push(done);
+    if !held.is_empty() {
+        // The candidates exist so a grant can be matched without reversing its action hash: a
+        // granted hash is that of a version this machine keeps, and the path comes with it.
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        for entry in persist::read_baseline(data_dir)? {
+            for version in persist::versions(data_dir, &entry.path)? {
+                candidates.push((entry.path.clone(), version.sha256));
             }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, path = %path, version = %version, "a rollback was refused");
+        }
+        for grant in &held {
+            let approval_id = grant.body.approval_id.clone();
+            let Some((path, version)) = candidates.iter().find(|(path, version)| {
+                let argv = aerie_policy::grant::persist_argv(path, version);
+                grant.body.machine_id == machine_id
+                    && grant.body.action_hash == aerie_policy::grant::action_hash(&argv)
+            }) else {
+                continue;
+            };
+            let argv = aerie_policy::grant::persist_argv(path, version);
+            if let Err(error) =
+                crate::transport::pty::verify_grant(config, machine_id, &argv, grant)
+            {
+                tracing::warn!(%error, path = %path, "a persistence rollback grant was refused");
+                continue;
+            }
+            if crate::transport::pty::grant_used(config, &approval_id)? {
+                continue;
+            }
+            // A refused rollback is logged and the grant is left alone: the baseline is untouched,
+            // so the client that asked still has its approval and the next check is the guard's own.
+            match persist::rollback(
+                data_dir,
+                path,
+                version,
+                &approval_id,
+                config.persist.history_keep,
+            ) {
+                Ok(Some(done)) => {
+                    crate::transport::pty::record_grant(config, &approval_id)?;
+                    persist::forget_grant(data_dir, &approval_id)?;
+                    rolled_back.push(done);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, path = %path, version = %version, "a rollback was refused");
+                }
             }
         }
     }
