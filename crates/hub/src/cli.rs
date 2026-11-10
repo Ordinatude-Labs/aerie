@@ -6536,6 +6536,37 @@ pub enum PersistAction {
         #[arg(long, default_value_t = 3600)]
         ttl: u64,
     },
+    /// List the baselines a machine replaced and still holds a copy of.
+    Versions {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+        /// Only this path. Without it, every protected path's kept versions are listed.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Put a kept version of one protected file back.
+    ///
+    /// This issues the same signed single-use grant an approval does, bound to the path and to
+    /// the SHA-256 of the version to restore, so a rollback is not a way to write a file without
+    /// one. The agent keeps the baseline it replaces, so a rollback can be rolled back.
+    Rollback {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+        /// The absolute path on that machine.
+        #[arg(long)]
+        path: String,
+        /// The SHA-256 of the version to restore, from `aerie-hub persist versions`.
+        #[arg(long)]
+        version: String,
+        /// Why it is being rolled back. One line, recorded in the audit chain.
+        #[arg(long)]
+        reason: String,
+        /// How long the approval stays valid, in seconds.
+        #[arg(long, default_value_t = 3600)]
+        ttl: u64,
+    },
 }
 
 /// The age at which a report no longer names the live content.
@@ -6714,6 +6745,39 @@ async fn persist(data_dir: &Path, pool: &sqlx::AnyPool, action: PersistAction) -
             hash,
             ttl,
         } => persist_approve(data_dir, pool, &machine, &path, hash, ttl).await,
+        PersistAction::Versions { machine, path } => {
+            let machine_id = aerie_core::MachineId::parse(&machine)?.to_string();
+            let rows: Vec<(String, aerie_store::persist_approvals::Kept)> = match path {
+                Some(path) => aerie_store::persist_approvals::versions(pool, &machine_id, &path)
+                    .await?
+                    .into_iter()
+                    .map(|version| (machine_id.clone(), version))
+                    .collect(),
+                None => aerie_store::persist_approvals::all_versions(pool)
+                    .await?
+                    .into_iter()
+                    .filter(|(machine, _)| *machine == machine_id)
+                    .collect(),
+            };
+            if rows.is_empty() {
+                println!("{machine_id} has reported no kept version; nothing has replaced a baseline");
+                return Ok(());
+            }
+            for (_, version) in rows {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    version.path, version.version_hash, version.replaced_by, version.replaced_at
+                );
+            }
+            Ok(())
+        }
+        PersistAction::Rollback {
+            machine,
+            path,
+            version,
+            reason,
+            ttl,
+        } => persist_rollback(data_dir, pool, &machine, &path, &version, &reason, ttl).await,
     }
 }
 
@@ -6804,6 +6868,107 @@ async fn persist_approve(
     eprintln!(
         "the agent picks this up on its next report, within a minute; it makes the live content \
          the baseline and records persist.approved"
+    );
+    Ok(())
+}
+
+/// Issues one persistence rollback.
+///
+/// A rollback writes a file on the machine, so it goes through the same path an approval does:
+/// the same owner, the same Ed25519 key, the same single-use grant, and the same `persist_grants`
+/// row. The grant names the path and the SHA-256 of the version to restore, which is exactly the
+/// authorization "content with this hash may become the protected content of this path"; the
+/// agent decides that the bytes come from its kept copy rather than from the live file.
+///
+/// A version the hub never heard of is refused here. There is nothing the machine could restore,
+/// and an approval nobody can spend is worse than a sentence that says so.
+async fn persist_rollback(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    machine: &str,
+    path: &str,
+    version: &str,
+    reason: &str,
+    ttl: u64,
+) -> Result<()> {
+    let machine_id = aerie_core::MachineId::parse(machine)?.to_string();
+    aerie_store::jobs::machine_status(pool, &machine_id).await?;
+    if !path.starts_with('/') {
+        return Err(AerieError::Invalid(format!(
+            "{path} is not an absolute path, and a baseline holds absolute paths only"
+        )));
+    }
+    let version = version.trim().to_ascii_lowercase();
+    if version.len() != 64 || !version.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(AerieError::Invalid(
+            "the version is not a SHA-256 in hex".to_owned(),
+        ));
+    }
+    if reason.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a rollback needs a reason: one line saying why the previous copy is being put back"
+                .to_owned(),
+        ));
+    }
+    if !aerie_store::persist_approvals::kept(pool, &machine_id, path, &version).await? {
+        return Err(AerieError::Invalid(format!(
+            "{machine_id} has reported no kept version {version} of {path}, so there is nothing \
+             to restore; a change that was never approved has no previous copy. Run \
+             `aerie-hub persist versions --machine {machine_id} --path {path}` to see what is kept"
+        )));
+    }
+    let ttl = i64::try_from(ttl)
+        .map_err(|_| AerieError::Invalid("the lifetime is too large".to_owned()))?;
+    let owner = current_owner(pool).await?;
+    let argv = aerie_policy::grant::persist_argv(path, &version);
+    let action_hash = aerie_policy::grant::action_hash(&argv);
+    let master = open_master_key(data_dir)?;
+    let id = aerie_store::approvals::issue(
+        pool,
+        &master,
+        &machine_id,
+        &action_hash,
+        &owner.user_id.to_string(),
+        ttl,
+    )
+    .await?;
+    let expires_at = aerie_core::now_unix().saturating_add(ttl);
+    aerie_store::persist_approvals::record_grant(
+        pool,
+        &id,
+        &machine_id,
+        path,
+        &version,
+        expires_at,
+    )
+    .await?;
+    // The reason lives here and in the agent's `persist.rolled_back`, and the approval identifier
+    // is how an auditor reads the two together. Neither row holds a line of the file.
+    aerie_store::append_audit(
+        pool,
+        Some(&owner.user_id.to_string()),
+        Some(&machine_id),
+        "persist.rollback_issued",
+        &json!({
+            "path": path,
+            "version": version,
+            "approval_id": id,
+            "reason": reason,
+            "expires_at": expires_at,
+        }),
+    )
+    .await?;
+    tracing::info!(
+        approval_id = %id,
+        machine_id = %machine_id,
+        path,
+        version = %version,
+        "persistence rollback approved"
+    );
+    println!("{id}");
+    eprintln!(
+        "the agent picks this up on its next report, within a minute; it restores the kept copy \
+         and records persist.rolled_back"
     );
     Ok(())
 }
@@ -16606,6 +16771,141 @@ mod budget_tests {
         let keys = aerie_store::api_keys::list(store.pool()).await.unwrap();
         assert_eq!(keys.len(), 2);
         assert!(keys.iter().all(|key| key.owner.as_deref() == Some("rev")));
+        store.close().await;
+    }
+
+    /// A hub with an owner, a machine, and a version the machine is holding.
+    async fn rollback_fixture() -> (tempfile::TempDir, Store, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let machine = "00000000-0000-4000-8000-0000000000aa".to_owned();
+        aerie_store::test_support::insert_machine(store.pool(), &machine).await;
+        let path = "/home/owner/.ssh/authorized_keys".to_owned();
+        let version = aerie_core::hash::sha256_hex(b"ssh-ed25519 AAAA owner\n");
+        aerie_store::persist_approvals::record_history(
+            store.pool(),
+            &machine,
+            &[aerie_store::persist_approvals::Kept {
+                path: path.clone(),
+                version_hash: version.clone(),
+                replaced_at: aerie_core::now_unix() - 60,
+                replaced_by: "approval-1".to_owned(),
+            }],
+        )
+        .await
+        .unwrap();
+        (dir, store, path, version)
+    }
+
+    #[tokio::test]
+    async fn a_rollback_to_a_version_the_hub_has_not_heard_of_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let machine = "00000000-0000-4000-8000-0000000000aa";
+        aerie_store::test_support::insert_machine(store.pool(), machine).await;
+        // A change that was never approved replaced no baseline, so the machine keeps no version
+        // and there is nothing to restore. The guard refuses the change itself; this refuses the
+        // rollback before an approval nobody could spend exists.
+        let never = "aa".repeat(32);
+        let error = persist_rollback(
+            dir.path(),
+            store.pool(),
+            machine,
+            "/home/owner/.ssh/authorized_keys",
+            &never,
+            "put the old key back",
+            600,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "invalid");
+        assert!(
+            error.to_string().contains("nothing to restore"),
+            "the refusal did not say why: {error}"
+        );
+        assert!(
+            aerie_store::persist_approvals::list(store.pool(), machine)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a refused rollback issued a grant"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_rollback_issues_the_grant_an_approval_would_and_records_the_reason() {
+        let (dir, store, path, version) = rollback_fixture().await;
+        let machine = "00000000-0000-4000-8000-0000000000aa";
+        aerie_store::MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
+        persist_rollback(
+            dir.path(),
+            store.pool(),
+            machine,
+            &path,
+            &version,
+            "remove the key that was added by mistake",
+            600,
+        )
+        .await
+        .unwrap();
+
+        let grants = aerie_store::persist_approvals::list(store.pool(), machine)
+            .await
+            .unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].path, path);
+        assert_eq!(grants[0].live_hash, version);
+        let row = aerie_store::approvals::get(store.pool(), &grants[0].approval_id)
+            .await
+            .unwrap()
+            .expect("the grant names an approval");
+        // The rollback travels in the approval's own action space: it is the same grant an
+        // approval of this content would carry, and not a second kind that a second verifier
+        // would have to understand.
+        assert_eq!(
+            row.action_hash,
+            aerie_policy::grant::action_hash(&aerie_policy::grant::persist_argv(&path, &version))
+        );
+        assert!(row.consumed_at.is_none(), "the grant is single use, not spent");
+
+        // The audit row carries the approval, the version, and the reason, and no content.
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'persist.rollback_issued'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(detail.contains(&version), "{detail}");
+        assert!(detail.contains(&grants[0].approval_id), "{detail}");
+        assert!(detail.contains("remove the key that was added by mistake"), "{detail}");
+        assert!(!detail.contains("ssh-ed25519"), "{detail}");
+        assert!(!detail.contains("AAAA"), "{detail}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_rollback_without_a_reason_is_refused() {
+        let (dir, store, path, version) = rollback_fixture().await;
+        let machine = "00000000-0000-4000-8000-0000000000aa";
+        aerie_store::MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
+        let error = persist_rollback(dir.path(), store.pool(), machine, &path, &version, "  ", 600)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "invalid");
+        assert!(error.to_string().contains("reason"), "{error}");
+        assert!(
+            aerie_store::persist_approvals::list(store.pool(), machine)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         store.close().await;
     }
 }
