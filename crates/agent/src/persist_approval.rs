@@ -185,12 +185,19 @@ pub fn settle(config: &AgentConfig, machine_id: &str, data_dir: &Path) -> Result
         if crate::transport::pty::grant_used(config, &approval_id)? {
             continue;
         }
-        if let Some(done) =
-            persist::rollback(data_dir, path, version, &approval_id, config.persist.history_keep)?
+        // A refused rollback is logged and the grant is left alone: the baseline is untouched, so
+        // the client that asked still has its approval and the next check is the guard's own.
+        match persist::rollback(data_dir, path, version, &approval_id, config.persist.history_keep)
         {
-            crate::transport::pty::record_grant(config, &approval_id)?;
-            persist::forget_grant(data_dir, &approval_id)?;
-            rolled_back.push(done);
+            Ok(Some(done)) => {
+                crate::transport::pty::record_grant(config, &approval_id)?;
+                persist::forget_grant(data_dir, &approval_id)?;
+                rolled_back.push(done);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, path = %path, version = %version, "a rollback was refused");
+            }
         }
     }
     // Everything a grant did not cover, which now includes every approved path only if
@@ -432,5 +439,126 @@ mod tests {
         let settled = settle(&config, "m-1", &data).unwrap();
         assert!(settled.approved.is_empty());
         assert_eq!(settled.reverted.len(), 1);
+    }
+
+    /// Records a baseline, approves a change, and returns the hash of the baseline the approval
+    /// replaced — the version a rollback would name.
+    fn approved_once(
+        dir: &Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf, String, SigningKey) {
+        let file = protected(dir.join("data").as_path());
+        let data = dir.join("data");
+        persist::record(&data, &[file.display().to_string()], persist::DEFAULT_HISTORY_KEEP).unwrap();
+        let previous = persist::read_baseline(&data).unwrap()[0].sha256.clone();
+        std::fs::write(&file, b"ssh-ed25519 AAAA approved\n").unwrap();
+        persist::approve(&data, &file.display().to_string(), "approval-1", 10).unwrap();
+        let key = SigningKey::generate(&mut OsRng);
+        (file, data, previous, key)
+    }
+
+    #[test]
+    fn a_rollback_grant_restores_the_previous_copy_and_audits_without_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, data, previous, key) = approved_once(dir.path());
+        // The file changed again with nothing to approve it; the rollback is a decision about the
+        // baseline and not about this edit, and the edit is discarded with the baseline.
+        std::fs::write(&file, b"ssh-ed25519 DDDD unapproved\n").unwrap();
+        let config = config_with_key(&data, &key, "key-1");
+        persist::add_grants(
+            &data,
+            &[grant(&key, "key-1", &file.display().to_string(), &previous)],
+        )
+        .unwrap();
+
+        let settled = settle(&config, "m-1", &data).unwrap();
+        assert_eq!(settled.rolled_back.len(), 1, "the version was not restored");
+        assert!(settled.approved.is_empty(), "a rollback is not an approval");
+        assert!(settled.reverted.is_empty(), "the rollback settled the file");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"ssh-ed25519 AAAA owner\n",
+            "the kept copy was not written back"
+        );
+        assert_eq!(
+            persist::read_baseline(&data).unwrap()[0].sha256,
+            previous,
+            "the restored content did not become the baseline"
+        );
+        // The rollback grant is spent exactly like an approval.
+        assert!(crate::transport::pty::grant_used(&config, "a-1").unwrap());
+        assert!(persist::grants(&data).unwrap().is_empty());
+        // The approved content it replaced is kept, so the rollback can be rolled back.
+        let kept = persist::versions(&data, &file.display().to_string()).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].replaced_by, "a-1");
+
+        // The audit row names the approval and the version, and no line of either file.
+        let rows = audit_rows(&settled);
+        let (action, detail) = rows
+            .iter()
+            .find(|(action, _)| *action == "persist.rolled_back")
+            .expect("a rollback owes an audit row");
+        assert_eq!(*action, "persist.rolled_back");
+        let text = detail.to_string();
+        assert!(text.contains("a-1"), "{text}");
+        assert!(text.contains(&previous), "{text}");
+        assert!(!text.contains("ssh-ed25519"), "{text}");
+        assert!(!text.contains("AAAA"), "{text}");
+    }
+
+    #[test]
+    fn a_rollback_grant_for_a_version_this_machine_does_not_keep_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = protected(dir.path().join("data").as_path());
+        let data = dir.path().join("data");
+        persist::record(&data, &[file.display().to_string()], persist::DEFAULT_HISTORY_KEEP).unwrap();
+        std::fs::write(&file, b"ssh-ed25519 AAAA intruder\n").unwrap();
+        let key = SigningKey::generate(&mut OsRng);
+        let config = config_with_key(&data, &key, "key-1");
+        // No approval has ever replaced this path's baseline, so there is no kept version and
+        // nothing to restore. The grant covers no file and the change is put back.
+        let never = aerie_core::hash::sha256_hex(b"a change nobody approved\n");
+        persist::add_grants(
+            &data,
+            &[grant(&key, "key-1", &file.display().to_string(), &never)],
+        )
+        .unwrap();
+
+        let settled = settle(&config, "m-1", &data).unwrap();
+        assert!(settled.rolled_back.is_empty());
+        assert!(settled.approved.is_empty());
+        assert_eq!(settled.reverted.len(), 1);
+        assert_eq!(std::fs::read(&file).unwrap(), b"ssh-ed25519 AAAA owner\n");
+        // The grant is not spent, because it did not do anything: it expires like any other.
+        assert!(!crate::transport::pty::grant_used(&config, "a-1").unwrap());
+    }
+
+    #[test]
+    fn a_rollback_grant_naming_an_edited_kept_copy_is_refused_and_the_guard_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, data, previous, key) = approved_once(dir.path());
+        let config = config_with_key(&data, &key, "key-1");
+        // A kept copy that can be edited is not a history, and this is the one reader that would
+        // write an edited copy over a live file.
+        std::fs::write(
+            persist::history_dir(&data).join(&previous),
+            b"ssh-ed25519 EVIL\n",
+        )
+        .unwrap();
+        persist::add_grants(
+            &data,
+            &[grant(&key, "key-1", &file.display().to_string(), &previous)],
+        )
+        .unwrap();
+
+        let settled = settle(&config, "m-1", &data).unwrap();
+        assert!(settled.rolled_back.is_empty(), "an edited copy was used");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"ssh-ed25519 AAAA approved\n",
+            "an edited kept copy reached the live file"
+        );
+        // The refusal is not fatal: the guard's own check ran and found the baseline in place.
+        assert!(settled.reverted.is_empty());
     }
 }
