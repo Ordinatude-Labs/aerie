@@ -796,9 +796,17 @@ impl Admin {
 
     /// Resolves a model-supplied path inside the workspace, or refuses.
     ///
-    /// The check is on the **joined** path and not on the string: `../..` is refused, and so is a
-    /// symbolic link whose target is outside, because the parent is canonicalised before the join.
+    /// The first check is lexical and runs on the string before the join: an absolute path, a `..`
+    /// component, or a Windows drive prefix is refused by name, so `../..` cannot walk out. The
+    /// second check is real: the nearest existing ancestor of the joined path is canonicalised and
+    /// must still sit inside the canonical workspace, so a symbolic link somebody left in the way
+    /// is a refusal rather than a directory outside the workspace. The joined path itself is
+    /// returned unchanged, so a file that does not exist yet is still created by its own name.
     /// A workspace is the whole of a bot's reach (ADR 0045), so this is the line.
+    ///
+    /// The residual risk is a link created **after** this check and before the admin channel opens
+    /// the path (TOCTOU), and a link below a directory this process cannot see — both need write
+    /// access inside the workspace to begin with.
     fn resolve(&self, path: &str) -> std::result::Result<std::path::PathBuf, String> {
         let relative = std::path::Path::new(path.trim());
         if relative.is_absolute() {
@@ -820,7 +828,34 @@ impl Admin {
                 "{part:?} is a drive, which this machine has no use for"
             ));
         }
-        Ok(self.workspace.join(relative))
+        let joined = self.workspace.join(relative);
+        // The check is on the filesystem, not on the string. A missing workspace (a first run
+        // before anything has been created) has nothing to canonicalise and keeps the lexical
+        // answer; every existing ancestor must resolve inside the root.
+        if let Ok(root) = self.workspace.canonicalize() {
+            let mut ancestor = joined.as_path();
+            let existing = loop {
+                if ancestor.exists() {
+                    break Some(ancestor);
+                }
+                match ancestor.parent() {
+                    Some(parent) if parent != ancestor => ancestor = parent,
+                    _ => break None,
+                }
+            };
+            if let Some(existing) = existing {
+                let real = existing.canonicalize().map_err(|e| {
+                    format!("{} could not be resolved: {e}", existing.display())
+                })?;
+                if !real.starts_with(&root) {
+                    return Err(format!(
+                        "{path:?} resolves to {}, which is outside the bot's workspace",
+                        real.display()
+                    ));
+                }
+            }
+        }
+        Ok(joined)
     }
 
     /// Asks the admin channel one question.
@@ -3584,6 +3619,34 @@ mod tests {
             let reason = admin.resolve(refused).unwrap_err();
             assert!(!reason.is_empty(), "{refused:?} is refused with a reason");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_inside_the_workspace_to_outside_it_is_refused() {
+        // The lexical rule cannot see a link: `escape/passwd` has no `..` in it. The real check
+        // canonicalises the nearest existing ancestor and refuses when it lands outside the root.
+        // This failed before the check existed — `resolve` returned the joined path — and a file
+        // written through it landed outside the workspace, which is the one thing ADR 0045 forbids.
+        let dir = tempfile::tempdir().unwrap();
+        let admin = admin(dir.path());
+        std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
+        std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside"), dir.path().join("workspace/escape"))
+            .unwrap();
+        let refused = admin.resolve("escape/passwd").unwrap_err();
+        assert!(refused.contains("outside the bot's workspace"), "{refused}");
+        // A link that stays inside is still a path the bot may use.
+        std::fs::create_dir_all(dir.path().join("workspace/real")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("workspace/real"),
+            dir.path().join("workspace/inside"),
+        )
+        .unwrap();
+        assert_eq!(
+            admin.resolve("inside/file.txt").unwrap(),
+            dir.path().join("workspace/inside/file.txt")
+        );
     }
 
     #[tokio::test]
