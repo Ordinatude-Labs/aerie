@@ -1,0 +1,137 @@
+{
+  "id": "it-operations",
+  "name": "IT operations",
+  "version": "1.0.0",
+  "description": "Service state checks, change windows, and log collection. The preset names a placeholder host: replace it with yours before enabling it.",
+  "roles": [
+    {
+      "id": "coordinator",
+      "title": "Change coordinator",
+      "instructions": "Decide what work happens in which window, and hold changes that are not inside one. You do not apply a change yourself."
+    },
+    {
+      "id": "worker",
+      "title": "Operator",
+      "instructions": "Apply the change the task names, on the machine it names, and record the state before and after. Nothing outside the change window."
+    },
+    {
+      "id": "reviewer",
+      "title": "Service verifier",
+      "instructions": "Check the service after the change: is it up, is it answering, is the state what the change intended? Record what you measured, not what you expected."
+    }
+  ],
+  "aliases": [
+    {
+      "alias": "supervisor",
+      "role": "coordinator"
+    },
+    {
+      "alias": "operator",
+      "role": "worker"
+    },
+    {
+      "alias": "verifier",
+      "role": "reviewer"
+    }
+  ],
+  "task_types": [
+    {
+      "id": "change",
+      "title": "Apply a change",
+      "evidence": [
+        "the state before the change",
+        "the command or the steps applied",
+        "the state after, and the check that shows it"
+      ]
+    },
+    {
+      "id": "investigate",
+      "title": "Investigate an outage",
+      "evidence": [
+        "when it started, and what changed then",
+        "the logs from that window",
+        "the first error, quoted"
+      ]
+    },
+    {
+      "id": "verify",
+      "title": "Check a service",
+      "evidence": [
+        "the check that was run and its output",
+        "the time it was run, because a service state is a moment"
+      ]
+    },
+    {
+      "id": "collect",
+      "title": "Collect logs",
+      "evidence": [
+        "the range collected",
+        "where the artefact is",
+        "the machine it came from"
+      ]
+    }
+  ],
+  "workspace_files": [
+    {
+      "path": "CHANGES.md",
+      "content": "# Changes\n\n| Window | Change | Applied by | State after |\n|---|---|---|---|\n"
+    },
+    {
+      "path": "SERVICES.md",
+      "content": "# Services\n\n| Service | Host | How to check | Expected state |\n|---|---|---|---|\n"
+    }
+  ],
+  "prompts": [
+    {
+      "id": "change-window",
+      "text": "Before applying anything, say which change window this is in and who approved it. A change outside a window is refused by naming the window, not by quietly proceeding."
+    },
+    {
+      "id": "rollback-plan",
+      "text": "Every change states how it is undone before it is applied. If you cannot write that sentence, the change is not ready."
+    }
+  ],
+  "checklists": [
+    {
+      "id": "before-a-change",
+      "items": [
+        "the change is inside an approved window",
+        "the state before is recorded",
+        "the rollback is written down",
+        "the service check that proves it worked is chosen in advance"
+      ]
+    },
+    {
+      "id": "after-a-change",
+      "items": [
+        "the service answers",
+        "the state is what the change intended",
+        "the before and after are both in CHANGES.md",
+        "a verifier who is not the operator confirmed it"
+      ]
+    }
+  ],
+  "connector_presets": [
+    {
+      "name": "a-ticketing-system",
+      "host": "api.example.test",
+      "path_prefixes": [
+        "/api",
+        "/v2"
+      ],
+      "credential": "ticket_token",
+      "enabled": false
+    }
+  ],
+  "sandbox_profile": {
+    "name": "it-operations",
+    "network": "hub"
+  },
+  "example_routines": [
+    {
+      "name": "what-changed-yesterday",
+      "instructions": "Read yesterday's change log, list each change with who applied it and whether its service check passed, and act on nothing.",
+      "enabled": false
+    }
+  ]
+}

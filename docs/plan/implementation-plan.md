@@ -4550,6 +4550,7 @@ notification channel, and where fuzzing runs — are decided in
 | 336 | A first run could be refused by the platform credential store when the session bus stopped answering between the usability probe and the key write: the probe is a fact about one moment and the write is about the next, and under load the two disagreed. | When the store refuses the key and **nothing is sealed**, the key goes to a file with a warning; when something is sealed the refusal stays, because a file key would leave every sealed value unreadable. `a_file_key_is_readable_only_by_this_account_and_is_made_once` proves the mode and that a second call returns the existing key. | 7.49.290 |
 | 337 | §7.15 gave external integrations a rule for every part and the tree gave them no code: no connector row, no scope, no deny list, no place a request or a write was recorded, and "only the integrator holds write tokens" had no way to be true that did not read a role. | `connectors`, `connector_assignments`, `connector_deny`, and `connector_requests` (migration `0123`); `crates/store/src/connectors.rs` for the six operations, the scope, the deny list that is checked first, the credential reference in the lab's grammar, a refused credential in a query string, the queue with one running write per connector, and pacing counted from the rows; `crates/hub/src/connector.rs` for the template, the header credential, the loopback transport path through `crates/hub/src/http.rs`, the read-only retry, and the `requests.md` append through `squad_workspace::write`; `connector_list` (R0), `connector_read` (R1, allowed by assignment), and `connector_write` (R2 through `Gate`, bound to connector, operation, path, and body hash). **The role is a label and the assignment is the authority**: `connector_assignments.may_write` is what offers a write credential, and no code path reads a role. Not built, and said in `docs/operations/connectors.md`: the optional adapters, a signed adapter plugin, outbound webhooks, a JSON Schema validator, and a hub route or window panel. Evidence: store `the_deny_list_beats_the_allow_list_and_the_refusal_names_the_entry`, `a_prefix_matches_on_a_segment_boundary_and_case_insensitively`, `a_target_outside_the_connectors_scope_is_refused`, `a_private_address_needs_the_connector_to_say_so`, `a_credential_is_a_reference_and_a_value_is_refused`, `a_credential_in_a_url_query_string_is_refused`, `a_path_value_cannot_escape_the_template`, `an_assignment_grants_a_write_and_a_role_grants_nothing`, `a_write_assignment_on_a_connector_with_no_write_credential_is_refused`, `writes_queue_serialise_and_are_rate_limited_naming_the_bound`, `a_write_stores_the_request_the_response_the_status_and_the_id`, `the_operations_name_the_interface_and_the_retry_rule`; hub `a_read_reaches_a_loopback_server_and_the_row_stores_the_answer`, `a_credential_is_sent_in_a_header_and_never_stored_in_the_log`, `a_denied_host_is_refused_before_a_connection_is_opened`, `a_target_outside_the_connectors_scope_is_refused_before_a_connection`, `a_write_is_sent_once_and_a_read_is_retried_once`, `a_read_is_retried_once_when_the_first_attempt_fails`, `a_delete_needs_the_connector_to_allow_it`, `the_response_schema_checks_the_keys_it_requires`, `a_webhook_is_inbound_and_this_module_never_sends_one`, `the_requests_log_is_appended_through_the_workspace_and_never_rewritten`, `a_connector_write_needs_an_assignment_and_then_a_person`. | 7.49.291 |
 | 338 | §7.19 gave a pack a `signature` and a `key_id` and the tree verified neither: the store refused a file pack only for being *unsigned*, so a forged signature, an unknown signing key, or a document edited after signing would all have installed, and not one of the seven packs the design names existed. | `crates/hub/src/packs.rs` verifies a pack with `aerie_installer::signature::verify_detached` over the canonical JSON of `Pack::canonical_value` — the same function and the same exclusion rule the plugin manifest and the release path use — against the public key named with `--key`, whose `aerie_store::hub_keys::identifier` must equal the document's `key_id`; an optional `--sha256` pin is compared beside the document because the hash is inside the signed content and not a field of it. A bad signature, an unknown key, a missing signature or key id, and a mismatched pin are each refused with a sentence and no row (`a_signature_by_a_key_this_hub_does_not_hold_is_refused_in_a_sentence`, `a_document_edited_after_signing_does_not_verify_and_is_refused`, `a_pinned_hash_that_does_not_match_the_document_is_refused`, `a_document_with_no_signature_or_no_key_id_is_refused_from_a_file`). The built-in Generic pack is `include_str!`-ed and accepted unsigned for that reason alone, while the same bytes as a file are refused (`a_file_install_of_the_built_in_document_is_refused_because_it_is_unsigned`); it carries §7.19's seven task types with the evidence the table names, roles, aliases, workspace files, prompts, checklists, a sandbox preset, and a connector preset and routine that are both off (`the_built_in_generic_pack_is_the_one_this_build_ships_and_it_is_proposed_unsigned`). `GET`/`POST /packs` and `aerie-hub pack list|install|approve|enable|disable|remove` keep install, approve, and enable three verbs (`the_route_lists_installs_approves_and_enables_in_three_answers`, `the_pack_commands_parse_and_install_names_one_source`). Not built, and said in `docs/operations/packs.md`: **six of the seven packs the design names are not shipped** and are content a person authors and installs, the wizard's question (adding a field to `SetupForm` breaks `crates/desktop/tests/first_run.rs`, and it would preselect nothing today), no window panel, no task that resolves its type to a template, and no signing-key revocation list. The store half this rides on was committed incomplete — no `pub mod packs;`, no Postgres twin, and a test that asserted the first install fails — and is repaired in the same branch (`both_dialects_ship_the_same_migrations`, `a_second_install_of_one_version_is_refused_and_another_version_is_a_new_row`). | 7.49.292 |
+| 340 | The six domain packs §7.19 names were never authored, so a person choosing Software development or Support at first run got Generic's templates and nothing that knew what a diff or a ticket was. | Seven documents compiled into the binary — software development, IT operations, electrical engineering and lab, security operations, support, research and data — each with roles and aliases, task types with §7.19's evidence, workspace templates, prompt fragments, checklists, a sandbox preset, and one connector preset and one example routine **off**. Nothing activates: install proposes, a person approves, a person enables, and a file pack still must be signed. `every_built_in_pack_ships_unsigned_proposed_and_with_its_proposals_off` parses and checks all seven. | 7.49.294 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12284,6 +12285,37 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+#### 7.49.294 The six packs, authored
+
+§7.49.292 shipped Generic alone and wrote down why: a pack is content this project would be asserting
+is right for a domain, and a guessed repository root is a default somebody inherits. The owner asked
+for the other six. This is them, and the argument that changed is narrow enough to state.
+
+**What they are.** Six documents beside `generic.json`, `include_str!`-ed into the same binary:
+**software development**, **IT operations**, **electrical engineering and lab**, **security
+operations**, **support**, and **research and data**. Each has roles with the instruction text a bot
+starts from, aliases so a person can say "implementer" and mean `worker`, task types with the evidence
+§7.19's table requires, two workspace files as templates, two prompt fragments, two checklists, a
+sandbox preset, and one connector preset and one example routine — both **off**.
+
+**What did not change, and is the reason this is safe.** A pack grants nothing, changes no policy,
+and takes effect in three steps that stay three: `install` writes a proposal, `approve` names a
+person, `enable` turns it on. A connector preset names `api.example.test`, not a real host, so a
+preset is a *shape* and a real destination is a person's decision about their own network. The parser
+refuses a document that enables a preset or a routine. A pack from a **file** still must be signed and
+still fails closed — the built-in path is unsigned because those bytes ship in the binary, and the
+same bytes arriving as a file are refused.
+
+**The narrow answer to the earlier objection.** The risk §7.49.292 named was a *default* somebody
+inherits. A shipped pack is not a default: nothing is installed until a person installs it, nothing
+runs until they enable it, and a template they disagree with is a template they edit. What would still
+be wrong is a pack that activated, and none can.
+
+**The evidence.** `every_built_in_pack_ships_unsigned_proposed_and_with_its_proposals_off` parses and
+checks all seven, asserts the ids are the seven §7.19 names, and refuses a pack whose preset, routine,
+role, task type, or evidence list is wrong — so a typo in a role id is caught by the test rather than
+by a person's install. The three-verb tests from §7.49.292 are unchanged and still pass.
+
 #### 7.49.292 A rule narrows, a pack proposes
 
 §7.15 gave a standing rule and §7.19 gave a domain pack, and the two are the same shape of thing
@@ -12311,14 +12343,17 @@ uses for `SHA256SUMS.sig`. The shape already matched, so this is reuse rather th
 difference is that a pack has no hash field inside its document, which is why a pin is passed beside
 it rather than read out of it.
 
-**One pack ships, and six do not.** Generic is the only pack in the binary. It is `include_str!`-ed,
-so there is no file to swap and it is accepted unsigned for exactly the reason the default policy
-bundle is; the same bytes arriving as a file are refused. Its connector preset and example routine
-are present and off. The other six packs §7.19 names are content a person authors and installs:
-shipping unverified domain content would be worse than shipping one honest pack, because a guessed
-repository root or retention rule is a default nobody chose and somebody would inherit. The wizard's
-question that would preselect Generic is not added — a `SetupForm` field breaks the first-run test's
-literal, and it would preselect the pack that is already the default.
+**One pack shipped first; all seven ship now.** This slice put Generic in the binary and argued the
+other six were content a person would author, because a guessed repository root or retention rule is
+a default nobody chose and somebody would inherit. The owner then asked for all seven, and §7.49.294
+authored them as `include_str!`-ed documents: roles, task types with their evidence rules, workspace
+templates, prompt fragments, checklists, a sandbox preset, and one connector preset and one example
+routine each, both off. The earlier argument survives in a narrower form — a shipped pack is now a
+**proposal a person may decline** rather than a silent default, which is the difference the three
+verbs exist to make. What did not change: a pack from a **file** must be signed, and the same bytes
+arriving as a file are still refused. The wizard's question that would preselect Generic is not added
+— a `SetupForm` field breaks the first-run test's literal, and it would preselect the pack that is
+already the default.
 
 **Three verbs, because collapsing them is how a pack would take effect by itself.** `install` writes
 a proposal and prints the row id, `approve` names the person, `enable` turns it on, and migration

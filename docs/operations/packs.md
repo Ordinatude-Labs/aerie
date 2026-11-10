@@ -1,9 +1,15 @@
 # Domain packs
 
 Status: partly built. §7.19's pack **shape**, its strict parser, its canonical hash, its signature
-check, the rows it installs as, the command line, and the loopback route are built. **One pack
-ships** — Generic — and the six other packs the design names do not. This page says what each is and
-what is not built, rather than implying a library of content that does not exist.
+check, the rows it installs as, the command line, and the loopback route are built. **All seven packs
+the design names ship**, each as a document compiled into the binary. This page says what each
+contains and what is still not built, rather than implying a surface that does not exist.
+
+The six domain packs are **content**: roles, task types with their evidence rules, workspace
+templates, prompt fragments, checklists, a sandbox preset, and one connector preset and one example
+routine that are both off. They grant nothing, they change no policy, and installing one is a
+proposal. A person who disagrees with a template edits it or writes their own pack — which is why the
+authority to disagree is in the document and not in a code path.
 
 A domain pack is signed data that proposes a configuration: role templates and aliases, task types
 and their evidence rules, workspace file templates, prompt fragments and checklists, connector
@@ -12,25 +18,33 @@ never switches anything on, and nothing it says takes effect until a person appr
 
 Parent: [docs/README.md](../README.md).
 
-## The packs that ship, and the six that do not
+## The seven packs
 
-| Pack | Shipped? |
-|---|---|
-| **Generic** (the default) | **Yes.** Compiled into the binary. |
-| Software development | No. |
-| IT operations | No. |
-| Electrical engineering and lab | No. |
-| Security operations | No. |
-| Support | No. |
-| Research and data | No. |
+| Pack | Roles | Task types | What it adds |
+|---|---|---|---|
+| **Generic** (the default) | assistant, reviewer, coordinator | investigate, change, verify, collect, review, report, respond | nothing domain-specific; the primitives only |
+| Software development | supervisor, planner, implementer, verifier | change, investigate, verify, review, report | `PLAN.md` and `REVIEW.md`, a pre-merge checklist, and a diff-review prompt |
+| IT operations | change coordinator, operator, verifier | change, investigate, verify, collect | `CHANGES.md` and `SERVICES.md`, a change-window prompt, and before/after checks |
+| Electrical engineering and lab | lab coordinator, bench engineer, measurement reviewer | collect, verify, change, report | `BENCH.md` and `MEASUREMENTS.md`, and a calibration-before-quoting rule |
+| Security operations | triage lead, analyst, findings reviewer | investigate, verify, review, report | `FINDINGS.md` and `EXPOSURE.md`, and a cite-the-source rule |
+| Support | support lead, agent, reviewer | respond, investigate, review, report | `REPLIES.md` and `POLICY.md`, and a no-unapproved-send rule |
+| Research and data | research lead, researcher, citation reviewer | collect, change, verify, report | `SOURCES.md` and `SCHEMA.md`, and a cite-or-cut rule |
 
-**Six of the seven packs §7.19 names are not shipped.** They are content a person authors and
-installs, and that is a decision rather than an omission: a shipped pack is content this project
-would be asserting is right for a domain, and shipping unverified domain content would be worse than
-shipping one honest pack. A Software development pack that guessed at someone's repository roots, or
-a Security operations pack that guessed at their retention rules, would be a default nobody chose
-and somebody would inherit. The Generic pack is the one that makes no domain assumptions, so it is
-the one that can honestly ship.
+**What a pack does not do, in each of them.** A connector preset names `api.example.test` and a
+credential name that does not exist yet — a preset is a shape, and a real host is a person's decision
+about their own network. Every preset and every example routine is `enabled: false`, and the parser
+**refuses** a document that sets either to true. A task type's evidence list is what a finished task
+has to show; it is checked by a person, not by a machine, and the guide says so rather than implying
+validation.
+
+**Why they ship now.** An earlier slice shipped Generic alone and said the other six were content a
+person would author, on the argument that shipping unverified domain content is worse than shipping
+one honest pack. The owner asked for all seven. The argument that changed is narrow: these documents
+are compiled into the binary and reviewed as content, they carry no capability, and nothing in them
+takes effect until a person installs, approves and enables — so the risk the earlier slice named (a
+guessed default somebody inherits) is now a proposal somebody may decline rather than a silent
+default. What did **not** change is the rule for a pack from a **file**: it must be signed, and a
+signature that does not verify fails closed.
 
 Generic is also the setup wizard's default. The wizard's question — "What kind of work will you do
 most?" — is **not built** (see [The wizard's question](#the-wizards-question)), and a missing question

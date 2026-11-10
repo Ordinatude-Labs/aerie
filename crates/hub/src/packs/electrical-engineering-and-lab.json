@@ -1,0 +1,139 @@
+{
+  "id": "electrical-engineering-and-lab",
+  "name": "Electrical engineering and lab",
+  "version": "1.0.0",
+  "description": "Instrument and bench resources, measurement evidence, and calibration checks. The preset names a placeholder host: replace it with yours before enabling it.",
+  "roles": [
+    {
+      "id": "coordinator",
+      "title": "Lab coordinator",
+      "instructions": "Own the bench calendar and the instrument locks. You do not run a measurement and you do not sign one off."
+    },
+    {
+      "id": "worker",
+      "title": "Bench engineer",
+      "instructions": "Run the measurement the task names, on the instrument it names, with the setup recorded. Never move a calibration without saying so."
+    },
+    {
+      "id": "reviewer",
+      "title": "Measurement reviewer",
+      "instructions": "Check the trace or the reading against the expectation, and confirm the instrument's calibration was in date. A measurement with an out-of-date calibration is not evidence."
+    }
+  ],
+  "aliases": [
+    {
+      "alias": "supervisor",
+      "role": "coordinator"
+    },
+    {
+      "alias": "engineer",
+      "role": "worker"
+    },
+    {
+      "alias": "verifier",
+      "role": "reviewer"
+    }
+  ],
+  "task_types": [
+    {
+      "id": "collect",
+      "title": "Take a measurement",
+      "evidence": [
+        "the instrument and its serial number",
+        "the calibration date at the time of measurement",
+        "the trace or the reading, as an artefact",
+        "the setup: range, probe, and settings"
+      ]
+    },
+    {
+      "id": "verify",
+      "title": "Check a measurement",
+      "evidence": [
+        "the reading against the expectation, and the difference",
+        "the calibration records checked",
+        "who signed it"
+      ]
+    },
+    {
+      "id": "change",
+      "title": "Change a bench setup",
+      "evidence": [
+        "the setup before and after",
+        "why it changed",
+        "who may be affected by it"
+      ]
+    },
+    {
+      "id": "report",
+      "title": "Write up the bench result",
+      "evidence": [
+        "the artefact",
+        "the instrument and calibration it came from",
+        "the sources for every figure quoted"
+      ]
+    }
+  ],
+  "workspace_files": [
+    {
+      "path": "BENCH.md",
+      "content": "# Bench\n\n| Instrument | Serial | Calibration due | Owner |\n|---|---|---|---|\n"
+    },
+    {
+      "path": "MEASUREMENTS.md",
+      "content": "# Measurements\n\n| Task | Instrument | Range | Reading | Calibration in date |\n|---|---|---|---|---|\n"
+    }
+  ],
+  "prompts": [
+    {
+      "id": "calibration-first",
+      "text": "Before you quote a measurement, check the instrument's calibration date against the day the measurement was taken. A reading from an out-of-date instrument is a number, not evidence."
+    },
+    {
+      "id": "setup-recorded",
+      "text": "Record the setup with the reading: the range, the probe, and the settings. A reading without its setup cannot be reproduced, and one that cannot be reproduced cannot be reviewed."
+    }
+  ],
+  "checklists": [
+    {
+      "id": "before-a-measurement",
+      "items": [
+        "the instrument lock is held by you",
+        "the calibration is in date",
+        "the range and the probe are the ones the task names",
+        "the expected result is written down before the reading is taken"
+      ]
+    },
+    {
+      "id": "before-signing-off",
+      "items": [
+        "the trace or the reading is an artefact with provenance",
+        "the calibration was in date at the time of measurement",
+        "the reviewer is not the engineer",
+        "the figures quoted each cite their source"
+      ]
+    }
+  ],
+  "connector_presets": [
+    {
+      "name": "a-lab-tracker",
+      "host": "api.example.test",
+      "path_prefixes": [
+        "/api",
+        "/bench"
+      ],
+      "credential": "lab_token",
+      "enabled": false
+    }
+  ],
+  "sandbox_profile": {
+    "name": "electrical-engineering-and-lab",
+    "network": "hub"
+  },
+  "example_routines": [
+    {
+      "name": "what-needs-calibrating",
+      "instructions": "List the instruments whose calibration is due in the next thirty days, with their owners, and book nothing.",
+      "enabled": false
+    }
+  ]
+}

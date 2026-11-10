@@ -52,11 +52,44 @@ use crate::admin_api::Answer;
 /// The path that lists packs, and asks a person to approve or enable one.
 pub const PATH: &str = "/packs";
 
-/// The identifier of the one pack this build ships.
+/// The identifier of the pack a new installation starts from.
 pub const GENERIC: &str = "generic";
 
 /// The built-in Generic pack, compiled into the binary.
 pub const GENERIC_DOCUMENT: &str = include_str!("packs/generic.json");
+
+/// Every pack this build ships, as `(id, document)`.
+///
+/// Seven, which is the seven §7.19 names. They are **content**, not code: each is a document of
+/// roles, task types and their evidence rules, workspace templates, prompt fragments, checklists, a
+/// sandbox preset, and one connector preset and one example routine that are **off**. Nothing here
+/// grants a capability, changes policy, or activates anything — an installed pack is a proposal and
+/// a person approves it.
+///
+/// The documents are compiled in, so they are accepted unsigned for the same reason the Generic one
+/// is: there is no file to swap under a signature and the hash is computed from the compiled bytes.
+/// A pack from a **file** still has to be signed and still fails closed.
+pub const BUILT_IN: [(&str, &str); 7] = [
+    (GENERIC, GENERIC_DOCUMENT),
+    (
+        "software-development",
+        include_str!("packs/software-development.json"),
+    ),
+    ("it-operations", include_str!("packs/it-operations.json")),
+    (
+        "electrical-engineering-and-lab",
+        include_str!("packs/electrical-engineering-and-lab.json"),
+    ),
+    (
+        "security-operations",
+        include_str!("packs/security-operations.json"),
+    ),
+    ("support", include_str!("packs/support.json")),
+    (
+        "research-and-data",
+        include_str!("packs/research-and-data.json"),
+    ),
+];
 
 /// The public keys this hub is willing to trust a pack from, named the way a document names them.
 ///
@@ -186,12 +219,17 @@ pub async fn install_file(
 /// Returns [`AerieError::NotFound`] when `id` is not a pack this build ships, so a caller is told
 /// that the name is wrong rather than that the install failed.
 pub fn built_in(id: &str) -> Result<(&'static str, Pack)> {
-    if id != GENERIC {
+    let Some((_, document)) = BUILT_IN.iter().find(|(name, _)| *name == id) else {
         return Err(AerieError::NotFound(format!(
-            "a built-in pack called {id:?}"
+            "a built-in pack called {id:?}; this build ships {}",
+            BUILT_IN
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(", ")
         )));
-    }
-    Ok((GENERIC_DOCUMENT, Pack::parse(GENERIC_DOCUMENT)?))
+    };
+    Ok((document, Pack::parse(document)?))
 }
 
 /// Installs a built-in pack as a **proposal**.
@@ -572,6 +610,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_built_in_pack_ships_unsigned_proposed_and_with_its_proposals_off() {
+        // Seven documents, one per pack §7.19 names. Each has to pass the parser's own rules, so a
+        // typo in a role id is caught here rather than at a person's install.
+        let mut ids = Vec::new();
+        for (id, text) in BUILT_IN {
+            let pack = Pack::parse(text).unwrap_or_else(|error| {
+                panic!("the built-in {id} does not parse: {}", error.message());
+            });
+            pack.check().unwrap_or_else(|error| {
+                panic!("the built-in {id} fails its own rules: {}", error.message())
+            });
+            assert_eq!(pack.id, id, "the file name and the pack id disagree");
+            assert!(pack.signature.is_none(), "{id} ships unsigned");
+            assert!(
+                pack.connector_presets.iter().all(|preset| !preset.enabled),
+                "{id} enables a connector preset"
+            );
+            assert!(
+                pack.example_routines.iter().all(|routine| !routine.enabled),
+                "{id} enables an example routine"
+            );
+            assert!(!pack.roles.is_empty(), "{id} suggests no role");
+            assert!(!pack.task_types.is_empty(), "{id} supplies no task type");
+            assert!(
+                pack.task_types.iter().all(|task| !task.evidence.is_empty()),
+                "{id} has a task type that asks for no evidence"
+            );
+            ids.push(pack.id);
+        }
+        assert_eq!(
+            ids,
+            vec![
+                "generic",
+                "software-development",
+                "it-operations",
+                "electrical-engineering-and-lab",
+                "security-operations",
+                "support",
+                "research-and-data"
+            ],
+            "the seven packs §7.19 names"
+        );
+    }
+
+    #[tokio::test]
     async fn the_built_in_generic_pack_is_the_one_this_build_ships_and_it_is_proposed_unsigned() {
         let pool = pool().await;
         let (text, pack) = built_in(GENERIC).unwrap();
@@ -611,11 +694,15 @@ mod tests {
         assert_eq!(row.sha256, pack.content_hash().unwrap());
         assert!(row.signature.is_empty() && row.key_id.is_empty());
 
-        // An unknown built-in is named, not silently treated as a file.
-        assert!(matches!(
-            built_in("software-development").unwrap_err(),
-            AerieError::NotFound(_)
-        ));
+        // An unknown built-in is named, and the refusal lists the seven that do ship, so a person
+        // who mistyped gets the answer rather than a search.
+        match built_in("no-such-pack").unwrap_err() {
+            AerieError::NotFound(message) => {
+                assert!(message.contains("no-such-pack"), "{message}");
+                assert!(message.contains("software-development"), "{message}");
+            }
+            other => panic!("an unknown built-in is NotFound, not {other:?}"),
+        }
     }
 
     #[tokio::test]

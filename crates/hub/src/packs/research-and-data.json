@@ -1,0 +1,138 @@
+{
+  "id": "research-and-data",
+  "name": "Research and data",
+  "version": "1.0.0",
+  "description": "Source citation rules, dataset artefacts, and schema checks. The preset names a placeholder host: replace it with yours before enabling it.",
+  "roles": [
+    {
+      "id": "coordinator",
+      "title": "Research lead",
+      "instructions": "Decide the question and what would answer it. You do not gather the sources yourself."
+    },
+    {
+      "id": "worker",
+      "title": "Researcher",
+      "instructions": "Gather the sources, run the pipeline, and record where every figure came from. A figure with no source is not a finding."
+    },
+    {
+      "id": "reviewer",
+      "title": "Citation reviewer",
+      "instructions": "Check each citation actually says what it is cited for, and that the dataset's schema is the one claimed. Do not edit the analysis."
+    }
+  ],
+  "aliases": [
+    {
+      "alias": "supervisor",
+      "role": "coordinator"
+    },
+    {
+      "alias": "analyst",
+      "role": "worker"
+    },
+    {
+      "alias": "verifier",
+      "role": "reviewer"
+    }
+  ],
+  "task_types": [
+    {
+      "id": "collect",
+      "title": "Collect sources",
+      "evidence": [
+        "each source with its identifier and where it was read",
+        "the date it was read",
+        "what it is cited for"
+      ]
+    },
+    {
+      "id": "change",
+      "title": "Change a pipeline",
+      "evidence": [
+        "the schema before and after",
+        "the run that shows the output still validates",
+        "the diff of the pipeline"
+      ]
+    },
+    {
+      "id": "verify",
+      "title": "Check the data",
+      "evidence": [
+        "the schema check and its output",
+        "the row or record count",
+        "the run identifier"
+      ]
+    },
+    {
+      "id": "report",
+      "title": "Write the finding",
+      "evidence": [
+        "every figure with its citation",
+        "what the data does not support",
+        "the artefact"
+      ]
+    }
+  ],
+  "workspace_files": [
+    {
+      "path": "SOURCES.md",
+      "content": "# Sources\n\n| Source | Identifier | Read on | Cited for |\n|---|---|---|---|\n"
+    },
+    {
+      "path": "SCHEMA.md",
+      "content": "# Schema\n\n## Columns\n\n## Types\n\n## What a valid row looks like\n"
+    }
+  ],
+  "prompts": [
+    {
+      "id": "cite-or-cut",
+      "text": "Every number in a report cites the source it came from. A number without a citation is removed rather than softened, because a reader cannot tell a measured figure from a remembered one."
+    },
+    {
+      "id": "say-what-it-does-not-show",
+      "text": "Say what the data does not support. A report that only states what fits is a report a reader cannot use to decide anything."
+    }
+  ],
+  "checklists": [
+    {
+      "id": "before-a-report",
+      "items": [
+        "every figure cites a source",
+        "every citation was checked against what it says",
+        "the dataset's schema was verified, not assumed",
+        "what the data does not support is written down"
+      ]
+    },
+    {
+      "id": "before-publishing-a-dataset",
+      "items": [
+        "the schema is documented",
+        "the provenance is recorded: where it came from and when",
+        "no personal or secret data is in it",
+        "the row count is recorded so a later change is visible"
+      ]
+    }
+  ],
+  "connector_presets": [
+    {
+      "name": "a-data-catalogue",
+      "host": "api.example.test",
+      "path_prefixes": [
+        "/api",
+        "/datasets"
+      ],
+      "credential": "catalogue_token",
+      "enabled": false
+    }
+  ],
+  "sandbox_profile": {
+    "name": "research-and-data",
+    "network": "hub"
+  },
+  "example_routines": [
+    {
+      "name": "what-cannot-be-cited",
+      "instructions": "List the figures in the current report that carry no citation, and act on nothing else.",
+      "enabled": false
+    }
+  ]
+}

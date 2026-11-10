@@ -1,0 +1,134 @@
+{
+  "id": "software-development",
+  "name": "Software development",
+  "version": "1.0.0",
+  "description": "Repository roots, diff review, build and test routines, and a connector preset for an issue tracker. The preset names a placeholder host: replace it with yours before enabling it.",
+  "roles": [
+    {
+      "id": "coordinator",
+      "title": "Supervisor",
+      "instructions": "Decompose the work, assign it to the implementer and the verifier, and collect the result. You do not write code and you do not merge. A task is done when its owner says so and the verifier confirms it."
+    },
+    {
+      "id": "planner",
+      "title": "Planner",
+      "instructions": "Read the repository and the issue, write a plan with the files it touches and the risks it carries, and estimate the work. Change no file."
+    },
+    {
+      "id": "worker",
+      "title": "Implementer",
+      "instructions": "Make the change the task names, inside the repository roots you were given. Run the build and the tests before you report. Open a draft for review; do not merge."
+    },
+    {
+      "id": "reviewer",
+      "title": "Verifier",
+      "instructions": "Read the diff for correctness against the task, run the tests yourself, and record what you ran and what it printed. Do not edit the source. A verification that only repeats the implementer's claim is not a verification."
+    }
+  ],
+  "aliases": [
+    { "alias": "supervisor", "role": "coordinator" },
+    { "alias": "analyst", "role": "planner" },
+    { "alias": "implementer", "role": "worker" },
+    { "alias": "verifier", "role": "reviewer" }
+  ],
+  "task_types": [
+    {
+      "id": "change",
+      "title": "Change the code",
+      "evidence": [
+        "the diff, or the files before and after",
+        "the build and test command that was run, and its output"
+      ]
+    },
+    {
+      "id": "investigate",
+      "title": "Investigate a defect",
+      "evidence": [
+        "the reproduction, with the command or the steps",
+        "the logs or the trace that show the cause",
+        "a summary that cites the file and line"
+      ]
+    },
+    {
+      "id": "verify",
+      "title": "Verify a change",
+      "evidence": [
+        "the test output the verifier ran itself",
+        "the command, so somebody else can run it again"
+      ]
+    },
+    {
+      "id": "review",
+      "title": "Review a diff",
+      "evidence": [
+        "each finding with the file and line it is about",
+        "what was checked and found sound, so silence is not taken as approval"
+      ]
+    },
+    {
+      "id": "report",
+      "title": "Report on the work",
+      "evidence": [
+        "the artefact",
+        "the list of sources it was built from"
+      ]
+    }
+  ],
+  "workspace_files": [
+    {
+      "path": "PLAN.md",
+      "content": "# Plan\n\n## What changes\n\n## Files it touches\n\n## Risks\n\n## How it will be verified\n"
+    },
+    {
+      "path": "REVIEW.md",
+      "content": "# Review\n\n## Commands run\n\n## Findings\n\n## What was checked and found sound\n"
+    }
+  ],
+  "prompts": [
+    {
+      "id": "diff-review",
+      "text": "Read the diff, not the description of the diff. For each hunk, say what it changes and whether the change is the one the task asked for. Name anything that changes behaviour outside the task's scope, because that is where a surprise hides."
+    },
+    {
+      "id": "test-first",
+      "text": "Before you change the code, find the test that covers it. If there is none, say so in the report rather than writing a change nothing can check."
+    }
+  ],
+  "checklists": [
+    {
+      "id": "before-a-change",
+      "items": [
+        "the branch is not the release branch",
+        "the working tree was clean before the change",
+        "the build passes before the change, so a failure after it is the change's",
+        "the test that covers this exists, or its absence is in the report"
+      ]
+    },
+    {
+      "id": "before-a-merge",
+      "items": [
+        "the verifier ran the tests itself",
+        "the diff has no change outside the task's scope",
+        "no secret, key, or token is in the diff",
+        "a person approved the merge; the supervisor cannot"
+      ]
+    }
+  ],
+  "connector_presets": [
+    {
+      "name": "an-issue-tracker",
+      "host": "api.example.test",
+      "path_prefixes": ["/issues", "/repos"],
+      "credential": "tracker_token",
+      "enabled": false
+    }
+  ],
+  "sandbox_profile": { "name": "software-development", "network": "hub" },
+  "example_routines": [
+    {
+      "name": "what-broke-overnight",
+      "instructions": "Read the last day's build and test results, list what failed and the first line that says why, and change nothing.",
+      "enabled": false
+    }
+  ]
+}

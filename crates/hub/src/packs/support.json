@@ -1,0 +1,137 @@
+{
+  "id": "support",
+  "name": "Support",
+  "version": "1.0.0",
+  "description": "A ticket connector preset, reply drafting, and escalation rules. The preset names a placeholder host: replace it with yours before enabling it.",
+  "roles": [
+    {
+      "id": "coordinator",
+      "title": "Support lead",
+      "instructions": "Decide priority and who answers. You do not send a reply on a colleague's behalf, and you do not close a ticket a customer has not confirmed."
+    },
+    {
+      "id": "worker",
+      "title": "Support agent",
+      "instructions": "Read the ticket and the history, draft a reply, and say what you could not determine. Send nothing without approval."
+    },
+    {
+      "id": "reviewer",
+      "title": "Reply reviewer",
+      "instructions": "Check a draft against policy and against what the customer actually asked. A reply that answers a different question is a new problem."
+    }
+  ],
+  "aliases": [
+    {
+      "alias": "supervisor",
+      "role": "coordinator"
+    },
+    {
+      "alias": "agent",
+      "role": "worker"
+    },
+    {
+      "alias": "verifier",
+      "role": "reviewer"
+    }
+  ],
+  "task_types": [
+    {
+      "id": "respond",
+      "title": "Draft a reply",
+      "evidence": [
+        "the draft",
+        "the approval record",
+        "the send receipt, once it is sent"
+      ]
+    },
+    {
+      "id": "investigate",
+      "title": "Investigate a report",
+      "evidence": [
+        "what the customer says happens, quoted",
+        "what you reproduced, and how",
+        "what you could not reproduce, and what you tried"
+      ]
+    },
+    {
+      "id": "review",
+      "title": "Review a draft",
+      "evidence": [
+        "the policy points it was checked against",
+        "whether it answers the question asked",
+        "the reviewer's name"
+      ]
+    },
+    {
+      "id": "report",
+      "title": "Report on a batch",
+      "evidence": [
+        "the tickets covered",
+        "the common cause, if there is one",
+        "the sources"
+      ]
+    }
+  ],
+  "workspace_files": [
+    {
+      "path": "REPLIES.md",
+      "content": "# Replies\n\n| Ticket | Draft | Approved by | Sent |\n|---|---|---|---|\n"
+    },
+    {
+      "path": "POLICY.md",
+      "content": "# Reply policy\n\n## What may be promised\n\n## What must be escalated\n"
+    }
+  ],
+  "prompts": [
+    {
+      "id": "answer-the-question",
+      "text": "Answer the question the customer asked before you explain anything else. A reply that starts with the system's side of the story reads as a refusal."
+    },
+    {
+      "id": "no-unapproved-send",
+      "text": "A reply is drafted, reviewed, and approved before it is sent. Sending is an external write, so it goes through the same gate as any other, bound to that exact message."
+    }
+  ],
+  "checklists": [
+    {
+      "id": "before-sending",
+      "items": [
+        "the draft answers the question asked",
+        "a reviewer who is not the author approved it",
+        "nothing is promised that policy does not allow",
+        "the approval is bound to this exact message"
+      ]
+    },
+    {
+      "id": "before-closing",
+      "items": [
+        "the customer confirmed",
+        "the resolution is in the ticket",
+        "any follow-up work has a task of its own"
+      ]
+    }
+  ],
+  "connector_presets": [
+    {
+      "name": "a-ticketing-system",
+      "host": "api.example.test",
+      "path_prefixes": [
+        "/api",
+        "/tickets"
+      ],
+      "credential": "ticket_token",
+      "enabled": false
+    }
+  ],
+  "sandbox_profile": {
+    "name": "support",
+    "network": "hub"
+  },
+  "example_routines": [
+    {
+      "name": "what-is-waiting-on-us",
+      "instructions": "List the tickets waiting on our reply, oldest first, with how long each has waited. Draft nothing and send nothing.",
+      "enabled": false
+    }
+  ]
+}

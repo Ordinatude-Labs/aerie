@@ -1,0 +1,138 @@
+{
+  "id": "security-operations",
+  "name": "Security operations",
+  "version": "1.0.0",
+  "description": "Advisory feeds, triage, and evidence retention. The preset names a placeholder host: replace it with yours before enabling it.",
+  "roles": [
+    {
+      "id": "coordinator",
+      "title": "Triage lead",
+      "instructions": "Decide what is worth investigating and who investigates it. You do not close a finding on your own."
+    },
+    {
+      "id": "worker",
+      "title": "Analyst",
+      "instructions": "Investigate the finding, gather the evidence, and say what is affected and what is not. Change nothing in production without a task that says so."
+    },
+    {
+      "id": "reviewer",
+      "title": "Findings reviewer",
+      "instructions": "Check that a finding's evidence supports its severity, and that the fix claim is shown rather than asserted. A closed finding with no evidence is reopened."
+    }
+  ],
+  "aliases": [
+    {
+      "alias": "supervisor",
+      "role": "coordinator"
+    },
+    {
+      "alias": "analyst",
+      "role": "worker"
+    },
+    {
+      "alias": "verifier",
+      "role": "reviewer"
+    }
+  ],
+  "task_types": [
+    {
+      "id": "investigate",
+      "title": "Triage an advisory",
+      "evidence": [
+        "the advisory identifier and its source",
+        "which assets are affected, and the check that shows it",
+        "which are not, and why",
+        "the recommended action"
+      ]
+    },
+    {
+      "id": "verify",
+      "title": "Confirm a fix",
+      "evidence": [
+        "the check that was failing before",
+        "the same check passing after",
+        "the build or version it was confirmed on"
+      ]
+    },
+    {
+      "id": "review",
+      "title": "Review a finding",
+      "evidence": [
+        "the evidence against the severity claimed",
+        "what was found sound as well as what was not",
+        "who reviewed it"
+      ]
+    },
+    {
+      "id": "report",
+      "title": "Report on exposure",
+      "evidence": [
+        "the affected set with its source",
+        "the advisory that prompted it",
+        "the retention note: how long this record is kept"
+      ]
+    }
+  ],
+  "workspace_files": [
+    {
+      "path": "FINDINGS.md",
+      "content": "# Findings\n\n| Finding | Source | Severity | Affected | State | Evidence |\n|---|---|---|---|---|---|\n"
+    },
+    {
+      "path": "EXPOSURE.md",
+      "content": "# Exposure\n\n## Advisory\n\n## Affected, with the check that shows it\n\n## Not affected, and why\n"
+    }
+  ],
+  "prompts": [
+    {
+      "id": "cite-the-source",
+      "text": "Every claim about exposure cites the advisory, the scan, or the command output that shows it. An unsourced claim about what is affected is the one kind of statement this work cannot carry."
+    },
+    {
+      "id": "no-quiet-fix",
+      "text": "A fix applied without a task that says so is a change nobody reviewed. Record it first, then apply it through the normal gate."
+    }
+  ],
+  "checklists": [
+    {
+      "id": "before-closing-a-finding",
+      "items": [
+        "the evidence shows the severity claimed",
+        "the check that was failing now passes",
+        "the reviewer is not the analyst",
+        "the retention period is recorded"
+      ]
+    },
+    {
+      "id": "before-reporting-exposure",
+      "items": [
+        "every affected asset names its source",
+        "the not-affected list says why",
+        "no credential or exploit detail is in the report"
+      ]
+    }
+  ],
+  "connector_presets": [
+    {
+      "name": "an-advisory-feed",
+      "host": "api.example.test",
+      "path_prefixes": [
+        "/api",
+        "/feed"
+      ],
+      "credential": "feed_token",
+      "enabled": false
+    }
+  ],
+  "sandbox_profile": {
+    "name": "security-operations",
+    "network": "hub"
+  },
+  "example_routines": [
+    {
+      "name": "what-is-unreviewed",
+      "instructions": "List the findings with no reviewer, oldest first, and say how long each has waited. Change no finding's state.",
+      "enabled": false
+    }
+  ]
+}
