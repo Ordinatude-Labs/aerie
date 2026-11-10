@@ -1690,6 +1690,33 @@ impl Admin {
             .unwrap_or_default()
     }
 
+    /// Derives the memory scope key for a call, refusing one that names another bot.
+    ///
+    /// The key is the caller's own workspace directory name ([`memory_key`](Self::memory_key)); it is
+    /// not something the model chooses. A `scope_key` in the arguments is accepted only when it is
+    /// that same key, so a prompt-injected model cannot file its claim under another bot's name, and
+    /// a `recall` cannot read another bot's rows by naming them. A different key is refused in a
+    /// sentence rather than quietly replaced: the model asked for something the tool will not do, and
+    /// doing something else without saying so is worse than saying no.
+    fn memory_scope_key(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> std::result::Result<String, Outcome> {
+        let own = self.memory_key();
+        match arguments["scope_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            Some(key) if key == own => Ok(own),
+            Some(key) => Err(Outcome::refused(format!(
+                "a memory belongs to the bot that wrote it, and this bot's scope is {own:?}, not \
+                 {key:?}; leave `scope_key` out to use this bot's own"
+            ))),
+            None => Ok(own),
+        }
+    }
+
     /// Proposes one memory entry, through the gate.
     ///
     /// Remembering is R1 in the table, because it writes inside the bot's own box. It asks for a
@@ -1712,12 +1739,10 @@ impl Admin {
         };
         let kind = arguments["kind"].as_str().unwrap_or("fact").trim();
         let scope = arguments["scope"].as_str().unwrap_or("workspace").trim();
-        let key = arguments["scope_key"]
-            .as_str()
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.memory_key());
+        let key = match self.memory_scope_key(arguments) {
+            Ok(key) => key,
+            Err(refusal) => return refusal,
+        };
         let source = arguments["source"].as_str().unwrap_or_default().trim();
         let confidence = arguments["confidence"].as_f64().unwrap_or(1.0);
         let action = serde_json::json!({
@@ -1787,12 +1812,10 @@ impl Admin {
         let Some(gate) = self.gate.as_ref() else {
             return Outcome::refused("this hub has no store to read a memory from");
         };
-        let key = arguments["scope_key"]
-            .as_str()
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.memory_key());
+        let key = match self.memory_scope_key(arguments) {
+            Ok(key) => key,
+            Err(refusal) => return refusal,
+        };
         let filter = aerie_store::memory::Filter {
             text: arguments["query"]
                 .as_str()
@@ -1807,6 +1830,9 @@ impl Admin {
                 .map(str::trim)
                 .filter(|scope| !scope.is_empty()),
             scope_key: (!key.is_empty()).then_some(key.as_str()),
+            // **This bot's** rows. The scope key is the bot's workspace, but two bots can be pointed
+            // at one directory, and a shared scope must not make one bot's entry another's to read.
+            author: Some(gate.subject.as_str()),
             limit: arguments["limit"].as_i64().unwrap_or(10),
         };
         match aerie_store::memory::search(&gate.pool, &filter).await {
@@ -1818,7 +1844,11 @@ impl Admin {
         }
     }
 
-    /// Forgets one entry by identifier.
+    /// Forgets one entry by identifier, and only when this bot wrote it.
+    ///
+    /// The author is part of the key: an identifier is a name, and a name another bot could have been
+    /// told is not permission to hide its memory. An id that belongs to another bot answers the same
+    /// way as an id that does not exist — the tool cannot be used to ask who wrote what.
     ///
     /// Forgetting is not deleting: the row stays and every read stops returning it. The model is
     /// told whether anything changed, because "forgotten" and "there was no such entry" are two
@@ -1833,7 +1863,7 @@ impl Admin {
         if id.is_empty() {
             return Outcome::refused("forget needs `id`, the entry to remove");
         }
-        match aerie_store::memory::forget(&gate.pool, id).await {
+        match aerie_store::memory::forget(&gate.pool, id, &gate.subject).await {
             Ok(true) => Outcome::ran(format!(
                 "forgot {id}; it is out of search and out of prompts"
             )),
@@ -4503,6 +4533,131 @@ mod tests {
         assert_eq!(
             rows[0].author, bot.name,
             "the author is the bot that proposed it"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_bot_cannot_read_write_or_forget_another_bots_memory() {
+        // §7.35 and the review's finding: `remember` took `scope`/`scope_key` from the model,
+        // `recall` accepted any key, and `forget` took any id, while search and forget filtered on
+        // the key or the id and never on the author. A bot — or a prompt-injected model — could read,
+        // poison and hide another bot's memory. The scope key is now the caller's own workspace, a
+        // foreign key is refused, recall filters on the author, and forget names it.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let a = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::bots::add(store.pool(), "Builder", "", "")
+            .await
+            .unwrap();
+        // Full permissions, so a card never hides the question: the refusal must come from the
+        // memory rule, not from a card nobody answered.
+        aerie_store::bots::set_permissions(store.pool(), &a.name, "full")
+            .await
+            .unwrap();
+        aerie_store::bots::set_permissions(store.pool(), "Builder", "full")
+            .await
+            .unwrap();
+
+        // Builder's entry, in Builder's own scope.
+        let theirs = aerie_store::memory::add(
+            store.pool(),
+            &aerie_store::memory::New {
+                text: "the builder's secret code word is marmalade",
+                kind: "fact",
+                scope: "workspace",
+                scope_key: "builder-workspace",
+                source: "Builder",
+                author: "Builder",
+                confidence: 1.0,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut mine = admin(dir.path());
+        mine.gate = Some(Gate {
+            subject: a.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        mine.memory = true;
+
+        // Write: naming another bot's scope is refused, and nothing is written.
+        let write = Executor::run(
+            &mine,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "remember".to_owned(),
+                arguments: serde_json::json!({
+                    "entry": "a claim planted in another bot's memory",
+                    "scope_key": "builder-workspace"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(write.decision, Decision::Refused, "{}", write.content);
+        assert!(
+            write.content.contains("belongs to the bot that wrote it"),
+            "{}",
+            write.content
+        );
+
+        // Read: the entry exists, but not for this bot.
+        let read = Executor::run(
+            &mine,
+            &ToolCall {
+                id: "c2".to_owned(),
+                name: "recall".to_owned(),
+                arguments: serde_json::json!({"query": "marmalade"}).to_string(),
+            },
+        )
+        .await;
+        assert_eq!(read.decision, Decision::Allowed, "{}", read.content);
+        assert!(
+            !read.content.contains("marmalade"),
+            "another bot's entry is not this bot's to read: {}",
+            read.content
+        );
+        // And asking for it by name is refused, not answered with it.
+        let named = Executor::run(
+            &mine,
+            &ToolCall {
+                id: "c3".to_owned(),
+                name: "recall".to_owned(),
+                arguments: serde_json::json!({
+                    "query": "marmalade",
+                    "scope_key": "builder-workspace"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(named.decision, Decision::Refused, "{}", named.content);
+
+        // Forget: the identifier is Builder's, and this bot cannot hide it.
+        let forget = Executor::run(
+            &mine,
+            &ToolCall {
+                id: "c4".to_owned(),
+                name: "forget".to_owned(),
+                arguments: serde_json::json!({"id": theirs}).to_string(),
+            },
+        )
+        .await;
+        assert_eq!(forget.decision, Decision::Refused, "{}", forget.content);
+        assert!(
+            aerie_store::memory::list(store.pool(), None, None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.id == theirs),
+            "the entry is still live: a foreign forget changed nothing"
         );
         store.close().await;
     }

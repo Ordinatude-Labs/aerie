@@ -2696,6 +2696,9 @@ async fn tools_turn<A: Api>(
         pool,
         &aerie_store::memory::Filter {
             scope_key: (!memory_key.is_empty()).then_some(memory_key.as_str()),
+            // This bot's own entries: the workspace key is the bot's directory, but a directory two
+            // bots were pointed at by hand must not put one bot's memory in another's prompt.
+            author: Some(bot.name.as_str()),
             limit: 10,
             ..aerie_store::memory::Filter::default()
         },
