@@ -1878,7 +1878,9 @@ impl Admin {
     ///
     /// The recipient will act on it, so it is a gated write — but it is **R1** and not R2: the message
     /// stays inside the mailbox, so the class is not that of a host command, even though the same
-    /// gate answers it.
+    /// gate answers it. The class comes from `aerie_policy::tools::risk_of`, the same table the
+    /// catalogue uses, and the call goes through [`Gate::decide`] so the owner's standing rules are
+    /// applied here as they are to every other gated tool.
     ///
     /// `origin` is `bot` and nothing the model writes can change that. There is no squad or role to
     /// address: this build has no squads (ADR 0028), and a message the tool pretended to route would
@@ -1967,14 +1969,13 @@ impl Admin {
             "body": body,
         });
         match gate
-            .decide_with(
+            .decide(
                 &ToolCall {
                     id: String::new(),
                     name: "send_message".to_owned(),
                     arguments: action.to_string(),
                 },
                 &action,
-                "R1",
             )
             .await
         {
@@ -2383,11 +2384,13 @@ impl Gate {
 
     /// The same decision, recorded under `risk`.
     ///
-    /// The class is a string because two callers know it differently. A host call passes the
-    /// classifier's answer. A tool the gate guards for a reason of its own passes its own class:
-    /// `send_message` is R1 because the message stays inside the mailbox, and inheriting the host's
-    /// R2 would make a card appear for ordinary work. The class never lowers one the executor has
-    /// already attached; it is the class this decision is audited under.
+    /// The class is a string because [`decide`](Gate::decide) has it as one from the classifier. It
+    /// is carried into the outcome, the request and the audit row. The class never lowers one the
+    /// executor has already attached; it is the class this decision is audited under.
+    ///
+    /// Every gated tool goes through [`decide`](Gate::decide), which is the only caller now: a tool
+    /// that called this directly would skip [`Gate::apply_rules`], and `send_message` used to do
+    /// exactly that until it was routed through the same door as the rest.
     async fn decide_with(
         &self,
         call: &ToolCall,
@@ -3386,6 +3389,69 @@ mod tests {
             1,
             "the refusal left the one schedule and added none"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_standing_rule_refuses_send_message_like_any_other_gated_tool() {
+        // send_message called Gate::decide_with directly, so apply_rules never ran, although that
+        // function's doc claims one check covers every gated tool. A rule an owner wrote against it
+        // was silently ignored. This test is the rule, and it fails before the call went through
+        // decide(): the message was sent.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let sender = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::bots::add(store.pool(), "Builder", "", "build things")
+            .await
+            .unwrap();
+        // Full permissions, so the gate answers `Allowed` without a card and the rule is the only
+        // thing that can stop the message.
+        aerie_store::bots::set_permissions(store.pool(), &sender.name, "full")
+            .await
+            .unwrap();
+        aerie_store::rules::add(
+            store.pool(),
+            &aerie_store::rules::NewRule {
+                name: "no messages",
+                scope: aerie_store::rules::SCOPE_INSTALLATION,
+                scope_id: None,
+                pattern: "send_message",
+                condition: "",
+                owner: "owner",
+            },
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: sender.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        let outcome = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "send_message".to_owned(),
+                arguments: serde_json::json!({
+                    "to": "Builder",
+                    "body": "the rule should stop this",
+                    "message_id": "m-rule"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(outcome.decision, Decision::Refused, "{}", outcome.content);
+        assert!(outcome.content.contains("no messages"), "{}", outcome.content);
+        let sent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mailbox_messages")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(sent, 0, "the refused message was not written");
         store.close().await;
     }
 
