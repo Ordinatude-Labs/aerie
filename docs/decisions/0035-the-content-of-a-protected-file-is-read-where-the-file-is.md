@@ -58,6 +58,47 @@ anything the hub holds becomes something a process on the hub's machine can draw
 - The guard's own controls are unchanged: the baseline copy is `0600`, the revert is per path, and
   the approval is a single-use grant bound to the live hash.
 
+## Note, 2026-11-10: where the old content lives
+
+This decision answered one direction — reading a file's lines to decide — and left the other open:
+when an approval replaces the baseline copy, where is the *old* content allowed to live? Plan
+§7.49.293 and issue #43 needed that answered before a rollback could be built, because a rollback
+restores exactly the content this decision kept out of the hub.
+
+**The old content lives beside the file, and it never travels either.** An approval or a rollback
+keeps the baseline copy it replaces as `<data-dir>/persist-history/<sha256>`, mode `0600`, with a
+list in `persist-history.json` that names the hash, the time, and the approval that replaced it. It
+is the same file, in the same directory tree, under the same mode as the baseline copy the guard
+already held: keeping it is not a new place for the content to be, it is the copy the guard already
+had, retained instead of overwritten.
+
+**What travels is the hash and the approval, and that is the same test as the diff.** The agent
+reports each kept version in `persist.status` (protocol 2.5) and the hub indexes it in
+`persist_versions` — machine, path, hash, time, approval, and no content column. The window draws
+that index, which is what makes a rollback one click: it names the version and the exact command,
+and the command issues the grant. A table holding a protected file's text would have made the hub,
+its backups, and everything that reads the audit chain a home for every `authorized_keys` and
+`sshd_config` — the accumulation the guard exists to prevent — and the single sentence "the content
+does not travel" is worth more than the code a stored copy would have saved.
+
+**A kept history is a history only if it can be trusted.** The copy is content-addressed, and a
+rollback re-hashes the bytes and refuses one that does not hash to the version it is filed under.
+Otherwise the history would be a file an attacker with the agent's own write access could edit to
+have a signed grant write chosen content over a live file.
+
+**Retention, and the one version it may not take.** `persist.history_keep` (default 10, floor 1)
+drops the oldest versions beyond the limit. The *newest* previous copy — the one the next rollback
+needs — is never dropped, at any setting: a retention rule that removed the only rollback point
+would be worse than no retention. The limit is set on the machine and nowhere else; the hub has no
+copy and cannot lower it.
+
+**Rollback is authorised by the grant this decision's sibling already defined.** A rollback restores
+content whose SHA-256 the owner signs, through the same single-use Ed25519 grant as an approval
+(ADR 0018) and the same `persist_argv(path, hash)` action space. The privilege is identical — that
+content may become the protected content of that path — so a second grant kind would be a second
+verifier for one decision and would add no safety. The agent decides that the bytes come from its
+kept copy instead of the live file; the signature and the hash check are the same.
+
 ## Alternatives considered
 
 - **Send the content to the hub, with the summary.** Rejected: it is the accumulation the guard
