@@ -485,7 +485,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                 "properties": {
                     "board": {
                         "type": "string",
-                        "description": "The board's identifier. Missing means the installation's first board."
+                        "description": "The board's identifier. Missing means this bot's squad's first board."
                     }
                 },
                 "additionalProperties": false
@@ -1069,27 +1069,42 @@ impl Admin {
         }
     }
 
-    /// The board a tool call acts on: the one it names, or the installation's first board.
+    /// The board a tool call acts on: the one it names, or the caller's squad's first board.
     ///
-    /// A bot has no second identity beyond its name, and there is no squad membership table yet, so
-    /// "the squad's board" is the installation's first board. Naming one is how a second squad's
-    /// board is reached.
+    /// The board is **the caller's squad's**, never the installation's first: a bot in one squad
+    /// could otherwise read another squad's board by naming it or by being on a hub where it is not
+    /// the oldest squad. Naming a board is checked against the squad's own boards and refused in a
+    /// sentence otherwise. A bot with no squad has no board, which is the solo installation and not
+    /// an invitation to borrow one.
     async fn board_id(
         &self,
         gate: &Gate,
         arguments: &serde_json::Value,
     ) -> std::result::Result<String, String> {
+        let squad = aerie_store::membership::squad_of(&gate.pool, &gate.subject)
+            .await
+            .map_err(|error| error.message().to_owned())?
+            .ok_or_else(|| {
+                "this bot is not in a squad, so it has no board; a profile with squads on puts it \
+                 in one"
+                    .to_owned()
+            })?;
         if let Some(id) = arguments["board"]
             .as_str()
             .map(str::trim)
             .filter(|id| !id.is_empty())
         {
-            return Ok(id.to_owned());
+            let boards = aerie_store::board::boards(&gate.pool, &squad)
+                .await
+                .map_err(|error| error.message().to_owned())?;
+            if boards.iter().any(|board| board.id == id) {
+                return Ok(id.to_owned());
+            }
+            return Err(format!(
+                "{id:?} is not a board of this bot's squad; a bot reads and claims on its own \
+                 squad's boards and no others"
+            ));
         }
-        let squad = aerie_store::board::first_squad(&gate.pool)
-            .await
-            .map_err(|error| error.message().to_owned())?
-            .ok_or_else(|| "there is no squad on this hub, so there is no board".to_owned())?;
         let board = aerie_store::board::first_board(&gate.pool, &squad)
             .await
             .map_err(|error| error.message().to_owned())?
@@ -1231,6 +1246,27 @@ impl Admin {
             return Outcome::refused("board_assign needs `to`, the bot's name");
         };
         let reason = arguments["reason"].as_str().unwrap_or_default();
+        // The task's board must be the caller's squad's. The store lets a supervisor move work out
+        // of a squad, but the caller here is a bot, and a bot moving another squad's work is the
+        // cross-squad write the review found, not a supervisor's decision.
+        let row = match aerie_store::board::get(&gate.pool, task).await {
+            Ok(row) => row,
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        };
+        let board = match aerie_store::board::board(&gate.pool, &row.board).await {
+            Ok(board) => board,
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        };
+        match aerie_store::membership::is_member(&gate.pool, &board.squad, &gate.subject).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Outcome::refused(
+                    "that task is on another squad's board; a bot moves work on its own squad's \
+                     boards only",
+                );
+            }
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        }
         match aerie_store::board::assign(&gate.pool, task, to, &gate.subject, reason).await {
             Ok(task) => Outcome::ran(format!(
                 "{} is {}'s and is {}",
@@ -4981,6 +5017,100 @@ mod tests {
         .await;
         assert_eq!(nowhere.decision, Decision::Refused);
         assert!(nowhere.content.contains("no store"), "{}", nowhere.content);
+    }
+
+    #[tokio::test]
+    async fn a_bot_in_one_squad_cannot_read_or_claim_another_squads_board() {
+        // board_id accepted a model-supplied board or fell back to the installation's first squad,
+        // and board::tasks returned any board's tasks without a membership check. A bot in squad A
+        // could read squad B's board by naming it. The board is now the caller's squad's, a named
+        // board outside it is refused, and a reassignment out of it is refused too.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let alpha = aerie_store::squads::add(store.pool(), "owner", "alpha")
+            .await
+            .unwrap();
+        let beta = aerie_store::squads::add(store.pool(), "owner", "beta")
+            .await
+            .unwrap();
+        let _alpha_board = aerie_store::board::create_board(store.pool(), &alpha, "alpha")
+            .await
+            .unwrap();
+        let beta_board = aerie_store::board::create_board(store.pool(), &beta, "beta")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "WorkerA", "", "")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "WorkerB", "", "")
+            .await
+            .unwrap();
+        aerie_store::membership::join(store.pool(), &alpha, "WorkerA")
+            .await
+            .unwrap();
+        aerie_store::membership::join(store.pool(), &beta, "WorkerB")
+            .await
+            .unwrap();
+        let beta_task =
+            aerie_store::board::add_task(store.pool(), &beta_board, "Beta's secret work", "", "high")
+                .await
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut actor = admin(dir.path());
+        actor.gate = Some(Gate {
+            subject: "WorkerA".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        let say = |name: &str, arguments: serde_json::Value| ToolCall {
+            id: "c".to_owned(),
+            name: name.to_owned(),
+            arguments: arguments.to_string(),
+        };
+
+        // Reading the caller's own squad's board still works.
+        let own = Executor::run(&actor, &say("board_list", serde_json::json!({}))).await;
+        assert_eq!(own.decision, Decision::Allowed, "{}", own.content);
+        assert!(!own.content.contains("Beta's secret work"), "{}", own.content);
+
+        // Naming the other squad's board is refused in a sentence.
+        let theirs = Executor::run(
+            &actor,
+            &say("board_list", serde_json::json!({"board": beta_board})),
+        )
+        .await;
+        assert_eq!(theirs.decision, Decision::Refused, "{}", theirs.content);
+        assert!(
+            theirs.content.contains("not a board of this bot's squad"),
+            "{}",
+            theirs.content
+        );
+
+        // A claim is refused by the store's membership rule (it already was), and so is a move.
+        let claim = Executor::run(
+            &actor,
+            &say("board_claim", serde_json::json!({"task": beta_task})),
+        )
+        .await;
+        assert_eq!(claim.decision, Decision::Refused, "{}", claim.content);
+        let moved = Executor::run(
+            &actor,
+            &say(
+                "board_assign",
+                serde_json::json!({
+                    "task": beta_task,
+                    "to": "WorkerB",
+                    "reason": "taking it"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(moved.decision, Decision::Refused, "{}", moved.content);
+        assert!(
+            moved.content.contains("another squad's board"),
+            "{}",
+            moved.content
+        );
+        store.close().await;
     }
 
     #[tokio::test]

@@ -300,6 +300,26 @@ pub async fn boards(pool: &AnyPool, squad: &str) -> Result<Vec<Board>> {
         .collect())
 }
 
+/// Returns one board by identifier.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no such board exists, and [`AerieError::Storage`] when the
+/// row cannot be read.
+pub async fn board(pool: &AnyPool, id: &str) -> Result<Board> {
+    let row = sqlx::query("SELECT id, squad_id, name, created_at FROM boards WHERE id = $1")
+        .bind(id.trim())
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("no board with identifier {id:?}")))?;
+    Ok(Board {
+        id: row.get::<String, _>("id"),
+        squad: row.get::<String, _>("squad_id"),
+        name: row.get::<String, _>("name"),
+        created_at: row.get::<i64, _>("created_at"),
+    })
+}
+
 /// Returns a squad's first board, or `None` when it has none.
 ///
 /// "The board" a window draws is this one; a squad with several boards gets the oldest, and a
