@@ -47,4 +47,8 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# ADR 0048 pins sqlx to its own repository for the SQLite `Any` fixes 0.8.6 does
+# not carry. That is the **only** git source this tree may use; a second one is
+# still refused. Remove this entry when sqlx 0.9.1 ships on crates.io and the
+# dependency moves back to a version.
+allow-git = ["https://github.com/launchbadge/sqlx"]

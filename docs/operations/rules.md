@@ -21,7 +21,7 @@ Parent: [docs/README.md](../README.md).
 | A rule cannot widen | Built. `settle()` has exactly one match arm that changes anything, and it changes `Allowed` into `Refused`. It has no branch that produces `Allowed`, so no argument makes an action run that the gate refused. `a_rule_cannot_turn_a_refusal_into_an_allow` is that sentence as a test. |
 | The three scopes | Built. `installation` (the whole hub, no `scope_id`), `squad`, and `bot`. The schema refuses a scoped rule with no scope and an installation rule that claims one. |
 | A refusal names the rule and quotes it | Built. The sentence names the rule, its scope, the owner, the pattern and condition exactly as written, and the action that was stopped. |
-| Every decision is audited | Built. `rules::audit` writes one `rule.decision` row per gated action a rule is in scope for, allow or refuse, so "no rule matched" is distinguishable from "nobody looked". |
+| Every allowed decision is audited | Built. `rules::audit` writes one `rule.decision` row for every gated action **the gate allowed** and the installation has a rule in scope for, so "no rule matched" is distinguishable from "nobody looked". An action the gate itself refused writes no `rule.decision` row: `apply_rules` returns before the rules are read, because a refusal is already the decision and a rule cannot change it. The privilege event (`privilege.request`, `privilege.decision`) is the record of that refusal. |
 | The command line | Built: `aerie-hub standing-rule add|list|enable|disable|remove`. There is no `allow` action, and the parser refuses one. |
 
 ## Two globs, and nothing else

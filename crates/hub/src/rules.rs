@@ -74,6 +74,31 @@ pub fn action_text(action: &serde_json::Value) -> String {
     action.to_string()
 }
 
+/// The longest action preview an audit row keeps, in characters.
+///
+/// ADR 0044: no audit row holds content, and never a secret. A preview is enough to see which
+/// action a decision was about; a whole message body or memory entry is not, and is exactly what
+/// the chain must not become.
+pub const MAX_AUDIT_CHARS: usize = 256;
+
+/// The action as the **audit chain** records it: redacted, truncated, and never the raw text.
+///
+/// [`action_text`] is what a rule matches and what a refusal quotes back, and both are fine: the
+/// rule needs the real words to decide, and the model that asked already knows them. The chain is
+/// different — it is read by people who never saw the request, and `remember` and `send_message`
+/// put a memory entry and a message body in the action. The same [`aerie_core::Redactor`] the hub
+/// runs over job output is applied here, and the result is cut at [`MAX_AUDIT_CHARS`].
+#[must_use]
+pub fn audited_action_text(action: &serde_json::Value) -> String {
+    let text = action_text(action);
+    let redacted = aerie_core::Redactor::new().redact(&text);
+    let mut preview: String = redacted.chars().take(MAX_AUDIT_CHARS).collect();
+    if redacted.chars().count() > MAX_AUDIT_CHARS {
+        preview.push('…');
+    }
+    preview
+}
+
 /// What a refusal says: the rule's name, its scope, and the rule quoted back.
 ///
 /// The model reads this sentence as a tool result, and the person reads the same words in the
@@ -135,10 +160,15 @@ pub fn settle(outcome: Outcome, matched: Option<&Rule>, action: &str) -> Outcome
 
 /// Records one rule decision in the audit chain: the action, the decision, and the rule that made it.
 ///
-/// Every gated action an installation has a rule in scope for writes one row, allow or refuse. A
-/// rule that refused something is then a row a person can find, and a rule that allowed something
-/// the gate then ran is a row that says the rule was consulted and did not match — which is the
+/// Every action the gate **allowed** writes one row when the installation has a rule in scope for it,
+/// allow or refuse: a rule that refused something is a row a person can find, and a rule that the
+/// gate then ran past is a row that says the rule was consulted and did not match — which is the
 /// difference between "no rule applied" and "nobody looked".
+///
+/// An action the gate itself refused writes **no** row here. [`Gate::apply_rules`] returns before the
+/// rules are read, because the class of the action is already decided and a rule can only narrow;
+/// writing a row would mean reading the rule table for every refusal only to record that it changed
+/// nothing, and the refusal is already in the privilege events. This doc used to claim otherwise.
 ///
 /// A failure to audit is logged rather than returned, for the reason the tool loop gives: the
 /// decision has already been made and the action's fate is not the bookkeeping's business.
@@ -153,7 +183,9 @@ pub async fn audit(
     let detail = serde_json::json!({
         "bot": subject,
         "tool": tool,
-        "action": action_text(action),
+        // Redacted and truncated: a rule decision is a record of the question, and the action can
+        // be a message body or a memory entry (ADR 0044). The rule matched on the raw text above.
+        "action": audited_action_text(action),
         "decision": decision.as_str(),
         "rule": matched.map(|rule| rule.name.clone()),
         "scope": matched.map(|rule| rule.scope.clone()),

@@ -293,11 +293,17 @@ pub async fn search(pool: &AnyPool, filter: &Filter<'_>) -> Result<Vec<Entry>> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the row cannot be written.
-pub async fn forget(pool: &AnyPool, id: &str) -> Result<bool> {
+pub async fn forget(pool: &AnyPool, id: &str, scope_key: &str) -> Result<bool> {
+    // The scope is part of the identifier: an entry is forgotten from the scope it was filed in, and
+    // an id alone is a name another bot could have been told. An empty scope is nobody and changes
+    // nothing, the same as an id that matches no row. The author is not the test: a person writes
+    // "the code word is X" into a bot's workspace, and the bot must be able to remove it.
     let changed = sqlx::query(
-        "UPDATE memory SET forgotten = 1, updated_at = $2 WHERE id = $1 AND forgotten = 0",
+        "UPDATE memory SET forgotten = 1, updated_at = $3 WHERE id = $1 AND scope_key = $2 \
+         AND forgotten = 0",
     )
     .bind(id.trim())
+    .bind(scope_key.trim())
     .bind(now_unix())
     .execute(pool)
     .await?
@@ -796,9 +802,9 @@ mod memory_tests {
         );
 
         // Forgetting removes it from every read, and it stays forgotten.
-        assert!(forget(store.pool(), &forgot).await.unwrap());
+        assert!(forget(store.pool(), &forgot, "this-one").await.unwrap());
         assert!(
-            !forget(store.pool(), &forgot).await.unwrap(),
+            !forget(store.pool(), &forgot, "this-one").await.unwrap(),
             "forgetting twice is not an error and changes nothing"
         );
         let live = list(store.pool(), None, None).await.unwrap();
@@ -842,7 +848,7 @@ mod memory_tests {
             .unwrap();
         assert!(list(store.pool(), None, None).await.unwrap().is_empty());
         // It is not forgotten; it is expired, and forgetting still records the removal.
-        assert!(forget(store.pool(), &id).await.unwrap());
+        assert!(forget(store.pool(), &id, "aerie").await.unwrap());
         store.close().await;
     }
 }

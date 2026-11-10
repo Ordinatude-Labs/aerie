@@ -73,8 +73,8 @@ missing and where it is tracked.
 | # | Invariant | Test or plan |
 |---|---|---|
 | 1 | A destructive action needs a human approval bound to the exact action. | `engine::tests::allow_all_does_not_allow_a_destructive_action`, `action::tests::every_effect_field_changes_the_hash` |
-| 2 | The approval is single-use, short-lived, and cannot be replayed. | `grant::tests::expired_grant_is_refused`, `grant::tests::non_single_use_grant_is_refused` prove the rule in the policy layer. The store is the record: `approvals::tests::a_grant_is_single_use`, `approvals::tests::queueing_consumes_the_grant_and_writes_one_job`, and the agent keeps an append-only ledger of the grants it spent. |
-| 3 | The model, the agent, an MCP server, and an API key cannot create an approval. | `hub_keys::tests::the_public_key_cannot_sign_a_grant_for_another_machine`: the agent holds the public half and a signature it invents is refused. Row 97 is the defect this closed. |
+| 2 | The approval is single-use, short-lived, and cannot be replayed. | `grant::tests::expired_grant_is_refused`, `grant::tests::non_single_use_grant_is_refused` prove the rule in the policy layer. The store is the record: `approvals::tests::a_grant_is_single_use`, `approvals::tests::queueing_consumes_the_grant_and_writes_one_job`, and the agent keeps an append-only ledger of the grants it spent. The privilege card is proved single-use under concurrency by `tools::tests::one_single_use_grant_lets_exactly_one_of_two_concurrent_calls_run`, short-lived by `privileges::tests::a_grant_expires_by_the_class_it_was_decided_under`, and connected to the queue's approval by `tools::tests::an_approved_destructive_host_command_runs_with_the_approval_the_queue_wants`. `Partial`: the agent's ledger is not named by a test in this table, and a replay across a hub restart relies on the store's `consumed_at`. |
+| 3 | The model, the agent, an MCP server, and an API key cannot create an approval. | `hub_keys::tests::the_public_key_cannot_sign_a_grant_for_another_machine`: the agent holds the public half and a signature it invents is refused. Row 97 is the defect this closed. What an API key and a model can reach is narrowed and proved: `api::tests::a_remote_peer_cannot_name_a_bot_to_drive_the_tool_loop` (a key off the box cannot assume a bot), `tools::tests::a_bot_cannot_read_write_or_forget_another_bots_memory`, `tools::tests::a_bot_in_one_squad_cannot_read_or_claim_another_squads_board` (a model cannot reach another bot's state), and `tools::tests::a_standing_rule_refuses_send_message_like_any_other_gated_tool` (a rule applies to every gated tool). `Partial`: the MCP server's path into approval creation has no test here. |
 | 4 | No policy mode, API key, or automation can disable approval for a destructive action. | `engine::tests::an_allow_rule_cannot_remove_the_risk_floor`, `mode::tests::destructive_classes_never_depend_on_the_mode` |
 | 5 | The agent enforces policy locally. | `runner::tests::a_destructive_action_is_refused_even_in_allow_all`, `runner::tests::a_hard_deny_is_refused_with_the_reason`. The agent classifies with its own copy of the bundle before it runs anything. |
 | 6 | A job cannot reach the network unless its policy allows it. | `egress::tests::the_default_is_isolation`, `egress::tests::the_wrapper_keeps_the_original_vector_whole`, and the Phase 1 gate: every job runs in a network namespace, and a machine whose probe reaches the network refuses the job. |
@@ -124,6 +124,23 @@ re-read for controls that have become narrower or wider since 2026-10-26.
 - The notification decision in the decisions table said one signed webhook was the whole channel story. Quiet hours,
   the held digest, retries with backoff, and rules over audit actions are built, so the decision now says so and points
   at the channel work that is not.
+
+**The independent review of 2026-11-10, and what it changed here.** An independent review of the
+tree found invariants 2, 3, and 6 not proved by this table. The nine fixes of plan §7.49.296 changed
+two verdicts and left the third alone, and the table says which:
+
+- **Invariant 2** moves from *proved by the policy layer only* to *partial*: `one_single_use_grant_
+  lets_exactly_one_of_two_concurrent_calls_run` proves the privilege card is spent once under the
+  eight-way `join_all` race, `a_grant_expires_by_the_class_it_was_decided_under` proves the expiry,
+  and `an_approved_destructive_host_command_runs_with_the_approval_the_queue_wants` proves the card
+  and the queue's approval are the same action. What remains unproved is the agent's ledger row and
+  the replay-across-restart case, both named in the row.
+- **Invariant 3** moves to *partial* in the same way: the old row proved only that the public half
+  cannot sign. The new tests prove an API key off the box cannot name a bot, a model cannot read,
+  write or forget another bot's memory or board, and a standing rule reaches every gated tool. The
+  MCP server's path has no test here.
+- **Invariant 6 is still unproved by this work.** No egress test was added; the row's Phase 1 gate
+  claim stands as it was, and the review's reading of it is not answered by any of these nine fixes.
 
 **What this review is not.** It is not independent. It was performed by the people who wrote the code, which the
 residual-risk section already names as the weakest form of review there is, and the independent review is tracked as

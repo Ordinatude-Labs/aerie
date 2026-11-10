@@ -4553,6 +4553,7 @@ notification channel, and where fuzzing runs — are decided in
 | 339 | The design's Phase 4 acceptance reads "reverts it in one click", and a rollback of an *approved* persistence change could not be built: approving makes the live content the new baseline and replaces the baseline copy, so there was no previous content to restore, and ADR 0035 had answered where a file's lines may be read and never where its old content may live. | The agent keeps each replaced baseline as `<data-dir>/persist-history/<sha256>` (mode `0600`) with `persist-history.json` naming the approval that replaced it, prunes by `persist.history_keep` without ever dropping the newest previous copy, and `persist::rollback` re-hashes the kept copy before writing it back and keeps the baseline it replaced, so a rollback can be rolled back. The hub indexes hashes and approvals only (`persist_versions`, migration `0126`; `persist.status` protocol 2.5) — no content column, by ADR 0035's note of 2026-11-10. `aerie-hub persist rollback --machine --path --version --reason` refuses a version the hub never heard of, issues the *same* single-use grant an approval does (`persist_argv(path, version)`, so no new grant kind and no second verifier), and records `persist.rollback_issued` with the reason; the agent spends it through the same ledger and writes `persist.rolled_back` with the approval and version and no content. `aerie-agent persist history`, `aerie-hub persist versions`, `/admin/persist`, and a Security line name what is kept; there is no window button, and the plan and the guide say so. `a_rollback_to_a_version_the_hub_has_not_heard_of_is_refused`, `a_rollback_issues_the_grant_an_approval_would_and_records_the_reason`, `a_rollback_without_a_reason_is_refused`, `a_rollback_grant_restores_the_previous_copy_and_audits_without_content`, `a_rollback_grant_naming_an_edited_kept_copy_is_refused_and_the_guard_still_runs`, `a_rollback_can_itself_be_rolled_back`, `a_rollback_to_a_kept_copy_that_was_edited_is_refused`, `retention_never_drops_the_only_rollback_point`, `a_version_the_hub_never_heard_of_is_not_a_rollback_point`, `the_persist_route_names_the_kept_versions_and_their_command`, `a_kept_version_is_a_line_that_names_the_rollback_command`. | 7.49.293 |
 | 340 | The six domain packs §7.19 names were never authored, so a person choosing Software development or Support at first run got Generic's templates and nothing that knew what a diff or a ticket was. | Seven documents compiled into the binary — software development, IT operations, electrical engineering and lab, security operations, support, research and data — each with roles and aliases, task types with §7.19's evidence, workspace templates, prompt fragments, checklists, a sandbox preset, and one connector preset and one example routine **off**. Nothing activates: install proposes, a person approves, a person enables, and a file pack still must be signed. `every_built_in_pack_ships_unsigned_proposed_and_with_its_proposals_off` parses and checks all seven. | 7.49.294 |
 | 341 | A phase with four non-done rows named no tracker after its tracker was closed, and the Windows row's stated blocker was out of date: the target installs now and the build stops earlier, in `libsqlite3-sys`, which needs a cross C compiler. | The Phase 11 status line names issue #47, so the plan's own rule — every non-done row has an issue, every phase with remaining work has a tracker — is visible in the document. The Windows row records the larger blocker: no `x86_64-w64-mingw32-gcc`, so SQLite cannot be compiled for the target. Proved by running the check and reading its failure. | 7.49.295 |
+| 342 | An independent review of the tree found nine defects, and two were reproduced: one `once` grant could be spent by two concurrent tool calls, and `x-aerie-bot` was honoured from a non-loopback peer, letting any key drive the tool loop as any bot. Seven more were found by reading: memory tools unbound from the calling bot, grants that never expired, action content in the audit chain, `send_message` bypassing standing rules, board tools reaching other squads, a `deny.toml` that denied the tree's own sqlx git source, an approved R2 `run_host` that could not run, and two docs that claimed checks the code did not make. | All nine are fixed on `security-fixes`, one commit each, and each has a test that failed before it: `one_single_use_grant_lets_exactly_one_of_two_concurrent_calls_run`, `a_grant_expires_by_the_class_it_was_decided_under`, `a_remote_peer_cannot_name_a_bot_to_drive_the_tool_loop`, `a_bot_cannot_read_write_or_forget_another_bots_memory`, `an_audit_row_never_holds_a_secret_from_the_action`, `a_standing_rule_refuses_send_message_like_any_other_gated_tool`, `a_bot_in_one_squad_cannot_read_or_claim_another_squads_board`, and `an_approved_destructive_host_command_runs_with_the_approval_the_queue_wants`. The two documentation findings cannot fail a test before the change; the sentences are corrected and the behaviour they now describe is asserted. `cargo deny check sources` failed with the old `allow-git = []` and prints `sources ok` with the entry, which is the evidence for the supply-chain finding. | 7.49.296 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12307,6 +12308,60 @@ toolchain and *then* the link, not the target. That is recorded in the row.
 this workspace: each needs a host with a toolchain this machine has not got, or a device. The row
 stays `configured, not executed` and the issue stays open, because closing a tracker for work nobody
 did would be the same lie in a different place.
+
+#### 7.49.296 Nine findings, answered
+
+An independent review of the tree at `4364209` was given to the desk with nine findings, two of which
+the reviewer had already reproduced. All nine are fixed on branch `security-fixes`, one commit each plus the
+corrections a first attempt needed, and each fix has a test that failed before it. This section records
+what changed and what the tests prove; the code comments carry the detail.
+
+**The two that let one consent become two actions.** `spend()` answered `Ok(true)` whatever
+`rows_affected` was, and the gate matched `Ok(_)`, so two of the eight concurrent tool calls could
+both spend one `once` grant. `spend` now answers `rows_affected == 1`, the gate spends only a `once`
+and runs only when the spend succeeded, and `one_single_use_grant_lets_exactly_one_of_two_concurrent_
+calls_run` runs two `Gate::decide`s with `tokio::join!` and sees exactly one `Allowed`. The same
+review found that `decide()` never wrote `expires_at`, so an `always` was a grant forever: migration
+`0127` (0126 was taken by the rollback work that landed on `main` while this branch was open) adds the risk class the card was raised under and `decide` writes the class's
+`max_grant_secs`; `a_grant_expires_by_the_class_it_was_decided_under` fails on the missing column
+before the change.
+
+**The identity one.** `x-aerie-bot` was read unconditionally, so a `--pass-through` listener bound
+off loopback let any key name any bot and drive the tool loop as it. One function, `named_bot`, now
+decides it with the peer address, and a remote peer's header is ignored: the request degrades to
+plain pass-through rather than being refused, because that is the documented fallback and breaks no
+client. `a_remote_peer_cannot_name_a_bot_to_drive_the_tool_loop` fails with `right: None` before the
+change.
+
+**The memory and board ones.** The memory tools took `scope_key` and ids from the model, and the
+board tools reached any squad's board. The scope key is now derived from the caller's workspace, a
+foreign key is refused, and `forget` is scoped to that key; the board is the caller's squad's, and a
+named board or a task outside it is refused. Filtering on the *author* was tried first and rejected:
+a person's note in a bot's workspace must stay the bot's to recall and forget, and the scope key is
+what separates one bot from another.
+`a_bot_cannot_read_write_or_forget_another_bots_memory` and
+`a_bot_in_one_squad_cannot_read_or_claim_another_squads_board` both fail against the old code.
+
+**The audit one.** `privileges::detail` and `rules::audit` wrote the raw action — a memory entry
+before its redaction, a message body — into the chain. `rules::audited_action_text` now applies
+`aerie_core::Redactor` and cuts at 256 characters; the chain holds the hash and that preview, and
+never the value. `an_audit_row_never_holds_a_secret_from_the_action` failed with two rows carrying
+the secret before the change.
+
+**The rule and approval ones.** `send_message` called `Gate::decide_with`, skipping `apply_rules`;
+it now goes through `decide`, and a rule matching it refuses the message. An approved R2/R3
+`run_host` could not run because the gate spent the card and sent `approval: None` while
+`admin::queue` requires an unconsumed approvals row: the gate now mints that row for the exact argv
+and machine after the decision, and the queue still consumes it with the job.
+
+**The two documentation ones and the supply chain.** `rule.decision`'s doc claimed a row for every
+gated action; the sentence is corrected, not the code, because the row for a refusal would read the
+rule table to record that a rule which cannot change a refusal changed nothing. `resolve`'s doc
+claimed a canonicalisation it did not do; the code now does it — the nearest existing ancestor is
+canonicalised and must stay inside the workspace, with the TOCTOU residual stated — and a symlink out
+of the workspace is refused. `deny.toml` refused the tree's own pinned sqlx git source; exactly
+`https://github.com/launchbadge/sqlx` is allowed, with the ADR 0048 note and the release that removes
+it, and `unknown-git = "deny"` stands.
 
 #### 7.49.294 The six packs, authored
 

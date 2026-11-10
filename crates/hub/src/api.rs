@@ -2884,7 +2884,11 @@ async fn chat<A: Api>(
     let response = if options.pass_through {
         // The window's picker travels in a header of its own, and only this machine may use it.
         let pin_header = header_value(headers, PIN_HEADER).map(str::to_owned);
-        let bot = header_value(headers, BOT_HEADER).map(str::to_owned);
+        // The bot header is the same rule: the window on this machine names the bot, and a remote
+        // peer's word for it is ignored rather than refused. Ignoring degrades the call to plain
+        // pass-through — a conversation that can talk and cannot act — which is the honest fallback
+        // this hub already documents; refusing would break a client that always sends the header.
+        let bot = named_bot(headers, peer.ip().is_loopback());
         match destination(state, &caller, body, peer.ip().is_loopback(), pin_header).await {
             Ok(destination) => {
                 // A window that names a bot is asking for a bot that can act. When this hub has a
@@ -4016,6 +4020,22 @@ fn header_value<'a>(headers: &[&'a str], name: &str) -> Option<&'a str> {
             None
         }
     })
+}
+
+/// Returns the bot a pass-through request names, when this peer is allowed to name one.
+///
+/// ADR 0044: [`BOT_HEADER`] is honoured only from loopback. The peer's address is passed in so the
+/// decision is one function rather than a condition a later caller can forget: a remote peer that
+/// sends the header gets `None`, and the request goes through `tools_turn` as no bot at all, which
+/// falls back to plain pass-through. A listener bound off the loopback interface with
+/// `--pass-through` therefore cannot be driven as an arbitrary bot by any key.
+fn named_bot(headers: &[&str], local: bool) -> Option<String> {
+    if !local {
+        return None;
+    }
+    header_value(headers, BOT_HEADER)
+        .filter(|bot| !bot.is_empty())
+        .map(str::to_owned)
 }
 
 /// Returns the request origin when the operator allows it.
@@ -7171,6 +7191,27 @@ mod tests {
         // choice the model pin made. It is read by the hub and never forwarded to a provider.
         assert_eq!(BOT_HEADER, "x-aerie-bot");
         assert_eq!(TOOL_TIMEOUT_SECS, 120);
+    }
+
+    #[test]
+    fn a_remote_peer_cannot_name_a_bot_to_drive_the_tool_loop() {
+        // ADR 0044: the header is honoured only from loopback. Before the fix it was read
+        // unconditionally, and its value became the Gate subject, so a `serve --pass-through
+        // --bind <non-loopback>` listener let any key name any bot and drive tools as it. The
+        // remote answer is None, which is what sends the request down plain pass-through.
+        let headers = ["content-type: application/json", "x-aerie-bot: Builder"];
+        assert_eq!(
+            named_bot(&headers, false),
+            None,
+            "a remote peer names nobody"
+        );
+        assert_eq!(
+            named_bot(&headers, true).as_deref(),
+            Some("Builder"),
+            "the window on this machine still names its bot"
+        );
+        assert_eq!(named_bot(&[], true), None);
+        assert_eq!(named_bot(&["x-aerie-bot: "], true), None);
     }
 
     #[tokio::test]

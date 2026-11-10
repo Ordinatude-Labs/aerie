@@ -485,7 +485,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                 "properties": {
                     "board": {
                         "type": "string",
-                        "description": "The board's identifier. Missing means the installation's first board."
+                        "description": "The board's identifier. Missing means this bot's squad's first board."
                     }
                 },
                 "additionalProperties": false
@@ -796,9 +796,17 @@ impl Admin {
 
     /// Resolves a model-supplied path inside the workspace, or refuses.
     ///
-    /// The check is on the **joined** path and not on the string: `../..` is refused, and so is a
-    /// symbolic link whose target is outside, because the parent is canonicalised before the join.
+    /// The first check is lexical and runs on the string before the join: an absolute path, a `..`
+    /// component, or a Windows drive prefix is refused by name, so `../..` cannot walk out. The
+    /// second check is real: the nearest existing ancestor of the joined path is canonicalised and
+    /// must still sit inside the canonical workspace, so a symbolic link somebody left in the way
+    /// is a refusal rather than a directory outside the workspace. The joined path itself is
+    /// returned unchanged, so a file that does not exist yet is still created by its own name.
     /// A workspace is the whole of a bot's reach (ADR 0045), so this is the line.
+    ///
+    /// The residual risk is a link created **after** this check and before the admin channel opens
+    /// the path (TOCTOU), and a link below a directory this process cannot see — both need write
+    /// access inside the workspace to begin with.
     fn resolve(&self, path: &str) -> std::result::Result<std::path::PathBuf, String> {
         let relative = std::path::Path::new(path.trim());
         if relative.is_absolute() {
@@ -820,7 +828,34 @@ impl Admin {
                 "{part:?} is a drive, which this machine has no use for"
             ));
         }
-        Ok(self.workspace.join(relative))
+        let joined = self.workspace.join(relative);
+        // The check is on the filesystem, not on the string. A missing workspace (a first run
+        // before anything has been created) has nothing to canonicalise and keeps the lexical
+        // answer; every existing ancestor must resolve inside the root.
+        if let Ok(root) = self.workspace.canonicalize() {
+            let mut ancestor = joined.as_path();
+            let existing = loop {
+                if ancestor.exists() {
+                    break Some(ancestor);
+                }
+                match ancestor.parent() {
+                    Some(parent) if parent != ancestor => ancestor = parent,
+                    _ => break None,
+                }
+            };
+            if let Some(existing) = existing {
+                let real = existing
+                    .canonicalize()
+                    .map_err(|e| format!("{} could not be resolved: {e}", existing.display()))?;
+                if !real.starts_with(&root) {
+                    return Err(format!(
+                        "{path:?} resolves to {}, which is outside the bot's workspace",
+                        real.display()
+                    ));
+                }
+            }
+        }
+        Ok(joined)
     }
 
     /// Asks the admin channel one question.
@@ -1034,27 +1069,42 @@ impl Admin {
         }
     }
 
-    /// The board a tool call acts on: the one it names, or the installation's first board.
+    /// The board a tool call acts on: the one it names, or the caller's squad's first board.
     ///
-    /// A bot has no second identity beyond its name, and there is no squad membership table yet, so
-    /// "the squad's board" is the installation's first board. Naming one is how a second squad's
-    /// board is reached.
+    /// The board is **the caller's squad's**, never the installation's first: a bot in one squad
+    /// could otherwise read another squad's board by naming it or by being on a hub where it is not
+    /// the oldest squad. Naming a board is checked against the squad's own boards and refused in a
+    /// sentence otherwise. A bot with no squad has no board, which is the solo installation and not
+    /// an invitation to borrow one.
     async fn board_id(
         &self,
         gate: &Gate,
         arguments: &serde_json::Value,
     ) -> std::result::Result<String, String> {
+        let squad = aerie_store::membership::squad_of(&gate.pool, &gate.subject)
+            .await
+            .map_err(|error| error.message().to_owned())?
+            .ok_or_else(|| {
+                "this bot is not in a squad, so it has no board; a profile with squads on puts it \
+                 in one"
+                    .to_owned()
+            })?;
         if let Some(id) = arguments["board"]
             .as_str()
             .map(str::trim)
             .filter(|id| !id.is_empty())
         {
-            return Ok(id.to_owned());
+            let boards = aerie_store::board::boards(&gate.pool, &squad)
+                .await
+                .map_err(|error| error.message().to_owned())?;
+            if boards.iter().any(|board| board.id == id) {
+                return Ok(id.to_owned());
+            }
+            return Err(format!(
+                "{id:?} is not a board of this bot's squad; a bot reads and claims on its own \
+                 squad's boards and no others"
+            ));
         }
-        let squad = aerie_store::board::first_squad(&gate.pool)
-            .await
-            .map_err(|error| error.message().to_owned())?
-            .ok_or_else(|| "there is no squad on this hub, so there is no board".to_owned())?;
         let board = aerie_store::board::first_board(&gate.pool, &squad)
             .await
             .map_err(|error| error.message().to_owned())?
@@ -1196,6 +1246,27 @@ impl Admin {
             return Outcome::refused("board_assign needs `to`, the bot's name");
         };
         let reason = arguments["reason"].as_str().unwrap_or_default();
+        // The task's board must be the caller's squad's. The store lets a supervisor move work out
+        // of a squad, but the caller here is a bot, and a bot moving another squad's work is the
+        // cross-squad write the review found, not a supervisor's decision.
+        let row = match aerie_store::board::get(&gate.pool, task).await {
+            Ok(row) => row,
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        };
+        let board = match aerie_store::board::board(&gate.pool, &row.board).await {
+            Ok(board) => board,
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        };
+        match aerie_store::membership::is_member(&gate.pool, &board.squad, &gate.subject).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Outcome::refused(
+                    "that task is on another squad's board; a bot moves work on its own squad's \
+                     boards only",
+                );
+            }
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        }
         match aerie_store::board::assign(&gate.pool, task, to, &gate.subject, reason).await {
             Ok(task) => Outcome::ran(format!(
                 "{} is {}'s and is {}",
@@ -1655,6 +1726,33 @@ impl Admin {
             .unwrap_or_default()
     }
 
+    /// Derives the memory scope key for a call, refusing one that names another bot.
+    ///
+    /// The key is the caller's own workspace directory name ([`memory_key`](Self::memory_key)); it is
+    /// not something the model chooses. A `scope_key` in the arguments is accepted only when it is
+    /// that same key, so a prompt-injected model cannot file its claim under another bot's name, and
+    /// a `recall` cannot read another bot's rows by naming them. A different key is refused in a
+    /// sentence rather than quietly replaced: the model asked for something the tool will not do, and
+    /// doing something else without saying so is worse than saying no.
+    fn memory_scope_key(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> std::result::Result<String, Outcome> {
+        let own = self.memory_key();
+        match arguments["scope_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            Some(key) if key == own => Ok(own),
+            Some(key) => Err(Outcome::refused(format!(
+                "a memory belongs to the bot that wrote it, and this bot's scope is {own:?}, not \
+                 {key:?}; leave `scope_key` out to use this bot's own"
+            ))),
+            None => Ok(own),
+        }
+    }
+
     /// Proposes one memory entry, through the gate.
     ///
     /// Remembering is R1 in the table, because it writes inside the bot's own box. It asks for a
@@ -1677,12 +1775,10 @@ impl Admin {
         };
         let kind = arguments["kind"].as_str().unwrap_or("fact").trim();
         let scope = arguments["scope"].as_str().unwrap_or("workspace").trim();
-        let key = arguments["scope_key"]
-            .as_str()
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.memory_key());
+        let key = match self.memory_scope_key(arguments) {
+            Ok(key) => key,
+            Err(refusal) => return refusal,
+        };
         let source = arguments["source"].as_str().unwrap_or_default().trim();
         let confidence = arguments["confidence"].as_f64().unwrap_or(1.0);
         let action = serde_json::json!({
@@ -1752,12 +1848,10 @@ impl Admin {
         let Some(gate) = self.gate.as_ref() else {
             return Outcome::refused("this hub has no store to read a memory from");
         };
-        let key = arguments["scope_key"]
-            .as_str()
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.memory_key());
+        let key = match self.memory_scope_key(arguments) {
+            Ok(key) => key,
+            Err(refusal) => return refusal,
+        };
         let filter = aerie_store::memory::Filter {
             text: arguments["query"]
                 .as_str()
@@ -1783,7 +1877,12 @@ impl Admin {
         }
     }
 
-    /// Forgets one entry by identifier.
+    /// Forgets one entry by identifier, and only when it is in this bot's own scope.
+    ///
+    /// The scope is part of the key: an identifier is a name, and a name another bot could have been
+    /// told is not permission to hide its memory. An id filed under another bot's workspace answers
+    /// the same way as an id that does not exist. The author is deliberately not the test — a person
+    /// writes a note into a bot's workspace, and the bot must still be able to remove it.
     ///
     /// Forgetting is not deleting: the row stays and every read stops returning it. The model is
     /// told whether anything changed, because "forgotten" and "there was no such entry" are two
@@ -1798,7 +1897,9 @@ impl Admin {
         if id.is_empty() {
             return Outcome::refused("forget needs `id`, the entry to remove");
         }
-        match aerie_store::memory::forget(&gate.pool, id).await {
+        // The caller's own scope, not the entry's author: a person's note in this bot's workspace is
+        // the bot's to forget, and another bot's entry is not reachable through this key.
+        match aerie_store::memory::forget(&gate.pool, id, &self.memory_key()).await {
             Ok(true) => Outcome::ran(format!(
                 "forgot {id}; it is out of search and out of prompts"
             )),
@@ -1813,7 +1914,9 @@ impl Admin {
     ///
     /// The recipient will act on it, so it is a gated write — but it is **R1** and not R2: the message
     /// stays inside the mailbox, so the class is not that of a host command, even though the same
-    /// gate answers it.
+    /// gate answers it. The class comes from `aerie_policy::tools::risk_of`, the same table the
+    /// catalogue uses, and the call goes through [`Gate::decide`] so the owner's standing rules are
+    /// applied here as they are to every other gated tool.
     ///
     /// `origin` is `bot` and nothing the model writes can change that. There is no squad or role to
     /// address: this build has no squads (ADR 0028), and a message the tool pretended to route would
@@ -1902,14 +2005,13 @@ impl Admin {
             "body": body,
         });
         match gate
-            .decide_with(
+            .decide(
                 &ToolCall {
                     id: String::new(),
                     name: "send_message".to_owned(),
                     arguments: action.to_string(),
                 },
                 &action,
-                "R1",
             )
             .await
         {
@@ -2048,9 +2150,65 @@ impl Admin {
             timeout: self.timeout,
         };
         // `None` and not the empty image: this is the tool that means the host.
-        host.run_words_in(None, words)
+        // An R2/R3 host command needs a per-action approval when it reaches the machine's queue, and
+        // the privilege card is the person's consent — so the gate mints the one the queue asks for,
+        // bound to this exact argv and this machine, and hands it over. Without it a person could
+        // approve a destructive host command and it could still not run.
+        let approval = if risk_always_needs_approval(risk.as_str()) {
+            match self.mint_approval(gate, &words, risk.as_str()).await {
+                Ok(id) => Some(id),
+                Err(said) => return Outcome::refused(said).with_risk(risk.as_str()),
+            }
+        } else {
+            None
+        };
+        host.run_words_in(None, words, approval)
             .await
             .with_risk(risk.as_str())
+    }
+
+    /// Mints the per-action approval that `admin::queue` requires for an R2/R3 command.
+    ///
+    /// The approval is signed by the hub's approval key, bound to the machine and to the **exact**
+    /// argv the gate just allowed, and lasts only as long as the class allows. `queue` consumes it
+    /// atomically with the job insert, so one consent is one run. The approver is the installation's
+    /// owner: the card's `by` is a label, and the owner is the account whose key signs approvals on
+    /// this machine.
+    ///
+    /// This does not weaken "R2 always asks": the mint happens only after [`Gate::decide`] returned
+    /// `Allowed`, which for R2/R3 means a person answered a card or a standing grant exists.
+    async fn mint_approval(
+        &self,
+        gate: &Gate,
+        words: &[String],
+        risk: &str,
+    ) -> std::result::Result<String, String> {
+        let ttl = match risk {
+            "R3" => aerie_policy::RiskClass::R3.max_grant_secs(),
+            _ => aerie_policy::RiskClass::R2.max_grant_secs(),
+        };
+        if self.machine.trim().is_empty() {
+            return Err(
+                "this hub did not name a machine for the host command, so it cannot bind the \
+                 approval the queue needs"
+                    .to_owned(),
+            );
+        }
+        let master = aerie_store::MasterKey::load_or_create(&self.data_dir.join("master.key"))
+            .map_err(|error| error.message().to_owned())?;
+        let owner = aerie_store::current_owner(&gate.pool)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+        aerie_store::approvals::issue(
+            &gate.pool,
+            &master,
+            self.machine.trim(),
+            &aerie_policy::grant::action_hash(words),
+            &owner.user_id.to_string(),
+            ttl,
+        )
+        .await
+        .map_err(|error| error.message().to_owned())
     }
 
     /// Dispatches one argv to the bot's container, and waits for it.
@@ -2060,7 +2218,7 @@ impl Admin {
     /// no container at all. The host has its own door, [`run_words_in`](Self::run_words_in) with
     /// `None`, and the only caller that passes it is `run_host`, which is gated.
     async fn run_words(&self, words: Vec<String>) -> Outcome {
-        self.run_words_in(self.container(), words).await
+        self.run_words_in(self.container(), words, None).await
     }
 
     /// Dispatches one argv with an explicit container choice, and waits for it.
@@ -2068,7 +2226,12 @@ impl Admin {
     /// `Some(image)` is a container and `None` is the host. Inside the boundary nothing may pass
     /// `None`: a bot with no image still gets `Some("")`, which the agent resolves to its own default
     /// and refuses in a sentence when it has none.
-    async fn run_words_in(&self, container: Option<String>, words: Vec<String>) -> Outcome {
+    async fn run_words_in(
+        &self,
+        container: Option<String>,
+        words: Vec<String>,
+        approval: Option<String>,
+    ) -> Outcome {
         let seconds = self.timeout.as_secs().max(1);
         let queued = self
             .ask(&crate::admin::Request::Run {
@@ -2076,7 +2239,7 @@ impl Admin {
                 argv: words,
                 cwd: self.workspace.display().to_string(),
                 timeout_secs: seconds,
-                approval: None,
+                approval,
                 secrets: Vec::new(),
                 container,
                 network: self.network.clone(),
@@ -2318,11 +2481,13 @@ impl Gate {
 
     /// The same decision, recorded under `risk`.
     ///
-    /// The class is a string because two callers know it differently. A host call passes the
-    /// classifier's answer. A tool the gate guards for a reason of its own passes its own class:
-    /// `send_message` is R1 because the message stays inside the mailbox, and inheriting the host's
-    /// R2 would make a card appear for ordinary work. The class never lowers one the executor has
-    /// already attached; it is the class this decision is audited under.
+    /// The class is a string because [`decide`](Gate::decide) has it as one from the classifier. It
+    /// is carried into the outcome, the request and the audit row. The class never lowers one the
+    /// executor has already attached; it is the class this decision is audited under.
+    ///
+    /// Every gated tool goes through [`decide`](Gate::decide), which is the only caller now: a tool
+    /// that called this directly would skip [`Gate::apply_rules`], and `send_message` used to do
+    /// exactly that until it was routed through the same door as the rest.
     async fn decide_with(
         &self,
         call: &ToolCall,
@@ -2352,26 +2517,52 @@ impl Gate {
         match aerie_store::privileges::standing(&self.pool, &self.subject, &call.name, action).await
         {
             Ok(Some(answer)) => {
-                // A single-use grant is spent before it is relied on, so two calls that race cannot
-                // both spend it. An `always` grant is not spent; the spend is asked anyway and
-                // answers false, which keeps the two in one path.
-                match aerie_store::privileges::spend(&self.pool, &self.subject, &call.name, action)
+                // A single-use grant is spent before it is relied on, and the call runs only when
+                // **this** call is the one that spent it. Two calls that raced past `standing` both
+                // see the unspent row; only one `UPDATE` changes a row, and the other is refused
+                // rather than running the same destructive action twice on one "Allow once".
+                // An `always` grant is not spent: it stands until it is revoked or expires.
+                if answer == aerie_store::privileges::Answer::Once {
+                    match aerie_store::privileges::spend(
+                        &self.pool,
+                        &self.subject,
+                        &call.name,
+                        action,
+                    )
                     .await
-                {
-                    Ok(_) => {
-                        crate::privileges::audit_use(
-                            &self.pool,
-                            &self.subject,
-                            &call.name,
-                            action,
-                            answer.as_str(),
-                            risk,
-                        )
-                        .await;
-                        return Outcome::ran(String::new()).with_risk(risk);
+                    {
+                        Ok(true) => {
+                            crate::privileges::audit_use(
+                                &self.pool,
+                                &self.subject,
+                                &call.name,
+                                action,
+                                answer.as_str(),
+                                risk,
+                            )
+                            .await;
+                            return Outcome::ran(String::new()).with_risk(risk);
+                        }
+                        Ok(false) => {
+                            return refused(
+                                "that single-use grant was spent by another call a moment ago; \
+                                 nothing ran, and a new card is needed for another attempt"
+                                    .to_owned(),
+                            );
+                        }
+                        Err(error) => return refused(error.message().to_owned()),
                     }
-                    Err(error) => return refused(error.message().to_owned()),
                 }
+                crate::privileges::audit_use(
+                    &self.pool,
+                    &self.subject,
+                    &call.name,
+                    action,
+                    answer.as_str(),
+                    risk,
+                )
+                .await;
+                return Outcome::ran(String::new()).with_risk(risk);
             }
             Ok(None) => {}
             Err(error) => return refused(error.message().to_owned()),
@@ -2410,13 +2601,18 @@ impl Gate {
             return Outcome::ran(String::new()).with_risk(risk);
         }
         // Nothing covers it, so the card goes up and the loop waits.
-        let id =
-            match aerie_store::privileges::request(&self.pool, &self.subject, &call.name, action)
-                .await
-            {
-                Ok(id) => id,
-                Err(error) => return refused(error.message().to_owned()),
-            };
+        let id = match aerie_store::privileges::request_under(
+            &self.pool,
+            &self.subject,
+            &call.name,
+            action,
+            risk,
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(error) => return refused(error.message().to_owned()),
+        };
         crate::privileges::audit_request(&self.pool, &self.subject, &call.name, action, &id).await;
         let deadline = std::time::Instant::now() + self.patience;
         loop {
@@ -2492,6 +2688,22 @@ fn argv_of(arguments: &serde_json::Value) -> std::result::Result<Vec<String>, Ou
         return Err(Outcome::refused("`argv` is empty; there is nothing to run"));
     }
     Ok(words)
+}
+
+/// Whether the class a decision was recorded under is one the machine's queue requires an approval
+/// for.
+///
+/// The queue asks `RiskClass::always_needs_approval`, so this asks the same question through the same
+/// crate rather than restating "R2 or R3" in a second place.
+fn risk_always_needs_approval(risk: &str) -> bool {
+    match risk {
+        "R0" => aerie_policy::RiskClass::R0,
+        "R1" => aerie_policy::RiskClass::R1,
+        "R2" => aerie_policy::RiskClass::R2,
+        // The same answer `decide_with` gives an unreadable class: the most careful one.
+        _ => aerie_policy::RiskClass::R3,
+    }
+    .always_needs_approval()
 }
 
 /// The class of the action about to run, answered the way the machine's own job path answers it.
@@ -3294,6 +3506,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_standing_rule_refuses_send_message_like_any_other_gated_tool() {
+        // send_message called Gate::decide_with directly, so apply_rules never ran, although that
+        // function's doc claims one check covers every gated tool. A rule an owner wrote against it
+        // was silently ignored. This test is the rule, and it fails before the call went through
+        // decide(): the message was sent.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let sender = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::bots::add(store.pool(), "Builder", "", "build things")
+            .await
+            .unwrap();
+        // Full permissions, so the gate answers `Allowed` without a card and the rule is the only
+        // thing that can stop the message.
+        aerie_store::bots::set_permissions(store.pool(), &sender.name, "full")
+            .await
+            .unwrap();
+        aerie_store::rules::add(
+            store.pool(),
+            &aerie_store::rules::NewRule {
+                name: "no messages",
+                scope: aerie_store::rules::SCOPE_INSTALLATION,
+                scope_id: None,
+                pattern: "send_message",
+                condition: "",
+                owner: "owner",
+            },
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: sender.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        let outcome = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "send_message".to_owned(),
+                arguments: serde_json::json!({
+                    "to": "Builder",
+                    "body": "the rule should stop this",
+                    "message_id": "m-rule"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(outcome.decision, Decision::Refused, "{}", outcome.content);
+        assert!(
+            outcome.content.contains("no messages"),
+            "{}",
+            outcome.content
+        );
+        let sent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mailbox_messages")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(sent, 0, "the refused message was not written");
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn a_message_from_a_bot_is_gated_and_a_retry_is_still_one_message() {
         // `send_message` writes a row another bot acts on, so it goes through the same gate as a
         // host command — under its own R1 class — and nothing exists while the card is waiting.
@@ -3586,6 +3865,37 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_inside_the_workspace_to_outside_it_is_refused() {
+        // The lexical rule cannot see a link: `escape/passwd` has no `..` in it. The real check
+        // canonicalises the nearest existing ancestor and refuses when it lands outside the root.
+        // This failed before the check existed — `resolve` returned the joined path — and a file
+        // written through it landed outside the workspace, which is the one thing ADR 0045 forbids.
+        let dir = tempfile::tempdir().unwrap();
+        let admin = admin(dir.path());
+        std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
+        std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("outside"),
+            dir.path().join("workspace/escape"),
+        )
+        .unwrap();
+        let refused = admin.resolve("escape/passwd").unwrap_err();
+        assert!(refused.contains("outside the bot's workspace"), "{refused}");
+        // A link that stays inside is still a path the bot may use.
+        std::fs::create_dir_all(dir.path().join("workspace/real")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("workspace/real"),
+            dir.path().join("workspace/inside"),
+        )
+        .unwrap();
+        assert_eq!(
+            admin.resolve("inside/file.txt").unwrap(),
+            dir.path().join("workspace/inside/file.txt")
+        );
+    }
+
     #[tokio::test]
     async fn a_run_asks_the_admin_channel_for_a_container_job_and_waits_for_it() {
         // The request shape is the contract with the machine: the workspace as the working directory,
@@ -3678,6 +3988,113 @@ mod tests {
             run.contains("\"container\":\"example/dev:1\""),
             "the refusal is a container job, not a host one: {run}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_approved_destructive_host_command_runs_with_the_approval_the_queue_wants() {
+        // The gate spent the privilege card and then sent `approval: None`; admin::queue classifies
+        // the argv R2/R3 and requires an unconsumed approvals row for the exact action, which the
+        // card never created. A person could approve a destructive host command and it still could
+        // not run. The gate now mints the row the queue asks for, bound to this argv and machine.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        const MACHINE: &str = "00000000-0000-4000-8000-0000000000a1";
+        aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = serve_fake_admin(dir.path(), std::sync::Arc::clone(&seen));
+        let mut admin = admin(dir.path());
+        admin.machine = MACHINE.to_owned();
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(5),
+        });
+        let argv = vec!["rm".to_owned(), "-rf".to_owned(), "/tmp/x".to_owned()];
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: serde_json::json!({"argv": argv}).to_string(),
+        };
+
+        // Before anybody answers, an R2 call is a card: the gate refuses without one.
+        let executor = admin.clone_for_test();
+        let unanswered = tokio::spawn(async move { Executor::run(&executor, &call).await });
+        let id = wait_for_request(store.pool()).await;
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Once,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let approved = unanswered.await.unwrap();
+        assert_eq!(approved.decision, Decision::Allowed, "{}", approved.content);
+        assert_eq!(approved.risk, "R2", "the action's class, not the tool's");
+
+        // The run the machine received carries an approval, and it is the unconsumed row the
+        // queue's own lookup would find for this machine and this exact argv.
+        let requests = seen.lock().unwrap().clone();
+        let run = requests
+            .iter()
+            .find(|request| request.contains("\"request\":\"run\""))
+            .expect("the approved command was sent to the machine");
+        assert!(
+            !run.contains("\"approval\":null"),
+            "the queue refuses a null approval for R2: {run}"
+        );
+        let found = aerie_store::approvals::find_unconsumed(
+            store.pool(),
+            MACHINE,
+            &aerie_policy::grant::action_hash(&[
+                "rm".to_owned(),
+                "-rf".to_owned(),
+                "/tmp/x".to_owned(),
+            ]),
+        )
+        .await
+        .unwrap()
+        .expect("an approvals row exists for the exact action");
+        assert!(
+            run.contains(&found),
+            "the run carries the same approval the queue would find: {run}"
+        );
+
+        // The other half of the invariant: an R2 command nobody granted is still refused, and no
+        // job is asked for at all. The mint happens only after the gate said Allowed.
+        let mut impatient = admin.clone_for_test();
+        if let Some(gate) = impatient.gate.as_mut() {
+            gate.patience = std::time::Duration::from_millis(150);
+        }
+        let unapproved = Executor::run(
+            &impatient,
+            &ToolCall {
+                id: "c2".to_owned(),
+                name: "run_host".to_owned(),
+                arguments: serde_json::json!({"argv": ["rm", "-rf", "/tmp/y"]}).to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            unapproved.decision,
+            Decision::Refused,
+            "{}",
+            unapproved.content
+        );
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.contains("/tmp/y")),
+            "an unapproved R2 command never reaches the machine"
+        );
+        listener.abort();
+        store.close().await;
     }
 
     #[tokio::test]
@@ -3878,10 +4295,10 @@ mod tests {
         assert_eq!(detail["decision"], "once");
         assert_eq!(detail["by"], "owner");
         assert_eq!(
-            detail["action"],
-            serde_json::json!({"argv": ["uptime"]}),
-            "the event carries the action as the card drew it"
+            detail["action_preview"], "uptime",
+            "the event carries the action redacted and truncated, never the raw value"
         );
+        assert!(detail.get("action").is_none(), "no raw action in the chain");
         assert!(
             detail.get("result").is_none() && detail.get("content").is_none(),
             "the chain never carries the result: {detail}"
@@ -3965,7 +4382,8 @@ mod tests {
             assert_eq!(detail["subject"], bot.name);
             assert_eq!(detail["tool"], "run_host");
             assert_eq!(detail["grant"], "always");
-            assert_eq!(detail["action"], action);
+            assert_eq!(detail["action_preview"], "uptime");
+            assert!(detail.get("action").is_none(), "no raw action in the chain");
             assert!(
                 detail.get("result").is_none() && detail.get("content").is_none(),
                 "a use names the action and never the result: {detail}"
@@ -4414,6 +4832,237 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bot_cannot_read_write_or_forget_another_bots_memory() {
+        // §7.35 and the review's finding: `remember` took `scope`/`scope_key` from the model,
+        // `recall` accepted any key, and `forget` took any id, while search and forget filtered on
+        // the key or the id and never on the author. A bot — or a prompt-injected model — could read,
+        // poison and hide another bot's memory. The scope key is now the caller's own workspace, a
+        // foreign key is refused, and forget is scoped to that key.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let a = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::bots::add(store.pool(), "Builder", "", "")
+            .await
+            .unwrap();
+        // Full permissions, so a card never hides the question: the refusal must come from the
+        // memory rule, not from a card nobody answered.
+        aerie_store::bots::set_permissions(store.pool(), &a.name, "full")
+            .await
+            .unwrap();
+        aerie_store::bots::set_permissions(store.pool(), "Builder", "full")
+            .await
+            .unwrap();
+
+        // Builder's entry, in Builder's own scope.
+        let theirs = aerie_store::memory::add(
+            store.pool(),
+            &aerie_store::memory::New {
+                text: "the builder's secret code word is marmalade",
+                kind: "fact",
+                scope: "workspace",
+                scope_key: "builder-workspace",
+                source: "Builder",
+                author: "Builder",
+                confidence: 1.0,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut mine = admin(dir.path());
+        mine.gate = Some(Gate {
+            subject: a.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        mine.memory = true;
+
+        // Write: naming another bot's scope is refused, and nothing is written.
+        let write = Executor::run(
+            &mine,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "remember".to_owned(),
+                arguments: serde_json::json!({
+                    "entry": "a claim planted in another bot's memory",
+                    "scope_key": "builder-workspace"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(write.decision, Decision::Refused, "{}", write.content);
+        assert!(
+            write.content.contains("belongs to the bot that wrote it"),
+            "{}",
+            write.content
+        );
+
+        // Read: the entry exists, but not for this bot.
+        let read = Executor::run(
+            &mine,
+            &ToolCall {
+                id: "c2".to_owned(),
+                name: "recall".to_owned(),
+                arguments: serde_json::json!({"query": "marmalade"}).to_string(),
+            },
+        )
+        .await;
+        assert_eq!(read.decision, Decision::Allowed, "{}", read.content);
+        assert!(
+            !read.content.contains("marmalade"),
+            "another bot's entry is not this bot's to read: {}",
+            read.content
+        );
+        // And asking for it by name is refused, not answered with it.
+        let named = Executor::run(
+            &mine,
+            &ToolCall {
+                id: "c3".to_owned(),
+                name: "recall".to_owned(),
+                arguments: serde_json::json!({
+                    "query": "marmalade",
+                    "scope_key": "builder-workspace"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(named.decision, Decision::Refused, "{}", named.content);
+
+        // Forget: the identifier is filed under Builder's workspace scope, and this bot cannot hide
+        // it. The author is not the test, so a person's note in this bot's own workspace stays
+        // forgettable (the older memory tests cover that).
+        let forget = Executor::run(
+            &mine,
+            &ToolCall {
+                id: "c4".to_owned(),
+                name: "forget".to_owned(),
+                arguments: serde_json::json!({"id": theirs}).to_string(),
+            },
+        )
+        .await;
+        assert_eq!(forget.decision, Decision::Refused, "{}", forget.content);
+        assert!(
+            aerie_store::memory::list(store.pool(), None, None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.id == theirs),
+            "the entry is still live: a foreign forget changed nothing"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_audit_row_never_holds_a_secret_from_the_action() {
+        // ADR 0044: no audit row holds content and never a secret. privileges::detail wrote the
+        // whole action into privilege.request/decision/use — for `remember` the memory text before
+        // the store's redactor ran, for `send_message` the message body — and rules::audit wrote
+        // action_text. The chain now gets the hash plus a redacted, truncated preview.
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz";
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::bots::set_permissions(store.pool(), &bot.name, "full")
+            .await
+            .unwrap();
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        admin.memory = true;
+        let remembered = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "remember".to_owned(),
+                arguments: serde_json::json!({
+                    "entry": format!("the deploy key is {secret}"),
+                    "kind": "fact"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            remembered.decision,
+            Decision::Allowed,
+            "{}",
+            remembered.content
+        );
+
+        // The memory's own redaction is unchanged: the row is the redacted text.
+        let entries = aerie_store::memory::list(store.pool(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].text.contains(aerie_core::redact::PLACEHOLDER));
+        assert!(!entries[0].text.contains(secret));
+
+        // The chain holds no row with the secret in it.
+        let leaked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE detail_json LIKE '%sk-abcdefghijklmnop%'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(leaked, 0, "no audit row holds the secret");
+        let uses =
+            sqlx::query("SELECT detail_json FROM audit_events WHERE action = 'privilege.use'")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(uses.len(), 1, "the grant covering the call is a use");
+        let detail: serde_json::Value =
+            serde_json::from_str(&sqlx::Row::get::<String, _>(&uses[0], "detail_json")).unwrap();
+        assert_eq!(
+            detail["action_hash"].as_str().unwrap().len(),
+            64,
+            "the hash is what a decision is keyed on"
+        );
+        assert!(
+            detail["action_preview"]
+                .as_str()
+                .unwrap()
+                .contains(aerie_core::redact::PLACEHOLDER),
+            "the preview is the redacted form: {detail}"
+        );
+
+        // The rule-decision site is the same rule, tested directly because a matching rule refuses.
+        crate::rules::audit(
+            store.pool(),
+            &bot.name,
+            "send_message",
+            &serde_json::json!({"tool": "send_message", "to": "Builder", "body": secret}),
+            Decision::Allowed,
+            None,
+        )
+        .await;
+        let rule: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'rule.decision' LIMIT 1",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            !rule.contains(secret),
+            "a rule decision carries no secret either: {rule}"
+        );
+        assert!(rule.contains(aerie_core::redact::PLACEHOLDER), "{rule}");
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn recall_is_refused_until_the_conversation_turns_memory_on() {
         // §7.35: memory is excluded from external calls unless the conversation enables it. Refusing
         // rather than returning nothing is deliberate: "no entries" is a different answer from "you
@@ -4666,6 +5315,109 @@ mod tests {
         .await;
         assert_eq!(nowhere.decision, Decision::Refused);
         assert!(nowhere.content.contains("no store"), "{}", nowhere.content);
+    }
+
+    #[tokio::test]
+    async fn a_bot_in_one_squad_cannot_read_or_claim_another_squads_board() {
+        // board_id accepted a model-supplied board or fell back to the installation's first squad,
+        // and board::tasks returned any board's tasks without a membership check. A bot in squad A
+        // could read squad B's board by naming it. The board is now the caller's squad's, a named
+        // board outside it is refused, and a reassignment out of it is refused too.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let alpha = aerie_store::squads::add(store.pool(), "owner", "alpha")
+            .await
+            .unwrap();
+        let beta = aerie_store::squads::add(store.pool(), "owner", "beta")
+            .await
+            .unwrap();
+        let _alpha_board = aerie_store::board::create_board(store.pool(), &alpha, "alpha")
+            .await
+            .unwrap();
+        let beta_board = aerie_store::board::create_board(store.pool(), &beta, "beta")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "WorkerA", "", "")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "WorkerB", "", "")
+            .await
+            .unwrap();
+        aerie_store::membership::join(store.pool(), &alpha, "WorkerA")
+            .await
+            .unwrap();
+        aerie_store::membership::join(store.pool(), &beta, "WorkerB")
+            .await
+            .unwrap();
+        let beta_task = aerie_store::board::add_task(
+            store.pool(),
+            &beta_board,
+            "Beta's secret work",
+            "",
+            "high",
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut actor = admin(dir.path());
+        actor.gate = Some(Gate {
+            subject: "WorkerA".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        let say = |name: &str, arguments: serde_json::Value| ToolCall {
+            id: "c".to_owned(),
+            name: name.to_owned(),
+            arguments: arguments.to_string(),
+        };
+
+        // Reading the caller's own squad's board still works.
+        let own = Executor::run(&actor, &say("board_list", serde_json::json!({}))).await;
+        assert_eq!(own.decision, Decision::Allowed, "{}", own.content);
+        assert!(
+            !own.content.contains("Beta's secret work"),
+            "{}",
+            own.content
+        );
+
+        // Naming the other squad's board is refused in a sentence.
+        let theirs = Executor::run(
+            &actor,
+            &say("board_list", serde_json::json!({"board": beta_board})),
+        )
+        .await;
+        assert_eq!(theirs.decision, Decision::Refused, "{}", theirs.content);
+        assert!(
+            theirs.content.contains("not a board of this bot's squad"),
+            "{}",
+            theirs.content
+        );
+
+        // A claim is refused by the store's membership rule (it already was), and so is a move.
+        let claim = Executor::run(
+            &actor,
+            &say("board_claim", serde_json::json!({"task": beta_task})),
+        )
+        .await;
+        assert_eq!(claim.decision, Decision::Refused, "{}", claim.content);
+        let moved = Executor::run(
+            &actor,
+            &say(
+                "board_assign",
+                serde_json::json!({
+                    "task": beta_task,
+                    "to": "WorkerB",
+                    "reason": "taking it"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(moved.decision, Decision::Refused, "{}", moved.content);
+        assert!(
+            moved.content.contains("another squad's board"),
+            "{}",
+            moved.content
+        );
+        store.close().await;
     }
 
     #[tokio::test]
@@ -5046,6 +5798,67 @@ mod tests {
         store.close().await;
     }
 
+    /// One "Allow once" authorises exactly one execution, even when the tool loop asks twice at once.
+    ///
+    /// `MAX_PARALLEL` calls are run with `join_all`, so two calls for the same destructive action
+    /// reach `standing` together. Both see the unspent row. The fix is that only the call whose
+    /// `UPDATE` changed a row may run; before it, `spend` answered `true` whatever `rows_affected`
+    /// was and both calls ran. This test runs the two `decide`s concurrently rather than one after
+    /// the other, because the sequential case already could not spend twice.
+    #[tokio::test]
+    async fn one_single_use_grant_lets_exactly_one_of_two_concurrent_calls_run() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let action =
+            serde_json::json!({"tool": "run_host", "argv": ["systemctl", "restart", "sshd"]});
+        let id = aerie_store::privileges::request(store.pool(), &bot.name, "run_host", &action)
+            .await
+            .unwrap();
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Once,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let gate = Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(100),
+        };
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: action.to_string(),
+        };
+        let (first, second) =
+            tokio::join!(gate.decide(&call, &action), gate.decide(&call, &action));
+        let allowed = [&first, &second]
+            .iter()
+            .filter(|outcome| outcome.decision == Decision::Allowed)
+            .count();
+        assert_eq!(
+            allowed, 1,
+            "one `once` grant is one execution: first={:?} ({}) second={:?} ({})",
+            first.decision, first.content, second.decision, second.content
+        );
+        let refused = if first.decision == Decision::Refused {
+            &first
+        } else {
+            &second
+        };
+        assert!(
+            refused.content.contains("single-use grant was spent"),
+            "the loser says why it did not run: {}",
+            refused.content
+        );
+        store.close().await;
+    }
+
     /// A standing rule sits below the gate: it turns an allowed action into a refusal, and it cannot
     /// do anything at all to an action the gate refused.
     ///
@@ -5124,13 +5937,14 @@ mod tests {
         );
         assert_eq!(after.risk, "R2", "the class the gate decided is kept");
 
-        // Every decision is a row: one allowed before the rule and one refused after it.
+        // Every allowed decision is a row: one the gate allowed before the rule and one it allowed
+        // and the rule then refused. A decision the gate itself refused writes none.
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'rule.decision'")
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(rows, 2, "one row per gated decision, allow or refuse");
+        assert_eq!(rows, 2, "one row per allowed decision, rule or no rule");
         let refused_rule: String = sqlx::query_scalar(
             "SELECT detail_json FROM audit_events WHERE action = 'rule.decision' \
              ORDER BY ts DESC, id DESC LIMIT 1",
@@ -5173,6 +5987,18 @@ mod tests {
             "a rule cannot rescue a refusal: {}",
             still.content
         );
+        // The corrected sentence in rules::audit and docs/operations/rules.md: a refusal the gate
+        // made is not a rule decision, so no third row is written. Before the doc was corrected it
+        // promised "every gated action, allow or refuse", which this count disproves.
+        let after_refusal: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'rule.decision'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            after_refusal, 2,
+            "a gate refusal writes no rule.decision row; the privilege events are its record"
+        );
 
         // A disabled rule is not consulted: the wildcard is switched off, and the gate's allow
         // stands again.
@@ -5202,6 +6028,15 @@ mod tests {
         };
         let plain = gate.decide(&narrowed_call, &narrowed).await;
         assert_eq!(plain.decision, Decision::Allowed, "{}", plain.content);
+        // An `always` grant is not spent: the same action runs again under the same grant, which is
+        // the difference from `once` that the spend path must keep working.
+        let again = gate.decide(&narrowed_call, &narrowed).await;
+        assert_eq!(
+            again.decision,
+            Decision::Allowed,
+            "an `always` grant is not single-use: {}",
+            again.content
+        );
         store.close().await;
     }
 }
