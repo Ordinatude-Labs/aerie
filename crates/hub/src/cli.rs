@@ -947,6 +947,9 @@ pub enum ProviderAction {
         /// The lowest quality score a model may have.
         #[arg(long, default_value_t = 0)]
         min_quality: i64,
+        /// The slowest answer class acceptable: fast, standard, or slow. Omit for no limit.
+        #[arg(long)]
+        latency: Option<String>,
         /// Ignore the scope's pin, which otherwise wins when it is admissible.
         #[arg(long)]
         no_pin: bool,
@@ -1096,6 +1099,9 @@ pub enum TraitsAction {
         /// A quality score on one scale, used consistently.
         #[arg(long, default_value_t = 0)]
         quality: i64,
+        /// How quickly it answers: fast, standard, or slow.
+        #[arg(long, default_value = "standard")]
+        latency: String,
     },
     /// Show what one model claims, or that it claims nothing.
     Show {
@@ -5732,8 +5738,15 @@ async fn run_provider_rows(
                 model,
                 capabilities,
                 quality,
+                latency,
             } => {
                 let row = aerie_store::providers::resolve(pool, Some(actor), &provider).await?;
+                let latency =
+                    aerie_store::model_fit::Latency::parse(&latency).ok_or_else(|| {
+                        AerieError::Invalid(format!(
+                            "{latency:?} is not a latency class; use fast, standard, or slow"
+                        ))
+                    })?;
                 aerie_store::model_fit::set_traits(
                     pool,
                     &row.id,
@@ -5741,6 +5754,7 @@ async fn run_provider_rows(
                     &aerie_store::model_fit::Traits {
                         capabilities: capabilities.clone(),
                         quality,
+                        latency,
                     },
                 )
                 .await?;
@@ -5754,6 +5768,7 @@ async fn run_provider_rows(
                         "model": model,
                         "capabilities": capabilities,
                         "quality": quality,
+                        "latency": latency.as_str(),
                     }),
                 )
                 .await?;
@@ -5764,8 +5779,9 @@ async fn run_provider_rows(
                 let row = aerie_store::providers::resolve(pool, Some(actor), &provider).await?;
                 match aerie_store::model_fit::traits_of(pool, &row.id, &model).await? {
                     Some(traits) => println!(
-                        "{provider}\t{model}\t{}\t{}",
+                        "{provider}\t{model}\t{}\t{}\t{}",
                         traits.quality,
+                        traits.latency.as_str(),
                         traits.capabilities.join(",")
                     ),
                     None => println!("{provider}\t{model}\tnone\tno traits recorded"),
@@ -5773,10 +5789,10 @@ async fn run_provider_rows(
                 Ok(())
             }
             TraitsAction::List => {
-                for (provider, model, quality, capabilities) in
+                for (provider, model, quality, capabilities, latency) in
                     aerie_store::model_fit::all_traits(pool).await?
                 {
-                    println!("{provider}\t{model}\t{quality}\t{capabilities}");
+                    println!("{provider}\t{model}\t{quality}\t{latency}\t{capabilities}");
                 }
                 Ok(())
             }
@@ -6346,8 +6362,19 @@ async fn run_provider_rows(
             no_training,
             capabilities,
             min_quality,
+            latency,
             no_pin,
         } => {
+            let max_latency = match latency {
+                Some(text) => Some(aerie_store::model_fit::Latency::parse(&text).ok_or_else(
+                    || {
+                        AerieError::Invalid(format!(
+                            "{text:?} is not a latency class; use fast, standard, or slow"
+                        ))
+                    },
+                )?),
+                None => None,
+            };
             let purpose = aerie_store::grants::Purpose::parse(&purpose).ok_or_else(|| {
                 AerieError::Invalid(format!(
                     "{purpose:?} is not a purpose; use verification, cheap-subtask, \
@@ -6391,6 +6418,7 @@ async fn run_provider_rows(
                 },
                 capabilities: required,
                 min_quality: min_quality.max(policy.min_quality),
+                max_latency,
                 pin,
             };
             let choice = match aerie_store::routing::choose(

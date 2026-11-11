@@ -445,6 +445,7 @@ mod tests {
             &aerie_store::model_fit::Traits {
                 capabilities: vec!["tools".to_owned()],
                 quality: 8,
+                ..Default::default()
             },
         )
         .await

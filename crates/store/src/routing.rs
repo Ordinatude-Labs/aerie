@@ -103,6 +103,12 @@ pub struct Limits {
     /// with no traits is still admitted unless a capability is required — a quality bar is about
     /// the number, and a missing number is asked about only when capabilities are.
     pub min_quality: i64,
+    /// The slowest answer class the caller will accept, or `None` for no limit.
+    ///
+    /// A model with no recorded class is treated as `standard`: "nobody recorded it" is not "it is
+    /// fast". A caller that needs an answer now sets `Fast` and the slow models are excluded with a
+    /// sentence, not left to answer late.
+    pub max_latency: Option<crate::model_fit::Latency>,
     /// A provider and model a person pinned, which wins over price when it is admissible.
     pub pin: Option<crate::model_fit::Pin>,
 }
@@ -230,6 +236,22 @@ pub fn choose(candidates: &[Candidate], limits: &Limits, disabled: &[String]) ->
                 excluded.push(format!(
                     "{}/{}: quality {quality} is below the bar of {}",
                     candidate.provider, candidate.model, limits.min_quality
+                ));
+                continue;
+            }
+        }
+        if let Some(maximum) = limits.max_latency {
+            let latency = candidate
+                .traits
+                .as_ref()
+                .map_or(crate::model_fit::Latency::Standard, |traits| traits.latency);
+            if latency > maximum {
+                excluded.push(format!(
+                    "{}/{}: {} is slower than {}",
+                    candidate.provider,
+                    candidate.model,
+                    latency.as_str(),
+                    maximum.as_str()
                 ));
                 continue;
             }
@@ -888,6 +910,40 @@ mod tests {
     }
 
     #[test]
+    fn a_latency_limit_excludes_the_slower_model_and_an_unrecorded_one_is_standard() {
+        let mut cheap = priced("cheap", "slow", 1, 1);
+        cheap.traits = Some(crate::model_fit::Traits {
+            latency: crate::model_fit::Latency::Slow,
+            ..Default::default()
+        });
+        let mut dear = priced("dear", "fast", 9, 9);
+        dear.traits = Some(crate::model_fit::Traits {
+            latency: crate::model_fit::Latency::Fast,
+            ..Default::default()
+        });
+        let limits = Limits {
+            max_latency: Some(crate::model_fit::Latency::Fast),
+            ..Limits::default()
+        };
+        let choice = choose(&[cheap.clone(), dear.clone()], &limits, &[]).unwrap();
+        assert_eq!(choice.model, "fast", "the cheap model answers too slowly");
+
+        // A model with no recorded class is standard, not fast: nobody recorded it is not a claim
+        // that it is quick.
+        let unknown = priced("unknown", "mystery", 1, 1);
+        let refused = choose(&[unknown], &limits, &[]).unwrap_err();
+        assert!(
+            refused.message().contains("standard is slower than fast"),
+            "{}",
+            refused.message()
+        );
+
+        // No limit admits both, and the cheap one wins on price as it always did.
+        let choice = choose(&[cheap, dear], &Limits::default(), &[]).unwrap();
+        assert_eq!(choice.model, "slow");
+    }
+
+    #[test]
     fn a_model_that_cannot_do_the_work_is_not_a_cheaper_option() {
         // The cheapest model cannot call tools. Capability is asked before price, so it is not a
         // candidate at all — a model that cannot do the work is not cheaper, it is wrong.
@@ -895,11 +951,13 @@ mod tests {
         cheap.traits = Some(crate::model_fit::Traits {
             capabilities: vec!["vision".to_owned()],
             quality: 9,
+            ..Default::default()
         });
         let mut dear = priced("dear", "big", 9, 9);
         dear.traits = Some(crate::model_fit::Traits {
             capabilities: vec!["tools".to_owned()],
             quality: 7,
+            ..Default::default()
         });
         let limits = Limits {
             capabilities: vec!["tools".to_owned()],

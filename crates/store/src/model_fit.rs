@@ -17,6 +17,41 @@
 use aerie_core::{AerieError, Result, now_unix};
 use sqlx::{AnyPool, Row};
 
+/// How quickly a model is expected to answer, as a recorded claim rather than a measurement.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Latency {
+    /// The answer arrives in the interactive range.
+    Fast,
+    /// Ordinary. A model with no recorded class is this one.
+    #[default]
+    Standard,
+    /// A long-running or batch model. Excluded when a caller needs an answer now.
+    Slow,
+}
+
+impl Latency {
+    /// Every class, fastest first.
+    pub const ALL: [Self; 3] = [Self::Fast, Self::Standard, Self::Slow];
+
+    /// The class as stored.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Standard => "standard",
+            Self::Slow => "slow",
+        }
+    }
+
+    /// Parses a stored value or a typed word.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|latency| latency.as_str() == text.trim().to_ascii_lowercase())
+    }
+}
+
 /// What a model claims it can do, and how good it is.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Traits {
@@ -24,6 +59,8 @@ pub struct Traits {
     pub capabilities: Vec<String>,
     /// A quality score on whatever scale the operator uses, consistently.
     pub quality: i64,
+    /// How quickly it is expected to answer.
+    pub latency: Latency,
 }
 
 impl Traits {
@@ -155,15 +192,16 @@ pub async fn set_traits(
         return Err(AerieError::NotFound(format!("provider {provider_id}")));
     }
     sqlx::query(
-        "INSERT INTO model_traits (provider_id, model, capabilities_json, quality, updated_at) \
-         VALUES ($1, $2, $3, $4, $5) \
+        "INSERT INTO model_traits (provider_id, model, capabilities_json, quality, latency, \
+         updated_at) VALUES ($1, $2, $3, $4, $5, $6) \
          ON CONFLICT (provider_id, model) DO UPDATE SET capabilities_json = $3, quality = $4, \
-         updated_at = $5",
+         latency = $5, updated_at = $6",
     )
     .bind(provider_id)
     .bind(model)
     .bind(serde_json::to_string(&traits.capabilities).unwrap_or_else(|_| "[]".to_owned()))
     .bind(traits.quality)
+    .bind(traits.latency.as_str())
     .bind(now_unix())
     .execute(pool)
     .await?;
@@ -177,7 +215,8 @@ pub async fn set_traits(
 /// Returns [`AerieError::Storage`] when the row cannot be read or its capabilities are not a list.
 pub async fn traits_of(pool: &AnyPool, provider_id: &str, model: &str) -> Result<Option<Traits>> {
     let row = sqlx::query(
-        "SELECT capabilities_json, quality FROM model_traits WHERE provider_id = $1 AND model = $2",
+        "SELECT capabilities_json, quality, latency FROM model_traits \
+         WHERE provider_id = $1 AND model = $2",
     )
     .bind(provider_id)
     .bind(model)
@@ -187,10 +226,12 @@ pub async fn traits_of(pool: &AnyPool, provider_id: &str, model: &str) -> Result
         return Ok(None);
     };
     let text: String = row.try_get("capabilities_json")?;
+    let latency: String = row.try_get("latency")?;
     Ok(Some(Traits {
         capabilities: serde_json::from_str(&text)
             .map_err(|e| AerieError::Storage(format!("capabilities: {e}")))?,
         quality: row.try_get("quality")?,
+        latency: Latency::parse(&latency).unwrap_or_default(),
     }))
 }
 
@@ -199,9 +240,9 @@ pub async fn traits_of(pool: &AnyPool, provider_id: &str, model: &str) -> Result
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when a row cannot be read or its capabilities are not a list.
-pub async fn all_traits(pool: &AnyPool) -> Result<Vec<(String, String, i64, String)>> {
+pub async fn all_traits(pool: &AnyPool) -> Result<Vec<(String, String, i64, String, String)>> {
     let rows = sqlx::query(
-        "SELECT p.name, t.model, t.quality, t.capabilities_json \
+        "SELECT p.name, t.model, t.quality, t.capabilities_json, t.latency \
          FROM model_traits t JOIN model_providers p ON p.id = t.provider_id \
          ORDER BY p.name, t.model",
     )
@@ -217,6 +258,7 @@ pub async fn all_traits(pool: &AnyPool) -> Result<Vec<(String, String, i64, Stri
                 row.try_get("model")?,
                 row.try_get("quality")?,
                 capabilities.join(","),
+                row.try_get("latency")?,
             ))
         })
         .collect()
@@ -468,6 +510,7 @@ mod tests {
             &Traits {
                 capabilities: vec!["tools".to_owned(), "vision".to_owned()],
                 quality: 8,
+                latency: Latency::Fast,
             },
         )
         .await
@@ -478,6 +521,7 @@ mod tests {
             .expect("traits");
         assert_eq!(traits.capabilities, ["tools", "vision"]);
         assert_eq!(traits.quality, 8);
+        assert_eq!(traits.latency, Latency::Fast);
         assert!(traits.satisfies(&["tools".to_owned()]));
         assert!(traits.satisfies(&["tools".to_owned(), "vision".to_owned()]));
         assert!(!traits.satisfies(&["reasoning".to_owned()]));
@@ -489,6 +533,7 @@ mod tests {
             &Traits {
                 capabilities: vec!["tools".to_owned(), " ".to_owned()],
                 quality: 1,
+                ..Traits::default()
             },
         )
         .await

@@ -4562,6 +4562,7 @@ notification channel, and where fuzzing runs — are decided in
 | 348 | `RUSTSEC-2026-0486` was published against `rustix 1.1.5`, which the desktop's windowing and D-Bus stack reaches, and the gate refused the advisory. | `cargo update -p rustix@1.1.5` moves the crate to 1.1.6, the release whose fix returns an empty result for a zero-length buffer. `cargo deny check` reports `advisories ok, bans ok, licenses ok, sources ok`. The lock is the only change. §7.49.302. | 7.49.302 |
 | 349 | The domain packs shipped as content with two of the design's three surfaces absent: the first run never asked what kind of work the person does, and no window panel listed or managed a pack. | The wizard's "How do you work?" step now also asks the work question and offers the seven shipped packs by their own names; the first run installs, approves, and enables the chosen one, and an unknown id is refused before the owner is written. `GET /packs` lists all seven with whether each is installed, and Settings draws the shipped and installed rows with Install, Approve, Enable, Disable, and Remove. `the_first_run_installs_and_enables_the_pack_it_chose` and `a_pack_is_installed_approved_enabled_and_removed_through_the_panel_calls` prove it. A task that resolves its type to a template remains not built. §7.49.303. | 7.49.303 |
 | 350 | A provider had one credential and the broker quarantined the instance: a second key could not be added, one key could not be taken out of service without disabling the provider, and nothing said what a key spent. | Migration `0130` and `crates/store/src/provider_keys.rs` hold a labelled, sealed key with a day token cap, a month cost cap, a quarantine, and per-key/day/model usage. `next` picks a healthy key under its caps, least-recently-used first; a provider with no keys keeps its own credential and an exhausted pool is refused. `route::choose` returns the key it used and the routed chat records its spend. `aerie-hub provider key add|list|enable|disable|quarantine|clear|remove|usage`. Not built: automatic quarantine on a provider refusal, failover inside one call, and a window panel. §7.49.304. | 7.49.304 |
+| 351 | The design gives every model a latency class and lets a caller demand an answer now; a route could not say that a slow model was unacceptable, so the cheapest capable model could answer even when the person needed it immediately. | Migration `0131` adds `model_traits.latency` (`fast`, `standard`, `slow`); `provider traits set --latency` records it, an unrecorded model is `standard`, and `routing::Limits.max_latency` excludes a slower model before price, exercised by `provider route --latency`. `a_latency_limit_excludes_the_slower_model_and_an_unrecorded_one_is_standard` proves the exclusion and that no limit keeps the old price order. The deferred queue for `batch` work is not built. §7.49.305. | 7.49.305 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12296,6 +12297,30 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.305 A latency class is a claim
+
+The design gives every model a latency class and lets a caller say it needs an answer now. The tree
+had neither: a provider was priced and measured by quality, and a request could not say that a slow
+model was unacceptable. The result was honest but blunt — the cheapest capable model answered even
+when the person needed it in a second.
+
+**A recorded claim, not a measurement.** Migration `0131` adds `model_traits.latency` with `fast`,
+`standard`, or `slow`; `aerie-hub provider traits set --latency` records it beside the capability words
+and quality score. A model with no recorded class is `standard`, for the same reason a capability is
+not assumed: nobody recording a class is not a claim that the model is fast.
+
+**A limit, not a preference.** `routing::Limits.max_latency` excludes a candidate slower than the
+caller will accept, in the same place residency and the quality bar are applied and before price. It
+is a filter rather than a tie-break because a preference would let a cheaper slow model win while the
+caller is waiting. `provider route --latency fast` sets it; no product path sets it yet, because the
+window has no control for "answer now" and defaulting one would silently change every route. The
+deferred queue for `batch` work, which the same design section names, is not built.
+
+**Evidence.** `traits_are_stored_and_a_requirement_is_answered_by_what_is_recorded` reads a recorded
+`fast` class back. `a_latency_limit_excludes_the_slower_model_and_an_unrecorded_one_is_standard`
+proves a cheap slow model is excluded under `fast`, an unrecorded model is treated as `standard` and
+excluded, and without a limit the cheap model still wins on price.
 
 #### 7.49.304 A pool of keys, with a budget each
 
