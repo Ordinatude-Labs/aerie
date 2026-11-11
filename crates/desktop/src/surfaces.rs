@@ -31,6 +31,55 @@ fn plural(value: u64, one: &str, many: &str) -> String {
     }
 }
 
+/// The security checklist: one line per check, the count, and where to run the full doctor.
+///
+/// A state is a marker rather than a colour alone, because a surface that says "warn" only in colour
+/// says nothing to a person who cannot tell the colours apart. `✓` passed, `!` is a real deployment
+/// with a narrower guarantee, and `×` is the one thing that stops the installation being safe.
+#[must_use]
+pub fn checklist(value: &Value) -> Vec<PanelRow> {
+    let Some(checks) = value["checks"].as_array() else {
+        return Vec::new();
+    };
+    let mut rows: Vec<PanelRow> = checks
+        .iter()
+        .map(|check| {
+            let marker = match check["state"].as_str() {
+                Some("pass") => "✓",
+                Some("warn") => "!",
+                Some("fail") => "×",
+                _ => "·",
+            };
+            PanelRow {
+                title: format!("{marker} {}", text(check.get("title"))).into(),
+                detail: text(check.get("detail")).into(),
+            }
+        })
+        .collect();
+    let summary = &value["summary"];
+    rows.push(PanelRow {
+        title: "Checklist".into(),
+        detail: format!(
+            "{} passed, {} warnings, {} failures",
+            count(&summary["pass"]),
+            count(&summary["warn"]),
+            count(&summary["fail"])
+        )
+        .into(),
+    });
+    let links = &value["links"];
+    rows.push(PanelRow {
+        title: "Run it yourself".into(),
+        detail: format!(
+            "{} for the full report; the network console is {}",
+            text(links.get("doctor")),
+            text(links.get("tailscale"))
+        )
+        .into(),
+    });
+    rows
+}
+
 /// The security surface: what the fleet is, whether the hub is serving what it was set up with, and
 /// what is waiting for a person.
 ///
@@ -354,6 +403,36 @@ mod tests {
             .map(|row| format!("{}: {}", row.title, row.detail))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn the_checklist_draws_a_marker_for_every_state_and_the_place_to_run_the_doctor() {
+        let answer = json!({
+            "checks": [
+                { "id": "owner", "state": "pass", "title": "Owner account", "detail": "owner owns this" },
+                { "id": "master-key", "state": "warn", "title": "Master key", "detail": "a 0600 file" },
+                { "id": "audit", "state": "fail", "title": "Audit chain", "detail": "does not verify" }
+            ],
+            "summary": { "pass": 1, "warn": 1, "fail": 1 },
+            "links": {
+                "doctor": "aerie-hub doctor",
+                "tailscale": "https://login.tailscale.com/admin/machines"
+            }
+        });
+        let text = details(&checklist(&answer));
+        assert!(text.contains("✓ Owner account"), "{text}");
+        assert!(text.contains("! Master key"), "{text}");
+        assert!(text.contains("× Audit chain"), "{text}");
+        assert!(text.contains("1 passed, 1 warnings, 1 failures"), "{text}");
+        assert!(
+            text.contains("aerie-hub doctor for the full report"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_checklist_that_did_not_load_draws_nothing_rather_than_a_pass() {
+        assert!(checklist(&json!({})).is_empty());
     }
 
     #[test]

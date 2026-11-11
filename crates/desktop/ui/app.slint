@@ -1307,6 +1307,10 @@ export component AppWindow inherits Window {
     callback computer-stop();
     in-out property <[PanelRow]> security-rows: [];
     in-out property <string> security-message: "";
+    // The checklist: what this installation has, what it should have, and where to run the doctor.
+    // One marker per line rather than a colour alone, so a state is readable without colour.
+    in-out property <[PanelRow]> checklist-rows: [];
+    in-out property <string> checklist-message: "";
     // Teams are managed here and not at a terminal: a team is who shares a secret and whose work is
     // reviewed by whom, which is a thing a person changes while looking at the program.
     in-out property <[TeamRow]> teams: [];
@@ -1798,6 +1802,14 @@ export component AppWindow inherits Window {
 
                 // Security and Teams live here, because they are things a person changes once and
                 // not places work happens. The rows are reads (ADR 0032).
+                // The checklist sits above the fleet facts: before a person reads what is running,
+                // they should see whether the ground it runs on is in place.
+                Panel {
+                    title: "SECURITY CHECKLIST";
+                    empty: "Reading the checklist…";
+                    rows: root.checklist-rows;
+                    message: root.checklist-message;
+                }
                 Panel {
                     title: "SECURITY";
                     empty: "Reading the hub…";

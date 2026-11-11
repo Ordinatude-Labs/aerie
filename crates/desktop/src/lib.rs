@@ -379,6 +379,70 @@ fn start_own_hub(
     });
 }
 
+/// Fills the wizard's summary with the answers and the deployment facts a person should see before
+/// they press Finish.
+///
+/// The checklist is not run here: it needs an owner, and the owner is created by the button this
+/// step precedes. What is shown instead is what the window already knows — the address it will serve
+/// on and where the master key went — plus the fact that the full checklist appears in Settings.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn fill_wizard_summary(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    let (address, key) = {
+        let embedded = slot.lock().expect("the address lock");
+        let key = *embedded.key_method.lock().expect("the key method");
+        (embedded.address.clone(), key)
+    };
+    let models = if window.get_setup_provider_mode() == "none" {
+        "not now".to_owned()
+    } else {
+        format!(
+            "{} · {}",
+            window.get_setup_base_url(),
+            window.get_setup_models()
+        )
+    };
+    let rows = vec![
+        PanelRow {
+            title: "Name".into(),
+            detail: window.get_setup_name().to_string().into(),
+        },
+        PanelRow {
+            title: "Owner".into(),
+            detail: window.get_setup_owner().to_string().into(),
+        },
+        PanelRow {
+            title: "How you work".into(),
+            detail: window.get_setup_profile().to_string().into(),
+        },
+        PanelRow {
+            title: "Models".into(),
+            detail: models.into(),
+        },
+        PanelRow {
+            title: "Network".into(),
+            detail: window.get_setup_network_mode().to_string().into(),
+        },
+        PanelRow {
+            title: "Team".into(),
+            detail: window.get_setup_team_mode().to_string().into(),
+        },
+        PanelRow {
+            title: "Hub address".into(),
+            detail: format!("{address} — loopback only, so no other host reaches it").into(),
+        },
+        PanelRow {
+            title: "Master key".into(),
+            detail: key.to_owned().into(),
+        },
+        PanelRow {
+            title: "Security checklist".into(),
+            detail: "Settings → Security checks the owner, provider, key, fleet, machines, audit chain, and restore drill, and names the doctor command."
+                .into(),
+        },
+    ];
+    window.set_setup_summary(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
 /// Connects the first-run wizard and the rename control to the hub.
 ///
 /// The wizard is a modal and it is the only way in on a fresh hub, so it owns the whole first run: the
@@ -396,11 +460,15 @@ fn wire_setup(
     // step, so Back never loses an answer and no step does a network call on entry.
     window.on_setup_next({
         let weak = window.as_weak();
+        let slot = Arc::clone(slot);
         move || {
             if let Some(window) = weak.upgrade() {
                 let step = window.get_wizard_step();
                 if step < 6 {
                     window.set_wizard_step(step + 1);
+                    if step == 5 {
+                        fill_wizard_summary(&window, &slot);
+                    }
                 }
                 window.set_wizard_message(slint::SharedString::default());
                 window.set_wizard_hint(slint::SharedString::default());
@@ -422,6 +490,7 @@ fn wire_setup(
     });
     window.on_setup_skip({
         let weak = window.as_weak();
+        let slot = Arc::clone(slot);
         move || {
             let Some(window) = weak.upgrade() else {
                 return;
@@ -441,6 +510,9 @@ fn wire_setup(
             let step = window.get_wizard_step();
             if step < 6 {
                 window.set_wizard_step(step + 1);
+                if step == 5 {
+                    fill_wizard_summary(&window, &slot);
+                }
             }
             window.set_wizard_message(slint::SharedString::default());
             window.set_wizard_hint(slint::SharedString::default());
@@ -1426,6 +1498,9 @@ fn wire_workspace(
                         ))
                     });
                     let teams = block_on(hub::teams(&address));
+                    // The checklist is its own read because it names the key method and the chain,
+                    // and one failing check must not blank the fleet facts beside it.
+                    let checklist = block_on(hub::window_view(&address, "checklist"));
                     // The standing grants: a permission a person can take back has to be visible
                     // somewhere, and Settings is where a person looks for what is in force.
                     let grants = block_on(hub::grants(&address));
@@ -1441,6 +1516,16 @@ fn wire_workspace(
                                 window.set_security_message(slint::SharedString::default());
                             }
                             Err(error) => window.set_security_message(error.message().into()),
+                        }
+                        match checklist {
+                            Ok(answer) => {
+                                let rows = surfaces::checklist(&answer);
+                                window.set_checklist_rows(slint::ModelRc::new(
+                                    slint::VecModel::from(rows),
+                                ));
+                                window.set_checklist_message(slint::SharedString::default());
+                            }
+                            Err(error) => window.set_checklist_message(error.message().into()),
                         }
                         match listed {
                             Ok(list) => paint_providers(&window, &providers_cache, list),

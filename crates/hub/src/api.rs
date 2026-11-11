@@ -347,6 +347,15 @@ pub trait Api: Send + Sync {
         None
     }
 
+    /// Returns the hub's data directory, where the master key may live.
+    ///
+    /// The security checklist names the key method, and the method is a fact about the directory
+    /// rather than about the store. A test state has none, and the checklist then says the method is
+    /// unknown rather than inventing one.
+    fn data_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// Returns the provider that a pass-through request goes to.
     ///
     /// The base URL and the key, or `None` when this hub has no provider. A test
@@ -708,6 +717,10 @@ impl Api for Hub {
         self.config
             .as_ref()
             .map(|config| (config.base_url.as_str(), config.model.as_str()))
+    }
+
+    fn data_dir(&self) -> Option<&std::path::Path> {
+        self.data_dir.as_deref()
     }
 
     fn sessions(&self) -> Option<&crate::session::SessionRegistry> {
@@ -2028,6 +2041,17 @@ async fn window_view<A: Api>(state: &A, name: &str, peer: SocketAddr) -> Respons
             Ok(answer) => json_response(answer.status, &answer.body),
             Err(error) => {
                 tracing::error!(%error, "the machine read failed");
+                error_response(ApiErrorCode::Internal, "the read failed")
+            }
+        };
+    }
+    // The security checklist is a read of the store and the data directory, not an admin read: it
+    // names the key method, which is a fact about this process's directory rather than a row.
+    if name == "checklist" {
+        return match crate::checklist::snapshot(pool, state.data_dir()).await {
+            Ok(body) => json_response(200, &body),
+            Err(error) => {
+                tracing::error!(%error, "the security checklist failed");
                 error_response(ApiErrorCode::Internal, "the read failed")
             }
         };

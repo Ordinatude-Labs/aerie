@@ -4556,6 +4556,7 @@ notification channel, and where fuzzing runs — are decided in
 | 342 | An independent review of the tree found nine defects, and two were reproduced: one `once` grant could be spent by two concurrent tool calls, and `x-aerie-bot` was honoured from a non-loopback peer, letting any key drive the tool loop as any bot. Seven more were found by reading: memory tools unbound from the calling bot, grants that never expired, action content in the audit chain, `send_message` bypassing standing rules, board tools reaching other squads, a `deny.toml` that denied the tree's own sqlx git source, an approved R2 `run_host` that could not run, and two docs that claimed checks the code did not make. | All nine are fixed, one commit each, and each has a test that failed before it: `one_single_use_grant_lets_exactly_one_of_two_concurrent_calls_run`, `a_grant_expires_by_the_class_it_was_decided_under`, `a_remote_peer_cannot_name_a_bot_to_drive_the_tool_loop`, `a_bot_cannot_read_write_or_forget_another_bots_memory`, `an_audit_row_never_holds_a_secret_from_the_action`, `a_standing_rule_refuses_send_message_like_any_other_gated_tool`, `a_bot_in_one_squad_cannot_read_or_claim_another_squads_board`, and `an_approved_destructive_host_command_runs_with_the_approval_the_queue_wants`. The two documentation findings cannot fail a test before the change; the sentences are corrected and the behaviour they now describe is asserted. `cargo deny check sources` failed with the old `allow-git = []` and prints `sources ok` with the entry, which is the evidence for the supply-chain finding. | 7.49.296 |
 | 343 | `scripts/check.sh` asked `command -v cargo-deny`, which is blind on a host where the binary is in `$CARGO_HOME/bin` and not on `PATH`, so the whole supply-chain policy was skipped there — and once it was made to run it failed: Slint's three-way licence was never chosen, four permissive licences were missing, ADR 0048's own git pin counted as a wildcard to `[bans]`, a `RUSTSEC-2023-0071` ignore outlived `rsa`, `async-executor` had been yanked, and `rustls-pemfile` was an unmaintained direct dependency. | The steps ask `cargo deny --version` and `cargo audit --version` instead of the shell, proved by `command -v cargo-deny` printing nothing while `cargo deny --version` prints 0.20.2. `cargo deny check` then reports `advisories ok, bans ok, licenses ok, sources ok`: twelve Slint crates clarified to `LicenseRef-Slint-Royalty-free-2.0` per ADR 0049 with `GPL-3.0-only` still refused, Boost/ISC/CDLA-Permissive-2.0/IJG allowed, `version = "0.9.0"` beside the sqlx revision, the dead ignore deleted, `async-executor` at 1.14.1, and `rustls-pemfile` replaced by `rustls_pki_types::PemObject` at five call sites. | 7.49.297 |
 | 344 | The Phase 3 acceptance asks for a picker that shows price and the routing reason and for right-sizing suggestions a person can answer, and the window's picker drew model names alone: `price` appeared zero times in `crates/desktop/ui/app.slint`, and `provider rightsize` answered only at the command line. | `GET /models/fit` (`crates/hub/src/model_choice.rs`, loopback only) asks the router's own `admitted`/`choose`/`suggest` and answers each admitted model's price per million, free/local flag, confidence, quality, capabilities and estimated call cost, plus the chosen model and its reason. The picker is `big · $10.00/M`, `local · free`, or `mystery · unpriced`; a line above the composer names the reason and the per-call estimate; a suggestion offers **Use**, **Not now**, and **Never**, and `POST /models/fit` remembers the answer at the owner's scope with one `model.preference` audit row. `a_remembered_never_stops_the_question` proves the stored answer silences the question, and the label and sentence functions have their own tests. No window test is claimed for the Slint properties. §7.49.298. | 7.49.298 |
+| 345 | The design asks setup and the security page for a checklist with pass, warn, and fail states and a doctor link; the Security panel drew fleet counts only, and the wizard's summary was never populated. | `GET /window/checklist` (`crates/hub/src/checklist.rs`, loopback) answers seven reads — owner, provider, master key method, fleet hold, machines, audit chain, restore drill — each with a state and a sentence, the summary, and the doctor and Tailscale links. Settings draws it above the fleet facts with a `✓`/`!`/`×` marker per line, and the wizard's summary now carries the answers and the hub address and key method before **Finish**. `the_checklist_fails_before_setup_and_warns_about_what_is_not_done_yet` reads it before and after setup on a real embedded hub. §7.49.299. | 7.49.299 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12290,6 +12291,39 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.299 The checklist that said what was missing
+
+The design asks the first-run wizard and the security page to show a checklist with pass, warn, and
+fail states, a link to the installer doctor, and the Tailscale console. The tree had the facts and no
+surface: the Security panel drew fleet counts, holds, and approval lines, and a person had to read the
+doctor's output in a terminal to learn whether the ground work ran on was in place.
+
+**Seven checks, all reads.** `GET /window/checklist` (`crates/hub/src/checklist.rs`, loopback only)
+answers each check with a state and one sentence: the owner account (fail before setup), an enabled
+model provider (warn when none or all disabled), the master key method (pass in the platform store, a
+warn for a `0600` file, fail when none is readable), the fleet hold (warn with its reason), machines
+(fail on a quarantine, warn when none is enrolled or an active machine has no integrity baseline),
+the audit chain (`verify_chain`, fail at the first bad row), and a recorded restore drill (warn until
+one exists). It also carries the summary counts and the two links. Nothing probes the network or
+changes state, and a failing check cannot blank the fleet facts beside it.
+
+**Two surfaces, the same answer.** Settings draws the checklist above the fleet panel, with one
+marker per line — `✓` passed, `!` a real deployment with a narrower guarantee, `×` the thing that
+stops the installation being safe — so a state does not depend on colour. The wizard's summary was
+never populated; it now carries the name, owner, profile, models, network, team, hub address and key
+method before **Finish**, which is the deployment security a person can see at the moment they create
+the installation. The full pass/warn/fail checklist follows in Settings because it needs an owner, and
+an owner is what the Finish button creates. The design's line asks for the checklist *in* the wizard;
+this build puts the deployment facts there and the checklist one click later, and says so rather than
+claiming the checklist runs before there is an installation to check.
+
+**Evidence.** `a_fresh_installation_fails_the_owner_check_and_warns_about_what_it_has_not_got` and
+`an_owner_and_a_provider_pass_their_checks_and_the_rest_says_what_is_missing` read the route against
+an in-memory store; `the_checklist_fails_before_setup_and_warns_about_what_is_not_done_yet` starts a
+real embedded hub and reads it before and after setup; and
+`the_checklist_draws_a_marker_for_every_state_and_the_place_to_run_the_doctor` pins the three markers
+and the doctor line. A Slint property still has no automated test, and this build does not claim one.
 
 #### 7.49.298 The model picker that showed a name and nothing else
 
