@@ -445,6 +445,7 @@ mod tests {
                 api_key: aerie_llm::SecretKey::new("test".to_owned()),
                 model: "qwen3-coder".to_owned(),
                 tools: Vec::new(),
+                headers: Vec::new(),
             },
             gate,
         }

@@ -4346,7 +4346,7 @@ fn paint_providers(
         .map(|provider| PanelRow {
             title: provider.name.clone().into(),
             detail: format!(
-                "{} · {} · {} · {}",
+                "{} · {} · {} · {} · {}",
                 if provider.active {
                     "in use"
                 } else if provider.enabled {
@@ -4359,6 +4359,11 @@ fn paint_providers(
                     "no models".to_owned()
                 } else {
                     provider.models.join(", ")
+                },
+                if provider.headers.is_empty() {
+                    "no extra headers".to_owned()
+                } else {
+                    format!("headers: {}", provider.headers.join(", "))
                 },
                 if provider.has_key {
                     "key stored"
@@ -4390,6 +4395,8 @@ fn fill_provider_form(window: &AppWindow, provider: &hub::ProviderInfo) {
     // does not have. Empty is "keep the stored one", which is the only honest thing this surface can
     // say about a credential it cannot see.
     window.set_settings_api_key("".into());
+    // The header values are sealed too, so the field starts empty; empty keeps what is stored.
+    window.set_settings_headers("".into());
     window.set_settings_message(
         if provider.has_key {
             "In use. A key is stored: leave the field empty to keep it, or type a new one."
@@ -4435,7 +4442,7 @@ fn wire_settings(
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let cache = Arc::clone(providers);
-        move |name, base_url, models, api_key, enabled| {
+        move |name, base_url, models, api_key, enabled, headers| {
             let address = slot.lock().expect("the address lock").address.clone();
             if address.is_empty() {
                 return;
@@ -4450,6 +4457,7 @@ fn wire_settings(
                     models.as_str(),
                     api_key.as_str(),
                     enabled,
+                    headers.as_str(),
                 ));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = weak.upgrade() else {
@@ -4461,6 +4469,7 @@ fn wire_settings(
                             // The key is stored or refused by now, so the field is cleared: a
                             // typed key that stayed there would be sent again on the next save.
                             window.set_settings_api_key("".into());
+                            window.set_settings_headers("".into());
                             window.set_settings_message(
                                 "Saved. The next message uses this provider.".into(),
                             );

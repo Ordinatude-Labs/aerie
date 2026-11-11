@@ -581,6 +581,7 @@ impl Api for Hub {
             api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
             model: configured.model.clone(),
             tools: Vec::new(),
+            headers: Vec::new(),
         };
         // A grant gate applies when the configured credential belongs to another
         // account. The hub's own configured key needs none: ADR 0013 says a
@@ -642,6 +643,7 @@ impl Api for Hub {
             api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
             model: configured.model.clone(),
             tools: Vec::new(),
+            headers: Vec::new(),
         };
         // An embedding spends the same credential a completion does, so it asks
         // the same question. This is why `embed` takes the caller: without it the
@@ -2856,6 +2858,7 @@ async fn tools_turn<A: Api>(
             requested_model(body).unwrap_or_else(|| crate::route::AUTO.to_owned())
         }),
         tools: crate::tools::catalogue(),
+        headers: Vec::new(),
     };
     if config.validate().is_err() {
         return None;
@@ -5197,6 +5200,7 @@ mod tests {
                     api_key: aerie_llm::SecretKey::new("provider-key-secret"),
                     model: "test-model".to_owned(),
                     tools: Vec::new(),
+                    headers: Vec::new(),
                 },
             };
             let messages = [aerie_llm::Message::User {

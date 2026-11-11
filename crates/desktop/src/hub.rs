@@ -1177,11 +1177,13 @@ pub async fn installation_provider(
             .open(&sealed)?;
         aerie_llm::SecretKey::new(opened.expose())
     };
+    let headers = aerie_hub::secrets::open_headers(store.pool(), data_dir, &provider.id).await?;
     Ok(Some(aerie_llm::Config {
         base_url: provider.base_url.clone(),
         api_key,
         model,
         tools: Vec::new(),
+        headers,
     }))
 }
 
@@ -1262,6 +1264,8 @@ pub struct ProviderInfo {
     pub enabled: bool,
     /// True when a credential is stored. The value itself is never read here.
     pub has_key: bool,
+    /// The names of the extra headers the provider carries. No value is ever read here.
+    pub headers: Vec<String>,
     /// True for the one this installation answers with, so a window opening afresh can show it.
     pub active: bool,
 }
@@ -1416,6 +1420,15 @@ fn providers_in(body: &serde_json::Value) -> Vec<ProviderInfo> {
                         .unwrap_or_default(),
                     enabled: row["enabled"].as_bool().unwrap_or(false),
                     has_key: row["has_key"].as_bool().unwrap_or(false),
+                    headers: row["headers"]
+                        .as_array()
+                        .map(|names| {
+                            names
+                                .iter()
+                                .filter_map(|name| name.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     active: row["active"].as_bool().unwrap_or(false),
                 })
                 .collect()
@@ -1440,18 +1453,43 @@ pub async fn save_provider(
     models: &str,
     api_key: &str,
     enabled: bool,
+    headers: &str,
 ) -> Result<Vec<ProviderInfo>> {
     let models: Vec<&str> = models
         .split(',')
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .collect();
+    // `Name: value` per line. A line without a colon is refused here rather than sent as a header
+    // with an odd name, because the person is looking at the field that has the typo.
+    let mut parsed = serde_json::Map::new();
+    for line in headers.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(aerie_core::AerieError::Invalid(format!(
+                "{line:?} is not a header: write Name: value"
+            )));
+        };
+        if name.trim().is_empty() {
+            return Err(aerie_core::AerieError::Invalid(
+                "a header needs a name before the colon".to_owned(),
+            ));
+        }
+        parsed.insert(
+            name.trim().to_owned(),
+            serde_json::Value::String(value.trim().to_owned()),
+        );
+    }
     let body = serde_json::json!({
         "name": name,
         "base_url": base_url,
         "models": models,
         "api_key": api_key,
         "enabled": enabled,
+        "headers": parsed,
     });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the provider: {e}")))?;

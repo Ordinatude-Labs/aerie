@@ -4558,6 +4558,7 @@ notification channel, and where fuzzing runs — are decided in
 | 344 | The Phase 3 acceptance asks for a picker that shows price and the routing reason and for right-sizing suggestions a person can answer, and the window's picker drew model names alone: `price` appeared zero times in `crates/desktop/ui/app.slint`, and `provider rightsize` answered only at the command line. | `GET /models/fit` (`crates/hub/src/model_choice.rs`, loopback only) asks the router's own `admitted`/`choose`/`suggest` and answers each admitted model's price per million, free/local flag, confidence, quality, capabilities and estimated call cost, plus the chosen model and its reason. The picker is `big · $10.00/M`, `local · free`, or `mystery · unpriced`; a line above the composer names the reason and the per-call estimate; a suggestion offers **Use**, **Not now**, and **Never**, and `POST /models/fit` remembers the answer at the owner's scope with one `model.preference` audit row. `a_remembered_never_stops_the_question` proves the stored answer silences the question, and the label and sentence functions have their own tests. No window test is claimed for the Slint properties. §7.49.298. | 7.49.298 |
 | 345 | The design asks setup and the security page for a checklist with pass, warn, and fail states and a doctor link; the Security panel drew fleet counts only, and the wizard's summary was never populated. | `GET /window/checklist` (`crates/hub/src/checklist.rs`, loopback) answers seven reads — owner, provider, master key method, fleet hold, machines, audit chain, restore drill — each with a state and a sentence, the summary, and the doctor and Tailscale links. Settings draws it above the fleet facts with a `✓`/`!`/`×` marker per line, and the wizard's summary now carries the answers and the hub address and key method before **Finish**. `the_checklist_fails_before_setup_and_warns_about_what_is_not_done_yet` reads it before and after setup on a real embedded hub. §7.49.299. | 7.49.299 |
 | 346 | The design names provider presets and planner/worker/utility model roles; the wizard opened with an empty address field and no surface said which model plans and which works. | `aerie_store::providers::PRESETS` names OpenAI, NeuralWatt, OpenRouter, Ollama, and Custom, and the wizard draws them as buttons that fill the form and write nothing. `model_roles` (migration `0128`) stores one provider/model per closed role, refuses a missing or disabled provider and a model it does not list, and `GET /providers`, `POST /providers/roles`, `aerie-hub provider role` and the Settings fields read and write it with one `provider.role` audit row. Optional custom headers remain not built and are named in §7.49.300. | 7.49.300 |
+| 347 | A provider that authenticates with a custom header (Azure OpenAI's `api-key` and similar) could not be configured: `aerie_llm::Config` had no header list and the provider page had no field for one. | Migration `0129` and `crates/store/src/provider_headers.rs` store a validated name and a value sealed with the master key; `GET /providers` names them and never returns a value, `aerie-hub provider header set|list|remove` sets one from stdin, and a save with a non-empty map replaces the set while an empty one keeps it. `Config` carries at most 16 headers, refuses the names the client writes itself and any value with a control character, and writes them beside its own. `an_extra_header_is_carried_and_a_reserved_one_is_refused` and `a_header_is_stored_sealed_shown_by_name_and_kept_by_an_empty_save` prove the request and the sealed row. §7.49.301. | 7.49.301 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12292,6 +12293,42 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.301 A header is a second credential
+
+The design asks for optional custom headers on a provider, for Azure OpenAI and similar services. The
+provider page had a base URL, a key, and a model list; a service that authenticates with an `api-key`
+header instead of a bearer token could not be configured at all, and the one place a header could have
+gone was the request builder, where the client writes its own.
+
+**Sealed like a key, named like a field.** Migration `0129` and `crates/store/src/provider_headers.rs`
+store a provider, a field name, and a value that is sealed with the installation's master key before
+the row is written. A read that a surface can see (`GET /providers`, `aerie-hub provider header list`)
+names the header and never returns the value; only `secrets::open_headers` opens one, and only for the
+call that is about to send it. The name is validated as RFC 9110's `token` in the store and again in
+the client, so a row cannot hold a line break a later writer would trust.
+
+**The request keeps its own headers.** `aerie_llm::Config` carries at most sixteen extra headers of at
+most eight kilobytes each. `validate` refuses a name the client writes itself — `Host`,
+`Authorization`, `Content-Length`, `Connection`, `Transfer-Encoding`, `Upgrade`, `Content-Type`,
+`Accept` — and a value with CR, LF, or NUL. A configuration form is not the place to smuggle a second
+`Authorization` or a second request body. `PreparedRequest` carries the list and `exchange` writes it
+beside the client's own lines.
+
+**One set, and a clear.** Saving a provider with a non-empty header map replaces the whole set, each
+value sealed on the way in; an empty map keeps what is stored, the same rule the key follows, so
+opening the form cannot erase a value the page never showed. `aerie-hub provider header set` reads one
+value from standard input (`--value-stdin`), so it stays out of the process list, and `remove` names
+one. Settings has a **Name: value** field per save; the provider row names the headers it holds.
+
+**Evidence.** Store tests prove a name and a sealed value, that a listing reads no value, that a replace
+is the whole set, and that a name with a space, colon, or line break is refused. The hub test
+`an_extra_header_is_named_never_shown_and_kept_when_an_edit_names_none` proves the page never carries the
+value, the row is sealed, and an empty edit keeps it.
+`an_extra_header_is_carried_and_a_reserved_one_is_refused` proves the prepared request carries the list
+and refuses a reserved name, a CR/LF value, and a malformed name. `a_header_is_stored_sealed_shown_by_
+name_and_kept_by_an_empty_save` runs the window's own save against an embedded hub and opens the value
+through the hub's own function.
 
 #### 7.49.300 A preset fills the form, and a role is a choice
 

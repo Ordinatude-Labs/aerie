@@ -89,6 +89,12 @@ pub struct Config {
     /// Empty is a request with no tools, which is what every caller that predates this field sends:
     /// the JSON omits the key entirely, so a provider sees the same request it always did.
     pub tools: Vec<crate::ToolSpec>,
+    /// Extra headers the provider needs, such as Azure OpenAI's `api-key`.
+    ///
+    /// They are written beside the client's own headers and are never allowed to replace one: a
+    /// header that would change the request's framing or its credential is refused by `validate`,
+    /// because a configuration form is not the place to smuggle a second `Authorization`.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Config {
@@ -121,8 +127,81 @@ impl Config {
         if self.model.trim().is_empty() {
             return Err(AerieError::Config("the provider model is empty".to_owned()));
         }
+        if self.headers.len() > MAX_HEADERS {
+            return Err(AerieError::Config(format!(
+                "a provider may carry at most {MAX_HEADERS} extra headers"
+            )));
+        }
+        for (name, value) in &self.headers {
+            if !valid_header_name(name) {
+                return Err(AerieError::Config(format!(
+                    "{name:?} is not a header name: a name is letters, digits, and - _ . and a few symbols, with no space or colon"
+                )));
+            }
+            if RESERVED_HEADERS
+                .iter()
+                .any(|reserved| reserved.eq_ignore_ascii_case(name))
+            {
+                return Err(AerieError::Config(format!(
+                    "{name} is set by the client and cannot be replaced"
+                )));
+            }
+            if value.len() > MAX_HEADER_BYTES
+                || value
+                    .bytes()
+                    .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+            {
+                return Err(AerieError::Config(format!(
+                    "the value of {name} has a control character or is over {MAX_HEADER_BYTES} bytes"
+                )));
+            }
+        }
         Ok(())
     }
+}
+
+/// The most extra headers one provider may carry.
+pub const MAX_HEADERS: usize = 16;
+
+/// The longest value one extra header may carry.
+pub const MAX_HEADER_BYTES: usize = 8 * 1024;
+
+/// Headers the client writes itself. A configuration that tried to replace one is refused: the
+/// request's framing and its credential are not a provider's to redefine.
+const RESERVED_HEADERS: [&str; 8] = [
+    "host",
+    "content-length",
+    "connection",
+    "transfer-encoding",
+    "upgrade",
+    "authorization",
+    "content-type",
+    "accept",
+];
+
+/// True when the text is an HTTP field name (RFC 9110's `token`).
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 /// One request that is ready to send.
@@ -132,6 +211,8 @@ pub struct PreparedRequest {
     pub url: String,
     /// The JSON body.
     pub body: String,
+    /// The extra headers, in the order they were configured.
+    pub headers: Vec<(String, String)>,
 }
 
 /// One message in the shape the provider reads.
@@ -222,6 +303,7 @@ pub fn prepare(config: &Config, messages: &[Message]) -> Result<PreparedRequest>
     Ok(PreparedRequest {
         url: endpoint.url(),
         body,
+        headers: config.headers.clone(),
     })
 }
 
@@ -243,6 +325,7 @@ pub fn prepare_embeddings(config: &Config, input: &[String]) -> Result<PreparedR
     Ok(PreparedRequest {
         url: endpoint.url_with("embeddings"),
         body,
+        headers: config.headers.clone(),
     })
 }
 
@@ -546,8 +629,13 @@ async fn exchange(
     path: &str,
 ) -> Result<Vec<u8>> {
     let mut stream = connect(endpoint).await?;
+    let extra: String = request
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     let head = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nAccept: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
         path,
         endpoint.host_header(),
         request.body.len()
@@ -769,7 +857,38 @@ mod tests {
             api_key: SecretKey::new("sk-test-secret"),
             model: "gpt-4o-mini".to_owned(),
             tools: Vec::new(),
+            headers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_extra_header_is_carried_and_a_reserved_one_is_refused() {
+        let mut with_headers = config("http://127.0.0.1:11434/v1");
+        with_headers.headers = vec![("api-key".to_owned(), "second-secret".to_owned())];
+        with_headers.validate().unwrap();
+        let prepared = prepare(&with_headers, &[user("hello")]).unwrap();
+        assert_eq!(
+            prepared.headers,
+            vec![("api-key".to_owned(), "second-secret".to_owned())]
+        );
+
+        // A header the client writes itself is refused rather than duplicated or replaced: the
+        // request's framing and its credential are not a configuration form's to redefine.
+        let mut reserved = config("http://127.0.0.1:11434/v1");
+        reserved.headers = vec![("Authorization".to_owned(), "Bearer other".to_owned())];
+        let refused = reserved.validate().unwrap_err();
+        assert!(
+            refused.to_string().contains("cannot be replaced"),
+            "{refused}"
+        );
+
+        // A value with a line break would smuggle a second header, and a name with one is not a name.
+        let mut injection = config("http://127.0.0.1:11434/v1");
+        injection.headers = vec![("x-routing".to_owned(), "a\r\nX-Evil: 1".to_owned())];
+        assert!(injection.validate().is_err());
+        let mut bad_name = config("http://127.0.0.1:11434/v1");
+        bad_name.headers = vec![("bad name".to_owned(), "value".to_owned())];
+        assert!(bad_name.validate().is_err());
     }
 
     /// Reads one response the way the client does, for the tests that check what it refused.
@@ -869,6 +988,7 @@ mod tests {
                 api_key: SecretKey::new(String::new()),
                 model: "llama3".to_owned(),
                 tools: Vec::new(),
+                headers: Vec::new(),
             };
             config
                 .validate()
@@ -879,6 +999,7 @@ mod tests {
             api_key: SecretKey::new(String::new()),
             model: "a-model".to_owned(),
             tools: Vec::new(),
+            headers: Vec::new(),
         };
         let refused = remote.validate().unwrap_err();
         assert!(refused.to_string().contains("needs a key"), "{refused}");

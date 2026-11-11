@@ -174,11 +174,13 @@ pub async fn choose_pinned(
         // one. The client sends an empty bearer token and the provider ignores it.
         None => String::new(),
     };
+    let headers = crate::secrets::open_headers(pool, data_dir, &provider.id).await?;
     let config = aerie_llm::Config {
         base_url: provider.base_url.clone(),
         api_key: aerie_llm::SecretKey::new(key),
         model: choice.model.clone(),
         tools: Vec::new(),
+        headers,
     };
     config.validate()?;
     Ok(Routed {

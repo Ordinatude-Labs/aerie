@@ -869,6 +869,12 @@ pub enum ProviderAction {
         #[command(subcommand)]
         action: RoleAction,
     },
+    /// The extra headers a provider needs, such as Azure OpenAI's `api-key`.
+    Header {
+        /// The header action.
+        #[command(subcommand)]
+        action: HeaderAction,
+    },
     /// Spend that is out of line with the days before it.
     Anomalies {
         /// The day or month, as `YYYY-MM-DD` or `YYYY-MM`. Defaults to today.
@@ -1170,6 +1176,33 @@ pub enum RoleAction {
     Clear {
         /// The role: planner, worker, or utility.
         role: String,
+    },
+}
+
+/// Provider header actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum HeaderAction {
+    /// Set one header from standard input. The value is sealed before it is stored.
+    Set {
+        /// The provider name.
+        provider: String,
+        /// The header name, such as `api-key`.
+        header: String,
+        /// Read the value from standard input. Required, so it stays out of the process list.
+        #[arg(long)]
+        value_stdin: bool,
+    },
+    /// List the header names one provider carries. No value is printed.
+    List {
+        /// The provider name.
+        provider: String,
+    },
+    /// Remove one header.
+    Remove {
+        /// The provider name.
+        provider: String,
+        /// The header name.
+        header: String,
     },
 }
 
@@ -5869,6 +5902,72 @@ async fn run_provider_rows(
                 Ok(())
             }
         },
+        ProviderAction::Header { action } => match action {
+            HeaderAction::Set {
+                provider,
+                header,
+                value_stdin,
+            } => {
+                if !value_stdin {
+                    return Err(AerieError::Invalid(
+                        "pipe the value on standard input with --value-stdin".to_owned(),
+                    ));
+                }
+                let mut value = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut value)
+                    .map_err(|e| AerieError::Invalid(format!("read the header value: {e}")))?;
+                let value = value.trim_end_matches(['\r', '\n']);
+                if value.is_empty() {
+                    return Err(AerieError::Invalid(
+                        "the header value is empty; pipe it on standard input".to_owned(),
+                    ));
+                }
+                let row = aerie_store::providers::resolve(pool, None, &provider).await?;
+                let sealed =
+                    aerie_store::secret_store::SecretStore::new(&open_master_key(data_dir)?)?
+                        .seal(value)?;
+                aerie_store::provider_headers::put(pool, &row.id, header.trim(), &sealed).await?;
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "provider.header_set",
+                    &json!({"provider": provider, "header": header.trim()}),
+                )
+                .await?;
+                println!("{} carries the header {header}", row.name);
+                Ok(())
+            }
+            HeaderAction::List { provider } => {
+                let row = aerie_store::providers::resolve(pool, None, &provider).await?;
+                let names = aerie_store::provider_headers::list(pool, &row.id).await?;
+                if names.is_empty() {
+                    println!("{} carries no extra headers", row.name);
+                }
+                for name in names {
+                    println!("{name}");
+                }
+                Ok(())
+            }
+            HeaderAction::Remove { provider, header } => {
+                let row = aerie_store::providers::resolve(pool, None, &provider).await?;
+                if aerie_store::provider_headers::remove(pool, &row.id, header.trim()).await? {
+                    append_audit(
+                        pool,
+                        Some(actor),
+                        None,
+                        "provider.header_removed",
+                        &json!({"provider": provider, "header": header.trim()}),
+                    )
+                    .await?;
+                    println!("{} no longer carries the header {header}", row.name);
+                } else {
+                    println!("{} had no header {header}", row.name);
+                }
+                Ok(())
+            }
+        },
         ProviderAction::Rightsize {
             model,
             provider,
@@ -6160,6 +6259,7 @@ async fn run_provider(action: ProviderAction) -> Result<()> {
                 api_key: aerie_llm::SecretKey::new(key),
                 model,
                 tools: Vec::new(),
+                headers: Vec::new(),
             };
             config.validate()?;
             let messages = [aerie_llm::Message::User {
@@ -6336,6 +6436,7 @@ async fn store_provider_config(
         api_key: aerie_llm::SecretKey::new(key),
         model,
         tools: Vec::new(),
+        headers: Vec::new(),
     };
     config.validate()?;
     Ok(Some(config))
@@ -6382,6 +6483,7 @@ fn provider_config() -> Result<aerie_llm::Config> {
         api_key: aerie_llm::SecretKey::new(key),
         model,
         tools: Vec::new(),
+        headers: Vec::new(),
     };
     config.validate()?;
     Ok(config)

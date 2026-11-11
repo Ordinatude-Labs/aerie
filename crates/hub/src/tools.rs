@@ -3188,6 +3188,7 @@ mod tests {
             api_key: aerie_llm::SecretKey::new("k"),
             model: "m".to_owned(),
             tools: Vec::new(),
+            headers: Vec::new(),
         }
     }
 

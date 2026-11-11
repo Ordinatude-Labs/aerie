@@ -160,6 +160,7 @@ async fn the_key_typed_at_setup_can_be_replaced_from_the_window() {
         "test-model",
         new_key,
         true,
+        "",
     )
     .await
     .expect("the surface saves the provider");
@@ -196,6 +197,7 @@ async fn a_saved_endpoint_is_the_one_the_next_message_uses() {
         "test-model",
         "",
         true,
+        "",
     )
     .await
     .expect("the surface moves the endpoint");
@@ -232,6 +234,7 @@ async fn a_provider_can_be_turned_off_from_the_window() {
         "test-model",
         "",
         false,
+        "",
     )
     .await
     .expect("the surface disables the provider");
@@ -248,6 +251,7 @@ async fn a_provider_can_be_turned_off_from_the_window() {
         "test-model",
         "",
         true,
+        "",
     )
     .await
     .expect("the surface enables it again");
@@ -277,6 +281,7 @@ async fn a_refusal_names_what_is_wrong_and_changes_nothing() {
         "test-model",
         "",
         true,
+        "",
     )
     .await
     .expect_err("a remote plaintext address is refused");

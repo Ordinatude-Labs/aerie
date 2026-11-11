@@ -60,6 +60,11 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
             .ok()
             .flatten()
             .unwrap_or_default();
+        // Names only. A header value is often a second credential, and this answer is drawn on a
+        // page; the value is sealed and never leaves the hub.
+        let headers = aerie_store::provider_headers::list(pool, &provider.id)
+            .await
+            .unwrap_or_default();
         rows.push(serde_json::json!({
             "name": provider.name,
             "kind": provider.kind.as_str(),
@@ -67,6 +72,7 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
             "models": provider.models,
             "enabled": provider.enabled,
             "has_key": !sealed.is_empty(),
+            "headers": headers,
             // The one this installation answers with, so a window opening afresh can show what is
             // configured rather than an empty form that looks like nothing was saved.
             "active": active.as_deref() == Some(provider.name.as_str()),
@@ -208,6 +214,10 @@ struct Request {
     api_key: String,
     #[serde(default = "default_enabled")]
     enabled: bool,
+    /// Extra headers, as name to value. Absent or empty keeps the headers that are stored, the same
+    /// rule the key follows; a non-empty map is the whole set and replaces what was there.
+    #[serde(default)]
+    headers: std::collections::BTreeMap<String, String>,
 }
 
 /// A provider is enabled unless the request says otherwise.
@@ -277,6 +287,11 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             .cloned()
             .unwrap_or_else(|| "unset".to_owned()),
         tools: Vec::new(),
+        headers: request
+            .headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
     }
     .validate()?;
 
@@ -307,6 +322,18 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
         .await?;
     }
     aerie_store::providers::set_enabled(pool, None, &name, request.enabled).await?;
+    // The headers are a whole set when the request names any: each value is sealed before the row is
+    // written, and an empty map keeps what is stored, so opening the form cannot erase a header the
+    // page never showed a value for.
+    if !request.headers.is_empty() {
+        let sealer = crate::secrets::sealer_for(pool, data_dir).await?;
+        let mut sealed = Vec::with_capacity(request.headers.len());
+        for (header, value) in &request.headers {
+            sealed.push((header.clone(), sealer.seal(value)?));
+        }
+        let provider = aerie_store::providers::resolve(pool, None, &name).await?;
+        aerie_store::provider_headers::replace(pool, &provider.id, &sealed).await?;
+    }
     // Saving a provider is choosing it: the one a person just configured is the one that answers.
     // A provider saved disabled is not a choice, so it clears the choice rather than shadowing it.
     aerie_store::settings::set_provider(pool, if request.enabled { &name } else { "" }).await?;
@@ -383,6 +410,68 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!sealed.contains("sk-secret"));
+    }
+
+    #[tokio::test]
+    async fn an_extra_header_is_named_never_shown_and_kept_when_an_edit_names_none() {
+        let (store, dir) = store().await;
+        let with_headers = serde_json::to_vec(&serde_json::json!({
+            "name": "azure",
+            "base_url": "https://azure.test/v1",
+            "models": ["deployment"],
+            "api_key": "sk-secret",
+            "headers": { "api-key": "second-secret" },
+        }))
+        .unwrap();
+        let answer = update(store.pool(), dir.path(), &with_headers)
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.body["providers"][0]["headers"],
+            serde_json::json!(["api-key"])
+        );
+        assert!(
+            !answer.body.to_string().contains("second-secret"),
+            "the answer carried a header value"
+        );
+        let provider = aerie_store::providers::resolve(store.pool(), None, "azure")
+            .await
+            .unwrap();
+        let sealed = aerie_store::provider_headers::sealed(store.pool(), &provider.id)
+            .await
+            .unwrap();
+        assert!(
+            !sealed[0].1.contains("second-secret"),
+            "the row is not sealed"
+        );
+        let opened = crate::secrets::open_headers(store.pool(), dir.path(), &provider.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            opened,
+            vec![("api-key".to_owned(), "second-secret".to_owned())]
+        );
+
+        // An edit that names no headers keeps the stored one, the same rule the key follows.
+        update(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "azure",
+                "base_url": "https://azure.test/v1",
+                "models": ["deployment"],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            aerie_store::provider_headers::list(store.pool(), &provider.id)
+                .await
+                .unwrap(),
+            vec!["api-key"]
+        );
+        store.close().await;
     }
 
     #[tokio::test]

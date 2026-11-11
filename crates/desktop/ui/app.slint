@@ -1263,6 +1263,9 @@ export component AppWindow inherits Window {
     in-out property <string> settings-base-url: "";
     in-out property <string> settings-models: "";
     in-out property <string> settings-api-key: "";
+    // Extra headers for the provider, one `Name: value` per line. Empty keeps what is stored; the
+    // list above names what the hub holds and never shows a value.
+    in-out property <string> settings-headers: "";
     in-out property <bool> settings-enabled: true;
     in-out property <string> settings-message: "";
     // Which model plans, works, and does utility calls. Each is "provider/model", and empty means
@@ -1382,7 +1385,7 @@ export component AppWindow inherits Window {
     callback team-add-member(team: string, username: string);
     callback team-remove-member(team: string, username: string);
     callback provider-chosen(name: string);
-    callback provider-save(name: string, base-url: string, models: string, api-key: string, enabled: bool);
+    callback provider-save(name: string, base-url: string, models: string, api-key: string, enabled: bool, headers: string);
     // The name travels with it, because an empty key field means "use the key that is stored for
     // this provider" and the hub is the only thing that can open it.
     callback settings-discover(name: string, base-url: string, api-key: string);
@@ -1595,6 +1598,19 @@ export component AppWindow inherits Window {
                     min-height: root.field-height;
                     placeholder-text: "gpt-4o-mini, gpt-4o";
                 }
+                Text {
+                    text: "Extra headers (Name: value, one per line). Empty keeps what is stored. A stored value is never shown again.";
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                TextEdit {
+                    text <=> root.settings-headers;
+                    height: 58px;
+                    wrap: word-wrap;
+                    font-size: 13px;
+                    placeholder-text: "api-key: …";
+                }
                 CheckBox {
                     text: "Enabled";
                     checked <=> root.settings-enabled;
@@ -1615,6 +1631,7 @@ export component AppWindow inherits Window {
                                 root.settings-models,
                                 root.settings-api-key,
                                 root.settings-enabled,
+                                root.settings-headers,
                             );
                         }
                     }

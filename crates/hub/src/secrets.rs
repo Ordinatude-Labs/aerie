@@ -40,6 +40,37 @@ pub fn sealer(data_dir: &std::path::Path) -> Result<SecretStore> {
     SecretStore::new(&master)
 }
 
+/// Opens the extra headers a provider carries, for the one caller that sends them.
+///
+/// A listing never comes through here: the store's [`list`](aerie_store::provider_headers::list)
+/// names them and this function is what turns the sealed values back into a request. The method is
+/// the installation's, so a key in the platform store is opened exactly as a routed call opens it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the master key is not available or a value cannot be opened,
+/// and [`AerieError::Storage`] when the rows cannot be read.
+pub async fn open_headers(
+    pool: &sqlx::AnyPool,
+    data_dir: &std::path::Path,
+    provider_id: &str,
+) -> Result<Vec<(String, String)>> {
+    let sealed = aerie_store::provider_headers::sealed(pool, provider_id).await?;
+    if sealed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sealer = sealer_for(pool, data_dir).await?;
+    sealed
+        .into_iter()
+        .map(|(name, sealed)| {
+            let value = sealer.open(&sealed).map_err(|error| {
+                AerieError::Config(format!("the header {name} could not be opened: {error}"))
+            })?;
+            Ok((name, value.expose().to_owned()))
+        })
+        .collect()
+}
+
 /// Opens the master key for an installation that may keep it in the platform store.
 ///
 /// The file wins when it exists, because that is the method the installation was created with and

@@ -251,6 +251,7 @@ pub fn check(run: &FirstRun) -> Result<()> {
                 .cloned()
                 .unwrap_or_else(|| "unset".to_owned()),
             tools: Vec::new(),
+            headers: Vec::new(),
         }
         .validate()?;
     }
