@@ -39,6 +39,7 @@ pub mod conversations;
 pub mod cost_anomaly;
 pub mod criteria;
 pub mod criteria_gap;
+pub mod deferred;
 pub mod desktop;
 pub mod desktop_notifications;
 pub mod enrolment;

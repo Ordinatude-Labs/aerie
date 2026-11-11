@@ -1,0 +1,346 @@
+//! Runs light, non-urgent work when a cheap model is available.
+//!
+//! A deferred task never writes and never carries an R2 or R3 action: it produces text a person
+//! reads. The queue itself is [`aerie_store::deferred`]; this module is the runner beside the
+//! serving hub's scheduler. It claims one task at a time and decides whether the moment is worth it:
+//!
+//! - A **free, local, or actively discounted** route runs the task now.
+//! - A `by_time` task that is **due** runs even on a paid route, because the deadline is the reason
+//!   it was queued.
+//! - Otherwise the task is released back to the queue and the next tick looks again. Nothing is
+//!   failed because the moment was not cheap; the queue is where it waits.
+//!
+//! Backpressure is a queue depth ([`aerie_store::deferred::MAX_DEPTH`]) and an hourly spend cap,
+//! both checked before a claim. A task whose estimate exceeds its own ceiling is failed with a
+//! sentence rather than run and charged.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use aerie_core::{Result, now_unix};
+use aerie_llm::Message;
+use sqlx::AnyPool;
+
+use crate::broker::{Broker, InstanceKey, Pace};
+
+/// How often the runner looks for work.
+pub const PERIOD: Duration = Duration::from_secs(60);
+
+/// What the queue may spend in one hour, in millionths of a dollar.
+pub const MAX_MICROS_PER_HOUR: i64 = 5_000_000;
+
+/// Runs the deferred queue beside the serving hub.
+///
+/// A failure is logged and the loop keeps going: one bad task must not stop the queue, and the
+/// next tick is the retry that costs nothing.
+pub async fn run(pool: AnyPool, data_dir: PathBuf) {
+    loop {
+        match run_once(&pool, &data_dir).await {
+            Ok(Some(task)) => {
+                tracing::info!(task = %task.id, state = %task.state, "deferred task settled");
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "the deferred queue could not run"),
+        }
+        tokio::time::sleep(PERIOD).await;
+    }
+}
+
+/// Claims and runs one task, or returns `None` when there is nothing worth running now.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the queue or a route cannot be read. A task that cannot be
+/// routed or answered is marked `failed` and returned, so the runner keeps going.
+pub async fn run_once(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+) -> Result<Option<aerie_store::deferred::Task>> {
+    let now = now_unix();
+    if aerie_store::deferred::spend_since(pool, now.saturating_sub(3_600)).await?
+        >= MAX_MICROS_PER_HOUR
+    {
+        return Ok(None);
+    }
+    let Some(task) = aerie_store::deferred::claim(pool, now).await? else {
+        return Ok(None);
+    };
+    let owner = match aerie_store::bootstrap::current_owner(pool).await {
+        Ok(owner) => owner,
+        Err(error) => {
+            aerie_store::deferred::release(pool, &task.id).await?;
+            return Err(error);
+        }
+    };
+    let owner_id = owner.user_id.to_string();
+    let day = crate::cli::utc_day(now);
+    let limits = aerie_store::routing::limits_for(&task.prompt);
+    let routed = match crate::route::choose(
+        pool,
+        data_dir,
+        &owner_id,
+        aerie_store::grants::Purpose::CheapSubtask,
+        &day,
+        &limits,
+    )
+    .await
+    {
+        Ok(routed) => routed,
+        Err(error) => {
+            aerie_store::deferred::fail(pool, &task.id, error.message()).await?;
+            return aerie_store::deferred::get(pool, &task.id).await.map(Some);
+        }
+    };
+
+    // A task is worth running on a paid route only when its deadline says so.
+    let price =
+        aerie_store::prices::price_of(pool, &routed.provider.id, &routed.choice.model).await?;
+    let local = aerie_store::routing::is_loopback(&routed.provider.base_url);
+    let discounted = price.as_ref().is_some_and(|price| {
+        price.free || (price.discount_percent > 0 && !price.discount_expired(now))
+    });
+    let due = task.by_time.is_some_and(|by| by <= now);
+    if !(local || discounted || due) {
+        aerie_store::deferred::release(pool, &task.id).await?;
+        return Ok(None);
+    }
+    if task.cost_ceiling_micros > 0
+        && routed
+            .choice
+            .estimate_micros
+            .is_some_and(|estimate| estimate > task.cost_ceiling_micros)
+    {
+        aerie_store::deferred::fail(
+            pool,
+            &task.id,
+            "the cheapest route's estimate exceeds the task's cost ceiling",
+        )
+        .await?;
+        return aerie_store::deferred::get(pool, &task.id).await.map(Some);
+    }
+
+    let provider_name = routed.provider.name.clone();
+    let provider_id = routed.provider.id.clone();
+    let model = routed.choice.model.clone();
+    let gate = routed
+        .provider
+        .owner_user_id
+        .as_deref()
+        .filter(|owner| *owner != owner_id)
+        .map(|_| crate::provider::Gate {
+            pool,
+            user_id: &owner_id,
+            provider_name: &provider_name,
+            purpose: aerie_store::grants::Purpose::CheapSubtask,
+            day: &day,
+        });
+    let broker = Broker::new();
+    let provider = crate::provider::Context {
+        broker: &broker,
+        key: InstanceKey::new("deferred", "worker"),
+        pace: Pace::default(),
+        gate: gate.as_ref(),
+        config: routed.config,
+    };
+    let messages = [
+        Message::System {
+            content: "This is a short background task. Reply with the result only, without \
+                      commentary about the task itself."
+                .to_owned(),
+        },
+        Message::User {
+            content: task.prompt.clone(),
+        },
+    ];
+    match crate::provider::call_with_usage(&provider, &messages).await {
+        Ok((reply, usage)) => {
+            let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+            let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+            let cost = aerie_store::prices::cost_micros(pool, &provider_id, &model, input, output)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            aerie_store::deferred::finish(
+                pool,
+                &task.id,
+                &aerie_store::deferred::Outcome {
+                    output: reply,
+                    provider: provider_name.clone(),
+                    model: model.clone(),
+                    tokens: input.saturating_add(output),
+                    cost_micros: cost,
+                },
+            )
+            .await?;
+            if let Err(error) = aerie_store::append_audit(
+                pool,
+                Some(&owner_id),
+                None,
+                "deferred.ran",
+                &serde_json::json!({
+                    "task": task.id,
+                    "kind": task.kind,
+                    "provider": provider_name,
+                    "model": model,
+                    "tokens": input.saturating_add(output),
+                    "cost_micros": cost,
+                }),
+            )
+            .await
+            {
+                tracing::warn!(%error, "cannot write the deferred audit row");
+            }
+        }
+        Err(error) => {
+            aerie_store::deferred::fail(pool, &task.id, error.message()).await?;
+        }
+    }
+    aerie_store::deferred::get(pool, &task.id).await.map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aerie_store::Store;
+
+    /// A hub store with an owner and a free loopback provider, so the cheap route exists.
+    async fn fixture() -> (tempfile::TempDir, Store, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        aerie_store::secret_store::MasterKey::from_bytes([55u8; 32])
+            .write_new(&dir.path().join("master.key"))
+            .unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            None,
+            "laptop",
+            aerie_store::providers::Kind::Ollama,
+            "http://127.0.0.1:11434/v1",
+            "",
+            &["small".to_owned()],
+        )
+        .await
+        .unwrap();
+        (dir, store, owner.user_id.to_string())
+    }
+
+    #[tokio::test]
+    async fn an_empty_queue_does_nothing() {
+        let (dir, store, _owner) = fixture().await;
+        assert!(run_once(store.pool(), dir.path()).await.unwrap().is_none());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_task_waits_when_the_only_route_is_paid_and_is_released() {
+        let (dir, store, _owner) = fixture().await;
+        let master = aerie_store::secret_store::MasterKey::from_bytes([55u8; 32]);
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            None,
+            "cloud",
+            aerie_store::providers::Kind::OpenAICompatible,
+            "https://api.example.test/v1",
+            &sealer.seal("cloud-key").unwrap(),
+            &["big".to_owned()],
+        )
+        .await
+        .unwrap();
+        let cloud = aerie_store::providers::resolve(store.pool(), None, "cloud")
+            .await
+            .unwrap();
+        aerie_store::prices::set(
+            store.pool(),
+            &cloud.id,
+            "big",
+            aerie_store::prices::Price::per_million(10_000_000, 10_000_000),
+        )
+        .await
+        .unwrap();
+        // Disable the free provider so the only route is the paid one.
+        aerie_store::providers::set_enabled(store.pool(), None, "laptop", false)
+            .await
+            .unwrap();
+        let task = aerie_store::deferred::enqueue(
+            store.pool(),
+            &aerie_store::deferred::New {
+                kind: "summary",
+                prompt: "summarise this",
+                deadline_class: "none",
+                by_time: None,
+                cost_ceiling_micros: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(run_once(store.pool(), dir.path()).await.unwrap().is_none());
+        let after = aerie_store::deferred::get(store.pool(), &task.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            after.state, "queued",
+            "a paid route is not used without a deadline"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_due_task_runs_on_a_paid_route() {
+        let (dir, store, _owner) = fixture().await;
+        aerie_store::providers::set_enabled(store.pool(), None, "laptop", false)
+            .await
+            .unwrap();
+        let master = aerie_store::secret_store::MasterKey::from_bytes([55u8; 32]);
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            None,
+            "cloud",
+            aerie_store::providers::Kind::OpenAICompatible,
+            "https://api.example.test/v1",
+            &sealer.seal("cloud-key").unwrap(),
+            &["big".to_owned()],
+        )
+        .await
+        .unwrap();
+        let cloud = aerie_store::providers::resolve(store.pool(), None, "cloud")
+            .await
+            .unwrap();
+        aerie_store::prices::set(
+            store.pool(),
+            &cloud.id,
+            "big",
+            aerie_store::prices::Price::per_million(1, 1),
+        )
+        .await
+        .unwrap();
+        let task = aerie_store::deferred::enqueue(
+            store.pool(),
+            &aerie_store::deferred::New {
+                kind: "report",
+                prompt: "write the note",
+                deadline_class: "by_time",
+                by_time: Some(now_unix().saturating_sub(1)),
+                cost_ceiling_micros: 0,
+            },
+        )
+        .await
+        .unwrap();
+        // The provider has no server on the far end, so the call fails; the point is that a due task
+        // is claimed and settled rather than released.
+        let settled = run_once(store.pool(), dir.path()).await.unwrap().unwrap();
+        assert_eq!(settled.id, task.id);
+        assert!(
+            settled.state == "failed" || settled.state == "done",
+            "a due task is attempted, not released: {}",
+            settled.state
+        );
+        store.close().await;
+    }
+}

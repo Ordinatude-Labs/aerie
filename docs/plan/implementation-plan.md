@@ -4563,6 +4563,7 @@ notification channel, and where fuzzing runs — are decided in
 | 349 | The domain packs shipped as content with two of the design's three surfaces absent: the first run never asked what kind of work the person does, and no window panel listed or managed a pack. | The wizard's "How do you work?" step now also asks the work question and offers the seven shipped packs by their own names; the first run installs, approves, and enables the chosen one, and an unknown id is refused before the owner is written. `GET /packs` lists all seven with whether each is installed, and Settings draws the shipped and installed rows with Install, Approve, Enable, Disable, and Remove. `the_first_run_installs_and_enables_the_pack_it_chose` and `a_pack_is_installed_approved_enabled_and_removed_through_the_panel_calls` prove it. A task that resolves its type to a template remains not built. §7.49.303. | 7.49.303 |
 | 350 | A provider had one credential and the broker quarantined the instance: a second key could not be added, one key could not be taken out of service without disabling the provider, and nothing said what a key spent. | Migration `0130` and `crates/store/src/provider_keys.rs` hold a labelled, sealed key with a day token cap, a month cost cap, a quarantine, and per-key/day/model usage. `next` picks a healthy key under its caps, least-recently-used first; a provider with no keys keeps its own credential and an exhausted pool is refused. `route::choose` returns the key it used and the routed chat records its spend. `aerie-hub provider key add|list|enable|disable|quarantine|clear|remove|usage`. Not built: automatic quarantine on a provider refusal, failover inside one call, and a window panel. §7.49.304. | 7.49.304 |
 | 351 | The design gives every model a latency class and lets a caller demand an answer now; a route could not say that a slow model was unacceptable, so the cheapest capable model could answer even when the person needed it immediately. | Migration `0131` adds `model_traits.latency` (`fast`, `standard`, `slow`); `provider traits set --latency` records it, an unrecorded model is `standard`, and `routing::Limits.max_latency` excludes a slower model before price, exercised by `provider route --latency`. `a_latency_limit_excludes_the_slower_model_and_an_unrecorded_one_is_standard` proves the exclusion and that no limit keeps the old price order. The deferred queue for `batch` work is not built. §7.49.305. | 7.49.305 |
+| 352 | The design gives light, non-urgent work its own queue that runs when a free or discounted model is available, and the tree had schedules that run at a time and no queue that runs at a price. | Migration `0132` and `crates/store/src/deferred.rs` hold text-only tasks with a deadline class, a cost ceiling, and six states; `claim` is a conditional update, the depth is 200, and the prompt never enters the audit. `crates/hub/src/deferred.rs` runs beside the scheduler, respects a $5 hourly cap, and runs a task only on a loopback, free, or discounted route — or a due `by_time` task. `aerie-hub deferred add|list|run|cancel|promote|remove`. Not built: a window view, an interactive run after promotion, and an idle-provider trigger. §7.49.306. | 7.49.306 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12297,6 +12298,37 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.306 The work that waits for a cheap model
+
+The design gives light, non-urgent work its own queue: titles, summaries, embeddings, classification,
+log triage, report drafts. It runs when a free, discounted, or local model is available, and it never
+performs a write or an R2/R3 action. The tree had schedules, which run at a time, and no queue that
+runs at a **price**.
+
+**Text only, and a state machine.** Migration `0132` and `crates/store/src/deferred.rs` hold a kind, a
+prompt, a deadline class (`none`, `soon`, `by_time`), a cost ceiling, and six states. `claim` is a
+conditional update, so two runners cannot run one task; `release` puts a claimed task back when the
+moment is not worth it, and `cancel`/`promote` only take a queued row. The queue depth is 200 and a
+prompt is capped at 16 KiB; neither the prompt nor the output goes into the audit chain, which records
+the task, kind, provider, model, tokens, and cost.
+
+**When it runs.** `crates/hub/src/deferred.rs` runs beside the scheduler in the serving hub. It checks
+the hourly spend cap ($5), claims one task, routes it for `CheapSubtask`, and runs it only when the
+chosen route is loopback, free, or under an active discount — or when a `by_time` task is due, because
+the deadline is the reason it was queued. A route that is merely the cheapest paid one is not enough:
+the task is released and the next tick looks again. A task whose estimate exceeds its own ceiling is
+failed with a sentence rather than charged. The answer is stored on the row for a person to read.
+
+**Surfaces and what is missing.** `aerie-hub deferred add|list|run|cancel|promote|remove` is the
+surface, and the runner is the automatic one. Not built: a window view of the queue; an interactive
+run after `promote` (the row is marked `promoted` and the person runs it themselves); and the
+"provider is idle" trigger, which needs a measure of idle this build does not keep.
+
+**Evidence.** Store tests prove a task is claimed once, a `by_time` task waits for its time, a released
+task returns to the queue, cancel and promote only take queued rows, the depth and prompt bounds
+refuse, and spend sums. Hub tests prove an empty queue does nothing, a paid-only route leaves a task
+queued, and a due task is attempted on a paid route instead of released.
 
 #### 7.49.305 A latency class is a claim
 

@@ -30,6 +30,7 @@ pub mod checklist;
 pub mod cli;
 pub mod connector;
 pub mod cron;
+pub mod deferred;
 pub mod dispatch;
 pub mod escalation;
 pub mod federation;

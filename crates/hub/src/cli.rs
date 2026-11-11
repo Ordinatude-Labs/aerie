@@ -569,6 +569,12 @@ pub enum Command {
         #[command(subcommand)]
         action: ContextAction,
     },
+    /// Deferred work: light tasks that wait for a cheap model.
+    Deferred {
+        /// The deferred action.
+        #[command(subcommand)]
+        action: DeferredAction,
+    },
     /// Provider commands.
     Provider {
         /// The provider action.
@@ -964,6 +970,52 @@ pub enum ProviderAction {
         /// The model identifier.
         #[arg(long)]
         model: String,
+    },
+}
+
+/// Deferred work actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum DeferredAction {
+    /// Queue one light task.
+    Add {
+        /// What kind of work it is: summary, title, classification, report, or your own word.
+        #[arg(long)]
+        kind: String,
+        /// The prompt. It is stored with the task and never written to the audit chain.
+        #[arg(long)]
+        prompt: String,
+        /// `none`, `soon`, or `by_time`.
+        #[arg(long, default_value = "none")]
+        deadline: String,
+        /// The Unix second it is due, for `by_time`.
+        #[arg(long)]
+        by_time: Option<i64>,
+        /// The most it may cost, in millionths of a dollar. Zero is no ceiling.
+        #[arg(long, default_value_t = 0)]
+        ceiling_micros: i64,
+    },
+    /// List the queue, oldest first.
+    List {
+        /// Only this state: queued, running, done, failed, cancelled, or promoted.
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Claim and run one task now, if a cheap route or a deadline allows it.
+    Run,
+    /// Take a queued task back.
+    Cancel {
+        /// The task identifier.
+        id: String,
+    },
+    /// Take a queued task out of the queue for interactive work.
+    Promote {
+        /// The task identifier.
+        id: String,
+    },
+    /// Delete a task row.
+    Remove {
+        /// The task identifier.
+        id: String,
     },
 }
 
@@ -4192,6 +4244,7 @@ impl Cli {
                 let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
                 run_message(store.pool(), action, &actor.id.to_string()).await
             }
+            Command::Deferred { action } => run_deferred(&data_dir, store.pool(), action).await,
             Command::Provider { action } => {
                 let actor = local_actor().ok_or_else(|| {
                     AerieError::Config(
@@ -10433,6 +10486,15 @@ async fn serve(
             crate::notify_rules::run(context, data_dir).await;
         })
     };
+    // The deferred queue runs light work when a cheap model is available. An empty queue costs
+    // nothing, and a task that is not worth running now is released back to it.
+    {
+        let pool = store.pool().clone();
+        let data_dir = data_dir.to_path_buf();
+        tokio::spawn(async move {
+            crate::deferred::run(pool, data_dir).await;
+        });
+    }
     // The API listener runs beside the agent listener when `--api-bind` names an
     // address. A desktop stream must reach an agent session, and the session map
     // is process-local, so the route and the sessions have to share a process.
@@ -12942,6 +13004,92 @@ async fn run_context(pool: &sqlx::AnyPool, action: ContextAction) -> Result<()> 
 }
 
 /// Runs one message-queue action.
+/// Runs one deferred-queue action.
+async fn run_deferred(
+    data_dir: &std::path::Path,
+    pool: &sqlx::AnyPool,
+    action: DeferredAction,
+) -> Result<()> {
+    match action {
+        DeferredAction::Add {
+            kind,
+            prompt,
+            deadline,
+            by_time,
+            ceiling_micros,
+        } => {
+            let task = aerie_store::deferred::enqueue(
+                pool,
+                &aerie_store::deferred::New {
+                    kind: &kind,
+                    prompt: &prompt,
+                    deadline_class: &deadline,
+                    by_time,
+                    cost_ceiling_micros: ceiling_micros,
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "deferred.queued",
+                &json!({"task": task.id, "kind": task.kind, "deadline": task.deadline_class}),
+            )
+            .await?;
+            println!("{}\t{}\t{}", task.id, task.kind, task.state);
+            Ok(())
+        }
+        DeferredAction::List { state } => {
+            let tasks = aerie_store::deferred::list(pool, state.as_deref()).await?;
+            if tasks.is_empty() {
+                println!("the deferred queue is empty");
+            }
+            for task in tasks {
+                println!(
+                    "{}\t{}\t{}\t{}\t{} micros",
+                    task.id, task.kind, task.state, task.deadline_class, task.cost_micros
+                );
+            }
+            Ok(())
+        }
+        DeferredAction::Run => match crate::deferred::run_once(pool, data_dir).await? {
+            Some(task) => {
+                println!("{}\t{}\t{}", task.id, task.kind, task.state);
+                Ok(())
+            }
+            None => {
+                println!("nothing ran; the queue is empty or no cheap route is available");
+                Ok(())
+            }
+        },
+        DeferredAction::Cancel { id } => {
+            if aerie_store::deferred::cancel(pool, &id).await? {
+                println!("the task {id} is cancelled");
+            } else {
+                println!("the task {id} was not queued");
+            }
+            Ok(())
+        }
+        DeferredAction::Promote { id } => {
+            if aerie_store::deferred::promote(pool, &id).await? {
+                println!("the task {id} is promoted; run it interactively");
+            } else {
+                println!("the task {id} was not queued");
+            }
+            Ok(())
+        }
+        DeferredAction::Remove { id } => {
+            if aerie_store::deferred::remove(pool, &id).await? {
+                println!("the task {id} is removed");
+            } else {
+                println!("no task {id}");
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn run_message(pool: &sqlx::AnyPool, action: MessageAction, user_id: &str) -> Result<()> {
     use aerie_store::message_queue;
     match action {
