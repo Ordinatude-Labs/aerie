@@ -875,6 +875,12 @@ pub enum ProviderAction {
         #[command(subcommand)]
         action: HeaderAction,
     },
+    /// The pool of keys one provider may spend.
+    Key {
+        /// The key action.
+        #[command(subcommand)]
+        action: KeyPoolAction,
+    },
     /// Spend that is out of line with the days before it.
     Anomalies {
         /// The day or month, as `YYYY-MM-DD` or `YYYY-MM`. Defaults to today.
@@ -1176,6 +1182,71 @@ pub enum RoleAction {
     Clear {
         /// The role: planner, worker, or utility.
         role: String,
+    },
+}
+
+/// Provider key-pool actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum KeyPoolAction {
+    /// Add one key to a provider's pool, from standard input. The value is sealed.
+    Add {
+        /// The provider name.
+        provider: String,
+        /// A label unique within the provider.
+        label: String,
+        /// Read the credential from standard input. Required, so it stays out of the process list.
+        #[arg(long)]
+        credential_stdin: bool,
+        /// Tokens per UTC day the key may spend. Zero is no cap.
+        #[arg(long, default_value_t = 0)]
+        tokens_per_day: i64,
+        /// Millionths of a dollar per calendar month the key may spend. Zero is no cap.
+        #[arg(long, default_value_t = 0)]
+        micros_per_month: i64,
+    },
+    /// List a provider's keys. No credential is printed.
+    List {
+        /// The provider name.
+        provider: String,
+    },
+    /// Turn one key on.
+    Enable {
+        /// The key identifier.
+        id: String,
+    },
+    /// Turn one key off. It is kept, with its history.
+    Disable {
+        /// The key identifier.
+        id: String,
+    },
+    /// Quarantine one key for a number of seconds.
+    Quarantine {
+        /// The key identifier.
+        id: String,
+        /// How long the quarantine lasts.
+        #[arg(long, default_value_t = 900)]
+        seconds: i64,
+        /// Why it was quarantined, for a person reading the list.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Lift one key's quarantine.
+    Clear {
+        /// The key identifier.
+        id: String,
+    },
+    /// Remove one key. Its usage rows are kept.
+    Remove {
+        /// The key identifier.
+        id: String,
+    },
+    /// Show what one key spent on a day.
+    Usage {
+        /// The key identifier.
+        id: String,
+        /// The UTC day, as `YYYY-MM-DD`. Defaults to today.
+        #[arg(long)]
+        day: Option<String>,
     },
 }
 
@@ -5965,6 +6036,142 @@ async fn run_provider_rows(
                 } else {
                     println!("{} had no header {header}", row.name);
                 }
+                Ok(())
+            }
+        },
+        ProviderAction::Key { action } => match action {
+            KeyPoolAction::Add {
+                provider,
+                label,
+                credential_stdin,
+                tokens_per_day,
+                micros_per_month,
+            } => {
+                if !credential_stdin {
+                    return Err(AerieError::Invalid(
+                        "pipe the credential on standard input with --credential-stdin".to_owned(),
+                    ));
+                }
+                let row = aerie_store::providers::resolve(pool, None, &provider).await?;
+                let mut credential = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut credential)
+                    .map_err(|e| AerieError::Invalid(format!("read the credential: {e}")))?;
+                let credential = credential.trim();
+                if credential.is_empty() {
+                    return Err(AerieError::Invalid(
+                        "the credential is empty; pipe it on standard input".to_owned(),
+                    ));
+                }
+                let sealed =
+                    aerie_store::secret_store::SecretStore::new(&open_master_key(data_dir)?)?
+                        .seal(credential)?;
+                let key = aerie_store::provider_keys::add(
+                    pool,
+                    &row.id,
+                    &label,
+                    &sealed,
+                    tokens_per_day,
+                    micros_per_month,
+                )
+                .await?;
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "provider.key_added",
+                    &json!({
+                        "provider": provider,
+                        "key": key.id,
+                        "label": key.label,
+                        "tokens_per_day": key.tokens_per_day,
+                        "micros_per_month": key.micros_per_month,
+                    }),
+                )
+                .await?;
+                println!("{} now has the key {:?} ({})", row.name, key.label, key.id);
+                Ok(())
+            }
+            KeyPoolAction::List { provider } => {
+                let row = aerie_store::providers::resolve(pool, None, &provider).await?;
+                let keys = aerie_store::provider_keys::list(pool, &row.id).await?;
+                if keys.is_empty() {
+                    println!("{} uses its own credential; it has no key pool", row.name);
+                }
+                for key in keys {
+                    let state = if !key.enabled {
+                        "disabled".to_owned()
+                    } else if key.quarantined_until.is_some() {
+                        format!(
+                            "quarantined: {}",
+                            key.last_error.as_deref().unwrap_or("no reason recorded")
+                        )
+                    } else {
+                        "enabled".to_owned()
+                    };
+                    println!(
+                        "{}\t{}\t{}\t{} tokens/day\t{} micros/month",
+                        key.id, key.label, state, key.tokens_per_day, key.micros_per_month
+                    );
+                }
+                Ok(())
+            }
+            KeyPoolAction::Enable { id } => {
+                let key = aerie_store::provider_keys::set_enabled(pool, &id, true).await?;
+                println!("{} is enabled", key.label);
+                Ok(())
+            }
+            KeyPoolAction::Disable { id } => {
+                let key = aerie_store::provider_keys::set_enabled(pool, &id, false).await?;
+                println!("{} is disabled and kept", key.label);
+                Ok(())
+            }
+            KeyPoolAction::Quarantine {
+                id,
+                seconds,
+                reason,
+            } => {
+                let key =
+                    aerie_store::provider_keys::quarantine(pool, &id, seconds, &reason).await?;
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "provider.key_quarantined",
+                    &json!({"key": key.id, "seconds": seconds, "reason": reason}),
+                )
+                .await?;
+                println!("{} is quarantined for {seconds} seconds", key.label);
+                Ok(())
+            }
+            KeyPoolAction::Clear { id } => {
+                let key = aerie_store::provider_keys::clear_quarantine(pool, &id).await?;
+                println!("{} is out of quarantine", key.label);
+                Ok(())
+            }
+            KeyPoolAction::Remove { id } => {
+                if aerie_store::provider_keys::remove(pool, &id).await? {
+                    append_audit(
+                        pool,
+                        Some(actor),
+                        None,
+                        "provider.key_removed",
+                        &json!({"key": id}),
+                    )
+                    .await?;
+                    println!("the key {id} was removed; its usage rows are kept");
+                } else {
+                    println!("no key {id}");
+                }
+                Ok(())
+            }
+            KeyPoolAction::Usage { id, day } => {
+                let day = day.unwrap_or_else(|| utc_day(aerie_core::now_unix()));
+                let used = aerie_store::provider_keys::used(pool, &id, &day).await?;
+                println!(
+                    "{}\t{} calls\t{} in\t{} out\t{} micros",
+                    day, used.calls, used.input_tokens, used.output_tokens, used.cost_micros
+                );
                 Ok(())
             }
         },

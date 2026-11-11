@@ -438,20 +438,22 @@ named after the table. Last update 2026-11-10.
 | A security checklist on the Security page, and the deployment facts before Finish | done | `GET /window/checklist` (`crates/hub/src/checklist.rs`, loopback): seven checks — owner, model provider, master key method, fleet hold, machines (quarantined / no baseline), audit chain verification, and restore drill — each `pass`, `warn`, or `fail`, with a summary and the doctor and Tailscale links. The wizard's summary now carries the name, owner, profile, models, network, team, hub address, and key method before **Finish**, and Settings draws the checklist above the fleet facts with a `✓`/`!`/`×` marker per line rather than colour alone. [§7.49.299](implementation-plan.md#749299-the-checklist-that-said-what-was-missing) |
 | Provider presets and model roles | done | `aerie_store::providers::PRESETS` names OpenAI, NeuralWatt, OpenRouter, Ollama, and Custom with their base URLs and whether a key is needed; the wizard's Models step draws them as buttons that fill the address and clear the model list, writing nothing. `model_roles` (migration `0128`) and `crates/store/src/model_roles.rs` store the planner, worker, and utility choices as `provider/model`, refused for a missing or disabled provider or a model it does not list; `GET /providers` carries the presets and roles, `POST /providers/roles` sets or clears one with a `provider.role` audit row, `aerie-hub provider role set\|list\|clear` is the command, and Settings has a **Model roles** field per role. [§7.49.300](implementation-plan.md#749300-a-preset-fills-the-form-and-a-role-is-a-choice) |
 | Optional custom headers on a provider | done | migration `0129` and `crates/store/src/provider_headers.rs` store one `(name, sealed_value)` per provider: the name is a validated HTTP field name, the value is sealed with the installation's master key, and a listing names the header and never returns the value. `aerie_llm::Config` carries a bounded header list (16 headers, 8 KiB each) and refuses a name the client writes itself (`Host`, `Authorization`, `Content-Length`, and the rest) or a value with a control character; the request writes them beside its own. `GET /providers` names them, saving a provider with a non-empty header map replaces the set, an empty one keeps it, and `aerie-hub provider header set\|list\|remove` sets one from standard input. [§7.49.301](implementation-plan.md#749301-a-header-is-a-second-credential) |
+| A provider key pool, with quotas, quarantine, and per-key usage | partly built | migration `0130` and `crates/store/src/provider_keys.rs` hold a provider's keys with a label, a sealed credential, a day token cap, a month cost cap, a quarantine, and per-key/day/model usage. `provider_keys::next` picks the enabled key that is not quarantined and is under both caps, least-recently-used first; a provider with no keys keeps using its own credential, and a pool whose every key is unavailable is refused rather than silently falling back. `route::choose` returns the key it used, and the routed chat records what it spent. `aerie-hub provider key add\|list\|enable\|disable\|quarantine\|clear\|remove\|usage`. Not built: automatic quarantine on a 401, 403, or 429 (a person or the broker must quarantine one today), failover to a second key within one call, and a window panel. [§7.49.304](implementation-plan.md#749304-a-pool-of-keys-with-a-budget-each) |
 
-Not built, from the same design, and tracked in #45: project-fit detection and its card, key pools with
-per-key cost attribution, latency classes and a deferred queue, and subtask delegation with typed input
-and output. Each is a package rather than a defect, and none of them is claimed by a row above.
+Not built, from the same design, and tracked in #45: project-fit detection and its card, latency classes
+and a deferred queue, and subtask delegation with typed input and output. Each is a package rather than
+a defect, and none of them is claimed by a row above.
 
 Ten of #45's sixteen packages have been built in full and are claimed by rows above: cost anomaly
 detection, provider residency, context hygiene, the message queue, capability/quality/pins/budgets in
 routing, pricing metadata, the model picker with its reason, right-sizing suggestions, the security
 checklist, and the provider package — presets, custom URL, optional headers, encryption, connection
-test, discovery, and roles (§7.49.233 to §7.49.239, §7.49.298 to §7.49.301). Two are partial: the seven
-domain packs ship (§7.49.294) but the wizard's question, a pack panel, and a task that resolves its type
-to a template are not built, and long-term memory has a store and three tools under Phase 7 with its
-embeddings, expiry, and window absent. #45's body is the view of what is left, not of what was missing
-in 2026-11-07.
+test, discovery, and roles (§7.49.233 to §7.49.239, §7.49.298 to §7.49.301). Three are partial: the
+seven domain packs ship (§7.49.294, §7.49.303) but a task that resolves its type to a template is not
+built; long-term memory has a store and three tools under Phase 7 with its embeddings, expiry, and
+window absent; and key pools select, cap, quarantine, and attribute usage but do not quarantine a key
+automatically on a provider refusal or fail over inside one call (§7.49.304). #45's body is the view of
+what is left, not of what was missing in 2026-11-07.
 
 ## Phase 2 status
 

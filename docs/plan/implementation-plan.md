@@ -4561,6 +4561,7 @@ notification channel, and where fuzzing runs — are decided in
 | 347 | A provider that authenticates with a custom header (Azure OpenAI's `api-key` and similar) could not be configured: `aerie_llm::Config` had no header list and the provider page had no field for one. | Migration `0129` and `crates/store/src/provider_headers.rs` store a validated name and a value sealed with the master key; `GET /providers` names them and never returns a value, `aerie-hub provider header set|list|remove` sets one from stdin, and a save with a non-empty map replaces the set while an empty one keeps it. `Config` carries at most 16 headers, refuses the names the client writes itself and any value with a control character, and writes them beside its own. `an_extra_header_is_carried_and_a_reserved_one_is_refused` and `a_header_is_stored_sealed_shown_by_name_and_kept_by_an_empty_save` prove the request and the sealed row. §7.49.301. | 7.49.301 |
 | 348 | `RUSTSEC-2026-0486` was published against `rustix 1.1.5`, which the desktop's windowing and D-Bus stack reaches, and the gate refused the advisory. | `cargo update -p rustix@1.1.5` moves the crate to 1.1.6, the release whose fix returns an empty result for a zero-length buffer. `cargo deny check` reports `advisories ok, bans ok, licenses ok, sources ok`. The lock is the only change. §7.49.302. | 7.49.302 |
 | 349 | The domain packs shipped as content with two of the design's three surfaces absent: the first run never asked what kind of work the person does, and no window panel listed or managed a pack. | The wizard's "How do you work?" step now also asks the work question and offers the seven shipped packs by their own names; the first run installs, approves, and enables the chosen one, and an unknown id is refused before the owner is written. `GET /packs` lists all seven with whether each is installed, and Settings draws the shipped and installed rows with Install, Approve, Enable, Disable, and Remove. `the_first_run_installs_and_enables_the_pack_it_chose` and `a_pack_is_installed_approved_enabled_and_removed_through_the_panel_calls` prove it. A task that resolves its type to a template remains not built. §7.49.303. | 7.49.303 |
+| 350 | A provider had one credential and the broker quarantined the instance: a second key could not be added, one key could not be taken out of service without disabling the provider, and nothing said what a key spent. | Migration `0130` and `crates/store/src/provider_keys.rs` hold a labelled, sealed key with a day token cap, a month cost cap, a quarantine, and per-key/day/model usage. `next` picks a healthy key under its caps, least-recently-used first; a provider with no keys keeps its own credential and an exhausted pool is refused. `route::choose` returns the key it used and the routed chat records its spend. `aerie-hub provider key add|list|enable|disable|quarantine|clear|remove|usage`. Not built: automatic quarantine on a provider refusal, failover inside one call, and a window panel. §7.49.304. | 7.49.304 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12295,6 +12296,41 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.304 A pool of keys, with a budget each
+
+The design asks for multiple keys per provider with quotas, health, quarantine, and per-key cost
+attribution. The tree had one `sealed_credential` per provider and a broker that quarantined the
+**instance** — which, with one key, is the key. A second key could not be added, a key could not be
+taken out of service without disabling the provider, and "what did this key spend" had no answer.
+
+**The pool is additive.** Migration `0130` and `crates/store/src/provider_keys.rs` hold a provider, a
+label, a sealed credential, a day token cap, a month cost cap, a quarantine and its reason, and a
+last-used time. A provider with no rows keeps using its own credential, so an installation that never
+adds a key behaves exactly as it did. A provider with rows uses a key: [`next`] takes the enabled key
+that is not quarantined at this second and is under both caps, least-recently-used first, which spreads
+calls without a cursor. A pool whose every key is unavailable is a refusal naming the provider — not a
+quiet fall back to a credential a person may have retired.
+
+**Selection is in the route, not the broker.** `route::choose` returns the pool key it used
+(`Routed::key_id`); a provider with no pool returns `None` and keeps its own credential. The routed
+chat records what the key spent — calls, input and output tokens, and the price of the call — in
+`provider_key_usage`, per key, day, and model, so a cap is a read and a bill is a sum. A failed usage
+write is a warning: the reply is not lost because the ledger is busy. The command line is
+`aerie-hub provider key add|list|enable|disable|quarantine|clear|remove|usage`, with the credential on
+standard input and never in an argument.
+
+**Not built, and said.** The automatic quarantine the design asks for — a key that answers 401, 403, or
+429 is quarantined and the call moves on — is not wired: the LLM client does not expose the HTTP status
+in its error, so nothing classifies the failure, and only a person or the broker's own quarantine can
+take a key out today. Failover to a second key inside one call is therefore absent too: the next call
+selects again, and the first one returns the provider's error. There is no window panel; the pool is a
+command-line surface.
+
+**Evidence.** Store tests prove the pool spreads calls least-recently-used first, skips a disabled,
+quarantined, or over-budget key, records usage per key and model, sums a month, keeps a failed key's
+history, and refuses a duplicate label. `a_pool_key_is_chosen_and_an_exhausted_pool_is_refused` proves
+the route uses a pool key, returns its identifier, and refuses when every key is quarantined.
 
 #### 7.49.303 The wizard's work question, and a pack panel
 

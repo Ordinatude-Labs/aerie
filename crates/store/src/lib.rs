@@ -77,6 +77,7 @@ pub mod privileges;
 pub mod profiles;
 pub mod projects;
 pub mod provider_headers;
+pub mod provider_keys;
 pub mod providers;
 pub mod recovery;
 pub mod reservation;

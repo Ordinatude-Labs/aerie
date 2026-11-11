@@ -483,6 +483,10 @@ impl Hub {
                 day: &day,
             });
         let model = routed.choice.model.clone();
+        // The pool key and the provider are captured before the config is moved, because the usage
+        // row names both and the key may be `None` for a provider with no pool.
+        let key_id = routed.key_id.clone();
+        let provider_id = routed.provider.id.clone();
         let provider = crate::provider::Context {
             broker: &self.broker,
             key: crate::broker::InstanceKey::new("api", "routed"),
@@ -496,6 +500,35 @@ impl Hub {
             owner_user_id: user_id,
         };
         let (reply, usage) = crate::ask::ask(&context, None, prompt.to_owned()).await?;
+        // What the pool key spent, for the cap the next selection reads and the bill a person can
+        // add up per key. A failed write is a warning: the reply is not lost because the ledger is
+        // busy, and the provider call has its own audit row.
+        if let Some(key_id) = &key_id {
+            let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+            let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+            let cost =
+                aerie_store::prices::cost_micros(&self.pool, &provider_id, &model, input, output)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+            if let Err(error) = aerie_store::provider_keys::record(
+                &self.pool,
+                key_id,
+                &aerie_store::provider_keys::Spend {
+                    provider_id: &provider_id,
+                    model: &model,
+                    day: &day,
+                    input_tokens: input,
+                    output_tokens: output,
+                    cost_micros: cost,
+                },
+            )
+            .await
+            {
+                tracing::warn!(%error, "cannot record a provider key's usage");
+            }
+        }
         if let Err(error) = aerie_store::append_audit(
             &self.pool,
             Some(user_id),

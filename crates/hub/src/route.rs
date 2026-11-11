@@ -31,6 +31,9 @@ pub struct Routed {
     pub choice: Choice,
     /// The chosen provider's row, which the grant gate and the charge need.
     pub provider: aerie_store::providers::Provider,
+    /// The pool key that made the call, when the provider has a pool. `None` means the provider's
+    /// own credential was used.
+    pub key_id: Option<String>,
 }
 
 impl std::fmt::Debug for Routed {
@@ -160,7 +163,32 @@ pub async fn choose_pinned(
             }
         };
     let provider = aerie_store::providers::by_id(pool, &choice.provider_id).await?;
-    let sealed = aerie_store::providers::sealed_credential_of(pool, &provider.id).await?;
+    // A provider with no key rows uses its own credential, which is what every installation had
+    // before a pool existed. A provider with rows uses a healthy one, and a pool whose every key is
+    // quarantined or over its cap is a refusal rather than a quiet fallback to a key a person may
+    // have retired.
+    let keys = aerie_store::provider_keys::list(pool, &provider.id).await?;
+    let (sealed, key_id) = if keys.is_empty() {
+        (
+            aerie_store::providers::sealed_credential_of(pool, &provider.id).await?,
+            None,
+        )
+    } else {
+        match aerie_store::provider_keys::next(pool, &provider.id, day, aerie_core::now_unix())
+            .await?
+        {
+            Some(key) => (
+                Some(aerie_store::provider_keys::sealed_credential(pool, &key.id).await?),
+                Some(key.id),
+            ),
+            None => {
+                return Err(AerieError::PolicyDenied(format!(
+                    "every key on {} is quarantined or over its cap; lift a quarantine or add a key",
+                    provider.name
+                )));
+            }
+        }
+    };
     let key = match sealed {
         // The method that holds this installation's key, not the file it may have: an installation
         // created with the platform credential store has no `master.key`, and a route that looked
@@ -187,6 +215,7 @@ pub async fn choose_pinned(
         config,
         choice,
         provider,
+        key_id,
     })
 }
 
@@ -270,6 +299,71 @@ mod tests {
             chosen.provider, "zzz-chosen",
             "the installation's choice answers a model two providers serve"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_pool_key_is_chosen_and_an_exhausted_pool_is_refused() {
+        let (dir, store, user) = fixture().await;
+        let laptop = aerie_store::providers::resolve(store.pool(), Some(&user), "laptop")
+            .await
+            .unwrap();
+        let master = aerie_store::secret_store::MasterKey::from_bytes([31u8; 32]);
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        for (label, secret) in [("one", "first-pool-key"), ("two", "second-pool-key")] {
+            aerie_store::provider_keys::add(
+                store.pool(),
+                &laptop.id,
+                label,
+                &sealer.seal(secret).unwrap(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        }
+        let routed = choose(
+            store.pool(),
+            dir.path(),
+            &user,
+            aerie_store::grants::Purpose::General,
+            "2026-11-11",
+            &aerie_store::routing::limits_for("which model should answer this?"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(routed.provider.name, "laptop", "the free one still wins");
+        assert!(
+            routed.key_id.is_some(),
+            "a pool key made the call, not the provider's own credential"
+        );
+        assert!(
+            matches!(
+                routed.config.api_key.expose(),
+                "first-pool-key" | "second-pool-key"
+            ),
+            "the key is one the pool holds"
+        );
+
+        // Every key quarantined is a refusal, not a quiet fall to the provider's own credential.
+        for key in aerie_store::provider_keys::list(store.pool(), &laptop.id)
+            .await
+            .unwrap()
+        {
+            aerie_store::provider_keys::quarantine(store.pool(), &key.id, 3_600, "401")
+                .await
+                .unwrap();
+        }
+        let refused = choose(
+            store.pool(),
+            dir.path(),
+            &user,
+            aerie_store::grants::Purpose::General,
+            "2026-11-11",
+            &aerie_store::routing::limits_for("which model should answer this?"),
+        )
+        .await;
+        assert!(refused.is_err(), "an exhausted pool is refused");
         store.close().await;
     }
 
