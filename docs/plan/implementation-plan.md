@@ -4559,6 +4559,7 @@ notification channel, and where fuzzing runs — are decided in
 | 345 | The design asks setup and the security page for a checklist with pass, warn, and fail states and a doctor link; the Security panel drew fleet counts only, and the wizard's summary was never populated. | `GET /window/checklist` (`crates/hub/src/checklist.rs`, loopback) answers seven reads — owner, provider, master key method, fleet hold, machines, audit chain, restore drill — each with a state and a sentence, the summary, and the doctor and Tailscale links. Settings draws it above the fleet facts with a `✓`/`!`/`×` marker per line, and the wizard's summary now carries the answers and the hub address and key method before **Finish**. `the_checklist_fails_before_setup_and_warns_about_what_is_not_done_yet` reads it before and after setup on a real embedded hub. §7.49.299. | 7.49.299 |
 | 346 | The design names provider presets and planner/worker/utility model roles; the wizard opened with an empty address field and no surface said which model plans and which works. | `aerie_store::providers::PRESETS` names OpenAI, NeuralWatt, OpenRouter, Ollama, and Custom, and the wizard draws them as buttons that fill the form and write nothing. `model_roles` (migration `0128`) stores one provider/model per closed role, refuses a missing or disabled provider and a model it does not list, and `GET /providers`, `POST /providers/roles`, `aerie-hub provider role` and the Settings fields read and write it with one `provider.role` audit row. Optional custom headers remain not built and are named in §7.49.300. | 7.49.300 |
 | 347 | A provider that authenticates with a custom header (Azure OpenAI's `api-key` and similar) could not be configured: `aerie_llm::Config` had no header list and the provider page had no field for one. | Migration `0129` and `crates/store/src/provider_headers.rs` store a validated name and a value sealed with the master key; `GET /providers` names them and never returns a value, `aerie-hub provider header set|list|remove` sets one from stdin, and a save with a non-empty map replaces the set while an empty one keeps it. `Config` carries at most 16 headers, refuses the names the client writes itself and any value with a control character, and writes them beside its own. `an_extra_header_is_carried_and_a_reserved_one_is_refused` and `a_header_is_stored_sealed_shown_by_name_and_kept_by_an_empty_save` prove the request and the sealed row. §7.49.301. | 7.49.301 |
+| 348 | `RUSTSEC-2026-0486` was published against `rustix 1.1.5`, which the desktop's windowing and D-Bus stack reaches, and the gate refused the advisory. | `cargo update -p rustix@1.1.5` moves the crate to 1.1.6, the release whose fix returns an empty result for a zero-length buffer. `cargo deny check` reports `advisories ok, bans ok, licenses ok, sources ok`. The lock is the only change. §7.49.302. | 7.49.302 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12293,6 +12294,19 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.302 An advisory published between two gates
+
+`RUSTSEC-2026-0486` was published against `rustix 1.1.5` after the supply-chain policy last ran: the
+extended-attribute functions mark unwritten bytes as initialized when given a zero-length buffer, which
+is undefined behaviour reachable from safe code. The crate is in the tree through the desktop's
+windowing and D-Bus stack (`winit`, `zbus`, `ksni`), not through anything this project calls itself.
+
+`cargo update -p rustix@1.1.5` moves it to 1.1.6, the release whose fix returns an empty result for a
+zero-length buffer and adds the explicit `*_query` functions. `cargo deny check` then reports
+`advisories ok, bans ok, licenses ok, sources ok`. The lock is the only change: no code and no policy.
+The edit comes with the provider-header work only because that is when the gate ran; the two are not
+related.
 
 #### 7.49.301 A header is a second credential
 
