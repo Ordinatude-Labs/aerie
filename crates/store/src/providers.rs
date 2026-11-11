@@ -68,6 +68,67 @@ impl Kind {
     }
 }
 
+/// One provider a person can start from: a name, where it is, and whether it needs a key.
+///
+/// A preset fills a form and nothing else: the person may change every field, and a preset never
+/// writes a provider row by itself ([`add`] is the write). The list is code rather than a table
+/// because it is a statement about endpoints that are likely to exist, not a fact about this
+/// installation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Preset {
+    /// The name the button shows.
+    pub name: &'static str,
+    /// What it speaks.
+    pub kind: Kind,
+    /// The base URL the client appends to.
+    pub base_url: &'static str,
+    /// Whether a remote endpoint needs a credential. Loopback does not.
+    pub needs_key: bool,
+}
+
+/// The presets the wizard and the provider form offer, in the order the design names them.
+pub const PRESETS: [Preset; 5] = [
+    Preset {
+        name: "OpenAI",
+        kind: Kind::OpenAICompatible,
+        base_url: "https://api.openai.com/v1",
+        needs_key: true,
+    },
+    Preset {
+        name: "NeuralWatt",
+        kind: Kind::Neuralwatt,
+        base_url: "https://api.neuralwatt.com/v1",
+        needs_key: true,
+    },
+    Preset {
+        name: "OpenRouter",
+        kind: Kind::OpenAICompatible,
+        base_url: "https://openrouter.ai/api/v1",
+        needs_key: true,
+    },
+    Preset {
+        name: "Ollama",
+        kind: Kind::Ollama,
+        base_url: "http://127.0.0.1:11434/v1",
+        needs_key: false,
+    },
+    Preset {
+        name: "Custom",
+        kind: Kind::OpenAICompatible,
+        base_url: "",
+        needs_key: false,
+    },
+];
+
+/// Returns the preset a name names, compared without case or surrounding space.
+#[must_use]
+pub fn preset(name: &str) -> Option<&'static Preset> {
+    let name = name.trim();
+    PRESETS
+        .iter()
+        .find(|preset| preset.name.eq_ignore_ascii_case(name))
+}
+
 /// One model provider.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Provider {

@@ -456,6 +456,33 @@ fn wire_setup(
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
 ) {
+    // The presets are the store's own list, so the wizard cannot drift from the provider form.
+    let presets: Vec<slint::SharedString> = aerie_store::providers::PRESETS
+        .iter()
+        .map(|preset| slint::SharedString::from(preset.name))
+        .collect();
+    window.set_setup_presets(slint::ModelRc::new(slint::VecModel::from(presets)));
+
+    // Filling the form from a preset writes nothing: it sets the address and clears the model list,
+    // because a list fetched from another endpoint is not a list this one serves.
+    window.on_setup_preset({
+        let weak = window.as_weak();
+        move |name| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(preset) = aerie_store::providers::preset(name.as_str()) else {
+                return;
+            };
+            window.set_setup_base_url(preset.base_url.into());
+            window.set_setup_provider_mode("provider".into());
+            window.set_setup_models(slint::SharedString::default());
+            if !preset.needs_key {
+                window.set_setup_api_key(slint::SharedString::default());
+            }
+        }
+    });
+
     // Moving between steps is the window's own business: nothing is sent to the hub until the last
     // step, so Back never loses an answer and no step does a network call on entry.
     window.on_setup_next({
@@ -1504,6 +1531,8 @@ fn wire_workspace(
                     // The standing grants: a permission a person can take back has to be visible
                     // somewhere, and Settings is where a person looks for what is in force.
                     let grants = block_on(hub::grants(&address));
+                    // The presets and the model roles come from the same provider page.
+                    let meta = block_on(hub::provider_meta(&address));
                     let _ = slint::invoke_from_event_loop(move || {
                         let Some(window) = weak.upgrade() else {
                             return;
@@ -1530,6 +1559,9 @@ fn wire_workspace(
                         match listed {
                             Ok(list) => paint_providers(&window, &providers_cache, list),
                             Err(error) => window.set_settings_message(error.message().into()),
+                        }
+                        if let Ok((_, roles)) = &meta {
+                            paint_roles(&window, roles);
                         }
                         paint_network(&window, &network_slot);
                         match grants {
@@ -4285,6 +4317,25 @@ fn load_providers(
 
 /// Draws one list of providers, and keeps it for the fields.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// Draws the three model roles into their fields, as `provider/model` or empty.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_roles(window: &AppWindow, roles: &[hub::RoleInfo]) {
+    let value = |role: &str| -> String {
+        roles
+            .iter()
+            .find(|row| row.role == role)
+            .and_then(|row| {
+                let provider = row.provider.as_deref().filter(|value| !value.is_empty())?;
+                let model = row.model.as_deref().filter(|value| !value.is_empty())?;
+                Some(format!("{provider}/{model}"))
+            })
+            .unwrap_or_default()
+    };
+    window.set_settings_planner(value("planner").into());
+    window.set_settings_worker(value("worker").into());
+    window.set_settings_utility(value("utility").into());
+}
+
 fn paint_providers(
     window: &AppWindow,
     cache: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
@@ -4415,6 +4466,56 @@ fn wire_settings(
                             );
                         }
                         Err(error) => window.set_settings_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+
+    window.on_roles_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |planner, worker, utility| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let entries = [
+                    ("planner", planner.to_string()),
+                    ("worker", worker.to_string()),
+                    ("utility", utility.to_string()),
+                ];
+                let mut failure: Option<String> = None;
+                for (role, value) in entries {
+                    let value = value.trim();
+                    // Empty is the router's choice, which is a clear; a value without the separator
+                    // is a typo, not a request to clear.
+                    let (provider, model) = if value.is_empty() {
+                        ("", "")
+                    } else if let Some((provider, model)) = value.split_once('/') {
+                        (provider.trim(), model.trim())
+                    } else {
+                        failure = Some(format!(
+                            "{role} is written provider/model, for example local/small"
+                        ));
+                        break;
+                    };
+                    if let Err(error) = block_on(hub::set_role(&address, role, provider, model)) {
+                        failure = Some(error.message().to_owned());
+                        break;
+                    }
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match failure {
+                        Some(message) => window.set_roles_message(message.into()),
+                        None => window.set_roles_message(
+                            "Saved. Empty means the router decides that role.".into(),
+                        ),
                     }
                 });
             });

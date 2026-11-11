@@ -32,6 +32,9 @@ pub const PATH: &str = "/providers";
 /// The hub can open what it stored; the window can only pass what somebody typed.
 pub const MODELS_PATH: &str = "/providers/models";
 
+/// The path that reads and writes the model roles: which model plans, works, and does utility calls.
+pub const ROLES_PATH: &str = "/providers/roles";
+
 /// The kind a provider is given when the request does not name one.
 ///
 /// It is what the first-run form writes, and it is the only kind a window can honestly claim: an
@@ -72,7 +75,108 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
     Ok(serde_json::json!({
         "providers": rows,
         "active": active,
+        "presets": presets_json(),
+        "roles": roles_json(pool).await?,
     }))
+}
+
+/// The presets a person can start from. A preset fills the form and writes nothing.
+fn presets_json() -> serde_json::Value {
+    serde_json::Value::Array(
+        aerie_store::providers::PRESETS
+            .iter()
+            .map(|preset| {
+                serde_json::json!({
+                    "name": preset.name,
+                    "kind": preset.kind.as_str(),
+                    "base_url": preset.base_url,
+                    "needs_key": preset.needs_key,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The model roles, with the unset ones present as `null` so a form can clear a role as well as set
+/// one.
+async fn roles_json(pool: &AnyPool) -> Result<serde_json::Value> {
+    let chosen = aerie_store::model_roles::list(pool).await?;
+    let rows: Vec<serde_json::Value> = aerie_store::model_roles::Role::ALL
+        .into_iter()
+        .map(|role| {
+            let assignment = chosen.iter().find(|assignment| assignment.role == role);
+            serde_json::json!({
+                "role": role.as_str(),
+                "provider": assignment.map(|assignment| assignment.provider.clone()),
+                "model": assignment.map(|assignment| assignment.model.clone()),
+            })
+        })
+        .collect();
+    Ok(serde_json::Value::Array(rows))
+}
+
+/// One model-role change, as the window sends it: set a role, or clear it by naming neither a
+/// provider nor a model.
+#[derive(serde::Deserialize)]
+struct RoleRequest {
+    role: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    model: String,
+}
+
+/// Writes one model role, or clears it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a role the store does not know, and the store's refusal when
+/// the provider is missing, disabled, or does not serve the model.
+pub async fn update_role(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
+    let Ok(request) = serde_json::from_slice::<RoleRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body needs a role, and a provider and model to set it (or neither to clear it)"
+                .to_owned(),
+        ));
+    };
+    let Some(role) = aerie_store::model_roles::Role::parse(&request.role) else {
+        return Err(AerieError::Invalid(format!(
+            "{} is not a role; use planner, worker, or utility",
+            request.role
+        )));
+    };
+    if request.provider.trim().is_empty() && request.model.trim().is_empty() {
+        let cleared = aerie_store::model_roles::clear(pool, role).await?;
+        return Ok(Answer {
+            status: 200,
+            body: serde_json::json!({ "role": role.as_str(), "cleared": cleared }),
+        });
+    }
+    aerie_store::model_roles::set(pool, role, &request.provider, &request.model).await?;
+    let owner = aerie_store::bootstrap::current_owner(pool).await.ok();
+    if let Some(owner) = owner {
+        let owner_id = owner.user_id.to_string();
+        aerie_store::append_audit(
+            pool,
+            Some(&owner_id),
+            None,
+            "provider.role",
+            &serde_json::json!({
+                "role": role.as_str(),
+                "provider": request.provider.trim(),
+                "model": request.model.trim(),
+            }),
+        )
+        .await?;
+    }
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "role": role.as_str(),
+            "provider": request.provider.trim(),
+            "model": request.model.trim(),
+        }),
+    })
 }
 
 /// Answers the read: every model provider this installation holds.

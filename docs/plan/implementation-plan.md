@@ -4557,6 +4557,7 @@ notification channel, and where fuzzing runs — are decided in
 | 343 | `scripts/check.sh` asked `command -v cargo-deny`, which is blind on a host where the binary is in `$CARGO_HOME/bin` and not on `PATH`, so the whole supply-chain policy was skipped there — and once it was made to run it failed: Slint's three-way licence was never chosen, four permissive licences were missing, ADR 0048's own git pin counted as a wildcard to `[bans]`, a `RUSTSEC-2023-0071` ignore outlived `rsa`, `async-executor` had been yanked, and `rustls-pemfile` was an unmaintained direct dependency. | The steps ask `cargo deny --version` and `cargo audit --version` instead of the shell, proved by `command -v cargo-deny` printing nothing while `cargo deny --version` prints 0.20.2. `cargo deny check` then reports `advisories ok, bans ok, licenses ok, sources ok`: twelve Slint crates clarified to `LicenseRef-Slint-Royalty-free-2.0` per ADR 0049 with `GPL-3.0-only` still refused, Boost/ISC/CDLA-Permissive-2.0/IJG allowed, `version = "0.9.0"` beside the sqlx revision, the dead ignore deleted, `async-executor` at 1.14.1, and `rustls-pemfile` replaced by `rustls_pki_types::PemObject` at five call sites. | 7.49.297 |
 | 344 | The Phase 3 acceptance asks for a picker that shows price and the routing reason and for right-sizing suggestions a person can answer, and the window's picker drew model names alone: `price` appeared zero times in `crates/desktop/ui/app.slint`, and `provider rightsize` answered only at the command line. | `GET /models/fit` (`crates/hub/src/model_choice.rs`, loopback only) asks the router's own `admitted`/`choose`/`suggest` and answers each admitted model's price per million, free/local flag, confidence, quality, capabilities and estimated call cost, plus the chosen model and its reason. The picker is `big · $10.00/M`, `local · free`, or `mystery · unpriced`; a line above the composer names the reason and the per-call estimate; a suggestion offers **Use**, **Not now**, and **Never**, and `POST /models/fit` remembers the answer at the owner's scope with one `model.preference` audit row. `a_remembered_never_stops_the_question` proves the stored answer silences the question, and the label and sentence functions have their own tests. No window test is claimed for the Slint properties. §7.49.298. | 7.49.298 |
 | 345 | The design asks setup and the security page for a checklist with pass, warn, and fail states and a doctor link; the Security panel drew fleet counts only, and the wizard's summary was never populated. | `GET /window/checklist` (`crates/hub/src/checklist.rs`, loopback) answers seven reads — owner, provider, master key method, fleet hold, machines, audit chain, restore drill — each with a state and a sentence, the summary, and the doctor and Tailscale links. Settings draws it above the fleet facts with a `✓`/`!`/`×` marker per line, and the wizard's summary now carries the answers and the hub address and key method before **Finish**. `the_checklist_fails_before_setup_and_warns_about_what_is_not_done_yet` reads it before and after setup on a real embedded hub. §7.49.299. | 7.49.299 |
+| 346 | The design names provider presets and planner/worker/utility model roles; the wizard opened with an empty address field and no surface said which model plans and which works. | `aerie_store::providers::PRESETS` names OpenAI, NeuralWatt, OpenRouter, Ollama, and Custom, and the wizard draws them as buttons that fill the form and write nothing. `model_roles` (migration `0128`) stores one provider/model per closed role, refuses a missing or disabled provider and a model it does not list, and `GET /providers`, `POST /providers/roles`, `aerie-hub provider role` and the Settings fields read and write it with one `provider.role` audit row. Optional custom headers remain not built and are named in §7.49.300. | 7.49.300 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12291,6 +12292,39 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.300 A preset fills the form, and a role is a choice
+
+The design names provider presets, a custom base URL, optional headers, model discovery, and planner,
+worker, and utility model roles. The tree had the custom URL and discovery; the wizard opened with an
+empty address field and a person had to remember whether NeuralWatt ended in `/v1`, and there was no
+place to say which model plans and which works.
+
+**Presets are a list and a button.** `aerie_store::providers::PRESETS` names OpenAI, NeuralWatt,
+OpenRouter, Ollama, and Custom with the base URL the design gives and whether a key is needed. The
+wizard's Models step draws them; a click sets the address, selects the provider mode, and clears the
+model list, because a list fetched from another endpoint is not a list this one serves. A preset never
+writes a row: `add` is still the only write, and every field stays editable.
+
+**A role is a preference, never a permission.** Migration `0128` and `crates/store/src/model_roles.rs`
+hold one `(provider, model)` per role, closed to `planner`, `worker`, and `utility`. Setting one refuses
+a provider that is missing or disabled and a model the provider does not list, so a typo cannot become
+a model the first call fails to reach. The router still applies the grant, the residency rule, the
+capability bar, and the budget; a role only chooses among models that already pass. `GET /providers`
+carries `presets` and `roles`, `POST /providers/roles` sets or clears one with a `provider.role` audit
+row naming the role and the model (never a credential), `aerie-hub provider role set|list|clear` is the
+command, and Settings has a **Model roles** field per role written as `provider/model`. An empty field
+clears the role, which is the router deciding again.
+
+**Evidence.** Store tests prove a role is remembered and cleared, a model the provider does not list is
+refused, a disabled provider and a missing one are refused, and the role word is closed.
+`the_provider_page_names_the_presets_and_remembers_a_role` starts an embedded hub and reads the five
+presets and three roles, sets a role, is refused a typo, and clears it. The Slint fields themselves
+have no automated test, and this build does not claim one.
+
+**Not built, and said.** Optional custom headers (Azure OpenAI and similar) are still absent: the LLM
+client writes a fixed header set and `aerie_llm::Config` has no header list, so this is a client change
+and a sealed store, not a form field. It stays in #45.
 
 #### 7.49.299 The checklist that said what was missing
 

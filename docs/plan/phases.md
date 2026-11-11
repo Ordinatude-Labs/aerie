@@ -436,19 +436,21 @@ named after the table. Last update 2026-11-10.
 
 | A model picker with the price and the reason, and a suggestion a person can answer | done | `GET`/`POST /models/fit` (`crates/hub/src/model_choice.rs`, loopback): each picker entry is the model and its input price (`big · $10.00/M`, `local · free`, `mystery · unpriced`), a line above the composer names the router's answer and the per-call estimate, and a cheaper model is offered with **Use**, **Not now**, and **Never** — the last two remembered at the owner's scope as `deny` and `deny-always` with one `model.preference` audit row. The route asks `routing::admitted`, `choose`, and `suggest`, so it makes no second decision. [§7.49.298](implementation-plan.md#749298-the-model-picker-that-showed-a-name-and-nothing-else) |
 | A security checklist on the Security page, and the deployment facts before Finish | done | `GET /window/checklist` (`crates/hub/src/checklist.rs`, loopback): seven checks — owner, model provider, master key method, fleet hold, machines (quarantined / no baseline), audit chain verification, and restore drill — each `pass`, `warn`, or `fail`, with a summary and the doctor and Tailscale links. The wizard's summary now carries the name, owner, profile, models, network, team, hub address, and key method before **Finish**, and Settings draws the checklist above the fleet facts with a `✓`/`!`/`×` marker per line rather than colour alone. [§7.49.299](implementation-plan.md#749299-the-checklist-that-said-what-was-missing) |
+| Provider presets and model roles | done | `aerie_store::providers::PRESETS` names OpenAI, NeuralWatt, OpenRouter, Ollama, and Custom with their base URLs and whether a key is needed; the wizard's Models step draws them as buttons that fill the address and clear the model list, writing nothing. `model_roles` (migration `0128`) and `crates/store/src/model_roles.rs` store the planner, worker, and utility choices as `provider/model`, refused for a missing or disabled provider or a model it does not list; `GET /providers` carries the presets and roles, `POST /providers/roles` sets or clears one with a `provider.role` audit row, `aerie-hub provider role set\|list\|clear` is the command, and Settings has a **Model roles** field per role. Not built: optional custom headers. [§7.49.300](implementation-plan.md#749300-a-preset-fills-the-form-and-a-role-is-a-choice) |
 
-Not built, from the same design, and tracked in #45: project-fit detection and its card, provider
-presets, custom headers, and model roles, key pools with per-key cost attribution, latency classes and
-a deferred queue, and subtask delegation with typed input and output. Each is a package rather than a
-defect, and none of them is claimed by a row above.
+Not built, from the same design, and tracked in #45: project-fit detection and its card, optional
+custom headers on a provider (the rest of that provider package is built and claimed above), key pools
+with per-key cost attribution, latency classes and a deferred queue, and subtask delegation with typed
+input and output. Each is a package rather than a defect, and none of them is claimed by a row above.
 
-Nine of #45's sixteen packages have been built since it was written and are claimed by rows above:
-cost anomaly detection, provider residency, context hygiene, the message queue, capability/quality/
-pins/budgets in routing, pricing metadata, the model picker with its reason, right-sizing suggestions,
-and the security checklist (§7.49.233 to §7.49.239, §7.49.298, §7.49.299). The seven domain packs
-ship (§7.49.294, Phase 7's row), though the wizard's question, a pack panel, and a task that resolves
-its type to a template are not built; long-term memory is partly built under Phase 7. #45's body is
-the view of what is left, not of what was missing in 2026-11-07.
+Nine of #45's sixteen packages have been built in full and are claimed by rows above: cost anomaly
+detection, provider residency, context hygiene, the message queue, capability/quality/pins/budgets in
+routing, pricing metadata, the model picker with its reason, right-sizing suggestions, and the security
+checklist (§7.49.233 to §7.49.239, §7.49.298, §7.49.299). Provider presets and model roles are built
+from the sixteenth's provider package (§7.49.300), whose optional-headers half is not. The seven domain
+packs ship (§7.49.294, Phase 7's row), though the wizard's question, a pack panel, and a task that
+resolves its type to a template are not built; long-term memory is partly built under Phase 7. #45's
+body is the view of what is left, not of what was missing in 2026-11-07.
 
 ## Phase 2 status
 

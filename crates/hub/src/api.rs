@@ -1019,6 +1019,9 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::provider_config::MODELS_PATH {
         return provider_models_route(state, method, raw, end, options, peer).await;
     }
+    if path == crate::provider_config::ROLES_PATH {
+        return provider_roles_route(state, method, raw, end, peer).await;
+    }
     if path == crate::model_choice::PATH {
         return model_choice_route(state, method, target, raw, end, peer).await;
     }
@@ -2438,6 +2441,35 @@ fn decode_query(value: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Answers the model roles: which model plans, works, and does utility calls.
+///
+/// Loopback only, like the provider route: a role is a choice about this installation's own models,
+/// and it names nothing a remote caller should be able to change.
+async fn provider_roles_route<A: Api>(
+    state: &A,
+    method: &str,
+    raw: &[u8],
+    end: usize,
+    peer: SocketAddr,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "the model roles are changed at the machine the hub runs on",
+        );
+    }
+    if method != "POST" {
+        return method_not_allowed("use POST to set or clear a model role");
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no model providers");
+    };
+    match crate::provider_config::update_role(pool, raw.get(end..).unwrap_or_default()).await {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
 }
 
 /// Answers the first-run route, which is the one route that works before an owner exists.

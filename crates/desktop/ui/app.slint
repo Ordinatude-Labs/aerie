@@ -631,6 +631,9 @@ component Wizard inherits Rectangle {
     in-out property <string> base-url;
     in-out property <string> api-key;
     in-out property <string> models;
+    // The provider presets, as names. A preset fills the form and writes nothing: the address is
+    // applied by the window, and every field stays editable.
+    in-out property <[string]> presets: [];
     in-out property <string> network-mode;
     in-out property <string> tailnet-dns;
     in-out property <string> tailscale-credential;
@@ -648,6 +651,7 @@ component Wizard inherits Rectangle {
     callback back();
     callback skip();
     callback wants-models(base-url: string, api-key: string);
+    callback preset(name: string);
     callback check-network(mode: string, dns-name: string, credential: string, join-code: string);
     callback finish();
 
@@ -840,6 +844,27 @@ component Wizard inherits Rectangle {
                             }
                             if root.provider-mode != "none" : VerticalLayout {
                                 spacing: 6px;
+                                Text { text: "Start from"; color: #9aa4b2; font-size: 13px; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    for name[idx] in root.presets : Rectangle {
+                                        height: 28px;
+                                        border-radius: 6px;
+                                        background: preset-area.has-hover ? #2b313b : #1b1f26;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            Text {
+                                                text: name;
+                                                color: #9aa4b2;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        preset-area := TouchArea { clicked => { root.preset(name); } }
+                                    }
+                                }
                                 Text { text: "Base URL"; color: #9aa4b2; font-size: 13px; }
                                 LineEdit {
                                     text <=> root.base-url;
@@ -1240,6 +1265,13 @@ export component AppWindow inherits Window {
     in-out property <string> settings-api-key: "";
     in-out property <bool> settings-enabled: true;
     in-out property <string> settings-message: "";
+    // Which model plans, works, and does utility calls. Each is "provider/model", and empty means
+    // the router decides that role like any other call.
+    in-out property <string> settings-planner: "";
+    in-out property <string> settings-worker: "";
+    in-out property <string> settings-utility: "";
+    in-out property <string> roles-message: "";
+    callback roles-save(planner: string, worker: string, utility: string);
     // The bot's schedules, as the right column draws them: a list that can be switched off, because a
     // schedule a person cannot stop is work they started by accident.
     in-out property <[ScheduleRow]> schedule-rows: [];
@@ -1382,6 +1414,7 @@ export component AppWindow inherits Window {
     in-out property <string> setup-base-url: "";
     in-out property <string> setup-api-key: "";
     in-out property <string> setup-models: "";
+    in-out property <[string]> setup-presets: [];
     in-out property <string> setup-network-mode: "skip";
     in-out property <string> setup-tailnet-dns: "";
     in-out property <string> setup-tailscale-credential: "";
@@ -1418,6 +1451,7 @@ export component AppWindow inherits Window {
     callback setup-back();
     callback setup-skip();
     callback setup-discover-models(base-url: string, api-key: string);
+    callback setup-preset(name: string);
     callback setup-check-network(mode: string, dns-name: string, credential: string, join-code: string);
     callback setup-finish();
 
@@ -1592,6 +1626,58 @@ export component AppWindow inherits Window {
                 }
                 if root.settings-message != "" : Text {
                     text: root.settings-message;
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                Rectangle { height: 8px; }
+                Text {
+                    text: "Model roles";
+                    color: #e8eaed;
+                    font-size: 18px;
+                }
+                Text {
+                    text: "Which model plans, works, and does utility calls. A role is a preference, not a permission: the router still applies the grant, the residency rule, the capability bar, and the budget. Empty means the router decides. Write provider/model, for example local/small.";
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                Text { text: "Planner"; color: #9aa4b2; font-size: 13px; }
+                LineEdit {
+                    text <=> root.settings-planner;
+                    min-height: root.field-height;
+                    placeholder-text: "provider/model";
+                }
+                Text { text: "Worker"; color: #9aa4b2; font-size: 13px; }
+                LineEdit {
+                    text <=> root.settings-worker;
+                    min-height: root.field-height;
+                    placeholder-text: "provider/model";
+                }
+                Text { text: "Utility"; color: #9aa4b2; font-size: 13px; }
+                LineEdit {
+                    text <=> root.settings-utility;
+                    min-height: root.field-height;
+                    placeholder-text: "provider/model";
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 12px;
+                    Button {
+                        text: "Save roles";
+                        clicked => {
+                            root.roles-save(
+                                root.settings-planner,
+                                root.settings-worker,
+                                root.settings-utility,
+                            );
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.roles-message != "" : Text {
+                    text: root.roles-message;
                     color: #9aa4b2;
                     font-size: 13px;
                     wrap: word-wrap;
@@ -3394,10 +3480,12 @@ export component AppWindow inherits Window {
         team-invite <=> root.setup-team-invite;
         profile <=> root.setup-profile;
         summary <=> root.setup-summary;
+        presets <=> root.setup-presets;
         next => { root.setup-next(); }
         back => { root.setup-back(); }
         skip => { root.setup-skip(); }
         wants-models(base-url, api-key) => { root.setup-discover-models(base-url, api-key); }
+        preset(name) => { root.setup-preset(name); }
         check-network(mode, dns-name, credential, join-code) => {
             root.setup-check-network(mode, dns-name, credential, join-code);
         }

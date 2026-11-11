@@ -863,6 +863,12 @@ pub enum ProviderAction {
         #[command(subcommand)]
         action: FitAction,
     },
+    /// Which model plans, works, and does utility calls.
+    Role {
+        /// The role action.
+        #[command(subcommand)]
+        action: RoleAction,
+    },
     /// Spend that is out of line with the days before it.
     Anomalies {
         /// The day or month, as `YYYY-MM-DD` or `YYYY-MM`. Defaults to today.
@@ -1141,6 +1147,29 @@ pub enum FitAction {
         /// The task class.
         #[arg(long)]
         task_class: String,
+    },
+}
+
+/// Model role actions: which model plans, works, and does utility calls.
+#[derive(Clone, Debug, Subcommand)]
+pub enum RoleAction {
+    /// Choose the model one role uses.
+    Set {
+        /// The role: planner, worker, or utility.
+        role: String,
+        /// The provider name.
+        #[arg(long)]
+        provider: String,
+        /// A model the provider lists.
+        #[arg(long)]
+        model: String,
+    },
+    /// Show the roles that have been chosen.
+    List,
+    /// Forget one role's choice.
+    Clear {
+        /// The role: planner, worker, or utility.
+        role: String,
     },
 }
 
@@ -5796,6 +5825,50 @@ async fn run_provider_rows(
             }
             Ok(())
         }
+        ProviderAction::Role { action } => match action {
+            RoleAction::Set {
+                role,
+                provider,
+                model,
+            } => {
+                let role = aerie_store::model_roles::Role::parse(&role).ok_or_else(|| {
+                    AerieError::Invalid(format!(
+                        "{role:?} is not a role; use planner, worker, or utility"
+                    ))
+                })?;
+                aerie_store::model_roles::set(pool, role, &provider, &model).await?;
+                println!("{} is {provider}/{model}", role.as_str());
+                Ok(())
+            }
+            RoleAction::List => {
+                let roles = aerie_store::model_roles::list(pool).await?;
+                if roles.is_empty() {
+                    println!("no model role is chosen; the router decides every call");
+                }
+                for assignment in roles {
+                    println!(
+                        "{}\t{}\t{}",
+                        assignment.role.as_str(),
+                        assignment.provider,
+                        assignment.model
+                    );
+                }
+                Ok(())
+            }
+            RoleAction::Clear { role } => {
+                let role = aerie_store::model_roles::Role::parse(&role).ok_or_else(|| {
+                    AerieError::Invalid(format!(
+                        "{role:?} is not a role; use planner, worker, or utility"
+                    ))
+                })?;
+                if aerie_store::model_roles::clear(pool, role).await? {
+                    println!("{} is cleared; the router decides it again", role.as_str());
+                } else {
+                    println!("{} had no choice to clear", role.as_str());
+                }
+                Ok(())
+            }
+        },
         ProviderAction::Rightsize {
             model,
             provider,

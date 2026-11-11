@@ -1322,6 +1322,75 @@ pub async fn providers(address: &str) -> Result<Vec<ProviderInfo>> {
     Ok(providers_in(&parsed))
 }
 
+/// One provider preset the wizard and the form offer. A preset fills the form and writes nothing.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProviderPreset {
+    /// The name the button shows.
+    pub name: String,
+    /// The base URL the client appends to.
+    pub base_url: String,
+    /// Whether a remote endpoint needs a credential.
+    pub needs_key: bool,
+}
+
+/// One model role, with empty provider and model when the person has not chosen one.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct RoleInfo {
+    /// `planner`, `worker`, or `utility`.
+    pub role: String,
+    /// The provider name, or empty when the role is unset (the hub answers `null`).
+    pub provider: Option<String>,
+    /// The model, or empty when the role is unset.
+    pub model: Option<String>,
+}
+
+/// Reads the provider presets and model roles from the provider page.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn provider_meta(address: &str) -> Result<(Vec<ProviderPreset>, Vec<RoleInfo>)> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::provider_config::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the provider answer: {e}")))?;
+    let presets = serde_json::from_value(parsed["presets"].clone()).unwrap_or_default();
+    let roles = serde_json::from_value(parsed["roles"].clone()).unwrap_or_default();
+    Ok((presets, roles))
+}
+
+/// Sets or clears one model role. Empty provider and model clear it.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn set_role(address: &str, role: &str, provider: &str, model: &str) -> Result<()> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = serde_json::json!({ "role": role, "provider": provider, "model": model });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the role: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::provider_config::ROLES_PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    Ok(())
+}
+
 /// The providers one answer holds.
 ///
 /// A field that is absent is the empty value rather than an error: the surface draws what the hub

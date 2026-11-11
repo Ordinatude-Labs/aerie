@@ -63,6 +63,7 @@ pub mod membership;
 pub mod memory;
 pub mod message_queue;
 pub mod model_fit;
+pub mod model_roles;
 pub mod notification_channels;
 pub mod notification_rules;
 pub mod packs;
