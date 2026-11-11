@@ -4560,6 +4560,7 @@ notification channel, and where fuzzing runs — are decided in
 | 346 | The design names provider presets and planner/worker/utility model roles; the wizard opened with an empty address field and no surface said which model plans and which works. | `aerie_store::providers::PRESETS` names OpenAI, NeuralWatt, OpenRouter, Ollama, and Custom, and the wizard draws them as buttons that fill the form and write nothing. `model_roles` (migration `0128`) stores one provider/model per closed role, refuses a missing or disabled provider and a model it does not list, and `GET /providers`, `POST /providers/roles`, `aerie-hub provider role` and the Settings fields read and write it with one `provider.role` audit row. Optional custom headers remain not built and are named in §7.49.300. | 7.49.300 |
 | 347 | A provider that authenticates with a custom header (Azure OpenAI's `api-key` and similar) could not be configured: `aerie_llm::Config` had no header list and the provider page had no field for one. | Migration `0129` and `crates/store/src/provider_headers.rs` store a validated name and a value sealed with the master key; `GET /providers` names them and never returns a value, `aerie-hub provider header set|list|remove` sets one from stdin, and a save with a non-empty map replaces the set while an empty one keeps it. `Config` carries at most 16 headers, refuses the names the client writes itself and any value with a control character, and writes them beside its own. `an_extra_header_is_carried_and_a_reserved_one_is_refused` and `a_header_is_stored_sealed_shown_by_name_and_kept_by_an_empty_save` prove the request and the sealed row. §7.49.301. | 7.49.301 |
 | 348 | `RUSTSEC-2026-0486` was published against `rustix 1.1.5`, which the desktop's windowing and D-Bus stack reaches, and the gate refused the advisory. | `cargo update -p rustix@1.1.5` moves the crate to 1.1.6, the release whose fix returns an empty result for a zero-length buffer. `cargo deny check` reports `advisories ok, bans ok, licenses ok, sources ok`. The lock is the only change. §7.49.302. | 7.49.302 |
+| 349 | The domain packs shipped as content with two of the design's three surfaces absent: the first run never asked what kind of work the person does, and no window panel listed or managed a pack. | The wizard's "How do you work?" step now also asks the work question and offers the seven shipped packs by their own names; the first run installs, approves, and enables the chosen one, and an unknown id is refused before the owner is written. `GET /packs` lists all seven with whether each is installed, and Settings draws the shipped and installed rows with Install, Approve, Enable, Disable, and Remove. `the_first_run_installs_and_enables_the_pack_it_chose` and `a_pack_is_installed_approved_enabled_and_removed_through_the_panel_calls` prove it. A task that resolves its type to a template remains not built. §7.49.303. | 7.49.303 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12294,6 +12295,34 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.303 The wizard's work question, and a pack panel
+
+§7.19's packs shipped as content with two of the design's three surfaces absent: the first run asked
+"How do you work?" and not "what kind of work will you do most?", and there was no panel in the window
+— a person installed a pack from a terminal and saw it nowhere. The row said so rather than implying a
+surface that did not exist.
+
+**The question preselects, and the answer installs.** The wizard's second step now carries a pack
+selector beside the profile options, listing the seven shipped packs by their own display names
+(`crates/hub/src/packs.rs::built_in_choices`, parsed from the documents rather than a second list). The
+first run installs the chosen pack, approves it as the person's answer, and enables it. Generic is the
+default; an id the build does not ship is refused in `setup::check` before the owner is written, so the
+page stays open for a correction. Nothing about a pack is a permission: it is data, and installing it
+is the proposal the answer accepted.
+
+**A panel with one action per row.** `GET /packs` now lists all seven shipped packs with whether each
+is installed, not Generic alone. Settings draws the shipped ones (Install for an uninstalled pack) and
+the installed rows, whose next action is Approve when proposed, Enable when off, Disable when on, plus
+Remove. `hub::packs` and `hub::pack_action` are the window's calls; the hub's existing route does the
+work and attributes the approval to the owner at the machine.
+
+**Evidence.** `the_first_run_installs_and_enables_the_pack_it_chose` proves an unknown pack is refused
+with the page still open, and the chosen pack is `approved` and enabled while the other six are shipped
+and uninstalled. `a_pack_is_installed_approved_enabled_and_removed_through_the_panel_calls` runs the
+window's own list and the four actions against an embedded hub. The Slint fields have no automated
+test, and this build does not claim one. **Not built:** a task that resolves its type to a pack's
+template.
 
 #### 7.49.302 An advisory published between two gates
 

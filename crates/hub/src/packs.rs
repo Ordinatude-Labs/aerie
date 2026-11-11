@@ -232,6 +232,18 @@ pub fn built_in(id: &str) -> Result<(&'static str, Pack)> {
     Ok((document, Pack::parse(document)?))
 }
 
+/// The built-in packs as `(id, display name)`, for a form that offers them without reading the hub.
+///
+/// A display name is inside the document rather than beside it, so this parses each one and would
+/// fail loudly on a malformed shipped pack instead of showing an id.
+#[must_use]
+pub fn built_in_choices() -> Vec<(&'static str, String)> {
+    BUILT_IN
+        .iter()
+        .filter_map(|(id, document)| Pack::parse(document).ok().map(|pack| (*id, pack.name)))
+        .collect()
+}
+
 /// Installs a built-in pack as a **proposal**.
 ///
 /// The document ships in the binary, so it is accepted unsigned; see the module documentation for
@@ -376,22 +388,23 @@ async fn list_view(pool: &AnyPool) -> Result<serde_json::Value> {
     ))
 }
 
-/// What this build ships, and whether it has been installed.
+/// What this build ships, and whether each one has been installed.
 async fn built_in_view(pool: &AnyPool) -> Result<serde_json::Value> {
-    let (_, pack) = built_in(GENERIC)?;
-    let installed = packs::list(pool)
-        .await?
-        .iter()
-        .any(|row| row.pack_id == pack.id);
-    Ok(serde_json::json!([{
-        "id": pack.id,
-        "name": pack.name,
-        "version": pack.version,
-        "description": pack.description,
-        "installed": installed,
-        "signed": false,
-        "source": SOURCE_BUILT_IN,
-    }]))
+    let installed = packs::list(pool).await?;
+    let mut rows = Vec::with_capacity(BUILT_IN.len());
+    for (id, document) in BUILT_IN {
+        let pack = Pack::parse(document)?;
+        rows.push(serde_json::json!({
+            "id": id,
+            "name": pack.name,
+            "version": pack.version,
+            "description": pack.description,
+            "installed": installed.iter().any(|row| row.pack_id == pack.id),
+            "signed": false,
+            "source": SOURCE_BUILT_IN,
+        }));
+    }
+    Ok(serde_json::Value::Array(rows))
 }
 
 /// One row as the window reads it.

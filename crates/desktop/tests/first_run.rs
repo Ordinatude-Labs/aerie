@@ -53,6 +53,7 @@ async fn a_person_can_name_the_hub_and_create_the_owner_without_a_terminal() {
             api_key: String::new(),
             models: String::new(),
             profile: "solo".to_owned(),
+            pack: String::new(),
         },
     )
     .await
@@ -65,6 +66,81 @@ async fn a_person_can_name_the_hub_and_create_the_owner_without_a_terminal() {
     assert!(!after.needs_setup, "the wizard is closed");
     assert_eq!(after.name, "Sentinel", "the hub took the name it was given");
     assert!(!after.has_provider, "no provider was asked for");
+}
+
+/// The wizard's "what kind of work do you do most?" installs the chosen pack, approves it, and
+/// enables it — and an unknown pack is refused before the owner is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_run_installs_and_enables_the_pack_it_chose() {
+    let scratch = Scratch::new("pack");
+    let running = hub::start(&scratch.0).expect("the embedded hub starts");
+    let token = hub::first_run_token(&scratch.0, "the test")
+        .await
+        .expect("a first-run token");
+
+    // A pack the build does not ship is refused with the page still open, so the person can correct
+    // the answer rather than being left with a hub that has no way back.
+    let refused = hub::complete_setup(
+        &running.address,
+        &token,
+        &SetupForm {
+            name: "Sentinel".to_owned(),
+            owner: "owner".to_owned(),
+            password: "a long enough password".to_owned(),
+            base_url: String::new(),
+            api_key: String::new(),
+            models: String::new(),
+            profile: "solo".to_owned(),
+            pack: "no-such-domain".to_owned(),
+        },
+    )
+    .await;
+    assert!(refused.is_err(), "an unknown pack is refused");
+    assert!(
+        hub::setup_state(&running.address)
+            .await
+            .expect("the route answers")
+            .needs_setup,
+        "the refusal did not spend the first run"
+    );
+
+    hub::complete_setup(
+        &running.address,
+        &token,
+        &SetupForm {
+            name: "Sentinel".to_owned(),
+            owner: "owner".to_owned(),
+            password: "a long enough password".to_owned(),
+            base_url: String::new(),
+            api_key: String::new(),
+            models: String::new(),
+            profile: "solo".to_owned(),
+            pack: "software-development".to_owned(),
+        },
+    )
+    .await
+    .expect("the first run is accepted");
+
+    let packs = hub::packs(&running.address)
+        .await
+        .expect("the pack list answers");
+    let chosen = packs
+        .packs
+        .iter()
+        .find(|pack| pack.pack_id == "software-development")
+        .expect("the chosen pack is a row");
+    assert_eq!(chosen.state, "approved");
+    assert!(chosen.enabled, "the answer enabled it");
+    assert_eq!(
+        packs.built_in.iter().filter(|pack| !pack.installed).count(),
+        6,
+        "the other six are shipped and not installed: {:?}",
+        packs
+            .built_in
+            .iter()
+            .map(|pack| &pack.name)
+            .collect::<Vec<_>>()
+    );
 }
 
 /// The wizard's question sets the bots, and Settings changes the answer afterwards without deleting
@@ -91,6 +167,7 @@ async fn the_first_run_answer_sets_the_bots_and_settings_can_change_it() {
             api_key: String::new(),
             models: String::new(),
             profile: "small_team".to_owned(),
+            pack: String::new(),
         },
     )
     .await
@@ -161,6 +238,7 @@ async fn the_route_refuses_a_first_run_with_no_token() {
             api_key: String::new(),
             models: String::new(),
             profile: "solo".to_owned(),
+            pack: String::new(),
         },
     )
     .await;

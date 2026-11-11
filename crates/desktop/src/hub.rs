@@ -528,6 +528,7 @@ pub async fn complete_setup(address: &str, token: &str, form: &SetupForm) -> Res
         "password": form.password,
         "provider": form.provider(),
         "profile": form.profile,
+        "pack": form.pack,
     });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the form: {e}")))?;
@@ -1047,6 +1048,9 @@ pub struct SetupForm {
     /// The answer to "How do you work?" (§7.15) — `solo`, `small_team`, `release_squad`, or
     /// `custom` — or empty for Solo.
     pub profile: String,
+    /// The domain pack chosen at "what kind of work do you do most?", as a built-in id, or empty
+    /// for Generic.
+    pub pack: String,
 }
 
 impl SetupForm {
@@ -1393,6 +1397,86 @@ pub async fn set_role(address: &str, role: &str, provider: &str, model: &str) ->
         return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
     }
     Ok(())
+}
+
+/// One installed or shippable domain pack, as the panel draws it.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct PackInfo {
+    /// The installed row's identifier, or the built-in pack's identifier for a shippable one.
+    pub id: String,
+    /// The pack's own identifier.
+    pub pack_id: String,
+    /// The display name.
+    pub name: String,
+    /// The exact version.
+    pub version: String,
+    /// `proposed`, `approved`, or `revoked` for an installed row.
+    pub state: String,
+    /// True when an installed row is enabled.
+    pub enabled: bool,
+    /// True for a shipped pack that has a row already.
+    pub installed: bool,
+}
+
+/// What this build ships and what is installed.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Packs {
+    /// The installed rows.
+    pub packs: Vec<PackInfo>,
+    /// Every pack this build ships, with whether it is installed.
+    pub built_in: Vec<PackInfo>,
+}
+
+/// Reads the packs, installed and shippable.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn packs(address: &str) -> Result<Packs> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::packs::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the pack answer: {e}")))
+}
+
+/// One pack action, returning the list as it stands after it.
+///
+/// `action` is `install`, `approve`, `enable`, `disable`, or `remove`; `id` is the built-in pack's
+/// identifier for an install and the installed row's identifier for the rest.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the sentence it gave.
+pub async fn pack_action(address: &str, action: &str, id: &str) -> Result<Packs> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = if action == "install" {
+        serde_json::json!({ "action": action, "pack": id })
+    } else {
+        serde_json::json!({ "action": action, "id": id })
+    };
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the pack action: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::packs::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    // The action answers with the rows; a refusal is a sentence in the usual error shape.
+    packs(address).await
 }
 
 /// The providers one answer holds.

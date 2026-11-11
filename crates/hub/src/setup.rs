@@ -94,6 +94,12 @@ pub struct FirstRun {
     /// It is the first run's answer and nothing else: a named profile creates the bots it names and
     /// sets the toggles, and Settings changes it afterwards through `/profile`.
     pub profile: String,
+    /// The domain pack the person chose for "what kind of work do you do most?", as a built-in id,
+    /// or empty for Generic.
+    ///
+    /// It is a choice about which content is installed, not a second policy: the pack is installed,
+    /// approved, and enabled as the wizard's answer, and it grants nothing (a pack is data).
+    pub pack: String,
 }
 
 /// The name an installation uses when the first run does not choose one.
@@ -151,6 +157,7 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
         None => None,
     };
     aerie_store::bootstrap_owner(pool, run.owner.trim(), &run.password, workspace).await?;
+    let owner = aerie_store::bootstrap::current_owner(pool).await?;
     // The name is the installation's, not the owner's, so it is stored before the provider: a hub
     // with no provider still introduces itself by name.
     let name = if run.name.trim().is_empty() {
@@ -168,6 +175,18 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
         run.profile.trim()
     };
     aerie_store::profiles::apply(pool, profile).await?;
+    // The pack the person chose at "what kind of work do you do most?" is installed, approved by
+    // that person's answer, and enabled. It grants nothing: a pack is data, and installing one is
+    // the proposal the answer accepted.
+    let pack = if run.pack.trim().is_empty() {
+        crate::packs::GENERIC
+    } else {
+        run.pack.trim()
+    };
+    let installed = crate::packs::install_built_in(pool, pack).await?;
+    let approved =
+        aerie_store::packs::approve(pool, &installed.id, &owner.user_id.to_string()).await?;
+    aerie_store::packs::set_enabled(pool, &approved.id, true).await?;
     let Some(provider) = &run.provider else {
         // A hub with no model provider is a real deployment: it serves the interface, the agents,
         // and the webhooks, and every model request says that it has none.
@@ -227,6 +246,13 @@ pub fn check(run: &FirstRun) -> Result<()> {
         run.profile.trim()
     };
     aerie_store::profiles::parse(profile)?;
+    let pack = if run.pack.trim().is_empty() {
+        crate::packs::GENERIC
+    } else {
+        run.pack.trim()
+    };
+    // A pack the build does not ship is refused before anything is written, like a bad endpoint.
+    crate::packs::built_in(pack)?;
     if run.password.chars().count() < 10 {
         return Err(AerieError::Invalid(
             "the owner password is shorter than ten characters".to_owned(),
@@ -344,6 +370,7 @@ mod tests {
             name: String::new(),
             provider,
             profile: String::new(),
+            pack: String::new(),
         }
     }
 

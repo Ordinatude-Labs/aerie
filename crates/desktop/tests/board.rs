@@ -42,6 +42,7 @@ async fn set_up(scratch: &Scratch, profile: &str) -> hub::Running {
             api_key: String::new(),
             models: String::new(),
             profile: profile.to_owned(),
+            pack: String::new(),
         },
     )
     .await

@@ -2593,6 +2593,9 @@ fn parse_first_run(body: &[u8]) -> std::result::Result<crate::setup::FirstRun, S
         // and the answer a client that predates the question gets.
         #[serde(default)]
         profile: String,
+        // The pack chosen at "what kind of work do you do most?". Absent is Generic.
+        #[serde(default)]
+        pack: String,
     }
     let request: Request = serde_json::from_slice(body)
         .map_err(|error| format!("the body is not a first run: {error}"))?;
@@ -2609,6 +2612,7 @@ fn parse_first_run(body: &[u8]) -> std::result::Result<crate::setup::FirstRun, S
             api_key: provider.api_key,
         }),
         profile: request.profile,
+        pack: request.pack,
     })
 }
 

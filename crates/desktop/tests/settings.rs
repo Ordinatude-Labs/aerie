@@ -117,6 +117,7 @@ async fn started(scratch: &Scratch, base_url: &str, api_key: &str) -> hub::Runni
             api_key: api_key.to_owned(),
             models: "test-model".to_owned(),
             profile: "solo".to_owned(),
+            pack: String::new(),
         },
     )
     .await

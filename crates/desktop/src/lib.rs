@@ -463,6 +463,11 @@ fn wire_setup(
         .collect();
     window.set_setup_presets(slint::ModelRc::new(slint::VecModel::from(presets)));
 
+    let packs = aerie_hub::packs::built_in_choices();
+    let pack_names: Vec<slint::SharedString> =
+        packs.iter().map(|(_, name)| name.clone().into()).collect();
+    window.set_setup_pack_names(slint::ModelRc::new(slint::VecModel::from(pack_names)));
+
     // Filling the form from a preset writes nothing: it sets the address and clears the model list,
     // because a list fetched from another endpoint is not a list this one serves.
     window.on_setup_preset({
@@ -672,10 +677,19 @@ fn wire_setup(
         let dir = data_dir.to_path_buf();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
+        let packs = packs.clone();
         move || {
             let Some(window) = weak.upgrade() else {
                 return;
             };
+            // The pack the person chose. Generic is the first entry, so an index nobody moved is
+            // the default product rather than an empty answer.
+            let pack = window
+                .get_setup_pack_index()
+                .try_into()
+                .ok()
+                .and_then(|index: usize| packs.get(index))
+                .map_or_else(String::new, |(id, _)| (*id).to_owned());
             let form = hub::SetupForm {
                 name: window.get_setup_name().to_string(),
                 owner: window.get_setup_owner().to_string(),
@@ -692,6 +706,7 @@ fn wire_setup(
                 // The answer to "How do you work?" (§7.15). The hub applies it as part of the first
                 // run, through the same store call Settings uses afterwards.
                 profile: window.get_setup_profile().to_string(),
+                pack,
             };
             let network_mode = window.get_setup_network_mode().to_string();
             let tailnet_dns = window.get_setup_tailnet_dns().to_string();
@@ -1533,6 +1548,7 @@ fn wire_workspace(
                     let grants = block_on(hub::grants(&address));
                     // The presets and the model roles come from the same provider page.
                     let meta = block_on(hub::provider_meta(&address));
+                    let packs = block_on(hub::packs(&address));
                     let _ = slint::invoke_from_event_loop(move || {
                         let Some(window) = weak.upgrade() else {
                             return;
@@ -1562,6 +1578,13 @@ fn wire_workspace(
                         }
                         if let Ok((_, roles)) = &meta {
                             paint_roles(&window, roles);
+                        }
+                        match packs {
+                            Ok(packs) => {
+                                paint_packs(&window, &packs);
+                                window.set_packs_message(slint::SharedString::default());
+                            }
+                            Err(error) => window.set_packs_message(error.message().into()),
                         }
                         paint_network(&window, &network_slot);
                         match grants {
@@ -4317,6 +4340,65 @@ fn load_providers(
 
 /// Draws one list of providers, and keeps it for the fields.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// Draws the packs: what ships that is not installed, and what is installed with its next action.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_packs(window: &AppWindow, packs: &hub::Packs) {
+    let built_in: Vec<PackRow> = packs
+        .built_in
+        .iter()
+        .map(|pack| PackRow {
+            id: pack.id.clone().into(),
+            title: pack.name.clone().into(),
+            detail: if pack.installed {
+                format!("{} · installed; see the list below", pack.version)
+            } else {
+                format!("{} · not installed", pack.version)
+            }
+            .into(),
+            primary: if pack.installed {
+                String::new()
+            } else {
+                "install".to_owned()
+            }
+            .into(),
+            primary_label: if pack.installed {
+                String::new()
+            } else {
+                "Install".to_owned()
+            }
+            .into(),
+        })
+        .collect();
+    let installed: Vec<PackRow> = packs
+        .packs
+        .iter()
+        .map(|pack| {
+            let (primary, label) = if pack.state == "proposed" {
+                ("approve", "Approve")
+            } else if pack.enabled {
+                ("disable", "Disable")
+            } else {
+                ("enable", "Enable")
+            };
+            PackRow {
+                id: pack.id.clone().into(),
+                title: pack.name.clone().into(),
+                detail: format!(
+                    "{} · {} · {}",
+                    pack.version,
+                    pack.state,
+                    if pack.enabled { "enabled" } else { "off" }
+                )
+                .into(),
+                primary: primary.into(),
+                primary_label: label.into(),
+            }
+        })
+        .collect();
+    window.set_pack_built_in(slint::ModelRc::new(slint::VecModel::from(built_in)));
+    window.set_pack_installed(slint::ModelRc::new(slint::VecModel::from(installed)));
+}
+
 /// Draws the three model roles into their fields, as `provider/model` or empty.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_roles(window: &AppWindow, roles: &[hub::RoleInfo]) {
@@ -4525,6 +4607,39 @@ fn wire_settings(
                         None => window.set_roles_message(
                             "Saved. Empty means the router decides that role.".into(),
                         ),
+                    }
+                });
+            });
+        }
+    });
+
+    // One pack action, then the list as it stands. The hub's answer names the row id for an approve
+    // or an enable and the pack id for an install, and this passes whichever the row carried.
+    window.on_pack_action({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, action| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let id = id.to_string();
+            let action = action.to_string();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::pack_action(&address, &action, &id));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(packs) => {
+                            paint_packs(&window, &packs);
+                            window.set_packs_message(
+                                format!("the pack was {action}d; the list below is current").into(),
+                            );
+                        }
+                        Err(error) => window.set_packs_message(error.message().into()),
                     }
                 });
             });

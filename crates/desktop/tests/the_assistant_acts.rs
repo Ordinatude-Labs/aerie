@@ -73,6 +73,7 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
                 api_key: "sk-test".to_owned(),
                 models: "test-model".to_owned(),
                 profile: "solo".to_owned(),
+                pack: String::new(),
             },
         )
         .await
