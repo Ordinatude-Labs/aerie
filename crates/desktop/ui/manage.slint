@@ -1,0 +1,818 @@
+// The manager's read-only surface.
+//
+// Manage is a view over the usage ledger, not a second console. It reads `/window/overview` and
+// `/window/usage` through Rust and never writes: no approval, no prompt, no model output, and no
+// secret value is drawn here. The hub decides whether the surface exists at all; this file only
+// draws what the window was allowed to read.
+//
+// Two rules shape the drawing:
+//   * every chart carries its own text value, so the number is legible without the bar;
+//   * an unpriced model says "unpriced", never "$0.00", because a missing price is not free.
+
+import { ScrollView } from "std-widgets.slint";
+
+/// One headline number on Overview.
+export struct ManageKpi {
+    label: string,
+    value: string,
+    detail: string,
+}
+
+/// One bucket of the spend chart. The value is text as well as a bar height.
+export struct ManageHour {
+    label: string,
+    amount: string,
+    calls: string,
+    fraction: float,
+}
+
+/// One agent in the Overview table.
+export struct ManageAgentRow {
+    name: string,
+    role: string,
+    state: string,
+    task: string,
+    context: string,
+    cost: string,
+    detail: string,
+}
+
+/// One model call that is running now.
+export struct ManageActiveRow {
+    name: string,
+    model: string,
+    tokens: string,
+    elapsed: string,
+    cost: string,
+    state: string,
+}
+
+/// One real condition a manager should look at. This surface does not invent queue or approval
+/// counts: an item is here only when the ledger says it.
+export struct ManageAttentionRow {
+    title: string,
+    detail: string,
+    // `warn` or `info`. The word is in the row; the tone is reinforcement.
+    tone: string,
+}
+
+/// One bar in the Costs view: an agent, a model, or a provider.
+export struct ManageCostRow {
+    name: string,
+    detail: string,
+    amount: string,
+    share: string,
+    fraction: float,
+}
+
+/// One person or agent in Team. V1 draws the owner and the installation's agents only.
+export struct ManageTeamRow {
+    name: string,
+    role: string,
+    detail: string,
+    tag: string,
+}
+
+/// One choice in the range or section control. A rectangle rather than the stock Button so the
+/// choices read as one segmented control, while keeping a role, a label, a focus, and a 36-pixel
+/// target.
+component ManageChoice inherits FocusScope {
+    in property <string> label;
+    in property <bool> on;
+    in property <length> target: 36px;
+    callback chosen();
+
+    min-width: 58px;
+    height: target;
+    accessible-role: button;
+    accessible-label: label + (on ? ", selected" : "");
+
+    key-pressed(event) => {
+        if (event.text == "\n" || event.text == " ") {
+            root.chosen();
+            EventResult.accept
+        }
+        EventResult.reject
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 7px;
+        background: root.on ? #22344e : #121a26;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #8fb7e8 : (root.on ? #5b9dff : #26303d);
+
+        Text {
+            text: root.label;
+            width: parent.width;
+            height: parent.height;
+            color: root.on ? #eef3fb : #a3adbb;
+            font-size: 12px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        TouchArea {
+            clicked => { root.chosen(); }
+        }
+    }
+}
+
+/// One headline number, drawn as a card.
+component ManageKpiCard inherits Rectangle {
+    in property <ManageKpi> kpi;
+
+    height: 84px;
+    border-radius: 9px;
+    background: #101722;
+    border-width: 1px;
+    border-color: #232c39;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 2px;
+        Text {
+            text: root.kpi.label;
+            color: #7d8a9c;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 1px;
+            overflow: elide;
+        }
+        Text {
+            text: root.kpi.value;
+            color: #eef3fb;
+            font-size: 22px;
+            font-weight: 700;
+            overflow: elide;
+        }
+        Text {
+            text: root.kpi.detail;
+            color: #a3adbb;
+            font-size: 11px;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+    }
+}
+
+/// A panel with a title and an optional note. Its children are drawn under the heading.
+component ManageCard inherits Rectangle {    in property <string> title;
+    in property <string> detail;
+
+    border-radius: 10px;
+    background: #101722;
+    border-width: 1px;
+    border-color: #232c39;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.title;
+                color: #eef3fb;
+                font-size: 14px;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            if root.detail != "" : Text {
+                text: root.detail;
+                color: #7d8a9c;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        @children
+    }
+}
+
+/// One quiet line where a table or chart has nothing to draw.
+component ManageEmpty inherits Text {
+    text: "Nothing recorded for this range.";
+    color: #a3adbb;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+/// The manager dashboard.
+export component ManageView inherits Rectangle {
+    in property <bool> compact: false;
+
+    // The range is the query parameter the hub resolved: `1h`, `24h`, or `7d`.
+    in property <string> range: "1h";
+    in property <string> range-label: "Last hour";
+    // 0 Overview, 1 Costs, 2 Team.
+    in property <int> tab: 0;
+    // 0 agent, 1 model, 2 provider: the Costs grouping.
+    in property <int> cost-group: 0;
+
+    in property <[ManageKpi]> kpis;
+    in property <[ManageHour]> hours;
+    in property <[ManageAgentRow]> agents;
+    in property <[ManageActiveRow]> active;
+    in property <[ManageAttentionRow]> attention;
+    in property <[ManageCostRow]> costs;
+    in property <string> cost-total: "";
+    in property <string> cost-detail: "";
+    in property <[ManageTeamRow]> team;
+    in property <string> as-of: "";
+    // A read refusal, or why this view has nothing to draw. Empty is the ordinary state.
+    in property <string> message: "";
+
+    callback close();
+    callback range-changed(range: string);
+    callback tab-changed(tab: int);
+    callback cost-group-changed(group: int);
+
+    background: #070a0f;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // The bar. The way back is named; the range is a query, not a new state machine.
+        Rectangle {
+            height: root.compact ? 96px : 56px;
+            background: #0d131c;
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    back-focus := FocusScope {
+                        width: 140px;
+                        height: 36px;
+                        accessible-role: button;
+                        accessible-label: "Back to chat";
+                        key-pressed(event) => {
+                            if (event.text == "\n" || event.text == " ") {
+                                root.close();
+                                EventResult.accept
+                            }
+                            EventResult.reject
+                        }
+                        Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            border-radius: 8px;
+                            background: back-area.has-hover ? #1b2532 : transparent;
+                            border-width: back-focus.has-focus ? 2px : 1px;
+                            border-color: back-focus.has-focus ? #8fb7e8 : #26303d;
+                            Text {
+                                text: "‹  Back to chat";
+                                width: parent.width;
+                                height: parent.height;
+                                color: #cfd9e6;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            back-area := TouchArea {
+                                clicked => { root.close(); }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Manage";
+                        color: #eef3fb;
+                        font-size: 17px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    if !root.compact : Text {
+                        text: "read-only · " + root.range-label;
+                        color: #7d8a9c;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    if !root.compact : Text {
+                        text: "range";
+                        color: #7d8a9c;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                    ManageChoice {
+                        label: "1h";
+                        on: root.range == "1h";
+                        width: 48px;
+                        chosen => { root.range-changed("1h"); }
+                    }
+                    ManageChoice {
+                        label: "24h";
+                        on: root.range == "24h";
+                        width: 54px;
+                        chosen => { root.range-changed("24h"); }
+                    }
+                    ManageChoice {
+                        label: "7d";
+                        on: root.range == "7d";
+                        width: 48px;
+                        chosen => { root.range-changed("7d"); }
+                    }
+                }
+
+                if root.compact : HorizontalLayout {
+                    padding-left: 4px;
+                    spacing: 8px;
+                    alignment: start;
+                    Text {
+                        text: "read-only · " + root.range-label;
+                        color: #7d8a9c;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+        }
+
+        // The section tabs.
+        Rectangle {
+            height: 44px;
+            background: #0b1017;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: start;
+                ManageChoice {
+                    label: "Overview";
+                    on: root.tab == 0;
+                    width: 92px;
+                    chosen => { root.tab-changed(0); }
+                }
+                ManageChoice {
+                    label: "Costs";
+                    on: root.tab == 1;
+                    width: 74px;
+                    chosen => { root.tab-changed(1); }
+                }
+                ManageChoice {
+                    label: "Team";
+                    on: root.tab == 2;
+                    width: 70px;
+                    chosen => { root.tab-changed(2); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if !root.compact && root.as-of != "" : Text {
+                    text: root.as-of;
+                    color: #7d8a9c;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        if root.message != "" : Rectangle {
+            height: 40px;
+            background: #2a1f24;
+            border-width: 1px;
+            border-color: #5b3540;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: root.message;
+                    color: #f3c7cf;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Overview.
+        if root.tab == 0 : ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                alignment: start;
+
+                if root.compact : VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        for kpi[index] in root.kpis : ManageKpiCard {
+                            visible: index < 2;
+                            kpi: kpi;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        for kpi[index] in root.kpis : ManageKpiCard {
+                            visible: index >= 2;
+                            kpi: kpi;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+                if !root.compact : HorizontalLayout {
+                    spacing: 8px;
+                    for kpi in root.kpis : ManageKpiCard {
+                        kpi: kpi;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                ManageCard {
+                    title: root.range == "7d" ? "Spend by day" : "Spend by hour";
+                    detail: root.range-label + " · reported and estimated";
+                    if root.hours.length == 0 : ManageEmpty {
+                        text: "No spend buckets for this range. The ledger writes one row when a model call finishes.";
+                    }
+                    if root.hours.length > 0 : HorizontalLayout {
+                        height: 148px;
+                        spacing: 4px;
+                        for hour in root.hours : VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            alignment: end;
+                            Text {
+                                text: hour.calls;
+                                color: #7d8a9c;
+                                font-size: 9px;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                visible: hour.fraction > 0;
+                                width: 100%;
+                                height: max(2px, 96px * hour.fraction);
+                                border-radius: 2px;
+                                background: #5b9dff;
+                            }
+                            Rectangle {
+                                visible: hour.fraction <= 0;
+                                width: 100%;
+                                height: 2px;
+                                background: #26303d;
+                            }
+                            Text {
+                                text: hour.amount;
+                                color: #cfe2ff;
+                                font-size: 9px;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: hour.label;
+                                color: #7d8a9c;
+                                font-size: 9px;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                ManageCard {
+                    title: "Agents";
+                    detail: "context against the model window · cost is reported";
+                    if root.agents.length == 0 : ManageEmpty {
+                        text: "No agent has a call in this range. The conversation and the hub still work.";
+                    }
+                    if root.agents.length > 0 : HorizontalLayout {
+                        height: 22px;
+                        spacing: 8px;
+                        Text { width: root.compact ? 110px : 160px; text: "AGENT"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; }
+                        if !root.compact : Text { width: 74px; text: "STATE"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; }
+                        if !root.compact : Text { text: "CURRENT TASK"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; horizontal-stretch: 1; }
+                        Text { width: root.compact ? 54px : 68px; text: "CONTEXT"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; horizontal-alignment: right; }
+                        Text { width: root.compact ? 70px : 88px; text: "COST"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; horizontal-alignment: right; }
+                    }
+                    for agent in root.agents : Rectangle {
+                        height: 44px;
+                        border-radius: 6px;
+                        background: #0d141d;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                width: root.compact ? 110px : 160px;
+                                spacing: 0px;
+                                alignment: center;
+                                Text {
+                                    text: agent.name;
+                                    color: #e2ebf7;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: agent.role;
+                                    color: #7d8a9c;
+                                    font-size: 10px;
+                                    overflow: elide;
+                                }
+                            }
+                            if !root.compact : Text {
+                                width: 74px;
+                                text: agent.state;
+                                color: agent.state == "running" || agent.state == "awake" ? #a7f3d0 : #a3adbb;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if !root.compact : VerticalLayout {
+                                spacing: 0px;
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: agent.task != "" ? agent.task : "—";
+                                    color: #b9c7d9;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: agent.detail;
+                                    color: #7d8a9c;
+                                    font-size: 10px;
+                                    overflow: elide;
+                                }
+                            }
+                            Text {
+                                width: root.compact ? 54px : 68px;
+                                text: agent.context;
+                                color: #a3adbb;
+                                font-size: 11px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                width: root.compact ? 70px : 88px;
+                                text: agent.cost;
+                                color: #d5e2f1;
+                                font-size: 11px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                ManageCard {
+                    title: "Recent active calls";
+                    detail: "running rows carry an estimate until the provider reports";
+                    if root.active.length == 0 : ManageEmpty {
+                        text: "No model call is running now.";
+                    }
+                    for call in root.active : Rectangle {
+                        height: 42px;
+                        border-radius: 6px;
+                        background: #0d141d;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                spacing: 0px;
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text { text: call.name; color: #e2ebf7; font-size: 12px; font-weight: 700; overflow: elide; }
+                                Text { text: call.model + (call.state != "" ? " · " + call.state : ""); color: #7d8a9c; font-size: 10px; overflow: elide; }
+                            }
+                            if !root.compact : Text { width: 130px; text: call.tokens; color: #a3adbb; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                            Text { width: 64px; text: call.elapsed; color: #a3adbb; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                            Text { width: 84px; text: call.cost; color: #d5e2f1; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                        }
+                    }
+                }
+
+                ManageCard {
+                    title: "Needs attention";
+                    detail: "only conditions the ledger can prove";
+                    if root.attention.length == 0 : ManageEmpty {
+                        text: "Nothing needs attention in this range.";
+                    }
+                    for item in root.attention : Rectangle {
+                        border-radius: 7px;
+                        background: item.tone == "warn" ? #2a241d : #18202b;
+                        border-width: 1px;
+                        border-color: item.tone == "warn" ? #5a472c : #2a3a4d;
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 1px;
+                            Text { text: item.title; color: item.tone == "warn" ? #ffe2a8 : #cfe2ff; font-size: 12px; font-weight: 700; wrap: word-wrap; }
+                            Text { text: item.detail; color: item.tone == "warn" ? #c9bda6 : #a3adbb; font-size: 11px; wrap: word-wrap; }
+                        }
+                    }
+                }
+
+                ManageCard {
+                    title: "Runs";
+                    ManageEmpty {
+                        text: "Run history is next: this screen has no read-only run list yet, so no run rows are drawn.";
+                    }
+                }
+
+                Rectangle { height: 4px; }
+            }
+        }
+
+        // Costs.
+        if root.tab == 1 : ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                alignment: start;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    ManageChoice {
+                        label: "Agents";
+                        on: root.cost-group == 0;
+                        width: 80px;
+                        chosen => { root.cost-group-changed(0); }
+                    }
+                    ManageChoice {
+                        label: "Models";
+                        on: root.cost-group == 1;
+                        width: 80px;
+                        chosen => { root.cost-group-changed(1); }
+                    }
+                    ManageChoice {
+                        label: "Providers";
+                        on: root.cost-group == 2;
+                        width: 94px;
+                        chosen => { root.cost-group-changed(2); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                ManageCard {
+                    title: "Cost for this range";
+                    detail: root.range-label;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: root.cost-total;
+                            color: #eef3fb;
+                            font-size: 24px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.cost-detail;
+                            color: #a3adbb;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                        }
+                    }
+                    Text {
+                        text: "A model with no price is marked unpriced, never $0.00. An estimate is not a bill.";
+                        color: #7d8a9c;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                ManageCard {
+                    title: root.cost-group == 0 ? "Spend by agent" : (root.cost-group == 1 ? "Spend by model" : "Spend by provider");
+                    detail: "bar length is relative to the largest row";
+                    if root.costs.length == 0 : ManageEmpty {
+                        text: "No calls recorded for this range. The Costs bars appear when the first call finishes.";
+                    }
+                    for row in root.costs : VerticalLayout {
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: row.name != "" ? row.name : "unattributed";
+                                color: #e2ebf7;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: row.amount;
+                                color: #d5e2f1;
+                                font-size: 12px;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: row.share;
+                                color: #7d8a9c;
+                                font-size: 11px;
+                                width: 44px;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                        }
+                        Rectangle {
+                            height: 7px;
+                            border-radius: 3px;
+                            background: #1b2532;
+                            Rectangle {
+                                visible: row.fraction > 0;
+                                width: max(2px, parent.width * row.fraction);
+                                height: 100%;
+                                border-radius: 3px;
+                                background: #5b9dff;
+                            }
+                        }
+                        Text {
+                            text: row.detail;
+                            color: #7d8a9c;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                Rectangle { height: 4px; }
+            }
+        }
+
+        // Team.
+        if root.tab == 2 : ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                alignment: start;
+
+                ManageCard {
+                    title: "Team";
+                    detail: "single owner in v1";                    Text {
+                        text: "Member roles, invitations, and per-person spend arrive with teams in v2. This screen does not invent members: it lists the owner and the installation's agents, and nothing else.";
+                        color: #a3adbb;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    for person in root.team : Rectangle {
+                        height: 52px;
+                        border-radius: 6px;
+                        background: #0d141d;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                width: 30px;
+                                height: 30px;
+                                border-radius: 8px;
+                                background: #1b2839;
+                                border-width: 1px;
+                                border-color: #2f5d99;
+                                Text {
+                                    text: person.tag == "owner" ? "O" : "A";
+                                    width: parent.width;
+                                    height: parent.height;
+                                    color: #cfe2ff;
+                                    font-size: 11px;
+                                    font-weight: 800;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 0px;
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text { text: person.name; color: #e2ebf7; font-size: 12px; font-weight: 700; overflow: elide; }
+                                Text { text: person.role + " · " + person.detail; color: #7d8a9c; font-size: 11px; overflow: elide; }
+                            }
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: #26303d;
+                                border-radius: 4px;
+                                min-width: 34px;
+                                height: 20px;
+                                Text {
+                                    text: person.tag;
+                                    color: #7d8a9c;
+                                    font-size: 10px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 4px; }
+            }
+        }
+    }
+}

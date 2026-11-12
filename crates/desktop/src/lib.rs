@@ -273,6 +273,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_management(&window, &address);
         // The hub view is a projection of the same data, so it is wired beside the surfaces it reads.
         wire_hub(&window, &address, &workspace);
+        // Manage is read-only and exists only while the manager dashboard switch is on.
+        wire_manage(&window, &address, &workspace);
         // The name is the one the hub stores, so the tray and the title cannot disagree.
         //
         // A session with no tray host is a normal session, so the answer is logged and nothing
@@ -997,6 +999,9 @@ fn refresh(
                 load_schedules(window, slot, workspace);
                 load_routines(window, slot, workspace);
                 load_messages(window, slot, workspace);
+                // The manager switch is read at startup so a dashboard the owner enabled in an
+                // earlier session shows its top-bar entry without another click or a restart.
+                load_management(window, slot);
             }
             window.set_app_name(status.name.clone().into());
             window.set_form_name(status.name.into());
@@ -1778,6 +1783,7 @@ fn wire_workspace(
             let open = !window.get_settings_open();
             window.set_settings_open(open);
             if open {
+                window.set_manage_open(false);
                 // Both are reads on the hub, and both are slow enough to be worth a thread. They are
                 // refreshed on every open because a person opens settings to see the current state.
                 let address = slot.lock().expect("the address lock").address.clone();
@@ -1876,6 +1882,10 @@ fn wire_workspace(
                         }
                     });
                 });
+            } else {
+                // A switch changed while Settings was open is reflected as soon as the page closes,
+                // so the Manage entry appears without a restart.
+                load_management(&window, &slot);
             }
         }
     });
@@ -5267,10 +5277,825 @@ fn wire_settings(
     });
 }
 
-/// Runs one future to completion on a private runtime.
+/// The range the Manage view accepts, defaulted when it is not one of the three.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_range_key(range: &str) -> &'static str {
+    match range {
+        "24h" => "24h",
+        "7d" => "7d",
+        _ => "1h",
+    }
+}
+
+/// The words a person reads for a range.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_range_label(range: &str) -> &'static str {
+    match manage_range_key(range) {
+        "24h" => "Last 24 hours",
+        "7d" => "Last 7 days",
+        _ => "Last hour",
+    }
+}
+
+/// The spend card's label: the range is a query, so the card says which one it answered.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_spend_label(range: &str) -> &'static str {
+    match manage_range_key(range) {
+        "24h" => "Spend · this day",
+        "7d" => "Spend · last 7 days",
+        _ => "Spend · this hour",
+    }
+}
+
+/// The Costs grouping the hub accepts for a tab index.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_cost_group(group: i32) -> &'static str {
+    match group {
+        1 => "model",
+        2 => "provider",
+        _ => "agent",
+    }
+}
+
+/// Millionths of a dollar as money, never rounded down to a false zero.
 ///
-/// The UI thread is not a runtime, and the work here is one store read before the window is
-/// updated: a runtime of its own keeps that out of the UI thread's way without a shared handle.
+/// Micros under a cent keep six decimals so a tiny estimate is still visible; at a cent and above
+/// the amount is rounded to cents, which is the unit a bill uses. An unpriced call is handled by
+/// [`manage_cost_text`], not here.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn fmt_money(micros: i64) -> String {
+    let micros = micros.max(0);
+    if micros == 0 {
+        return "$0.00".to_owned();
+    }
+    if micros < 10_000 {
+        format!("${}.{:06}", micros / 1_000_000, micros % 1_000_000)
+    } else {
+        let cents = (micros + 5_000) / 10_000;
+        format!("${}.{:02}", cents / 100, cents % 100)
+    }
+}
+
+/// Tokens as a compact count: 142,000 reads as `142k`, and a small run keeps its number.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn fmt_tokens(tokens: i64) -> String {
+    let tokens = tokens.max(0);
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    if tokens < 1_000_000 {
+        if tokens >= 100_000 {
+            let thousands = (tokens + 500) / 1_000;
+            if thousands >= 1_000 {
+                return "1.0M".to_owned();
+            }
+            return format!("{thousands}k");
+        }
+        let tenths = (tokens + 50) / 100;
+        if tenths % 10 == 0 {
+            format!("{}k", tenths / 10)
+        } else {
+            format!("{}.{}k", tenths / 10, tenths % 10)
+        }
+    } else {
+        let tenths = (tokens + 50_000) / 100_000;
+        if tenths % 10 == 0 {
+            format!("{}M", tenths / 10)
+        } else {
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
+    }
+}
+
+/// The cost of a set of calls, where an unpriced call is a fact and never `$0.00`.
+///
+/// `calls == 0` is an empty range, not a free one. A range with only unpriced calls says
+/// `unpriced`. A range whose calls are priced at zero says `$0.00`, because that is what the ledger
+/// actually reports.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_cost_text(cost_micros: i64, unpriced_calls: i64, calls: i64) -> String {
+    if calls <= 0 {
+        "—".to_owned()
+    } else if cost_micros == 0 && unpriced_calls > 0 {
+        "unpriced".to_owned()
+    } else {
+        fmt_money(cost_micros)
+    }
+}
+
+/// The unpriced part of a detail line, or nothing when every call had a price.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_unpriced_note(unpriced_calls: i64) -> String {
+    if unpriced_calls > 0 {
+        format!("{unpriced_calls} unpriced")
+    } else {
+        String::new()
+    }
+}
+
+/// Seconds as a compact elapsed time: `42s`, `1m 18s`, `2h 04m`.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn fmt_elapsed(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {:02}m", seconds / 3_600, (seconds % 3_600) / 60)
+    }
+}
+
+/// A UTC clock for the read time, so a stale answer is visible without a local timezone.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn utc_clock(seconds: i64) -> String {
+    let seconds = seconds.rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3_600,
+        (seconds % 3_600) / 60,
+        seconds % 60
+    )
+}
+
+/// The chart label of an hourly bucket. The ledger stores UTC seconds, so the label is UTC.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn hour_label(hour: i64) -> String {
+    format!("{:02}:00", hour.rem_euclid(86_400) / 3_600)
+}
+
+/// The chart label of a day bucket, counted from the Unix epoch (a Thursday).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn day_label(hour: i64) -> String {
+    const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let days = hour.div_euclid(86_400);
+    let index = (days + 4).rem_euclid(7) as usize;
+    NAMES[index].to_owned()
+}
+
+/// One column of the spend chart, after hourly or daily grouping.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Debug)]
+struct ManageBucket {
+    label: String,
+    amount: String,
+    calls: String,
+    fraction: f32,
+}
+
+/// Groups the ledger's hourly buckets into at most one column per hour for a day and one per day
+/// for a week, then scales every bar against the peak. Empty hours are not invented.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_buckets(hours: &[hub::UsageHour], range: &str) -> Vec<ManageBucket> {
+    use std::collections::BTreeMap;
+
+    let daily = manage_range_key(range) == "7d";
+    let mut grouped: BTreeMap<i64, (i64, i64, i64)> = BTreeMap::new();
+    for hour in hours {
+        let key = if daily {
+            hour.hour.div_euclid(86_400) * 86_400
+        } else {
+            hour.hour.div_euclid(3_600) * 3_600
+        };
+        let entry = grouped.entry(key).or_insert((0, 0, 0));
+        entry.0 = entry.0.saturating_add(hour.totals.cost_micros);
+        entry.1 = entry.1.saturating_add(hour.totals.calls);
+        entry.2 = entry.2.saturating_add(hour.totals.unpriced_calls);
+    }
+    let peak = grouped.values().map(|row| row.0).max().unwrap_or(0);
+    grouped
+        .into_iter()
+        .map(|(key, (cost, calls, unpriced))| ManageBucket {
+            label: if daily {
+                day_label(key)
+            } else {
+                hour_label(key)
+            },
+            amount: manage_cost_text(cost, unpriced, calls),
+            calls: if calls == 1 {
+                "1 call".to_owned()
+            } else {
+                format!("{calls} calls")
+            },
+            fraction: if peak > 0 {
+                (cost as f32 / peak as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        })
+        .collect()
+}
+
+/// The name a ledger key belongs to, or a word that says the ledger named something the window
+/// cannot resolve. It never invents a bot.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_bot_name(key: &str, bots: &[hub::BotInfo]) -> String {
+    if key.is_empty() {
+        return "unattributed".to_owned();
+    }
+    bots.iter()
+        .find(|bot| bot.id == key || bot.name == key)
+        .map_or_else(|| key.to_owned(), |bot| bot.name.clone())
+}
+
+/// Draws the Overview from the ledger and the window's own bot list.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_manage_overview(
+    window: &AppWindow,
+    overview: &hub::UsageOverview,
+    bots: &[hub::BotInfo],
+    now: i64,
+) {
+    let range = manage_range_key(window.get_manage_range().as_str());
+    let totals = overview.totals;
+    let active_agents: std::collections::BTreeSet<&str> = overview
+        .active
+        .iter()
+        .map(|call| call.bot_id.as_str())
+        .collect();
+
+    let spend_detail = if totals.calls == 0 {
+        "no calls in this range".to_owned()
+    } else {
+        let unpriced = manage_unpriced_note(totals.unpriced_calls);
+        if unpriced.is_empty() {
+            format!("{} calls · provider-reported", totals.calls)
+        } else {
+            format!("{} calls · {unpriced} · estimates marked", totals.calls)
+        }
+    };
+    let kpis = vec![
+        ManageKpi {
+            label: manage_spend_label(range).into(),
+            value: manage_cost_text(totals.cost_micros, totals.unpriced_calls, totals.calls).into(),
+            detail: spend_detail.into(),
+        },
+        ManageKpi {
+            label: "Tokens".into(),
+            value: fmt_tokens(totals.tokens()).into(),
+            detail: format!(
+                "{} in · {} out",
+                fmt_tokens(totals.input_tokens),
+                fmt_tokens(totals.output_tokens)
+            )
+            .into(),
+        },
+        ManageKpi {
+            label: "Active agents".into(),
+            value: active_agents.len().to_string().into(),
+            detail: if overview.active.is_empty() {
+                "no call running now".to_owned()
+            } else {
+                format!(
+                    "{} running call{} now",
+                    overview.active.len(),
+                    if overview.active.len() == 1 { "" } else { "s" }
+                )
+            }
+            .into(),
+        },
+        ManageKpi {
+            label: "Calls".into(),
+            value: totals.calls.to_string().into(),
+            detail: if totals.unpriced_calls > 0 {
+                format!(
+                    "{} · in this range",
+                    manage_unpriced_note(totals.unpriced_calls)
+                )
+            } else {
+                "in this range".to_owned()
+            }
+            .into(),
+        },
+    ];
+    window.set_manage_kpis(slint::ModelRc::new(slint::VecModel::from(kpis)));
+
+    let buckets = manage_buckets(&overview.hours, range);
+    let hours: Vec<ManageHour> = buckets
+        .into_iter()
+        .map(|bucket| ManageHour {
+            label: bucket.label.into(),
+            amount: bucket.amount.into(),
+            calls: bucket.calls.into(),
+            fraction: bucket.fraction,
+        })
+        .collect();
+    window.set_manage_hours(slint::ModelRc::new(slint::VecModel::from(hours)));
+
+    // The table follows every bot, then any ledger row whose bot the window cannot resolve. A group
+    // is matched by identifier first and by name second, because a ledger written before a rename
+    // still belongs to the same agent.
+    let mut rows: Vec<(i64, String, ManageAgentRow)> = Vec::new();
+    let mut matched = std::collections::BTreeSet::new();
+    for bot in bots {
+        let group = overview
+            .agents
+            .iter()
+            .enumerate()
+            .find(|(_, group)| group.key == bot.id || group.key == bot.name);
+        if let Some((index, _)) = group {
+            matched.insert(index);
+        }
+        let totals = group.map_or_else(hub::UsageTotals::default, |(_, group)| group.totals);
+        let running = overview
+            .active
+            .iter()
+            .find(|call| call.bot_id == bot.id || call.bot_id == bot.name);
+        let task = running.map_or_else(String::new, |call| {
+            // The ledger has no task title and this screen never reads a prompt. The current
+            // activity it can prove is the model call itself.
+            if call.model.is_empty() {
+                "model call running".to_owned()
+            } else {
+                format!("model call · {}", call.model)
+            }
+        });
+        let context = running.map_or_else(
+            || "—".to_owned(),
+            |call| {
+                if call.estimated {
+                    format!("~{}", fmt_tokens(call.input_tokens))
+                } else {
+                    fmt_tokens(call.input_tokens)
+                }
+            },
+        );
+        let state = if !bot.enabled {
+            "disabled".to_owned()
+        } else if bot.computer.is_empty() {
+            "ready".to_owned()
+        } else {
+            bot.computer.clone()
+        };
+        let role = if bot.role.is_empty() {
+            "bot".to_owned()
+        } else {
+            bot.role.clone()
+        };
+        let detail = if totals.calls == 0 {
+            "no calls in this range".to_owned()
+        } else {
+            let unpriced = manage_unpriced_note(totals.unpriced_calls);
+            if unpriced.is_empty() {
+                format!("{} calls", totals.calls)
+            } else {
+                format!("{} calls · {unpriced}", totals.calls)
+            }
+        };
+        rows.push((
+            totals.cost_micros,
+            bot.name.clone(),
+            ManageAgentRow {
+                name: bot.name.clone().into(),
+                role: role.into(),
+                state: state.into(),
+                task: task.into(),
+                context: context.into(),
+                cost: manage_cost_text(totals.cost_micros, totals.unpriced_calls, totals.calls)
+                    .into(),
+                detail: detail.into(),
+            },
+        ));
+    }
+    for (index, group) in overview.agents.iter().enumerate() {
+        if matched.contains(&index) {
+            continue;
+        }
+        let totals = group.totals;
+        let detail = if totals.calls == 0 {
+            "no calls in this range".to_owned()
+        } else {
+            let unpriced = manage_unpriced_note(totals.unpriced_calls);
+            if unpriced.is_empty() {
+                format!("{} calls", totals.calls)
+            } else {
+                format!("{} calls · {unpriced}", totals.calls)
+            }
+        };
+        rows.push((
+            totals.cost_micros,
+            manage_bot_name(&group.key, bots),
+            ManageAgentRow {
+                name: manage_bot_name(&group.key, bots).into(),
+                role: "unlisted bot".into(),
+                state: "—".into(),
+                task: "".into(),
+                context: "—".into(),
+                cost: manage_cost_text(totals.cost_micros, totals.unpriced_calls, totals.calls)
+                    .into(),
+                detail: detail.into(),
+            },
+        ));
+    }
+    rows.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.to_lowercase().cmp(&right.1.to_lowercase()))
+    });
+    let agents: Vec<ManageAgentRow> = rows.into_iter().map(|(_, _, row)| row).collect();
+    window.set_manage_agents(slint::ModelRc::new(slint::VecModel::from(agents)));
+
+    let calls: Vec<ManageActiveRow> = overview
+        .active
+        .iter()
+        .map(|call| {
+            let name = manage_bot_name(&call.bot_id, bots);
+            let model = if call.model.is_empty() {
+                "the router chooses".to_owned()
+            } else {
+                call.model.clone()
+            };
+            let cost = if call.cost_micros == 0 && call.estimated {
+                "unpriced".to_owned()
+            } else {
+                fmt_money(call.cost_micros)
+            };
+            let state = if call.estimated {
+                format!(
+                    "{} · estimate",
+                    if call.status.is_empty() {
+                        "running"
+                    } else {
+                        &call.status
+                    }
+                )
+            } else if call.status.is_empty() {
+                "running".to_owned()
+            } else {
+                call.status.clone()
+            };
+            ManageActiveRow {
+                name: name.into(),
+                model: model.into(),
+                tokens: format!(
+                    "{} in / {} out",
+                    fmt_tokens(call.input_tokens),
+                    fmt_tokens(call.output_tokens)
+                )
+                .into(),
+                elapsed: fmt_elapsed(now.saturating_sub(call.started_at)).into(),
+                cost: cost.into(),
+                state: state.into(),
+            }
+        })
+        .collect();
+    window.set_manage_active(slint::ModelRc::new(slint::VecModel::from(calls)));
+
+    let mut attention: Vec<ManageAttentionRow> = Vec::new();
+    if totals.unpriced_calls > 0 {
+        attention.push(ManageAttentionRow {
+            title: "Calls without a price".into(),
+            detail: format!(
+                "{} call{} in this range have no price. They are counted, marked unpriced, and never shown as $0.00.",
+                totals.unpriced_calls,
+                if totals.unpriced_calls == 1 { "" } else { "s" }
+            )
+            .into(),
+            tone: "warn".into(),
+        });
+    }
+    for call in overview.active.iter().filter(|call| call.estimated).take(3) {
+        let name = manage_bot_name(&call.bot_id, bots);
+        attention.push(ManageAttentionRow {
+            title: format!("Estimate running: {name}").into(),
+            detail: format!(
+                "{} on {}. Tokens and cost stay an estimate until the provider reports.",
+                name,
+                if call.model.is_empty() {
+                    "the router's choice"
+                } else {
+                    &call.model
+                }
+            )
+            .into(),
+            tone: "info".into(),
+        });
+    }
+    window.set_manage_attention(slint::ModelRc::new(slint::VecModel::from(attention)));
+}
+
+/// Draws the Costs view from one grouped read.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_manage_costs(
+    window: &AppWindow,
+    grouped: &hub::UsageGrouped,
+    range: &str,
+    bots: &[hub::BotInfo],
+) {
+    let totals = grouped.totals;
+    window.set_manage_cost_total(
+        manage_cost_text(totals.cost_micros, totals.unpriced_calls, totals.calls).into(),
+    );
+    let unpriced = manage_unpriced_note(totals.unpriced_calls);
+    window.set_manage_cost_detail(
+        format!(
+            "{} calls · {} in / {} out · {}{}",
+            totals.calls,
+            fmt_tokens(totals.input_tokens),
+            fmt_tokens(totals.output_tokens),
+            manage_range_label(range),
+            if unpriced.is_empty() {
+                String::new()
+            } else {
+                format!(" · {unpriced}")
+            }
+        )
+        .into(),
+    );
+
+    let mut groups: Vec<&hub::UsageGroup> = grouped.groups.iter().collect();
+    groups.sort_by(|left, right| {
+        right
+            .totals
+            .cost_micros
+            .cmp(&left.totals.cost_micros)
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    let peak = groups
+        .iter()
+        .map(|group| group.totals.cost_micros)
+        .max()
+        .unwrap_or(0);
+    let rows: Vec<ManageCostRow> = groups
+        .into_iter()
+        .map(|group| {
+            let group_totals = group.totals;
+            let share = if totals.cost_micros > 0 {
+                format!(
+                    "{}%",
+                    ((group_totals.cost_micros as f64 / totals.cost_micros as f64) * 100.0).round()
+                        as i64
+                )
+            } else {
+                String::new()
+            };
+            let unpriced = manage_unpriced_note(group_totals.unpriced_calls);
+            ManageCostRow {
+                name: if group.key.is_empty() {
+                    "unattributed".into()
+                } else if grouped.group == "agent" {
+                    manage_bot_name(&group.key, bots).into()
+                } else {
+                    group.key.clone().into()
+                },
+                detail: format!(
+                    "{} calls · {} tokens{}",
+                    group_totals.calls,
+                    fmt_tokens(group_totals.tokens()),
+                    if unpriced.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {unpriced}")
+                    }
+                )
+                .into(),
+                amount: manage_cost_text(
+                    group_totals.cost_micros,
+                    group_totals.unpriced_calls,
+                    group_totals.calls,
+                )
+                .into(),
+                share: share.into(),
+                fraction: if peak > 0 {
+                    (group_totals.cost_micros as f32 / peak as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+            }
+        })
+        .collect();
+    window.set_manage_costs(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// Draws the Team view. V1 has one owner and the installation's agents; no member is invented.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo]) {
+    let mut rows = vec![ManageTeamRow {
+        name: "This installation's owner".into(),
+        role: "owner".into(),
+        detail: "this installation · all agents".into(),
+        tag: "owner".into(),
+    }];
+    for bot in bots {
+        let role = if bot.role.is_empty() {
+            "bot".to_owned()
+        } else {
+            bot.role.clone()
+        };
+        let model = if bot.model.is_empty() {
+            "the router chooses".to_owned()
+        } else {
+            bot.model.clone()
+        };
+        let state = if !bot.enabled {
+            "disabled".to_owned()
+        } else if bot.computer.is_empty() {
+            "ready".to_owned()
+        } else {
+            bot.computer.clone()
+        };
+        rows.push(ManageTeamRow {
+            name: bot.name.clone().into(),
+            role: role.into(),
+            detail: format!("{model} · {state}").into(),
+            tag: "agent".into(),
+        });
+    }
+    window.set_manage_team(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// Empties the Overview so a failed read does not leave yesterday's numbers on screen.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn clear_manage_overview(window: &AppWindow) {
+    window.set_manage_kpis(slint::ModelRc::new(slint::VecModel::from(
+        Vec::<ManageKpi>::new(),
+    )));
+    window.set_manage_hours(slint::ModelRc::new(slint::VecModel::from(
+        Vec::<ManageHour>::new(),
+    )));
+    window.set_manage_agents(slint::ModelRc::new(slint::VecModel::from(Vec::<
+        ManageAgentRow,
+    >::new())));
+    window.set_manage_active(slint::ModelRc::new(slint::VecModel::from(Vec::<
+        ManageActiveRow,
+    >::new())));
+    window.set_manage_attention(slint::ModelRc::new(slint::VecModel::from(Vec::<
+        ManageAttentionRow,
+    >::new())));
+}
+
+/// Reads the Manager dashboard state so the top-bar entry appears without a restart.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let weak = window.as_weak();
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::management(&address));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(state) => paint_management(&window, &state),
+                Err(error) => {
+                    // A hub that cannot answer leaves the last known switch alone rather than
+                    // guessing, and records why the Settings page has no fresh state.
+                    window.set_management_available(false);
+                    window.set_management_message(error.message().into());
+                }
+            }
+        });
+    });
+}
+
+/// Reads the Overview, the Costs grouping, and the heads for the current range.
+///
+/// The two reads are independent: the KPI cards do not wait for the Costs tab, and a Costs refusal
+/// does not blank the Overview. The bot list is snapshotted before the thread starts, so a ledger
+/// identifier is resolved against the same names that were on screen when the request was made.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        window.set_manage_message("The hub is not answering yet.".into());
+        return;
+    }
+    window.set_manage_message(slint::SharedString::default());
+    let range = manage_range_key(window.get_manage_range().as_str()).to_owned();
+    let group = manage_cost_group(window.get_manage_cost_group()).to_owned();
+    let bots = {
+        // Only the bot list is needed: the screen never reads a conversation or a prompt.
+        let state = workspace.lock().expect("the workspace lock");
+        state.bots.clone()
+    };
+    let weak = window.as_weak();
+    std::thread::spawn(move || {
+        let overview = block_on(hub::usage_overview(&address, &range));
+        let costs = block_on(hub::usage_grouped(&address, &range, &group));
+        let now = aerie_core::now_unix();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match overview {
+                Ok(overview) => {
+                    paint_manage_overview(&window, &overview, &bots, now);
+                }
+                Err(error) => {
+                    clear_manage_overview(&window);
+                    window.set_manage_message(error.message().into());
+                }
+            }
+            match costs {
+                Ok(costs) => paint_manage_costs(&window, &costs, &range, &bots),
+                Err(error) => {
+                    window.set_manage_costs(slint::ModelRc::new(slint::VecModel::from(Vec::<
+                        ManageCostRow,
+                    >::new(
+                    ))));
+                    window.set_manage_cost_total("".into());
+                    window.set_manage_cost_detail("".into());
+                    if window.get_manage_message().is_empty() {
+                        window.set_manage_message(error.message().into());
+                    }
+                }
+            }
+            paint_manage_team(&window, &bots);
+            window.set_manage_as_of(format!("read-only · updated {} UTC", utc_clock(now)).into());
+        });
+    });
+}
+
+/// Connects the Manage view to the window and the ledger.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_manage_open_request({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if window.get_wizard_open() {
+                return;
+            }
+            // The entry is hidden while the switch is off; a direct open is refused with the reason
+            // rather than drawing zeroes as if the ledger were empty.
+            if !window.get_management_dashboard() {
+                window.set_chat_message(
+                    "The manager dashboard is off. The owner can enable it in Settings → Management."
+                        .into(),
+                );
+                return;
+            }
+            window.set_settings_open(false);
+            window.set_hub_open(false);
+            window.set_manage_open(true);
+            window.set_manage_tab(0);
+            window.set_manage_message(slint::SharedString::default());
+            load_manage(&window, &slot, &workspace);
+        }
+    });
+
+    window.on_manage_close({
+        let weak = window.as_weak();
+        move || {
+            if let Some(window) = weak.upgrade() {
+                window.set_manage_open(false);
+            }
+        }
+    });
+
+    window.on_manage_range_changed({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |range| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let range = manage_range_key(range.as_str());
+            window.set_manage_range(range.into());
+            window.set_manage_range_label(manage_range_label(range).into());
+            load_manage(&window, &slot, &workspace);
+        }
+    });
+
+    window.on_manage_tab_changed({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |tab| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            window.set_manage_tab(tab.clamp(0, 2));
+            // Entering Costs re-reads the selected grouping, so a tab is never stale against the
+            // range it is labelled with.
+            load_manage(&window, &slot, &workspace);
+        }
+    });
+
+    window.on_manage_cost_group_changed({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |group| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            window.set_manage_cost_group(group.clamp(0, 2));
+            window.set_manage_tab(1);
+            load_manage(&window, &slot, &workspace);
+        }
+    });
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 /// Paints the manager switches from the hub's answer.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5279,6 +6104,10 @@ fn paint_management(window: &AppWindow, state: &hub::ManagementState) {
     window.set_management_dashboard(state.dashboard_enabled);
     window.set_management_broadcast(state.broadcast_enabled);
     window.set_management_message(slint::SharedString::default());
+    // Off is off: a Manage view that is already open closes rather than showing a refused read.
+    if !state.dashboard_enabled && window.get_manage_open() {
+        window.set_manage_open(false);
+    }
 }
 
 /// Connects the Settings → Management switches to the hub.
@@ -5386,6 +6215,7 @@ fn wire_hub(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mut
             let address = slot.lock().expect("the address lock").address.clone();
             window.set_hub_loopback(address.into());
             window.set_settings_open(false);
+            window.set_manage_open(false);
             window.set_hub_open(true);
             paint_hub(&window, &workspace);
         }
@@ -5563,6 +6393,116 @@ pub extern "C" fn aerie_ios_main() {
     init_logging();
     if let Err(error) = run() {
         eprintln!("aerie: the window ended with an error: {error}");
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod manage_tests {
+    use super::*;
+
+    fn hour(hour: i64, cost: i64, calls: i64, unpriced: i64) -> hub::UsageHour {
+        hub::UsageHour {
+            hour,
+            totals: hub::UsageTotals {
+                calls,
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_micros: cost,
+                unpriced_calls: unpriced,
+            },
+        }
+    }
+
+    #[test]
+    fn money_keeps_small_amounts_visible_and_rounds_cents() {
+        assert_eq!(fmt_money(0), "$0.00");
+        assert_eq!(fmt_money(1), "$0.000001");
+        assert_eq!(fmt_money(9_999), "$0.009999");
+        assert_eq!(fmt_money(10_000), "$0.01");
+        assert_eq!(fmt_money(99_999), "$0.10");
+        assert_eq!(fmt_money(420_000), "$0.42");
+        assert_eq!(fmt_money(1_234_567), "$1.23");
+    }
+
+    #[test]
+    fn tokens_read_as_a_compact_count() {
+        assert_eq!(fmt_tokens(0), "0");
+        assert_eq!(fmt_tokens(999), "999");
+        assert_eq!(fmt_tokens(9_800), "9.8k");
+        assert_eq!(fmt_tokens(14_200), "14.2k");
+        assert_eq!(fmt_tokens(203_000), "203k");
+        assert_eq!(fmt_tokens(999_999), "1.0M");
+        assert_eq!(fmt_tokens(1_200_000), "1.2M");
+    }
+
+    #[test]
+    fn range_selection_defaults_and_labels() {
+        assert_eq!(manage_range_key("1h"), "1h");
+        assert_eq!(manage_range_key("24h"), "24h");
+        assert_eq!(manage_range_key("7d"), "7d");
+        assert_eq!(manage_range_key("tomorrow"), "1h");
+        assert_eq!(manage_range_label("24h"), "Last 24 hours");
+        assert_eq!(manage_spend_label("7d"), "Spend · last 7 days");
+        assert_eq!(manage_cost_group(1), "model");
+        assert_eq!(manage_cost_group(2), "provider");
+        assert_eq!(manage_cost_group(9), "agent");
+    }
+
+    #[test]
+    fn an_empty_range_is_not_a_free_one_and_unpriced_is_named() {
+        assert_eq!(manage_cost_text(0, 0, 0), "—");
+        assert_eq!(manage_cost_text(0, 3, 3), "unpriced");
+        assert_eq!(manage_cost_text(420_000, 1, 4), "$0.42");
+        // A priced model that reports zero is a real zero; an unpriced one is not.
+        assert_eq!(manage_cost_text(0, 0, 2), "$0.00");
+        assert_eq!(manage_unpriced_note(2), "2 unpriced");
+        assert_eq!(manage_unpriced_note(0), "");
+    }
+
+    #[test]
+    fn spend_buckets_scale_against_the_peak_and_keep_unpriced_text() {
+        let buckets = manage_buckets(
+            &[
+                hour(3_600, 400_000, 2, 0),
+                hour(7_200, 200_000, 1, 0),
+                hour(10_800, 0, 2, 2),
+            ],
+            "1h",
+        );
+        assert_eq!(buckets.len(), 3);
+        assert_eq!(buckets[0].amount, "$0.40");
+        assert!((buckets[0].fraction - 1.0).abs() < f32::EPSILON);
+        assert_eq!(buckets[2].amount, "unpriced");
+        assert_eq!(buckets[2].fraction, 0.0);
+    }
+
+    #[test]
+    fn a_week_groups_hours_into_days() {
+        let buckets = manage_buckets(
+            &[
+                hour(0, 100_000, 1, 0),
+                hour(3_600, 100_000, 1, 0),
+                hour(86_400, 50_000, 1, 0),
+            ],
+            "7d",
+        );
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0].amount, "$0.20");
+        assert_eq!(buckets[0].calls, "2 calls");
+        assert_eq!(buckets[1].amount, "$0.05");
+    }
+
+    #[test]
+    fn an_empty_ledger_has_no_buckets_and_no_invented_hours() {
+        assert!(manage_buckets(&[], "24h").is_empty());
+    }
+
+    #[test]
+    fn elapsed_is_short_enough_for_a_table() {
+        assert_eq!(fmt_elapsed(0), "0s");
+        assert_eq!(fmt_elapsed(42), "42s");
+        assert_eq!(fmt_elapsed(78), "1m 18s");
+        assert_eq!(fmt_elapsed(7_440), "2h 04m");
     }
 }
 

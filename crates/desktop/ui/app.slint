@@ -21,6 +21,16 @@
 
 import { LineEdit, Button, ScrollView, CheckBox, ComboBox, TextEdit } from "std-widgets.slint";
 import { HubView, HubNode, HubEdge } from "hub.slint";
+import {
+    ManageView,
+    ManageKpi,
+    ManageHour,
+    ManageAgentRow,
+    ManageActiveRow,
+    ManageAttentionRow,
+    ManageCostRow,
+    ManageTeamRow,
+} from "manage.slint";
 
 // One message in the conversation as the window draws it. The role is the label ("You" or the bot's
 // name) and `mine` says which side of the column it belongs to, so the surface never has to parse
@@ -1539,6 +1549,31 @@ export component AppWindow inherits Window {
     callback hub-orbit(dx: length, dy: length);
     callback hub-zoom(delta: length);
 
+    // Manage is the manager's read-only view. It exists only while the hub's manager dashboard
+    // switch is on; the top bar hides the entry and Rust refuses a direct open when it is off.
+    // The range is a query parameter, and the tab and cost grouping are view state.
+    in-out property <bool> manage-open: false;
+    in-out property <string> manage-range: "1h";
+    in-out property <string> manage-range-label: "Last hour";
+    in-out property <int> manage-tab: 0;
+    in-out property <int> manage-cost-group: 0;
+    in-out property <[ManageKpi]> manage-kpis: [];
+    in-out property <[ManageHour]> manage-hours: [];
+    in-out property <[ManageAgentRow]> manage-agents: [];
+    in-out property <[ManageActiveRow]> manage-active: [];
+    in-out property <[ManageAttentionRow]> manage-attention: [];
+    in-out property <[ManageCostRow]> manage-costs: [];
+    in-out property <string> manage-cost-total: "";
+    in-out property <string> manage-cost-detail: "";
+    in-out property <[ManageTeamRow]> manage-team: [];
+    in-out property <string> manage-as-of: "";
+    in-out property <string> manage-message: "";
+    callback manage-open-request();
+    callback manage-close();
+    callback manage-range-changed(range: string);
+    callback manage-tab-changed(tab: int);
+    callback manage-cost-group-changed(group: int);
+
     // The conversation. The window holds it in memory and sends the whole thing with each prompt.
     in-out property <[ChatRow]> chat-rows: [];
     in-out property <string> chat-prompt: "";
@@ -1957,9 +1992,47 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                // Manage is the manager's surface beside the hub. It is absent unless the hub's
+                // manager dashboard switch is on, and it has nothing to show while the wizard, the
+                // settings page, or the hub own the body.
+                if !root.wizard-open && !root.settings-open && !root.hub-open && root.management-dashboard : manage-focus := FocusScope {
+                    width: 72px;
+                    height: 32px;
+                    accessible-role: button;
+                    accessible-label: "Open the manager dashboard";
+                    key-pressed(event) => {
+                        if (event.text == "\n" || event.text == " ") {
+                            root.manage-open-request();
+                            EventResult.accept
+                        }
+                        EventResult.reject
+                    }
+                    Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        border-radius: 7px;
+                        background: root.manage-open ? #22344e : (manage-area.has-hover ? #2b313b : transparent);
+                        border-width: manage-focus.has-focus ? 2px : 1px;
+                        border-color: manage-focus.has-focus ? #8fb7e8 : (root.manage-open ? #5b9dff : #26303d);
+                        Text {
+                            text: "Manage";
+                            width: parent.width;
+                            height: parent.height;
+                            color: root.manage-open ? #eef3fb : #a3adbb;
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        manage-area := TouchArea {
+                            clicked => { root.manage-open-request(); }
+                        }
+                    }
+                }
+
                 // The picker is the bot list in the phone layout, so the squads toggle governs it
                 // the same way it governs the column: off is one planner, and no list to pick from.
-                if compact && !root.settings-open && root.squads-on : ComboBox {
+                if compact && !root.settings-open && !root.manage-open && root.squads-on : ComboBox {
                     model: root.bot-names;
                     current-index <=> root.bot-index;
                     width: 180px;
@@ -3052,7 +3125,35 @@ export component AppWindow inherits Window {
             }
         }
 
-        if root.hub-open && !root.wizard-open : Rectangle {
+        if root.manage-open && !root.wizard-open && !root.settings-open && !root.hub-open : Rectangle {
+            vertical-stretch: 1;
+            ManageView {
+                width: parent.width;
+                height: parent.height;
+                compact: root.compact;
+                range: root.manage-range;
+                range-label: root.manage-range-label;
+                tab: root.manage-tab;
+                cost-group: root.manage-cost-group;
+                kpis: root.manage-kpis;
+                hours: root.manage-hours;
+                agents: root.manage-agents;
+                active: root.manage-active;
+                attention: root.manage-attention;
+                costs: root.manage-costs;
+                cost-total: root.manage-cost-total;
+                cost-detail: root.manage-cost-detail;
+                team: root.manage-team;
+                as-of: root.manage-as-of;
+                message: root.manage-message;
+                close => { root.manage-close(); }
+                range-changed(range) => { root.manage-range-changed(range); }
+                tab-changed(tab) => { root.manage-tab-changed(tab); }
+                cost-group-changed(group) => { root.manage-cost-group-changed(group); }
+            }
+        }
+
+        if root.hub-open && !root.wizard-open && !root.manage-open : Rectangle {
             vertical-stretch: 1;
             HubView {
                 width: parent.width;
@@ -3089,7 +3190,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        if !root.settings-open && !root.wizard-open && !root.hub-open : HorizontalLayout {
+        if !root.settings-open && !root.wizard-open && !root.hub-open && !root.manage-open : HorizontalLayout {
             // The bots. A conversation is held with one, so this is the navigation.
             if !compact : Rectangle {
                 width: 232px;
@@ -4455,7 +4556,7 @@ export component AppWindow inherits Window {
 
         // The footer: what the hub is and where it keeps its data. A fact, not a place. A first
         // run has nothing to report yet, and the wizard is the only thing that can act.
-        if !root.wizard-open && !root.hub-open : Rectangle {
+        if !root.wizard-open && !root.hub-open && !root.manage-open : Rectangle {
             height: compact ? 44px : 30px;
             background: #1b1f26;
             HorizontalLayout {
