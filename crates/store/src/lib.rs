@@ -107,6 +107,7 @@ pub mod term;
 pub mod tpm;
 pub mod triggers;
 pub mod unclassified;
+pub mod usage_events;
 pub mod users;
 pub mod vault;
 pub mod workflow;
