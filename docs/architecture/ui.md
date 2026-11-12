@@ -18,6 +18,7 @@ Parent: [docs/README.md](../README.md).
   [as a still](assets/aerie-concept.png)
 - [Bot communication: envelope, thread, flow](assets/bot-communication.svg)
 - [The reviewed build](assets/aerie-current.png)
+- [The empty conversation after this pass](assets/aerie-empty.png)
 
 ## The idea
 

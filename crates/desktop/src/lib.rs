@@ -1051,6 +1051,7 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
             window.set_chat_prompt(slint::SharedString::default());
             window.set_chat_message(slint::SharedString::default());
             window.set_chat_busy(true);
+            window.set_chat_elapsed(0);
             paint_chat(&window, &workspace);
             paint_context(&window, &workspace);
             window.set_chat_files(slint::ModelRc::new(slint::VecModel::from(Vec::<

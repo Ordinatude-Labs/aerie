@@ -21,6 +21,7 @@ at the end of each phase.
 | [aerie-concept.png](../architecture/assets/aerie-concept.png) | The proposed conversation, bot handoff, inline approval, and live trace |
 | [aerie-concept.html](../architecture/assets/aerie-concept.html) | The same concept, self-contained and interactive (`Proposed` / `Current`) |
 | [aerie-current.png](../architecture/assets/aerie-current.png) | The build that was reviewed |
+| [aerie-empty.png](../architecture/assets/aerie-empty.png) | The empty conversation after this pass: prompts and a model action |
 | [bot-communication.svg](../architecture/assets/bot-communication.svg) | The envelope, the chat rendering, and the live flow side by side |
 | [ui.md](../architecture/ui.md) | The design language and component rules this pass should converge on |
 
@@ -77,7 +78,6 @@ consistency work. Each finding has a stable id so the implementation plan can ci
 | UX-07 | Settings is one 1,100-pixel-wide form: provider, roles, packs, installation, work profile, network, grants, teams. “Model roles” is cut by the footer; there is no close or back control. | A settings drawer with a left nav (Providers, Models, Work, Network, Teams, Security, Advanced), a 680-pixel content column, a sticky save bar, dirty state, and a real Close. Move internals under “Why?”. |
 | UX-08 | The right rail is a junk drawer: Files, Computer, hidden-board prose, hidden-workspace prose, Secrets, Messages. “Computer / Asleep / Start” is an orphaned primary button. | A tabbed **Context** panel with counts (Overview, Files, Secrets, Messages), one-line empty states, and computer state as a top-bar chip. Hide empty sections. |
 | UX-09 | The composer says “Ask” for the permission mode, next to the model and the send arrow. Attach, send, and permission controls are 23–32 px high despite the 44 px target note. | “Ask before tools” with a shield; one run-settings chip for model + tokens; send and stop share one button slot; 44 px hit areas; real icons. |
-| UX-10 | In the solo state a **New bot** field appears directly above “One planner. Settings → How you work adds a squad.” | Hide New bot when squads are off, or remove the contradiction and make adding a bot the primary path. |
 | UX-11 | The layout is fixed at 232 px + 280 px and only becomes compact below 720 px; at 800 px the conversation is about 250 px wide after padding. | Move the compact breakpoint to about 1024 px, or make both side columns collapsible. |
 | UX-12 | Mailbox rows are 56 px, truncate the body, and show urgency by colour alone; there is no reply. | Draw a message as a bubble with sender, kind, origin, and the full body; link it to the bot thread. Keep a mailbox badge for undelivered or unread work. |
 
@@ -190,7 +190,8 @@ whole review is closed.
 | Named assistant in the transcript | Done (selected bot; multi-bot thread still Phase D) |
 | Mailbox bubbles | Done |
 | Settings width and Back to chat | Done (drawer still Phase C) |
-| New conversation, history, stop/run bar | Next |
+| Empty state and elapsed run line | Done |
+| New conversation, history, Stop/retry | Next |
 | Settings drawer, context tabs | Next |
 | Bot-to-bot thread, live trace, event stream | Phase D |
 
@@ -210,6 +211,10 @@ Landed:
 - Mailbox messages are wrapped bubbles with the sender, origin, kind, and urgency in words.
 - Settings is capped at 860 logical pixels and centred, with a **Back to chat** action. The full
   drawer is still Phase C.
+- The empty conversation is a “What should Aerie do?” card with three prompts and a **Connect a
+  model** action when no model can answer.
+- The composer counts the seconds a reply has been running and says “Working · Ns”; there is still
+  no Stop, because the hub has no cancel route.
 
 Not landed: conversation history, New conversation, the stop/run bar, the settings drawer, the
 bot-to-bot thread, and the live trace. The last two need the event stream in Phase D.
@@ -272,6 +277,9 @@ the consequence of an action, which a single “Allow all” toggle cannot.
 
 - Does a conversation belong to a bot or to a project? The UI currently implies bot; the plan's
   project context is absent from the composer.
+- The first capture showed **New bot** and the solo “One planner” sentence together; a clean solo
+  profile does not. Confirm the toggle binding before changing the column. The finding was withdrawn
+  from the P1 table rather than kept as a reproduced defect.
 - Is a password at first run still the right gate for a single-owner local app now that the platform
   key store exists? At minimum, the wizard should explain what the password protects.
 - Does the human need a direct bot-to-bot thread, or only a filtered view of the squad thread? The

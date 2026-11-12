@@ -1283,6 +1283,9 @@ export component AppWindow inherits Window {
     in-out property <string> chat-prompt: "";
     // True while a reply is on its way, so the box cannot send twice.
     in-out property <bool> chat-busy: false;
+    // How long the current reply has been running. The window owns the count; the hub does not
+    // report elapsed time, and a static “Waiting…” is not a state a person can judge.
+    in-out property <int> chat-elapsed: 0;
     // A refusal from the hub, or why the reply did not arrive.
     in-out property <string> chat-message: "";
     // The calls waiting for an answer. Empty is the ordinary state; a card is drawn only from a
@@ -1579,6 +1582,14 @@ export component AppWindow inherits Window {
     // A finger needs 44 pixels. Every control is at least 44, in both layouts.
     property <length> touch-target: 44px;
     property <length> field-height: compact ? 44px : 32px;
+
+    Timer {
+        interval: 1s;
+        running: root.chat-busy;
+        triggered => {
+            root.chat-elapsed += 1;
+        }
+    }
 
     VerticalLayout {
         // The top bar: the menu, the installation's name, and — on a phone, where the bot column is
@@ -2676,11 +2687,45 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         alignment: start;
                         spacing: 8px;
-                        if root.chat-rows.length == 0 : Text {
-                            text: "Send a prompt to start the conversation.";
-                            color: #9aa4b2;
-                            font-size: 14px;
-                            wrap: word-wrap;
+                        if root.chat-rows.length == 0 : Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 12px;
+                            background: #151b26;
+                            border-width: 1px;
+                            border-color: #2a3441;
+                            VerticalLayout {
+                                padding: 18px;
+                                spacing: 8px;
+                                Text {
+                                    text: "What should Aerie do?";
+                                    color: #e8eaed;
+                                    font-size: 18px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: "Describe the outcome, not the steps. Aerie plans the work and asks before it does anything destructive.";
+                                    color: #9aa4b2;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                Rectangle { height: 4px; }
+                                Button {
+                                    text: "Summarize this week's open work";
+                                    clicked => { root.chat-prompt = "Summarize this week's open work and what is blocking it."; }
+                                }
+                                Button {
+                                    text: "Check the build and explain what changed";
+                                    clicked => { root.chat-prompt = "Check the current build and explain what changed since the last one."; }
+                                }
+                                Button {
+                                    text: "Draft a release checklist";
+                                    clicked => { root.chat-prompt = "Draft a release checklist for the next build, with the evidence each step needs."; }
+                                }
+                                if root.chat-model-reason.starts-with("No model") : Button {
+                                    text: "Connect a model";
+                                    clicked => { root.settings-toggle(); }
+                                }
+                            }
                         }
                         for row[i] in root.chat-rows : Rectangle {
                             border-radius: 8px;
@@ -3006,6 +3051,12 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                        }
+
+                        if root.chat-busy : Text {
+                            text: "Working · \{root.chat-elapsed}s · Enter queues the next message";
+                            color: #34d399;
+                            font-size: 11px;
                         }
 
                         if root.chat-model-reason != "" : Text {
