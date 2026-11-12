@@ -221,8 +221,9 @@ Landed:
   replaces the live node when the turn ends. Nothing is invented. This is a bridge to the event
   stream, not the final live trace: there are no model tokens and no `started` event.
 
-Not landed: conversation history, New conversation, the stop/run bar, the settings drawer, the
-bot-to-bot thread, and the live trace. The last two need the event stream in Phase D.
+Not landed: persisted conversation history, New conversation, Stop/cancel, the full bot-to-bot
+thread, message dots in the hub map, run history in Manage, per-person/team roles, and the ffmpeg
+broadcast. The event feed is step-level and the usage ledger starts at its migration date.
 
 ## Wave 2
 
@@ -232,9 +233,10 @@ bot-to-bot thread, and the live trace. The last two need the event stream in Pha
 | Usage ledger | Landed: `usage_events`, `record`/`finish`, totals and by-hour/agent/model/provider/user/project; unpriced calls marked |
 | Management switches | Landed: dashboard and broadcast off by default, owner-only, audited, broadcast token minted once and revoked on disable |
 | Native hub view | Landed: Hub entry, 2D map, software-projected 3D orbit, selection, transcript-backed terminal, keyboard focus |
-| Cost/context badges and hourly tally | Designed; needs the usage read route wired into the hub view |
-| Manage dashboard UI | Designed and visualised; needs the usage read routes and the Management switch UI |
-| Settings drawer and Context tabs | In flight on the settings worktree |
+| Cost/context badges and hourly tally | Landed: provider usage is written to the ledger; the hub reads the 1-hour overview and draws the badge and strip |
+| Manage dashboard UI | Landed: Overview, Costs, Team, range control, agent table; Runs/queue/approvals remain absent reads |
+| Settings drawer and Context tabs | Landed: section navigation, Context tabs, Management switches wired to the hub |
+| Broadcast token UX | Backend and a one-time message; scope control and the ffmpeg stream remain |
 
 The event stream is step-level, in-memory, and has no cancel route. The usage ledger is the one meter;
 the hub, dashboard, and broadcast must read it rather than compute a second number. The broadcast

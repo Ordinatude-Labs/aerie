@@ -1,7 +1,7 @@
 # Hub view
 
-Status: partly built. The native 2D map and software 3D orbit are in the window; the cost/context
-overlay and the event-driven message dots are the next slice. The concept is in
+Status: partly built. The native 2D map, software 3D orbit, and the cost/context overlay are in the
+window; message dots and the full event-driven trace remain. The concept is in
 [hub-orbit.html](../architecture/assets/hub-orbit.html), with stills
 [2D](../architecture/assets/hub-orbit-2d.png) and [3D](../architecture/assets/hub-orbit-3d.png).
 

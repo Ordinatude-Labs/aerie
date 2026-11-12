@@ -1,6 +1,7 @@
 # Management dashboard and cost telemetry
 
-Status: design.
+Status: partly built. Overview, Costs, Team, the range control, and the manager switches are in the
+window; run history, queue/approval counts, member roles, and CSV are not yet.
 
 The hub view answers "what is happening now?" The management dashboard answers "what did it cost, who
 is doing what, and is the work healthy?" It is a read-only surface for the owner, and later for a
@@ -10,7 +11,8 @@ The same ledger feeds the dashboard, the 2D/3D hub overlays, the run trace, and 
 number that appears in two places is one query, not two calculations.
 
 The visual concept is [manage-dashboard.html](../architecture/assets/manage-dashboard.html), with a
-[still](../architecture/assets/manage-dashboard.png).
+[still](../architecture/assets/manage-dashboard.png) and the native build
+[here](../architecture/assets/manage-native.png).
 
 ## What a manager needs to see
 
