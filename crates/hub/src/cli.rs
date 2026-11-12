@@ -1045,6 +1045,15 @@ pub enum MemoryAction {
         #[arg(long, default_value_t = 100)]
         limit: i64,
     },
+    /// Clear every vector and rewrite it with the model the route chooses now.
+    ///
+    /// Use it after changing which model embeds memory: a search compares only vectors from one
+    /// model, so the old ones would stop matching.
+    Reembed {
+        /// The most entries to embed per batch.
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
+    },
     /// Search memory by meaning.
     Search {
         /// The question.
@@ -13464,6 +13473,11 @@ async fn run_memory(
         MemoryAction::Embed { limit } => {
             let written = crate::memory_index::embed_pending(pool, data_dir, limit).await?;
             println!("embedded {written} entries");
+            Ok(())
+        }
+        MemoryAction::Reembed { limit } => {
+            let (cleared, written) = crate::memory_index::reembed(pool, data_dir, limit).await?;
+            println!("cleared {cleared} embeddings and rewrote {written}");
             Ok(())
         }
         MemoryAction::Search {

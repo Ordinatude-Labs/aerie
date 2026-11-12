@@ -95,8 +95,10 @@ next.
   the vector and the model that made it; `aerie-hub memory semantic on` lets `recall` embed its query
   and rank by cosine similarity, and the word search is the fallback when the route or the embed call
   fails. It is off by default because a search that quietly spends a provider call is a cost a person
-  did not ask for. Vectors from different models are not compared, and a re-embed command that rewrites
-  every vector after a model change is not built.
+  did not ask for. Vectors from different models are not compared, so after changing which model
+  embeds memory run `aerie-hub memory reembed`: it chooses the route first, then clears every vector and
+  rewrites them all in the new model's space. It refuses before clearing when no model can embed, so a
+  missing provider does not leave an empty catalogue.
 - **It does not travel between installations.** There is no export, no import, and no peer sync.
 - **It does not expire on its own.** An expiry is a predicate on every read, and the serving hub marks
   a passed entry forgotten once a minute; the row is kept.

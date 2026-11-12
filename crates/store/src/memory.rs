@@ -351,6 +351,27 @@ pub async fn without_embedding(pool: &AnyPool, limit: i64) -> Result<Vec<(String
         .collect())
 }
 
+/// Clears every stored vector and the model that made it, and returns how many rows changed.
+///
+/// A vector is only comparable with one from the same model. When the embedding model changes, the
+/// old vectors are not wrong — they are unreadable by a search that compares in the new space — so a
+/// re-embed starts from nothing rather than mixing two spaces. Forgotten rows are cleared too: their
+/// vector is metadata about a value nobody reads, and leaving it would make the catalogue disagree
+/// with the live rows for no benefit.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be written.
+pub async fn clear_embeddings(pool: &AnyPool) -> Result<u64> {
+    let result = sqlx::query(
+        "UPDATE memory SET embedding_json = '', embedding_model = '' \
+         WHERE embedding_json != '' OR embedding_model != ''",
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Returns the live entries that match `filter` and have an embedding, newest first.
 ///
 /// The filter is the same one [`search`] applies, so a semantic search and a word search narrow by
@@ -846,6 +867,33 @@ mod memory_tests {
                 .await
                 .is_err()
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn clearing_the_embeddings_leaves_every_entry_for_the_rewrite() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let first = new_entry(&store, "the deploy box is at .41").await.id;
+        let second = new_entry(&store, "the build box is at .42").await.id;
+        set_embedding(store.pool(), &first, "small-embed", &[1.0, 0.0])
+            .await
+            .unwrap();
+        set_embedding(store.pool(), &second, "old-embed", &[0.0, 1.0])
+            .await
+            .unwrap();
+        let cleared = clear_embeddings(store.pool()).await.unwrap();
+        assert_eq!(cleared, 2);
+        assert!(
+            embedded(store.pool(), &Filter::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "no vector survives a rewrite"
+        );
+        let missing = without_embedding(store.pool(), 100).await.unwrap();
+        assert_eq!(missing.len(), 2, "both entries are offered to the rewrite");
+        // A second clear has nothing to do, which is what the command reports.
+        assert_eq!(clear_embeddings(store.pool()).await.unwrap(), 0);
         store.close().await;
     }
 
