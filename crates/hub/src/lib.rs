@@ -73,6 +73,7 @@ pub mod tailscale;
 pub mod tasks;
 pub mod tls;
 pub mod tools;
+pub mod trace;
 pub mod transport;
 pub mod vault;
 pub mod whatif;

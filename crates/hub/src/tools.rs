@@ -3074,6 +3074,9 @@ pub struct Loop<'a, E: Executor> {
     /// Where the one-row-per-call audit goes. `None` is a loop with no store — a test — and the rows
     /// are then simply not written, which is why a caller with a store must pass it.
     pub pool: Option<&'a AnyPool>,
+    /// Where the live run events go. `None` is the default and a no-op: a caller that does not want
+    /// a trace keeps exactly the behaviour it had, and a test never has to build one.
+    pub trace: Option<crate::trace::TraceSink<'a>>,
 }
 
 /// One call, as a person watching would want it drawn.
@@ -3131,10 +3134,26 @@ impl<E: Executor> Loop<'_, E> {
     /// # Errors
     ///
     /// As [`run`](Self::run).
-    pub async fn run_with<A: Asker>(
+    pub async fn run_with<A: Asker>(&self, asker: &A, messages: Vec<ChatMessage>) -> Result<Turn> {
+        // The run brackets the turn: start before the first provider call and finish or fail on the
+        // way out, including the "asked too many times" refusal below.
+        let run = self.trace.map(crate::trace::TraceSink::start_run);
+        let result = self.run_turn(asker, messages, run.as_deref()).await;
+        if let (Some(trace), Some(run)) = (self.trace, run.as_deref()) {
+            if result.is_ok() {
+                trace.finish_run(run);
+            } else {
+                trace.fail_run(run);
+            }
+        }
+        result
+    }
+
+    async fn run_turn<A: Asker>(
         &self,
         asker: &A,
         mut messages: Vec<ChatMessage>,
+        run: Option<&str>,
     ) -> Result<Turn> {
         let mut turn = Turn::default();
         loop {
@@ -3145,6 +3164,9 @@ impl<E: Executor> Loop<'_, E> {
                 )));
             }
             turn.turns += 1;
+            if let (Some(trace), Some(run)) = (self.trace, run) {
+                trace.model_asked(run);
+            }
             let (assistant, _usage) = asker.ask(self.config, &messages).await?;
             // The assistant's own message is appended before its results: a provider that re-reads the
             // conversation needs the request and the answer in the order they happened, and a tool
@@ -3157,7 +3179,7 @@ impl<E: Executor> Loop<'_, E> {
                 turn.content = assistant.content;
                 return Ok(turn);
             }
-            let (results, calls) = self.run_calls(&assistant).await;
+            let (results, calls) = self.run_calls(&assistant, run).await;
             turn.calls.extend(calls);
             for message in results {
                 messages.push(message.clone());
@@ -3171,18 +3193,39 @@ impl<E: Executor> Loop<'_, E> {
     /// The order matters: a model that says "read the file, then edit it" is relying on the sequence
     /// even when the calls could run concurrently, and answering out of order is a way to make a
     /// working plan fail intermittently.
-    async fn run_calls(&self, assistant: &Assistant) -> (Vec<ChatMessage>, Vec<Call>) {
+    async fn run_calls(
+        &self,
+        assistant: &Assistant,
+        run: Option<&str>,
+    ) -> (Vec<ChatMessage>, Vec<Call>) {
         let mut messages = Vec::with_capacity(assistant.tool_calls.len());
         let mut calls = Vec::with_capacity(assistant.tool_calls.len());
         for chunk in assistant.tool_calls.chunks(MAX_PARALLEL) {
+            // Every call in the chunk is announced before any of them runs, because they do run
+            // together. A trace that said otherwise would be inventing a sequence.
+            if let (Some(trace), Some(run)) = (self.trace, run) {
+                for call in chunk {
+                    trace.tool_started(run, &call.name, &action_of(&call.arguments));
+                }
+            }
             let outcomes: Vec<Outcome> =
                 futures_util::future::join_all(chunk.iter().map(|call| self.executor.run(call)))
                     .await;
             for (call, outcome) in chunk.iter().zip(outcomes) {
                 self.audit(call, &outcome).await;
+                let action = action_of(&call.arguments);
+                if let (Some(trace), Some(run)) = (self.trace, run) {
+                    trace.tool_finished(
+                        run,
+                        &call.name,
+                        &action,
+                        outcome.decision.as_str(),
+                        &outcome.risk,
+                    );
+                }
                 calls.push(Call {
                     tool: call.name.clone(),
-                    action: action_of(&call.arguments),
+                    action,
                     decision: outcome.decision.as_str().to_owned(),
                 });
                 messages.push(ChatMessage::Tool {
@@ -3320,6 +3363,7 @@ mod tests {
             tools: Vec::new(),
             executor,
             pool: None,
+            trace: None,
         }
     }
 
@@ -3379,6 +3423,79 @@ mod tests {
             ChatMessage::Tool { tool_call_id, .. } => assert_eq!(tool_call_id, "c1"),
             other => panic!("the result follows the call, not {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_traced_turn_brackets_its_run_and_never_carries_the_result() {
+        // The trace is the live feed, not a second transcript: it carries the tool, the clipped
+        // action, the decision, and the risk, and never the output the model was handed.
+        let script = Script::new(vec![
+            Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"notes.txt"}"#.to_owned(),
+                }],
+            },
+            Assistant {
+                content: "the file says hello".to_owned(),
+                tool_calls: Vec::new(),
+            },
+        ]);
+        let trace = crate::trace::TraceLog::with_capacity(32);
+        let config: &'static aerie_llm::Config = Box::leak(Box::new(config()));
+        let loop_ = Loop {
+            config,
+            tools: Vec::new(),
+            executor: Table {
+                answer: Outcome::ran("the-result-must-stay-out").with_risk("R1"),
+                ran: Mutex::new(Vec::new()),
+            },
+            pool: None,
+            trace: Some(crate::trace::TraceSink::new(&trace, "bot-1")),
+        };
+        loop_
+            .run_with(
+                &script,
+                vec![ChatMessage::User {
+                    content: "read it".to_owned(),
+                }],
+            )
+            .await
+            .unwrap();
+
+        let page = trace.since(0);
+        let kinds: Vec<crate::trace::EventKind> =
+            page.events.iter().map(|event| event.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                crate::trace::EventKind::RunStarted,
+                crate::trace::EventKind::ModelAsked,
+                crate::trace::EventKind::ToolStarted,
+                crate::trace::EventKind::ToolFinished,
+                crate::trace::EventKind::ModelAsked,
+                crate::trace::EventKind::RunFinished,
+            ]
+        );
+        let started = &page.events[2];
+        let finished = &page.events[3];
+        assert_eq!(started.run_id, finished.run_id);
+        assert_eq!(started.actor, "bot-1");
+        assert_eq!(started.action, "notes.txt");
+        assert_eq!(finished.action, started.action);
+        assert_eq!(finished.decision, "allowed");
+        assert_eq!(finished.risk, "R1");
+        // The result is in the model's conversation, never in the feed.
+        assert!(
+            page.events
+                .iter()
+                .all(|event| !event.action.contains("the-result-must-stay-out")
+                    && !event.tool.contains("the-result-must-stay-out")),
+            "{page:?}"
+        );
+        assert_eq!(page.run_id, None);
     }
 
     #[tokio::test]
@@ -4868,6 +4985,7 @@ mod tests {
                 ran: Mutex::new(Vec::new()),
             },
             pool: Some(store.pool()),
+            trace: None,
         };
         loop_
             .run_with(

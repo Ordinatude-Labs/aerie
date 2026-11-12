@@ -310,6 +310,7 @@ async fn turn(
         tools,
         executor,
         pool: Some(pool),
+        trace: None,
     };
     let facts = crate::ask::facts(pool).await;
     let system = format!(

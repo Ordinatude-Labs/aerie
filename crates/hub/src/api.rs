@@ -330,12 +330,19 @@ pub trait Api: Send + Sync {
         true
     }
 
-    /// Returns the store pool for the audit rows, or `None` when the caller
-    /// keeps no audit log.
+    /// Returns the store pool for the audit rows, or `None` when the caller keeps no audit log.
     ///
     /// The default keeps a test free of a store. The listener writes a row only
     /// when the pool is present.
     fn pool(&self) -> Option<&AnyPool> {
+        None
+    }
+
+    /// Returns the live run-event feed, when this hub keeps one.
+    ///
+    /// The trace is an in-memory read the window polls; a fake or a hub with no run has none, and
+    /// the route then says so instead of inventing events.
+    fn trace(&self) -> Option<&crate::trace::TraceLog> {
         None
     }
 
@@ -422,6 +429,8 @@ struct Hub {
     limiter: Limiter,
     /// The agent sessions, when an agent listener in this process owns them.
     sessions: Option<crate::session::SessionRegistry>,
+    /// The live run events a window polls while a turn is in flight.
+    trace: crate::trace::TraceLog,
 }
 
 impl Hub {
@@ -438,6 +447,7 @@ impl Hub {
             data_dir,
             limiter: Limiter::new(requests_per_minute),
             sessions: None,
+            trace: crate::trace::TraceLog::new(),
         }
     }
 
@@ -574,6 +584,10 @@ impl Api for Hub {
 
     fn allow_request(&self, key_id: &str) -> bool {
         self.limiter.allow(key_id)
+    }
+
+    fn trace(&self) -> Option<&crate::trace::TraceLog> {
+        Some(&self.trace)
     }
 
     async fn caller_for_loopback(&self) -> Result<Option<Caller>> {
@@ -1093,7 +1107,7 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         if method != "GET" {
             return method_not_allowed("the window's view is read only");
         }
-        return window_view(state, name, peer).await;
+        return window_view(state, name, target, peer).await;
     }
     if path.starts_with("/admin/") {
         // One write, and it is not the surface changing its mind: adding a provider needs a setup
@@ -2056,10 +2070,11 @@ pub const RENAME_PATH: &str = "/rename";
 /// The name is one of the admin reads — `status`, `teams`, `secrets`, `machines`, `desktops`,
 /// `jobs`, `audit`, `captures` — and the answer is the one the admin surface builds, so the two
 /// cannot disagree. `machine` is the exception: it is this computer's machine with the live session
-/// counted, which the admin surface cannot answer because it has no sessions. Nothing here writes:
-/// the admin surface's one write is not reachable through this prefix, and a `GET` is the only
-/// method the caller accepts.
-async fn window_view<A: Api>(state: &A, name: &str, peer: SocketAddr) -> Response {
+/// counted, which the admin surface cannot answer because it has no sessions. `trace` is the live
+/// run-event feed, which is process state rather than a store read; `?since=<id>` asks for the
+/// events after the last one the window drew. Nothing here writes: the admin surface's one write is
+/// not reachable through this prefix, and a `GET` is the only method the caller accepts.
+async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAddr) -> Response {
     if !peer.ip().is_loopback() {
         return error_response(
             ApiErrorCode::PolicyDenied,
@@ -2070,6 +2085,26 @@ async fn window_view<A: Api>(state: &A, name: &str, peer: SocketAddr) -> Respons
     // the prefix reach a route it was not meant to name.
     if name.is_empty() || name.contains('/') {
         return error_response(ApiErrorCode::NotFound, "no such window surface");
+    }
+    // The live run feed is process state rather than a store read: a hub with no store still has a
+    // trace, and a hub that keeps none says so. `since` is the last event the caller has seen.
+    if name == "trace" {
+        let Some(trace) = state.trace() else {
+            return error_response(ApiErrorCode::NotFound, "this hub keeps no live trace");
+        };
+        let since = match query_value(path_query(target), "since") {
+            None => 0,
+            Some(value) => match value.parse::<u64>() {
+                Ok(id) => id,
+                Err(_) => {
+                    return error_response(
+                        ApiErrorCode::InvalidRequest,
+                        "since is not an event id",
+                    );
+                }
+            },
+        };
+        return json_response(200, &trace.since(since));
     }
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no window surface");
@@ -3005,6 +3040,11 @@ async fn tools_turn<A: Api>(
         tools: crate::tools::catalogue(),
         executor,
         pool: Some(pool),
+        // The live feed the window reads while this turn runs. The actor is the bot that owns the
+        // turn, so every event can be attributed without the window guessing from a colour.
+        trace: state
+            .trace()
+            .map(|log| crate::trace::TraceSink::new(log, &bot.name)),
     };
     match tool_loop.run(messages).await {
         Ok(turn) => Some(Response {
@@ -5318,6 +5358,8 @@ mod tests {
         project: Option<String>,
         /// True when this fake trusts a loopback peer as the owner (ADR 0032).
         loopback: bool,
+        /// The live feed, when a test reads the window's trace route.
+        trace: Option<crate::trace::TraceLog>,
     }
 
     /// A provider endpoint on loopback that [`crate::provider::call`] can reach.
@@ -5338,6 +5380,7 @@ mod tests {
                 usage: aerie_llm::TokenUsage::default(),
                 project: None,
                 loopback: false,
+                trace: None,
             }
         }
     }
@@ -5449,6 +5492,10 @@ mod tests {
 
         fn pool(&self) -> Option<&AnyPool> {
             self.pool.as_ref()
+        }
+
+        fn trace(&self) -> Option<&crate::trace::TraceLog> {
+            self.trace.as_ref()
         }
     }
 
@@ -7166,6 +7213,7 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
         });
         let options = Arc::new(canonical_options(Options::default()).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
@@ -7359,6 +7407,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_window_reads_the_trace_after_an_id_and_refuses_a_bad_one() {
+        // The route is a read of process state, not a store read, and `since` is the last event the
+        // window drew. A malformed id is refused rather than silently treated as zero.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let trace = crate::trace::TraceLog::with_capacity(16);
+        let run = trace.start_run("bot-1");
+        trace.model_asked(&run, "bot-1");
+        trace.tool_started(&run, "bot-1", "read_file", "notes.txt");
+        trace.tool_finished(&run, "bot-1", "read_file", "notes.txt", "allowed", "R0");
+        trace.finish_run(&run, "bot-1");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = Fake::with_reply("unused");
+        state.pool = Some(store.pool().clone());
+        state.trace = Some(trace);
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
+
+        let (status, body) = send(address, &head("GET", "/window/trace", None, 0), b"").await;
+        assert_eq!(status, 200, "{body}");
+        let events = body["events"].as_array().unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["kind"], "run.started");
+        assert_eq!(events[2]["action"], "notes.txt");
+        assert_eq!(body["truncated"], false);
+        assert!(body["run_id"].is_null(), "the run finished: {body}");
+
+        // Only what came after the id, in order.
+        let (status, body) =
+            send(address, &head("GET", "/window/trace?since=3", None, 0), b"").await;
+        assert_eq!(status, 200, "{body}");
+        let events = body["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["id"], 4);
+        assert_eq!(events[1]["id"], 5);
+        assert_eq!(events[1]["kind"], "run.finished");
+
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/trace?since=not-a-number", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn the_window_view_refuses_a_write_and_an_unknown_surface() {
         let (store, address) = window_listener().await;
         let (status, body) = send(address, &head("POST", "/window/teams", None, 0), b"").await;
@@ -7376,13 +7476,15 @@ mod tests {
     #[test]
     fn the_window_view_is_loopback_only() {
         // The refusal is the peer address, and it happens before the store is touched, so a remote
-        // caller cannot read the fleet through the window's prefix.
+        // caller cannot read the fleet or the live trace through the window's prefix.
         let remote: SocketAddr = "192.0.2.10:40000".parse().unwrap();
         let fake = Fake::with_reply("unused");
-        let response = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
-            .unwrap()
-            .block_on(window_view(&fake, "status", remote));
+            .unwrap();
+        let response = runtime.block_on(window_view(&fake, "status", "", remote));
+        assert_eq!(response.status, 403);
+        let response = runtime.block_on(window_view(&fake, "trace", "", remote));
         assert_eq!(response.status, 403);
     }
 
@@ -7632,6 +7734,7 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8102,6 +8205,7 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8219,6 +8323,7 @@ mod tests {
             usage,
             project: Some(project.to_owned()),
             loopback: false,
+            trace: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8280,6 +8385,7 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: Some("acme".to_owned()),
             loopback: false,
+            trace: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8474,6 +8580,7 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8541,6 +8648,7 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8768,6 +8876,7 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8852,6 +8961,7 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8902,6 +9012,7 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8946,6 +9057,7 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9197,6 +9309,7 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
         });
         let options = Options {
             ui_dir: None,
