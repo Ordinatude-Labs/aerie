@@ -134,6 +134,13 @@ it is wanted, is a third slice behind a feature flag.
   it drops below 20 fps.
 - Every node has a keyboard focus and a text label; urgency and state are words, not only colour.
 
+## Broadcast
+
+The same scene can be rendered as a read-only live stream for Plex, an IPTV app, a smart TV, or a
+tablet. The transport choice is in [hub-broadcast.md](hub-broadcast.md): LL-HLS for the universal
+stream, and an HDHomeRun-compatible MPEG-TS endpoint for Plex Live TV. The broadcast is a fixed
+director's cut, not the interactive orbit.
+
 ## Open questions
 
 - Is a client a machine or a person's device? The map should not imply that a person is a process.

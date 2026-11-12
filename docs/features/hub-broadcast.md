@@ -1,0 +1,148 @@
+# Hub broadcast
+
+Status: design.
+
+The hub view is something a person opens. A **broadcast** is the same scene as a read-only live
+stream that Plex, a smart TV, a tablet, or a browser can subscribe to. It is a director's cut of the
+map: no orbit controls on the TV, no buttons, no writes. The interactive view stays in the desktop
+window.
+
+## What a viewer should be able to do
+
+- Open one stable URL and watch the hub, bots, messages, and terminals.
+- Watch on a TV through Plex, an IPTV app, or a native HLS player.
+- Watch on a tablet or browser at lower latency when that matters.
+- Never control a bot, approve a command, or read a secret value from the stream.
+
+## Native streams, honestly
+
+A smart TV does not browse to an arbitrary video URL and play it without an app. The practical
+"native" path is the **protocol the app or Plex client already plays**, and the player is Plex, an
+IPTV app, VLC, or a browser.
+
+| Output | Plex Live TV | Tizen / webOS | Android / Google TV | Apple TV | Roku | Browser / tablet | Typical latency | Use it? |
+|---|---|---|---|---|---|---|---|---|
+| **HLS / LL-HLS** (`.m3u8`) | Indirect: Plex clients can play HLS, but Live TV wants a tuner | Native HLS; needs an app to open the URL | ExoPlayer; yes | Native HLS | HLS; yes | Safari native, others through hls.js | 6–20 s; LL-HLS 2–5 s | **Yes, primary** |
+| **MPEG-TS over HTTP** (HDHomeRun emulation) | **Yes, native tuner** | Not a generic TV format; via VLC/IP-TV app | Via VLC; not system player | No native | Via an app | VLC / IP-TV apps | 2–5 s | **Yes, for Plex** |
+| **MPEG-DASH** (`.mpd`) | No | Not officially; HLS is the listed protocol | Yes, common | No | Limited | dash.js | 4–10 s | Optional; HLS covers it |
+| **WebRTC** | No | No native | Some apps | No native | No native | Yes, browser/tablet | < 1 s | Optional, for low latency |
+| **RTSP / RTP** | No | Some IP-TV apps; not system | Via VLC | No native | Via an app | VLC | 1–3 s | Optional, surveillance clients |
+| **MJPEG over HTTP** | No | No | Via browser/app | No | No | Yes | < 1 s | Debug only; high bitrate |
+| **RTMP** | No | No | No | No | No | No (ingest) | — | Contribution only |
+| **SRT / NDI** | No | No | No | No | No | SRT player / NDI tools | — | Production only |
+
+**The short answer:** serve **LL-HLS** as the universal stream, and serve **MPEG-TS through an
+HDHomeRun-compatible endpoint** for Plex's native Live TV path. DASH and WebRTC are optional; RTMP,
+SRT, and NDI are not viewer formats for this product.
+
+## Plex
+
+Plex Live TV & DVR does not accept an arbitrary M3U or HLS URL as a tuner. Its supported network
+tuner is HDHomeRun. The reliable options are:
+
+1. **Implement the HDHomeRun HTTP API ourselves** (recommended).
+   - `GET /discover.json` — device id, friendly name, model, firmware, tuner count, base URL,
+     lineup URL.
+   - `GET /lineup_status.json` — progress and scan state.
+   - `GET /lineup.json` — one channel, `Aerie Hub`, with its stream URL.
+   - `GET /auto/v<channel>` or `/stream/<id>` — an MPEG-TS stream over HTTP.
+   - Optionally `GET /xmltv.xml` — a 24/7 programme block so the guide has a name.
+   Plex sees a network tuner, tunes the one channel, and plays MPEG-TS. A Plex Pass is required for
+   Live TV & DVR.
+
+2. **HLS + xTeVe/Threadfin** as a fallback. It emulates HDHomeRun in front of an M3U/HLS source.
+   It works, but it is another process and another failure point. We should not require it if the
+   tuner endpoint is small enough to implement.
+
+Plex clients play MPEG-TS directly from a tuner; the server may transcode. Do not promise an HLS
+"Plex channel" — that is not the native Live TV path.
+
+## Smart TVs and tablets
+
+- **HLS** is the common substrate. Tizen and webOS list HLS as their live format; Android/Google TV
+  and Apple TV play it; Roku and browsers play it. The viewer still needs Plex, an IP-TV app, VLC,
+  or a browser. A generic TV cannot "subscribe" to a URL by itself.
+- **DASH** is viable on Android/Google TV, but not the safer choice for a mixed house.
+- **WebRTC** is the low-latency choice for a tablet/browser, not a TV-native one.
+- **RTSP** is for VLC or a surveillance-style client; not Plex and not a TV system player.
+- **MJPEG** is a diagnostic view, not a television stream.
+
+## The rendered scene
+
+The broadcast renderer subscribes to the same hub event stream as the native hub view. It renders a
+fixed camera, not an interactive one:
+
+- **Overview** (default): the 2D hub map, 720p, 10–15 fps, H.264 + silent AAC. One encoder serves
+  every viewer.
+- **Focus** (optional): follows the bot that most recently acted. A TV cannot select a bot; the
+  renderer chooses.
+- **Orbit** (optional): a slow, fixed 3D orbit. Default off; 2D is more legible on a TV and cheaper.
+- **Overlay**: the installation's name, live/offline state, the active bot and its last tool, and a
+  clock. No prompt text, no result content, no secret values.
+- **Command privacy**: default to the tool and decision (`run · allowed · R0`), not the raw argv.
+  An operator stream may show a clipped action with explicit opt-in; a TV stream should not.
+
+The stream is read-only. The viewer cannot click, approve, start a container, or change a model.
+
+## Encoding and cost
+
+The transport is cheap. The encoder is the cost.
+
+- **HLS**: 1–2 second segments, fMP4 or MPEG-TS. LL-HLS parts at 0.5 s if the player supports it.
+- **Encoder**: H.264 is the lowest common denominator for Plex, TVs, and browsers. Use `x264` at
+  `ultrafast`/720p/10–15 fps, or the platform hardware encoder when it exists. One process, one
+  encode, many viewers.
+- **No GPU by default**: software H.264 keeps the local model's GPU free. The 3D scene is still
+  software-projected; the broadcast does not start an OpenGL/wgpu context.
+- **Idle stops**: no viewers, no segment, no encoder. A viewer count and a 30-second linger are
+  enough.
+- **Packaging**: a separate `aerie-broadcast` process is the clean first slice. It renders frames
+  and pipes them to `ffmpeg` (or an embedded encoder) and serves HLS/MPEG-TS. The main desktop window
+  does not gain a media dependency. If one binary is required, an embedded H.264 encoder is a
+  licensing and supply-chain decision of its own.
+
+## Transport and access
+
+- Serve on the LAN or Tailscale address, not the public internet by default.
+- **A separate read-only token** for a TV or tablet: scoped to the stream and the guide, rotatable,
+  never the hub API key. A token in the URL is acceptable for a LAN TV; prefer a signed path that
+  can be revoked.
+- The tuner discovery endpoint may be readable on the LAN; the stream URL still carries a token.
+  Bind the broadcast listener to the same private interface as the hub.
+- No CORS wildcard. HLS playlists and segments allow the origins that need them.
+- Rate-limit connections per token; cap concurrent viewers; a TV left on must not exhaust the
+  encoder or the hub.
+- The stream never includes a secret value, a tool result, or a raw command by default.
+
+## Acceptance criteria
+
+- A Plex server can add the HDHomeRun-compatible tuner, see one channel, and play it as MPEG-TS with
+  a Plex Pass.
+- A tablet can open the LL-HLS URL and watch without an app-specific plugin.
+- The broadcast shows the same bot states and tool decisions as the desktop hub view within two
+  seconds, and never shows a step that did not happen.
+- The stream is read-only; a viewer has no route to a write, an approval, or a secret.
+- No viewers means no encoder and no segment writes. The default stream uses software rendering and
+  no GPU context.
+- A command's argv is hidden by default; the tool and decision are visible.
+- The hub can revoke a TV token without restarting the hub.
+
+## First slice
+
+1. Event stream and a shared scene snapshot (already the hub view prerequisite).
+2. `aerie-broadcast` rendering the 2D overview to raw frames; `ffmpeg` optional.
+3. HLS output and an LL-HLS playlist.
+4. HDHomeRun discovery/lineup/stream endpoints with one channel and a token.
+5. XMLTV guide with one programme.
+6. A read-only token in Settings → Broadcast, with a revoke action and a viewer count.
+
+## Open questions
+
+- Is a second channel (Focus, Orbit) worth the encoder cost, or is one director's cut enough?
+- Does the Plex tuner need to answer SSDP/broadcast discovery, or is manual IP entry acceptable?
+- Do we bundle an encoder, require `ffmpeg`, or ship a separate download? This is the main packaging
+  decision.
+- Does the stream show bot names and task titles to a TV in a shared room, or only counts and
+  states? Default to the safer overlay.
+- Is a TV stream a feature of the hub or a separate local service? The former is simpler to secure;
+  the latter keeps the media dependency out of the hub binary.
