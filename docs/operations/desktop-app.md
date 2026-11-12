@@ -30,12 +30,21 @@ Three columns around a conversation, and nothing to navigate to:
 |---|---|
 | Left, **Bots** | The personas. A conversation is held with one, so this is the navigation; the box at the foot of the column adds one |
 | Middle, the **conversation** | Always there. Chat is not a page: it is the thing the window is for. A message sent while a reply is running waits in the hub's queue, and the line under the composer says how many and what the conversation costs in context tokens, red at 90 % of the model's window |
-| Right, **Files** and **Secrets** | The selected bot's. Files is the data directory and what is in it, with sizes, read from this machine. Secrets is every secret that bot may reach, each labelled with the vault it lives in |
-| Top left, **☰** | Settings: the provider and its key, the installation's name and address, the master key's method, **Security**, and **Teams** |
+| Right, **Context** | The selected bot's context in four tabs: **Overview** (its computer and run, plus any squad, board, workspace, or routine surfaces), **Files**, **Secrets**, and **Messages**. Each tab carries a count when it has one. Files is the data directory and what is in it, with sizes, read from this machine. Secrets is every secret that bot may reach, each labelled with the vault it lives in |
+| Top left, **☰** | Settings, with a left navigation: **Providers**, **Models**, **Work**, **Network**, **Teams**, **Security**, **Management**, and **Advanced** |
 | Footer | Status, as a line: the hub's address, whether it has an owner, where the key lives, and where the data directory is |
 
 The right column and the bot column fold away below 720 logical pixels; the bot list becomes a picker
 in the top bar, and the panels are on the settings page (ADR 0031).
+
+Settings is the whole body while it is open: a left navigation chooses one section, only that section
+is drawn, and the content column is capped at 780 logical pixels with the section name above the
+scroll and **Back to chat** always available. On a phone the navigation becomes a picker above the
+same content. **Management** holds two independent options, both off by default: the **Manager
+dashboard**, with the cost overlay that follows it, and the **Live broadcast**. The manager is the
+installation's owner in v1, turning either on is audited, and turning the broadcast off revokes the TV
+token. They are drawn from the hub's state and are shown disabled, with one line saying why, until the
+management route is wired.
 
 ## The composer
 
@@ -50,6 +59,9 @@ One box, because a message is often more than one line and often has a document 
 - **The picker chooses the model.** Index 0 is *Auto*, which asks the router for the cheapest capable
   model. A name asks for that model on this message only; the grants, the residency requirement, and
   the budget still decide, so a name is a request and not a way around a rule.
+- **The permission control says “Ask before tools” or “Allow all tools”**, and it stays in the
+  composer so a mode that removes the question never removes the evidence. Attach, permission, and
+  send are at least 44 logical pixels on touch and carry accessible labels.
 - A session with no desktop portal cannot open a dialog, so the `+` is disabled and a path can be
   typed instead.
 
