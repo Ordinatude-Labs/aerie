@@ -1062,6 +1062,23 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         }
         return rename(state, raw, end, peer).await;
     }
+    if path == crate::management::PATH {
+        let Some(pool) = state.pool() else {
+            return error_response(
+                ApiErrorCode::NotFound,
+                "this hub has no management switches",
+            );
+        };
+        let answer = crate::management::answer(
+            pool,
+            method,
+            &headers,
+            raw.get(end..).unwrap_or_default(),
+            peer,
+        )
+        .await;
+        return json_response(answer.status, &answer.body);
+    }
     if path == crate::provider_config::PATH {
         return providers_route(state, method, raw, end, options, peer).await;
     }

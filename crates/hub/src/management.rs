@@ -1,0 +1,332 @@
+//! The two switches the owner changes: the management dashboard and the broadcast.
+//!
+//! `GET /window/management` is what Settings draws, and `POST` is the one place
+//! the switches move. Both are loopback only, like the window's other surfaces:
+//! the person who may start a stream to a television is at the machine that runs
+//! the hub. A body naming an API key is refused even on loopback, because a bot
+//! holds a key and this route changes what the installation exposes.
+//!
+//! This slice only records the switches. It starts no dashboard process and no
+//! ffmpeg, and it opens no stream listener; those read the stored row when they
+//! are built.
+
+use std::net::SocketAddr;
+
+use aerie_core::AerieError;
+use aerie_openai_api::{ApiError, ApiErrorCode};
+use aerie_store::management::{Action, CHANGE_RULE, Settings};
+use sqlx::AnyPool;
+
+use crate::admin_api::Answer as HttpAnswer;
+
+/// The path the settings card reads and writes.
+pub const PATH: &str = "/window/management";
+
+/// Answers one read or one change.
+///
+/// Every refusal is an [`HttpAnswer`], because the listener has already decided
+/// this is the route and the caller needs the reason in the body rather than a
+/// dropped connection.
+pub async fn answer(
+    pool: &AnyPool,
+    method: &str,
+    headers: &[&str],
+    body: &[u8],
+    peer: SocketAddr,
+) -> HttpAnswer {
+    if !peer.ip().is_loopback() {
+        return refusal(
+            ApiErrorCode::PolicyDenied,
+            "the management switches are read and changed at the machine the hub runs on",
+        );
+    }
+    match method {
+        "GET" => match aerie_store::management::read(pool).await {
+            Ok(settings) => snapshot(&settings, None),
+            Err(error) => store_refusal(&error),
+        },
+        "POST" => change(pool, headers, body).await,
+        other => refusal(
+            ApiErrorCode::MethodNotAllowed,
+            format!("use GET or POST for the management switches, not {other}"),
+        ),
+    }
+}
+
+/// Answers one requested change.
+async fn change(pool: &AnyPool, headers: &[&str], body: &[u8]) -> HttpAnswer {
+    // A bot reaches the hub with an API key. The window does not carry one (ADR
+    // 0032), so a bearer credential on this route is a caller that is not the
+    // owner at the window, and it cannot move a switch.
+    if headers.iter().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
+    }) {
+        return refusal(
+            ApiErrorCode::PolicyDenied,
+            "the management switches are changed by the owner at the window; an API key cannot change them",
+        );
+    }
+    #[derive(serde::Deserialize)]
+    struct Request {
+        action: String,
+        #[serde(default)]
+        scope: Option<String>,
+    }
+    let Ok(request) = serde_json::from_slice::<Request>(body) else {
+        return refusal(
+            ApiErrorCode::InvalidRequest,
+            "the body is not a management change: it needs an action and an optional scope",
+        );
+    };
+    let action = match Action::parse(&request.action) {
+        Ok(action) => action,
+        Err(error) => return store_refusal(&error),
+    };
+    // The owner is the loopback user. A hub with no owner has nobody to attribute
+    // the change to, and remains private.
+    let Ok(owner) = aerie_store::bootstrap::current_owner(pool).await else {
+        return refusal(
+            ApiErrorCode::PolicyDenied,
+            "this hub has no owner, so no one may change the management switches",
+        );
+    };
+    match aerie_store::management::change(
+        pool,
+        action,
+        request.scope.as_deref(),
+        &owner.user_id.to_string(),
+    )
+    .await
+    {
+        Ok(changed) => snapshot(&changed.settings, changed.broadcast_token.as_deref()),
+        Err(error) => store_refusal(&error),
+    }
+}
+
+/// Builds the JSON the card draws.
+///
+/// The plaintext token is present only in the answer to the enable that minted
+/// it. A read has no such argument, so a token cannot leak through this route.
+fn snapshot(settings: &Settings, token: Option<&str>) -> HttpAnswer {
+    let mut body = serde_json::json!({
+        "dashboard_enabled": settings.dashboard_enabled,
+        "broadcast_enabled": settings.broadcast_enabled,
+        "broadcast_scope": settings.broadcast_scope.as_str(),
+        "broadcast_token_present": settings.broadcast_token_present,
+        "change_rule": CHANGE_RULE,
+        "updated_at": settings.updated_at,
+        "updated_by": settings.updated_by,
+    });
+    if let Some(token) = token {
+        body["broadcast_token"] = serde_json::Value::String(token.to_owned());
+    }
+    HttpAnswer { status: 200, body }
+}
+
+/// Turns a storage or validation error into the API's error shape.
+fn store_refusal(error: &AerieError) -> HttpAnswer {
+    let code = match error.code() {
+        "invalid" => ApiErrorCode::InvalidRequest,
+        "policy_denied" => ApiErrorCode::PolicyDenied,
+        "not_found" => ApiErrorCode::NotFound,
+        _ => {
+            tracing::error!(%error, "the management switches failed");
+            ApiErrorCode::Internal
+        }
+    };
+    refusal(code, error.message())
+}
+
+/// Builds one refusal.
+fn refusal(code: ApiErrorCode, message: impl Into<String>) -> HttpAnswer {
+    let body = serde_json::to_value(ApiError::new(code, message))
+        .unwrap_or_else(|_| serde_json::json!({"error": {"message": "the request failed"}}));
+    HttpAnswer {
+        status: code.http_status(),
+        body,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aerie_store::Store;
+
+    const LOOPBACK: &str = "127.0.0.1:40000";
+    const REMOTE: &str = "192.0.2.10:40000";
+
+    async fn store_with_owner() -> Store {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        store
+    }
+
+    fn peer(address: &str) -> SocketAddr {
+        address.parse().unwrap()
+    }
+
+    async fn send(store: &Store, method: &str, body: &str, address: &str) -> HttpAnswer {
+        answer(store.pool(), method, &[], body.as_bytes(), peer(address)).await
+    }
+
+    #[tokio::test]
+    async fn a_fresh_installation_reads_as_off() {
+        let store = store_with_owner().await;
+        let answer = send(&store, "GET", "", LOOPBACK).await;
+        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        assert_eq!(answer.body["dashboard_enabled"], false);
+        assert_eq!(answer.body["broadcast_enabled"], false);
+        assert_eq!(answer.body["broadcast_scope"], "lan");
+        assert_eq!(answer.body["broadcast_token_present"], false);
+        assert_eq!(answer.body["change_rule"], CHANGE_RULE);
+        assert!(answer.body.get("broadcast_token").is_none());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_owner_turns_the_dashboard_on_from_loopback() {
+        let store = store_with_owner().await;
+        let answer = send(&store, "POST", r#"{"action":"dashboard-on"}"#, LOOPBACK).await;
+        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        assert_eq!(answer.body["dashboard_enabled"], true);
+        assert_eq!(answer.body["broadcast_enabled"], false);
+        assert!(answer.body.get("broadcast_token").is_none());
+
+        let read = send(&store, "GET", "", LOOPBACK).await;
+        assert_eq!(read.body["dashboard_enabled"], true);
+        let audit: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT action, actor_user_id FROM audit_events ORDER BY id")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].0, aerie_store::management::CHANGED_EVENT);
+        assert!(audit[0].1.is_some());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_broadcast_token_comes_back_once_and_never_on_a_read() {
+        let store = store_with_owner().await;
+        let answer = send(
+            &store,
+            "POST",
+            r#"{"action":"broadcast-on","scope":"public"}"#,
+            LOOPBACK,
+        )
+        .await;
+        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        assert_eq!(answer.body["broadcast_enabled"], true);
+        assert_eq!(answer.body["broadcast_scope"], "public");
+        assert_eq!(answer.body["broadcast_token_present"], true);
+        let token = answer.body["broadcast_token"]
+            .as_str()
+            .expect("the enable returns the token")
+            .to_owned();
+        assert!(token.starts_with("aerie-broadcast-"));
+
+        for _ in 0..2 {
+            let read = send(&store, "GET", "", LOOPBACK).await;
+            assert_eq!(read.body["broadcast_token_present"], true);
+            assert!(
+                read.body.get("broadcast_token").is_none(),
+                "a read returned the plaintext token"
+            );
+            assert!(!read.body.to_string().contains(&token));
+        }
+
+        let disabled = send(&store, "POST", r#"{"action":"broadcast-off"}"#, LOOPBACK).await;
+        assert_eq!(disabled.status, 200);
+        assert_eq!(disabled.body["broadcast_enabled"], false);
+        assert_eq!(disabled.body["broadcast_token_present"], false);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_action_is_refused_with_a_sentence() {
+        let store = store_with_owner().await;
+        let answer = send(&store, "POST", r#"{"action":"broadcast-maybe"}"#, LOOPBACK).await;
+        assert_eq!(answer.status, 400);
+        let message = answer.body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("broadcast-maybe"), "{message}");
+        assert!(message.contains("dashboard-off"), "{message}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_remote_peer_cannot_read_or_change() {
+        let store = store_with_owner().await;
+        for method in ["GET", "POST"] {
+            let answer = send(&store, method, r#"{"action":"dashboard-on"}"#, REMOTE).await;
+            assert_eq!(answer.status, 403, "{method}: {:?}", answer.body);
+        }
+        assert_eq!(
+            aerie_store::management::read(store.pool())
+                .await
+                .unwrap()
+                .dashboard_enabled,
+            false
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_bot_with_a_key_cannot_move_a_switch_even_on_loopback() {
+        let store = store_with_owner().await;
+        let answer = answer(
+            store.pool(),
+            "POST",
+            &["Authorization: Bearer aerie-bot-key"],
+            br#"{"action":"broadcast-on"}"#,
+            peer(LOOPBACK),
+        )
+        .await;
+        assert_eq!(answer.status, 403, "{:?}", answer.body);
+        assert!(
+            !aerie_store::management::read(store.pool())
+                .await
+                .unwrap()
+                .broadcast_enabled
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_hub_with_no_owner_stays_private() {
+        let store = Store::open_memory().await.unwrap();
+        let answer = send(&store, "POST", r#"{"action":"dashboard-on"}"#, LOOPBACK).await;
+        assert_eq!(answer.status, 403, "{:?}", answer.body);
+        assert!(
+            !aerie_store::management::read(store.pool())
+                .await
+                .unwrap()
+                .dashboard_enabled
+        );
+        store.close().await;
+    }
+
+    /// The scope is validated rather than stored as typed.
+    #[tokio::test]
+    async fn an_invalid_scope_is_refused() {
+        let store = store_with_owner().await;
+        let answer = send(
+            &store,
+            "POST",
+            r#"{"action":"broadcast-on","scope":"internet"}"#,
+            LOOPBACK,
+        )
+        .await;
+        assert_eq!(answer.status, 400, "{:?}", answer.body);
+        assert_eq!(
+            aerie_store::management::read(store.pool())
+                .await
+                .unwrap()
+                .broadcast_scope,
+            aerie_store::management::Scope::Lan
+        );
+        store.close().await;
+    }
+}

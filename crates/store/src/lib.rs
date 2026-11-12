@@ -59,6 +59,7 @@ pub mod lab;
 pub mod leases;
 pub mod mail;
 pub mod mailbox;
+pub mod management;
 pub mod master_key;
 pub mod membership;
 pub mod memory;
