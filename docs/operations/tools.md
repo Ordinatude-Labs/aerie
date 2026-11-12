@@ -29,6 +29,7 @@ what runs. Three statements, and everything below follows from them:
 | `schedule_list` | The bot's own scheduled tasks | R0 | no |
 | `write_file` | A file in the bot's workspace | R1 | no |
 | `run` | A command in the bot's container | R1 | no |
+| `run_subtask` | One text task on a cheaper model | R1 | no; refused when delegation is off |
 | `run_host` | A command on this machine | the action's class | **yes for R2/R3** |
 | `schedule_create` | A task that will run later | R2 | **yes** |
 

@@ -299,6 +299,7 @@ async fn turn(
         memory: false,
         consent: std::time::Duration::from_secs(crate::api::CARD_WAIT_SECS),
         timeout: std::time::Duration::from_secs(crate::api::TOOL_TIMEOUT_SECS),
+        delegation: false,
     };
     let executor = Guarded {
         admin: &admin,
@@ -755,6 +756,7 @@ mod tests {
             memory: false,
             consent: std::time::Duration::from_secs(1),
             timeout: std::time::Duration::from_secs(1),
+            delegation: false,
         };
         let guarded = Guarded {
             admin: &admin,

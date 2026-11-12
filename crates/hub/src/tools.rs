@@ -202,6 +202,34 @@ pub fn catalogue() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "run_subtask".to_owned(),
+            description: "Delegate one small, text-only task to a cheaper model: summarise, \
+                          classify, extract, draft, review briefly, check a format, synthesize \
+                          supplied material, or translate. It has no tools, cannot write, cannot \
+                          start a job, and cannot delegate further, and it returns text."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": aerie_store::subtasks::KINDS,
+                        "description": "What kind of small task this is."
+                    },
+                    "input": {
+                        "type": "string",
+                        "description": "The text to work on."
+                    },
+                    "budget_micros": {
+                        "type": "integer",
+                        "description": "The most it may cost, in millionths of a dollar. Zero is no ceiling."
+                    }
+                },
+                "required": ["kind", "input"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
             name: "run_host".to_owned(),
             description: "Run a command on this machine, outside the container. It needs a person's \
                           permission every time, unless they have allowed it, and a refusal is one \
@@ -775,6 +803,11 @@ pub struct Admin {
     pub consent: std::time::Duration,
     /// How long one call may take.
     pub timeout: std::time::Duration,
+    /// Whether this turn may delegate typed work to a cheaper model.
+    ///
+    /// The design's default is on when cost-aware routing is on; a routine that is read-only has no
+    /// reason to spend on a second model, so it sets this to false.
+    pub delegation: bool,
 }
 
 impl Admin {
@@ -791,6 +824,7 @@ impl Admin {
             memory: self.memory,
             consent: self.consent,
             timeout: self.timeout,
+            delegation: self.delegation,
         }
     }
 
@@ -1766,6 +1800,61 @@ impl Admin {
     /// requests, so `remember` lands without a card there. That is full permissions meaning what it
     /// says rather than this tool forgetting to ask — R2 and R3 still card in every mode
     /// (§7.49.274).
+    /// Runs one typed, tool-less subtask on a cheaper model.
+    ///
+    /// This is the one tool that spends on a second model call. It is allowed without a card when
+    /// delegation is on — the design's standing preference — and it can touch nothing else: the
+    /// subtask row has no tool subset and the runner passes no catalogue.
+    async fn run_subtask(&self, arguments: &serde_json::Value) -> Outcome {
+        if !self.delegation {
+            return Outcome::refused(
+                "subtask delegation is off for this turn; do the work here instead",
+            );
+        }
+        let Some(gate) = &self.gate else {
+            return Outcome::refused(
+                "a subtask needs the store that holds its row, and this turn has none",
+            );
+        };
+        let Some(kind) = arguments["kind"].as_str() else {
+            return Outcome::refused("run_subtask needs `kind`");
+        };
+        let Some(input) = arguments["input"].as_str() else {
+            return Outcome::refused("run_subtask needs `input`");
+        };
+        let budget_micros = arguments["budget_micros"].as_i64().unwrap_or(0);
+        let task = crate::subtask::run(
+            &gate.pool,
+            &self.data_dir,
+            &aerie_store::subtasks::New {
+                kind,
+                input,
+                // The loop does not know the conversation identifier, and a subtask without one is
+                // still a row a person can list; the tree in the window is a later surface.
+                parent_conversation: None,
+                parent_subtask: None,
+                budget_micros,
+            },
+        )
+        .await;
+        match task {
+            Ok(task) if task.status == "done" => Outcome {
+                content: task.output,
+                decision: Decision::Allowed,
+                risk: String::new(),
+            },
+            Ok(task) => Outcome::refused(format!(
+                "the subtask did not finish: {}",
+                if task.error.is_empty() {
+                    task.status
+                } else {
+                    task.error
+                }
+            )),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
     async fn remember(&self, arguments: &serde_json::Value) -> Outcome {
         let Some(gate) = self.gate.as_ref() else {
             return Outcome::refused("this hub has no store to keep a memory in");
@@ -2148,6 +2237,7 @@ impl Admin {
             memory: false,
             consent: self.consent,
             timeout: self.timeout,
+            delegation: self.delegation,
         };
         // `None` and not the empty image: this is the tool that means the host.
         // An R2/R3 host command needs a per-action approval when it reaches the machine's queue, and
@@ -2880,6 +2970,7 @@ impl Admin {
         };
         match call.name.as_str() {
             "run" => self.run_command(&arguments).await,
+            "run_subtask" => self.run_subtask(&arguments).await,
             "read_file" => self.read(&arguments).await,
             "write_file" => self.write(&arguments).await,
             "run_host" => self.run_on_host(&arguments).await,
@@ -3754,10 +3845,10 @@ mod tests {
         let tools = catalogue();
         assert_eq!(
             tools.len(),
-            22,
-            "four in the container, one on this machine, two that schedule work, three that \
-             touch memory, two in the mailbox, four on the board, three in the shared workspace, \
-             and three on a connector"
+            23,
+            "four in the container, one on this machine, one delegated to a cheaper model, two \
+             that schedule work, three that touch memory, two in the mailbox, four on the board, \
+             three in the shared workspace, and three on a connector"
         );
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         names.sort_unstable();
@@ -3779,6 +3870,7 @@ mod tests {
                 "remember",
                 "run",
                 "run_host",
+                "run_subtask",
                 "schedule_create",
                 "schedule_list",
                 "send_message",
@@ -3795,6 +3887,8 @@ mod tests {
             // wrong one every time.
             let where_it_acts = match tool.name.as_str() {
                 "run_host" => "this machine",
+                // A subtask touches no machine and no file: it is one call to a cheaper model.
+                "run_subtask" => "cheaper model",
                 // A memory is not a file: it is a row the bot owns, and the sentence says so.
                 "remember" | "recall" | "forget" => "memory",
                 // The mailbox is the installation, not the filesystem: a message names a bot or the
@@ -3845,7 +3939,35 @@ mod tests {
             memory: false,
             consent: std::time::Duration::from_secs(5),
             timeout: std::time::Duration::from_secs(5),
+            delegation: false,
         }
+    }
+
+    #[tokio::test]
+    async fn run_subtask_needs_delegation_on_and_a_store_to_hold_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = admin(dir.path());
+        let call = ToolCall {
+            id: "1".to_owned(),
+            name: "run_subtask".to_owned(),
+            arguments: r#"{"kind":"summarize","input":"summarise this"}"#.to_owned(),
+        };
+        agent.delegation = false;
+        let refused = Executor::run(&agent, &call).await;
+        assert_eq!(refused.decision, Decision::Refused);
+        assert!(
+            refused.content.contains("off for this turn"),
+            "{}",
+            refused.content
+        );
+        agent.delegation = true;
+        let without_store = Executor::run(&agent, &call).await;
+        assert_eq!(without_store.decision, Decision::Refused);
+        assert!(
+            without_store.content.contains("store"),
+            "{}",
+            without_store.content
+        );
     }
 
     #[test]

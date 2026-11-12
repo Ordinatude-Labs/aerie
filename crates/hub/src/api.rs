@@ -2995,6 +2995,7 @@ async fn tools_turn<A: Api>(
         memory: memory_on,
         consent: std::time::Duration::from_secs(CARD_WAIT_SECS),
         timeout: std::time::Duration::from_secs(TOOL_TIMEOUT_SECS),
+        delegation: true,
     };
     let tool_loop = crate::tools::Loop {
         config: &config,

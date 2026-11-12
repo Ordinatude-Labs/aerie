@@ -46,6 +46,13 @@ pub fn risk_of(tool: &str) -> Why {
             class: RiskClass::R1,
             reason: "runs in the bot's own container",
         },
+        // A subtask is one model call on a cheaper model: it touches nothing on the machine, writes no
+        // file, and starts no job. It costs money like any model call, which the budget bounds, and it
+        // is R1 because the design lets a bot delegate without a card when delegation is on.
+        "run_subtask" => Why {
+            class: RiskClass::R1,
+            reason: "delegates one text task to a cheaper model",
+        },
         // Outside the box, and work that runs with nobody watching.
         "run_host" => Why {
             class: RiskClass::R2,
@@ -200,6 +207,7 @@ mod tests {
             ("connector_list", RiskClass::R0),
             ("connector_read", RiskClass::R1),
             ("run", RiskClass::R1),
+            ("run_subtask", RiskClass::R1),
             ("remember", RiskClass::R1),
             ("forget", RiskClass::R1),
             ("send_message", RiskClass::R1),
