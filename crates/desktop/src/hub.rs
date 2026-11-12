@@ -2868,6 +2868,213 @@ pub async fn audit(address: &str) -> Result<Vec<AuditEvent>> {
         .unwrap_or_default())
 }
 
+/// One totals row from the usage ledger.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UsageTotals {
+    /// Calls made.
+    pub calls: i64,
+    /// Input tokens.
+    pub input_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
+    /// Millionths of a dollar.
+    pub cost_micros: i64,
+    /// Calls whose model has no price.
+    pub unpriced_calls: i64,
+}
+
+impl UsageTotals {
+    /// Input and output together.
+    #[must_use]
+    pub fn tokens(&self) -> i64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// One grouped usage row: an agent, model, provider, user, or project.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UsageGroup {
+    /// The identifier, or empty when the call named none.
+    pub key: String,
+    /// The group's totals.
+    pub totals: UsageTotals,
+}
+
+/// One hour's totals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UsageHour {
+    /// The first second of the hour.
+    pub hour: i64,
+    /// The hour's totals.
+    pub totals: UsageTotals,
+}
+
+/// One model call that has not finished.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageActive {
+    /// The run it belongs to.
+    pub run_id: String,
+    /// The bot that made the call.
+    pub bot_id: String,
+    /// The model.
+    pub model: String,
+    /// Input tokens so far.
+    pub input_tokens: i64,
+    /// Output tokens so far.
+    pub output_tokens: i64,
+    /// Cost so far.
+    pub cost_micros: i64,
+    /// True when the numbers are an estimate.
+    pub estimated: bool,
+    /// When it started.
+    pub started_at: i64,
+    /// `running`.
+    pub status: String,
+}
+
+/// The dashboard's Overview read.
+#[derive(Clone, Debug, Default)]
+pub struct UsageOverview {
+    /// The range the hub resolved.
+    pub range: String,
+    /// Start, inclusive.
+    pub from: i64,
+    /// End, exclusive.
+    pub to: i64,
+    /// The range's totals.
+    pub totals: UsageTotals,
+    /// One bucket per hour that had a call.
+    pub hours: Vec<UsageHour>,
+    /// Per-agent totals.
+    pub agents: Vec<UsageGroup>,
+    /// Calls still running.
+    pub active: Vec<UsageActive>,
+}
+
+/// The grouped Costs read.
+#[derive(Clone, Debug, Default)]
+pub struct UsageGrouped {
+    /// The range the hub resolved.
+    pub range: String,
+    /// Start, inclusive.
+    pub from: i64,
+    /// End, exclusive.
+    pub to: i64,
+    /// The group's name: agent, model, provider, user, project, or hour.
+    pub group: String,
+    /// The range's totals.
+    pub totals: UsageTotals,
+    /// The grouped totals.
+    pub groups: Vec<UsageGroup>,
+}
+
+fn usage_totals_of(value: &serde_json::Value) -> UsageTotals {
+    UsageTotals {
+        calls: value["calls"].as_i64().unwrap_or(0),
+        input_tokens: value["input_tokens"].as_i64().unwrap_or(0),
+        output_tokens: value["output_tokens"].as_i64().unwrap_or(0),
+        cost_micros: value["cost_micros"].as_i64().unwrap_or(0),
+        unpriced_calls: value["unpriced_calls"].as_i64().unwrap_or(0),
+    }
+}
+
+fn usage_groups_of(value: &serde_json::Value) -> Vec<UsageGroup> {
+    value
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| UsageGroup {
+                    key: row["key"].as_str().unwrap_or_default().to_owned(),
+                    totals: usage_totals_of(&row["totals"]),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Reads the manager dashboard's Overview.
+///
+/// The route is behind the dashboard switch; a hub whose manager has not enabled it answers
+/// not-found and this returns that sentence, rather than drawing zeroes as if the ledger were empty.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn usage_overview(address: &str, range: &str) -> Result<UsageOverview> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/overview?range={}", range.replace(' ', "%20"));
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the overview: {e}")))?;
+    Ok(UsageOverview {
+        range: parsed["range"].as_str().unwrap_or(range).to_owned(),
+        from: parsed["from"].as_i64().unwrap_or(0),
+        to: parsed["to"].as_i64().unwrap_or(0),
+        totals: usage_totals_of(&parsed["totals"]),
+        hours: parsed["hours"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| UsageHour {
+                        hour: row["hour"].as_i64().unwrap_or(0),
+                        totals: usage_totals_of(&row["totals"]),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        agents: usage_groups_of(&parsed["agents"]),
+        active: parsed["active"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| UsageActive {
+                        run_id: row["run_id"].as_str().unwrap_or_default().to_owned(),
+                        bot_id: row["bot_id"].as_str().unwrap_or_default().to_owned(),
+                        model: row["model"].as_str().unwrap_or_default().to_owned(),
+                        input_tokens: row["input_tokens"].as_i64().unwrap_or(0),
+                        output_tokens: row["output_tokens"].as_i64().unwrap_or(0),
+                        cost_micros: row["cost_micros"].as_i64().unwrap_or(0),
+                        estimated: row["estimated"].as_bool().unwrap_or(true),
+                        started_at: row["started_at"].as_i64().unwrap_or(0),
+                        status: row["status"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+/// Reads one grouped Costs view.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn usage_grouped(address: &str, range: &str, group: &str) -> Result<UsageGrouped> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/usage?range={range}&group={group}");
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the usage: {e}")))?;
+    Ok(UsageGrouped {
+        range: parsed["range"].as_str().unwrap_or(range).to_owned(),
+        from: parsed["from"].as_i64().unwrap_or(0),
+        to: parsed["to"].as_i64().unwrap_or(0),
+        group: parsed["group"].as_str().unwrap_or(group).to_owned(),
+        totals: usage_totals_of(&parsed["totals"]),
+        groups: usage_groups_of(&parsed["groups"]),
+    })
+}
+
 /// Reads the bots, creating the installation's own on a hub that has none.
 ///
 /// # Errors
