@@ -4567,7 +4567,7 @@ notification channel, and where fuzzing runs — are decided in
 | 353 | The design asks the hub to notice a request that does not look like its project and ask a person; a project had no notion of what it was for, so there was nothing to disagree with. | Migration `0133` adds `projects.categories_json`, `project_fit_decisions`, and `project_fit_preferences`; `crates/store/src/project_fit.rs` decides a stated `x-aerie-category` against the project's declaration, names the alternatives, and remembers an `allow`/`deny`. The chat route refuses a misfit with the sentence before the provider and records the decision; `project set --category` and `project fit check|allow|deny|forget|preferences|decisions` are the surface. Not built: the window card and its continue/switch/deny answers, the parked decision, other signals, and `propose_project_switch`. §7.49.307. | 7.49.307 |
 | 354 | §7.19 says a task declares its type and the type resolves to a template with an evidence rule; `packs::task_template` existed and nothing called it, because a board task had no type. | Migration `0134` adds `board_tasks.task_type`; `add_task_typed` stores a validated word (empty is allowed), the hub refuses a type no enabled pack supplies, and reading the board resolves the type across enabled packs to `type_title` and `required_evidence`. The window draws the type on the row. `a_task_type_resolves_to_the_enabled_packs_template` proves the resolution and the refusal. §7.49.308. | 7.49.308 |
 | 355 | The design parks a project misfit until a person answers a card, with Continue once, Switch, Always allow, Deny, and Cancel; the tree refused the request immediately. | Migration `0135` adds `state`, `expires_at`, and `switched_to`; a misfit opens a `pending` row and the chat request polls it for five minutes, while `GET`/`POST /project-fit` lists and answers it and the window draws the card above the composer. A bound key cannot be switched; only a pending row can be answered; an unanswered question expires. `a_stated_category_that_does_not_fit_waits_for_the_cards_answer` parks a real request, answers it through the route, and sees it finish. The other signals and `propose_project_switch` remain not built. §7.49.309. | 7.49.309 |
-| 356 | The design lets a bot delegate typed, tool-less, depth- and budget-limited work to a cheaper model; the `cheap-subtask` purpose existed and nothing used it, because a model call was either the conversation or a routine. | Migration `0136` and `crates/store/src/subtasks.rs` hold a subtask with a closed kind, an input, a depth, a budget, and three states; a third level is refused, more than eight running is busy. `crates/hub/src/subtask.rs` routes it for `CheapSubtask`, checks the estimate against the budget, calls the model with no tools, and stores the answer and cost; `run_subtask` is R1 in the catalogue and starts one without a card when delegation is on, while a read-only routine's executor has it off. Not built: the window tree, schema/quality validation, a person-facing toggle, and the secret flow. §7.49.310. | 7.49.310 |
+| 356 | The design lets a bot delegate typed, tool-less, depth- and budget-limited work to a cheaper model; the `cheap-subtask` purpose existed and nothing used it, because a model call was either the conversation or a routine. | Migration `0136` and `crates/store/src/subtasks.rs` hold a subtask with a closed kind, an input, a depth, a budget, and three states; a third level is refused, more than eight running is busy. `crates/hub/src/subtask.rs` routes it for `CheapSubtask`, checks the estimate against the budget, calls the model with no tools, and stores the answer and cost; `run_subtask` is R1 in the catalogue and starts one without a card when delegation is on; `0137` adds an output schema the runner checks, and the delegation preference is stored and settable from the command line. Not built: the window tree, escalation, and the secret flow. §7.49.310. | 7.49.310 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12322,18 +12322,25 @@ instruction and the input, and stores the answer, provider, model, tokens, and c
 that fails settles the row as `failed` with the sentence rather than leaving it running. The audit row
 names the task, kind, depth, provider, model, tokens, and cost, never the input or the output.
 
+**A shape, and a switch.** A subtask may declare an output schema (`0137`); the runner parses the
+answer and refuses a mismatch with a sentence rather than handing the parent text it cannot use. The
+schema subset checks `type`, `required`, `properties`, and `items`, and ignores keywords it does not
+know. Delegation is a stored preference (`settings::subtask_delegation`, default on): `aerie-hub
+subtask delegation|delegation-on|delegation-off`, and a conversation's turn reads it when it builds its
+executor, while a read-only routine passes false regardless.
+
 **The surface, and what is missing.** `aerie-hub subtask run|list|show` runs one and reads the rows,
 and `run_subtask` is in the assistant's catalogue: a turn with delegation on may start one without a
-card, and a read-only routine's executor has delegation off, so the tool refuses with a sentence. Not
-built, and said: the conversation's nested tree in the window, output-schema and quality validation with
-escalation to the parent's model, a person-facing toggle beyond the executor's own setting, and the
-secret request flow for a subtask.
+card. Not built, and said: the conversation's nested tree in the window, escalation to the parent's
+model when validation fails (the design allows failing instead, and this fails), and the secret request
+flow for a subtask.
 
 **Evidence.** Store tests prove a closed kind, a settled row, depth 0→1→2 with a third level refused,
-eight running and a ninth busy, and an unknown parent, blank input, and negative budget refused. Hub
-tests prove a subtask that cannot reach a model is stored `failed`, and one whose budget is below the
-route estimate is settled with a sentence naming the budget before the call. `every_kind_has_an_
-instruction` keeps the closed set and the instructions in step.
+eight running and a ninth busy, and an unknown parent, blank input, negative budget, and malformed
+schema refused. Hub tests prove a subtask that cannot reach a model is stored `failed`, one whose budget
+is below the route estimate is settled naming the budget before the call, the schema subset accepts and
+rejects the shapes it should, and `every_kind_has_an_instruction` keeps the closed set and the
+instructions in step.
 
 #### 7.49.309 The card that parks a request
 

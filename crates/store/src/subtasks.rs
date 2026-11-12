@@ -53,6 +53,8 @@ pub struct Subtask {
     pub model: String,
     /// The input the subtask was given.
     pub input: String,
+    /// The JSON schema its answer must match, or empty for free text.
+    pub output_schema: String,
     /// The answer, when it is `done`.
     pub output: String,
     /// `running`, `done`, or `failed`.
@@ -80,6 +82,8 @@ pub struct New<'a> {
     pub kind: &'a str,
     /// The input.
     pub input: &'a str,
+    /// The JSON schema the answer must match, or `None` for free text.
+    pub output_schema: Option<&'a str>,
     /// The parent conversation, when the work belongs to one.
     pub parent_conversation: Option<&'a str>,
     /// The parent subtask, when a subtask is delegating.
@@ -97,6 +101,7 @@ fn row_to_subtask(row: &sqlx::any::AnyRow) -> Subtask {
         provider: row.get("provider"),
         model: row.get("model"),
         input: row.get("input"),
+        output_schema: row.get("output_schema"),
         output: row.get("output"),
         status: row.get("status"),
         depth: row.get("depth"),
@@ -139,6 +144,14 @@ pub async fn start(pool: &AnyPool, new: &New<'_>) -> Result<Subtask> {
             "a subtask budget is not negative".to_owned(),
         ));
     }
+    // A schema that is not JSON would make every answer a mismatch, which is a defect a person
+    // should hear about when they queue the task rather than when it finishes.
+    let output_schema = new.output_schema.unwrap_or_default().trim();
+    if !output_schema.is_empty() {
+        serde_json::from_str::<serde_json::Value>(output_schema).map_err(|error| {
+            AerieError::Invalid(format!("the output schema is not JSON: {error}"))
+        })?;
+    }
     let depth = match new.parent_subtask {
         Some(parent) => {
             let parent = get(pool, parent).await?;
@@ -162,14 +175,16 @@ pub async fn start(pool: &AnyPool, new: &New<'_>) -> Result<Subtask> {
     }
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO subtasks (id, parent_conversation, parent_subtask, kind, input, status, depth, \
-         budget_micros, created_at) VALUES ($1, $2, $3, $4, $5, 'running', $6, $7, $8)",
+        "INSERT INTO subtasks (id, parent_conversation, parent_subtask, kind, input, output_schema, \
+         status, depth, budget_micros, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'running', $7, $8, $9)",
     )
     .bind(&id)
     .bind(new.parent_conversation)
     .bind(new.parent_subtask)
     .bind(kind)
     .bind(input)
+    .bind(output_schema)
     .bind(depth)
     .bind(new.budget_micros)
     .bind(now_unix())
@@ -269,6 +284,7 @@ mod tests {
             parent_conversation: Some("conversation"),
             parent_subtask: None,
             budget_micros: 0,
+            output_schema: None,
         }
     }
 
@@ -344,6 +360,9 @@ mod tests {
         let mut negative = new_input("x");
         negative.budget_micros = -1;
         assert!(start(store.pool(), &negative).await.is_err());
+        let mut malformed = new_input("x");
+        malformed.output_schema = Some("{not json");
+        assert!(start(store.pool(), &malformed).await.is_err());
         store.close().await;
     }
 }

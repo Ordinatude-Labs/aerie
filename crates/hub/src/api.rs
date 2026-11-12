@@ -2979,6 +2979,9 @@ async fn tools_turn<A: Api>(
     if config.validate().is_err() {
         return None;
     }
+    let delegation = aerie_store::settings::subtask_delegation(pool)
+        .await
+        .unwrap_or(true);
     let executor = crate::tools::Admin {
         data_dir: data_dir.to_path_buf(),
         machine: machine.id.clone(),
@@ -2995,7 +2998,7 @@ async fn tools_turn<A: Api>(
         memory: memory_on,
         consent: std::time::Duration::from_secs(CARD_WAIT_SECS),
         timeout: std::time::Duration::from_secs(TOOL_TIMEOUT_SECS),
-        delegation: true,
+        delegation,
     };
     let tool_loop = crate::tools::Loop {
         config: &config,

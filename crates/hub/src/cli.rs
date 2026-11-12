@@ -1004,6 +1004,12 @@ pub enum SubtaskAction {
         /// The most it may cost, in millionths of a dollar. Zero is no ceiling.
         #[arg(long, default_value_t = 0)]
         budget_micros: i64,
+        /// The JSON Schema the answer must match, inline.
+        #[arg(long, default_value = "")]
+        schema: String,
+        /// Read the output schema from this file instead.
+        #[arg(long)]
+        schema_file: Option<std::path::PathBuf>,
     },
     /// List a conversation's subtasks.
     List {
@@ -1016,6 +1022,12 @@ pub enum SubtaskAction {
         /// The subtask identifier.
         id: String,
     },
+    /// Show whether a conversation may delegate.
+    Delegation,
+    /// Allow a conversation to delegate typed work to a cheaper model.
+    DelegationOn,
+    /// Stop a conversation from delegating.
+    DelegationOff,
 }
 
 /// Deferred work actions.
@@ -13305,7 +13317,14 @@ async fn run_subtask(
             conversation,
             parent,
             budget_micros,
+            schema,
+            schema_file,
         } => {
+            let output_schema = match schema_file {
+                Some(path) => std::fs::read_to_string(&path)
+                    .map_err(|e| AerieError::Invalid(format!("read {}: {e}", path.display())))?,
+                None => schema,
+            };
             let input = match input_file {
                 Some(path) => std::fs::read_to_string(&path)
                     .map_err(|e| AerieError::Invalid(format!("read {}: {e}", path.display())))?,
@@ -13320,6 +13339,8 @@ async fn run_subtask(
                     parent_conversation: conversation.as_deref(),
                     parent_subtask: parent.as_deref(),
                     budget_micros,
+                    output_schema: (!output_schema.trim().is_empty())
+                        .then_some(output_schema.as_str()),
                 },
             )
             .await?;
@@ -13352,6 +13373,23 @@ async fn run_subtask(
                     task.id, task.kind, task.status, task.depth, task.cost_micros
                 );
             }
+            Ok(())
+        }
+        SubtaskAction::Delegation => {
+            let on = aerie_store::settings::subtask_delegation(pool)
+                .await
+                .unwrap_or(true);
+            println!("{}", if on { "on" } else { "off" });
+            Ok(())
+        }
+        SubtaskAction::DelegationOn => {
+            aerie_store::settings::set_subtask_delegation(pool, true).await?;
+            println!("delegation is on");
+            Ok(())
+        }
+        SubtaskAction::DelegationOff => {
+            aerie_store::settings::set_subtask_delegation(pool, false).await?;
+            println!("delegation is off");
             Ok(())
         }
         SubtaskAction::Show { id } => {

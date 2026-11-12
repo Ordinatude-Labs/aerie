@@ -223,6 +223,10 @@ pub fn catalogue() -> Vec<ToolSpec> {
                     "budget_micros": {
                         "type": "integer",
                         "description": "The most it may cost, in millionths of a dollar. Zero is no ceiling."
+                    },
+                    "output_schema": {
+                        "type": "object",
+                        "description": "The JSON Schema the answer must match, when the task promises structured output. Omit for free text."
                     }
                 },
                 "required": ["kind", "input"],
@@ -1834,6 +1838,11 @@ impl Admin {
                 parent_conversation: None,
                 parent_subtask: None,
                 budget_micros,
+                output_schema: arguments
+                    .get("output_schema")
+                    .filter(|value| !value.is_null())
+                    .map(|value| value.to_string())
+                    .as_deref(),
             },
         )
         .await;

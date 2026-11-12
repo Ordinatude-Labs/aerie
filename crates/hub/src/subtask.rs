@@ -132,6 +132,24 @@ pub async fn run(
     ];
     match crate::provider::call_with_usage(&provider, &messages).await {
         Ok((reply, usage)) => {
+            // The answer has to be the shape the task promised. A mismatch fails the subtask with a
+            // sentence; escalating to the parent's model is a later step, and a failed subtask is one
+            // of the two answers the design allows.
+            if !task.output_schema.is_empty() {
+                let schema: serde_json::Value =
+                    serde_json::from_str(&task.output_schema).unwrap_or_default();
+                let matches = serde_json::from_str::<serde_json::Value>(&reply)
+                    .is_ok_and(|value| matches_schema(&value, &schema));
+                if !matches {
+                    aerie_store::subtasks::fail(
+                        pool,
+                        &task.id,
+                        "the answer did not match the output schema",
+                    )
+                    .await?;
+                    return aerie_store::subtasks::get(pool, &task.id).await;
+                }
+            }
             let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
             let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
             let cost = aerie_store::prices::cost_micros(pool, &provider_id, &model, input, output)
@@ -176,6 +194,61 @@ pub async fn run(
     aerie_store::subtasks::get(pool, &task.id).await
 }
 
+/// Returns true when `value` matches the subset of JSON Schema a subtask's output uses.
+///
+/// The subset is small on purpose: a subtask is a small unit of text work, and the point of the
+/// check is to refuse an answer the parent cannot use — an object where the task promised one, the
+/// required keys, and the type of each field. Unknown keywords are ignored rather than refused, so a
+/// schema written for a fuller validator still means what it says here.
+#[must_use]
+pub fn matches_schema(value: &serde_json::Value, schema: &serde_json::Value) -> bool {
+    if let Some(names) = schema["required"].as_array() {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        if names
+            .iter()
+            .filter_map(|name| name.as_str())
+            .any(|name| !object.contains_key(name))
+        {
+            return false;
+        }
+    }
+    if let Some(properties) = schema["properties"].as_object() {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        for (name, property) in properties {
+            if let Some(field) = object.get(name)
+                && !matches_schema(field, property)
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(items) = schema["items"].as_object()
+        && let Some(array) = value.as_array()
+        && array
+            .iter()
+            .any(|item| !matches_schema(item, &serde_json::Value::Object(items.clone())))
+    {
+        return false;
+    }
+    let Some(kind) = schema["type"].as_str() else {
+        return true;
+    };
+    match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +290,7 @@ mod tests {
                 parent_conversation: Some("conversation"),
                 parent_subtask: None,
                 budget_micros: 0,
+                output_schema: None,
             },
         )
         .await
@@ -272,6 +346,7 @@ mod tests {
                 parent_conversation: None,
                 parent_subtask: None,
                 budget_micros: 1,
+                output_schema: None,
             },
         )
         .await
@@ -283,6 +358,38 @@ mod tests {
             task.error
         );
         store.close().await;
+    }
+
+    #[test]
+    fn the_schema_subset_checks_type_required_and_fields() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["answer"],
+            "properties": {
+                "answer": { "type": "string" },
+                "signals": { "type": "array", "items": { "type": "string" } },
+                "count": { "type": "integer" }
+            }
+        });
+        let good = serde_json::json!({"answer": "yes", "signals": ["a", "b"], "count": 3});
+        assert!(matches_schema(&good, &schema));
+        // A required key that is absent, a field of the wrong type, and a non-object are all
+        // mismatches; an unknown property is ignored.
+        assert!(!matches_schema(
+            &serde_json::json!({"signals": []}),
+            &schema
+        ));
+        assert!(!matches_schema(&serde_json::json!({"answer": 3}), &schema));
+        assert!(!matches_schema(&serde_json::json!(["answer"]), &schema));
+        assert!(matches_schema(
+            &serde_json::json!({"answer": "yes", "extra": true}),
+            &schema
+        ));
+        // A schema with no type admits anything, which is how "free text" is spelled.
+        assert!(matches_schema(
+            &serde_json::json!("anything"),
+            &serde_json::json!({})
+        ));
     }
 
     #[test]

@@ -14,8 +14,32 @@ pub const APP_NAME_KEY: &str = "app_name";
 /// The key the provider this installation answers with is stored under.
 pub const PROVIDER_KEY: &str = "provider";
 
+/// The key the subtask delegation preference is stored under.
+pub const SUBTASK_DELEGATION_KEY: &str = "subtask_delegation";
+
 /// The name a hub calls itself before anybody changes it.
 pub const DEFAULT_APP_NAME: &str = "Aerie";
+
+/// Reads whether a conversation may delegate typed work to a cheaper model.
+///
+/// The design's default is on, because cost-aware routing is on by default; a person turns it off
+/// here, and a read-only routine's executor has its own setting off regardless.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the query fails.
+pub async fn subtask_delegation(pool: &AnyPool) -> Result<bool> {
+    Ok(stored(pool, SUBTASK_DELEGATION_KEY).await?.as_deref() != Some("off"))
+}
+
+/// Stores whether a conversation may delegate.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the write fails.
+pub async fn set_subtask_delegation(pool: &AnyPool, on: bool) -> Result<()> {
+    set_value(pool, SUBTASK_DELEGATION_KEY, if on { "on" } else { "off" }).await
+}
 
 /// Reads the installation's name, or [`DEFAULT_APP_NAME`] when it has never been set.
 ///
