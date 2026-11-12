@@ -4565,6 +4565,7 @@ notification channel, and where fuzzing runs — are decided in
 | 351 | The design gives every model a latency class and lets a caller demand an answer now; a route could not say that a slow model was unacceptable, so the cheapest capable model could answer even when the person needed it immediately. | Migration `0131` adds `model_traits.latency` (`fast`, `standard`, `slow`); `provider traits set --latency` records it, an unrecorded model is `standard`, and `routing::Limits.max_latency` excludes a slower model before price, exercised by `provider route --latency`. `a_latency_limit_excludes_the_slower_model_and_an_unrecorded_one_is_standard` proves the exclusion and that no limit keeps the old price order. The deferred queue for `batch` work is not built. §7.49.305. | 7.49.305 |
 | 352 | The design gives light, non-urgent work its own queue that runs when a free or discounted model is available, and the tree had schedules that run at a time and no queue that runs at a price. | Migration `0132` and `crates/store/src/deferred.rs` hold text-only tasks with a deadline class, a cost ceiling, and six states; `claim` is a conditional update, the depth is 200, and the prompt never enters the audit. `crates/hub/src/deferred.rs` runs beside the scheduler, respects a $5 hourly cap, and runs a task only on a loopback, free, or discounted route — or a due `by_time` task. `aerie-hub deferred add|list|run|cancel|promote|remove`. Not built: a window view, an interactive run after promotion, and an idle-provider trigger. §7.49.306. | 7.49.306 |
 | 353 | The design asks the hub to notice a request that does not look like its project and ask a person; a project had no notion of what it was for, so there was nothing to disagree with. | Migration `0133` adds `projects.categories_json`, `project_fit_decisions`, and `project_fit_preferences`; `crates/store/src/project_fit.rs` decides a stated `x-aerie-category` against the project's declaration, names the alternatives, and remembers an `allow`/`deny`. The chat route refuses a misfit with the sentence before the provider and records the decision; `project set --category` and `project fit check|allow|deny|forget|preferences|decisions` are the surface. Not built: the window card and its continue/switch/deny answers, the parked decision, other signals, and `propose_project_switch`. §7.49.307. | 7.49.307 |
+| 354 | §7.19 says a task declares its type and the type resolves to a template with an evidence rule; `packs::task_template` existed and nothing called it, because a board task had no type. | Migration `0134` adds `board_tasks.task_type`; `add_task_typed` stores a validated word (empty is allowed), the hub refuses a type no enabled pack supplies, and reading the board resolves the type across enabled packs to `type_title` and `required_evidence`. The window draws the type on the row. `a_task_type_resolves_to_the_enabled_packs_template` proves the resolution and the refusal. §7.49.308. | 7.49.308 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12299,6 +12300,28 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.308 A task type that resolves to its template
+
+§7.19's fourth rule is that a task declares its type, and the type resolves to a **template with an
+evidence rule**. `packs::task_template` existed and nothing called it: a board task had no type, so the
+rule was a function with no caller.
+
+**The row holds the declaration, not the rule.** Migration `0134` adds `board_tasks.task_type`, and
+`board::add_task_typed` stores a validated word (`""` is a task that declares nothing). The hub refuses
+a non-empty type that no enabled pack supplies, with the sentence naming the type and the two ways out
+— enable a pack or declare no type. The template is resolved when the board is **read**, so switching
+or removing a pack changes what a task of that type is told to show without rewriting a row.
+
+**Every read carries it.** `GET /board` resolves each task's type across the enabled packs and carries
+`task_type`, `type_title`, and `required_evidence`; the window's board row draws the type beside the
+owner. The command line does not have a board surface (it never did); the board is the route and the
+tools, and both read the same `Task`.
+
+**Evidence.** `a_task_type_resolves_to_the_enabled_packs_template` installs and enables Generic, adds a
+`change` task through the route's write, and reads back the type's title and its "a diff, or the state
+before and the state after" evidence; an unknown type is refused. The existing board tests still pass,
+because `add_task` is a wrapper that declares no type.
 
 #### 7.49.307 A misfit is a sentence, not a score
 

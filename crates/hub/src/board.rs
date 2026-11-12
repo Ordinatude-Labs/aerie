@@ -105,6 +105,17 @@ async fn read(
         Some(board) => aerie_store::board::tasks(pool, &board.id).await?,
         None => Vec::new(),
     };
+    // A task's type resolves to a pack template when it is read, so switching a pack changes what a
+    // task of that type is told to show without rewriting the row.
+    let mut rows = Vec::with_capacity(tasks.len());
+    for task in &tasks {
+        let template = if task.task_type.is_empty() {
+            None
+        } else {
+            aerie_store::packs::task_template(pool, &task.task_type).await?
+        };
+        rows.push(view(task, template.as_ref()));
+    }
     Ok(Answer {
         status: 200,
         body: serde_json::json!({
@@ -113,7 +124,7 @@ async fn read(
             "squad": squad,
             "board": board.map(|board| board.name.clone()),
             "states": aerie_store::board::STATES,
-            "tasks": tasks.iter().map(view).collect::<Vec<_>>(),
+            "tasks": rows,
             "message": if tasks.is_empty() {
                 "The board is empty.".to_owned()
             } else {
@@ -123,8 +134,11 @@ async fn read(
     })
 }
 
-/// One task as the window reads it.
-fn view(task: &aerie_store::board::Task) -> serde_json::Value {
+/// One task as the window reads it, with the template its declared type resolves to.
+fn view(
+    task: &aerie_store::board::Task,
+    template: Option<&aerie_store::packs::TaskType>,
+) -> serde_json::Value {
     serde_json::json!({
         "id": task.id,
         "title": task.title,
@@ -137,6 +151,9 @@ fn view(task: &aerie_store::board::Task) -> serde_json::Value {
         "unblock_owner": task.unblock_owner_name,
         "needs_verification": task.needs_verification,
         "verified_by": task.verified_by_name,
+        "task_type": task.task_type,
+        "type_title": template.map_or("", |template| template.title.as_str()),
+        "required_evidence": template.map_or_else(Vec::new, |template| template.evidence.clone()),
     })
 }
 
@@ -144,12 +161,25 @@ fn view(task: &aerie_store::board::Task) -> serde_json::Value {
 async fn write(pool: &AnyPool, board: &str, request: &Request) -> Result<()> {
     match request.action.trim() {
         "add" => {
-            aerie_store::board::add_task(
+            let task_type = request.task_type.as_deref().unwrap_or_default().trim();
+            // A type that no enabled pack supplies is refused with a sentence instead of stored as a
+            // word that resolves to nothing. An empty type is a task that declares nothing.
+            if !task_type.is_empty()
+                && aerie_store::packs::task_template(pool, task_type)
+                    .await?
+                    .is_none()
+            {
+                return Err(AerieError::Invalid(format!(
+                    "no enabled pack supplies the task type {task_type:?}; enable one or declare no type"
+                )));
+            }
+            aerie_store::board::add_task_typed(
                 pool,
                 board,
                 request.title.as_deref().unwrap_or_default(),
                 request.description.as_deref().unwrap_or_default(),
                 request.priority.as_deref().unwrap_or("normal"),
+                task_type,
             )
             .await?;
         }
@@ -257,6 +287,8 @@ struct Request {
     #[serde(default)]
     priority: Option<String>,
     #[serde(default)]
+    task_type: Option<String>,
+    #[serde(default)]
     evidence: Option<String>,
     #[serde(default)]
     blocker: Option<String>,
@@ -290,6 +322,62 @@ mod tests {
         let answer = answer(pool, target, body).await.unwrap();
         assert_eq!(answer.status, 200);
         answer.body
+    }
+
+    #[tokio::test]
+    async fn a_task_type_resolves_to_the_enabled_packs_template() {
+        let (store, squad, board_id) = setup().await;
+        aerie_store::profiles::apply(store.pool(), aerie_store::profiles::SMALL_TEAM)
+            .await
+            .unwrap();
+        // The Generic pack supplies `change`; an installed but disabled pack does not.
+        let row = crate::packs::install_built_in(store.pool(), crate::packs::GENERIC)
+            .await
+            .unwrap();
+        aerie_store::packs::approve(store.pool(), &row.id, "owner")
+            .await
+            .unwrap();
+        aerie_store::packs::set_enabled(store.pool(), &row.id, true)
+            .await
+            .unwrap();
+        let board = aerie_store::board::board(store.pool(), &board_id)
+            .await
+            .unwrap();
+        let request = |task_type: &str| Request {
+            action: "add".to_owned(),
+            task: None,
+            bot: None,
+            to: None,
+            by: None,
+            reason: None,
+            title: Some("Change the parser".to_owned()),
+            description: None,
+            priority: None,
+            task_type: Some(task_type.to_owned()),
+            evidence: None,
+            blocker: None,
+            unblock_owner: None,
+        };
+        write(store.pool(), &board_id, &request("change"))
+            .await
+            .unwrap();
+        let answer = read(store.pool(), &squad, Some(&board), true)
+            .await
+            .unwrap();
+        let task = &answer.body["tasks"][0];
+        assert_eq!(task["task_type"], "change");
+        assert_eq!(task["type_title"], "Change");
+        let evidence = task["required_evidence"].as_array().unwrap();
+        assert!(
+            evidence
+                .iter()
+                .any(|line| line == "a diff, or the state before and the state after"),
+            "{evidence:?}"
+        );
+
+        // A type no enabled pack supplies is refused, not stored as a word that resolves to nothing.
+        let refused = write(store.pool(), &board_id, &request("nonsense")).await;
+        assert!(refused.is_err(), "an unknown type is refused");
     }
 
     #[tokio::test]

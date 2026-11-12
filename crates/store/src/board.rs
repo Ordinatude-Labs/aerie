@@ -115,6 +115,9 @@ pub struct Task {
     pub created_at: i64,
     /// When it last changed, in Unix seconds.
     pub updated_at: i64,
+    /// The pack task type the task declares, or empty. The template is resolved when it is read, so
+    /// this row holds the declaration and not a copy of the rule.
+    pub task_type: String,
 }
 
 /// One reassignment event.
@@ -139,7 +142,7 @@ pub struct Reassignment {
 /// The columns a [`Task`] is built from, with the names joined in.
 const TASK_COLUMNS: &str = "t.id, t.board_id, t.title, t.description, t.owner, t.state, t.priority, \
      t.evidence, t.blocker, t.unblock_owner, t.needs_verification, t.verified_by, t.created_at, \
-     t.updated_at, COALESCE(owner_bot.name, '') AS owner_name, \
+     t.updated_at, t.task_type, COALESCE(owner_bot.name, '') AS owner_name, \
      COALESCE(unblock_bot.name, '') AS unblock_owner_name, \
      COALESCE(verified_bot.name, '') AS verified_by_name";
 
@@ -354,6 +357,27 @@ pub async fn add_task(
     description: &str,
     priority: &str,
 ) -> Result<String> {
+    add_task_typed(pool, board, title, description, priority, "").await
+}
+
+/// Puts one task on a board, declaring the pack task type it is.
+///
+/// An empty type is a task that declares nothing, which is valid. A non-empty one is only stored:
+/// whether an enabled pack supplies it is the hub's check, because the store does not know which
+/// packs are on and a row that could not be read because a pack was switched off would be worse than
+/// a type that resolves to nothing.
+///
+/// # Errors
+///
+/// The same as [`add_task`], plus a type word that is not letters, digits, `-`, or `_`.
+pub async fn add_task_typed(
+    pool: &AnyPool,
+    board: &str,
+    title: &str,
+    description: &str,
+    priority: &str,
+    task_type: &str,
+) -> Result<String> {
     let title = title.trim();
     if title.is_empty() {
         return Err(AerieError::Invalid("a task needs a title".to_owned()));
@@ -361,6 +385,16 @@ pub async fn add_task(
     if title.chars().count() > MAX_TITLE {
         return Err(AerieError::Invalid(format!(
             "a task title is at most {MAX_TITLE} characters"
+        )));
+    }
+    let task_type = task_type.trim().to_ascii_lowercase();
+    if !task_type.is_empty()
+        && !task_type
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(AerieError::Invalid(format!(
+            "the task type {task_type:?} is not one; use letters, digits, - and _"
         )));
     }
     let priority = parse_priority(priority)?;
@@ -377,8 +411,8 @@ pub async fn add_task(
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_unix();
     sqlx::query(
-        "INSERT INTO board_tasks (id, board_id, title, description, state, priority, created_at, \
-         updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+        "INSERT INTO board_tasks (id, board_id, title, description, state, priority, task_type, \
+         created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
     )
     .bind(&id)
     .bind(board.trim())
@@ -386,6 +420,7 @@ pub async fn add_task(
     .bind(description)
     .bind(OPEN)
     .bind(priority)
+    .bind(task_type)
     .bind(now)
     .execute(pool)
     .await?;
@@ -933,6 +968,7 @@ fn row_to_task(row: &sqlx::any::AnyRow) -> Task {
         verified_by_name: row.get::<String, _>("verified_by_name"),
         created_at: row.get::<i64, _>("created_at"),
         updated_at: row.get::<i64, _>("updated_at"),
+        task_type: row.get::<String, _>("task_type"),
     }
 }
 

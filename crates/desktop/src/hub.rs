@@ -2947,6 +2947,10 @@ pub struct BoardTaskInfo {
     pub evidence: String,
     /// The named blocker, or empty.
     pub blocker: String,
+    /// The pack task type the task declares, or empty.
+    pub task_type: String,
+    /// The title of the type's template, or empty.
+    pub type_title: String,
 }
 
 /// The board a squad works from.
@@ -3007,6 +3011,8 @@ fn board_in(value: &serde_json::Value) -> BoardInfo {
                         owner: row["owner"].as_str().unwrap_or_default().to_owned(),
                         evidence: row["evidence"].as_str().unwrap_or_default().to_owned(),
                         blocker: row["blocker"].as_str().unwrap_or_default().to_owned(),
+                        task_type: row["task_type"].as_str().unwrap_or_default().to_owned(),
+                        type_title: row["type_title"].as_str().unwrap_or_default().to_owned(),
                     })
                     .collect()
             })

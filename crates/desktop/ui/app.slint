@@ -146,6 +146,8 @@ export struct BoardRow {
     state: string,
     owner: string,
     evidence: string,
+    // The pack task type the task declares, with its title, or empty.
+    kind: string,
 }
 
 // One lab resource: what it is, whether somebody has it, and whether a lock on it refuses a job.
@@ -3273,7 +3275,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 Text {
-                                    text: (task.owner == "" ? "unowned" : task.owner) + (task.evidence == "" ? "" : " · " + task.evidence);
+                                    text: (task.kind == "" ? "" : task.kind + " · ") + (task.owner == "" ? "unowned" : task.owner) + (task.evidence == "" ? "" : " · " + task.evidence);
                                     color: #6f7885;
                                     font-size: 11px;
                                     overflow: elide;

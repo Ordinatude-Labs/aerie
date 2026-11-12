@@ -3768,6 +3768,14 @@ fn paint_board(window: &AppWindow, board: &hub::BoardInfo) {
             state: task.state.clone().into(),
             owner: task.owner.clone().into(),
             evidence: task.evidence.clone().into(),
+            kind: if task.task_type.is_empty() {
+                String::new()
+            } else if task.type_title.is_empty() {
+                task.task_type.clone()
+            } else {
+                task.type_title.clone()
+            }
+            .into(),
         })
         .collect();
     window.set_board_on(board.on);
