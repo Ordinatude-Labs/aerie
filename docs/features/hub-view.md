@@ -134,6 +134,34 @@ it is wanted, is a third slice behind a feature flag.
   it drops below 20 fps.
 - Every node has a keyboard focus and a text label; urgency and state are words, not only colour.
 
+## Cost and context on the map
+
+Every bot node carries the same three numbers as its run: **context**, **cost**, and **elapsed**.
+
+```text
+ctx 14.2k · $0.03 · 42s
+```
+
+- Before a reply, context is the estimate from `aerie_store::context`; after, it is the
+  provider-reported input. The badge says `est` while the run is in flight.
+- Cost is the reported cost, or `unpriced`. It is never invented from a model name.
+- The node ring is context against the model window; at 90 % it warns, and only an actual refusal is
+  an error.
+- In 3D the badge is a billboard that dims with depth and disappears below the legibility threshold;
+  the inspector holds the full numbers.
+- The selected bot's inspector shows input/output tokens, the hourly cost, the run cost, the model,
+  and the context window.
+- The terminal header repeats the compact three; the body stays commands and results.
+
+Both modes carry an hourly strip:
+
+```text
+HOUR  18 calls · 142k in / 61k out · $0.42 · 3 running · 1 approval
+```
+
+A **cost overlay** switch hides it for a clean map. It is the same query as the manager dashboard's
+KPI card; see [management-dashboard.md](management-dashboard.md).
+
 ## Broadcast
 
 The same scene can be rendered as a read-only live stream for Plex, an IPTV app, a smart TV, or a

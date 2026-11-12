@@ -151,6 +151,22 @@ changes a model. In 3D, the selected bot opens the full terminal and every other
 the toggle “Terminals: all” is remembered for the session. The software projection is the first
 shipping path because it keeps the GPU idle; an optional GL backend is a feature-gated later slice.
 
+## Manage
+
+**Manage** is the manager's read-only view, separate from the conversation and the hub. It opens on
+**Overview**: spend for the selected range, active agents, queue and approvals, an hourly stacked
+spend chart, the agent table, recent runs, and needs-attention cards. The other sections are Team,
+Agents, Costs, Runs, and Alerts. The range is Last hour / Today / 7 days / Custom; the default is
+Last hour.
+
+The visual concept is [manage-dashboard.html](assets/manage-dashboard.html), with a
+[still](assets/manage-dashboard.png). The data and privacy rules are in
+[management-dashboard.md](../features/management-dashboard.md).
+
+The dashboard never writes, approves, or returns a secret. A person's spend is aggregate-only until
+a team role grants more. Every chart has a text value and a table alternative; the view is not a
+second console for starting work.
+
 ## Accessibility
 
 - Every control has an `accessible-role` and an `accessible-label`; a glyph on a `TouchArea` is not a

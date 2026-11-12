@@ -101,6 +101,20 @@ The transport is cheap. The encoder is the cost.
   does not gain a media dependency. If one binary is required, an embedded H.264 encoder is a
   licensing and supply-chain decision of its own.
 
+## Licensing
+
+ffmpeg is the right first pass **as an external program**:
+
+- A default ffmpeg build is LGPL-2.1-or-later. Many distributed builds enable GPL components such as
+  x264 and are therefore GPL. Aerie does not link ffmpeg, so the hub binary stays Apache-2.0; the
+  user's ffmpeg is a separate program.
+- Do not bundle an ffmpeg build in the first pass. Bundling raises the licence of that build, its
+  source offer, and the H.264 patent position as distribution questions.
+- `aerie-broadcast` should name the ffmpeg version and build flags it found and refuse with a
+  sentence when it cannot encode. HLS and MPEG-TS are protocol work, not licensed code.
+- H.264 encoding/decoding has patent pools independent of the software licence; a legal review is
+  required before shipping an encoder, bundled or not.
+
 ## Transport and access
 
 - Serve on the LAN or Tailscale address, not the public internet by default.
