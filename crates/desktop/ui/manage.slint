@@ -443,7 +443,10 @@ export component ManageView inherits Rectangle {
                         height: 148px;
                         spacing: 4px;
                         for hour in root.hours : VerticalLayout {
-                            horizontal-stretch: 1;
+                            // One bucket must not become a full-width slab: a single hour is a
+                            // narrow column with its value, not a chart that looks broken.
+                            width: root.hours.length == 1 ? 84px : 0px;
+                            horizontal-stretch: root.hours.length > 1 ? 1 : 0;
                             spacing: 2px;
                             alignment: end;
                             Text {
