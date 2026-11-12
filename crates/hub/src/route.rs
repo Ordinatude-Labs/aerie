@@ -66,7 +66,7 @@ pub async fn choose(
     day: &str,
     limits: &Limits,
 ) -> Result<Routed> {
-    choose_pinned(pool, data_dir, user_id, purpose, day, limits, None).await
+    choose_pinned(pool, data_dir, user_id, purpose, day, limits, None, &[]).await
 }
 
 /// Turns a model name into the pin the router takes.
@@ -130,6 +130,7 @@ pub async fn pin_for_model(pool: &AnyPool, model: &str) -> Result<aerie_store::m
 ///
 /// The same refusals as [`choose`], plus the pin's own: a model no provider serves is refused with
 /// the list of what is admissible.
+#[allow(clippy::too_many_arguments)]
 pub async fn choose_pinned(
     pool: &AnyPool,
     data_dir: &Path,
@@ -138,6 +139,7 @@ pub async fn choose_pinned(
     day: &str,
     limits: &Limits,
     pin: Option<&str>,
+    skip_keys: &[String],
 ) -> Result<Routed> {
     // The installation's policy and the caller's pin, which are the difference between a route
     // the product makes and a route a flag describes.
@@ -174,8 +176,14 @@ pub async fn choose_pinned(
             None,
         )
     } else {
-        match aerie_store::provider_keys::next(pool, &provider.id, day, aerie_core::now_unix())
-            .await?
+        match aerie_store::provider_keys::next_excluding(
+            pool,
+            &provider.id,
+            day,
+            aerie_core::now_unix(),
+            skip_keys,
+        )
+        .await?
         {
             Some(key) => (
                 Some(aerie_store::provider_keys::sealed_credential(pool, &key.id).await?),
@@ -344,6 +352,27 @@ mod tests {
             ),
             "the key is one the pool holds"
         );
+
+        // A key the caller has already tried is skipped, which is the half of failover the route
+        // owns: the quarantine and the retry are the caller's.
+        let keys = aerie_store::provider_keys::list(store.pool(), &laptop.id)
+            .await
+            .unwrap();
+        let skip = vec![keys[0].id.clone()];
+        let second = choose_pinned(
+            store.pool(),
+            dir.path(),
+            &user,
+            aerie_store::grants::Purpose::General,
+            "2026-11-11",
+            &aerie_store::routing::limits_for("which model should answer this?"),
+            None,
+            &skip,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.key_id.as_deref(), Some(keys[1].id.as_str()));
+        assert_eq!(second.config.api_key.expose(), "second-pool-key");
 
         // Every key quarantined is a refusal, not a quiet fall to the provider's own credential.
         for key in aerie_store::provider_keys::list(store.pool(), &laptop.id)
@@ -570,6 +599,7 @@ mod tests {
             "2026-11-07",
             &limits,
             Some("big"),
+            &[],
         )
         .await
         .unwrap();
@@ -609,6 +639,7 @@ mod tests {
             "2026-11-07",
             &aerie_store::routing::limits_for("hello"),
             Some("gpt-9"),
+            &[],
         )
         .await;
         let message = match refused {

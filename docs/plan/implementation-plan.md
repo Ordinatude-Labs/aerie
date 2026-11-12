@@ -4561,7 +4561,7 @@ notification channel, and where fuzzing runs — are decided in
 | 347 | A provider that authenticates with a custom header (Azure OpenAI's `api-key` and similar) could not be configured: `aerie_llm::Config` had no header list and the provider page had no field for one. | Migration `0129` and `crates/store/src/provider_headers.rs` store a validated name and a value sealed with the master key; `GET /providers` names them and never returns a value, `aerie-hub provider header set|list|remove` sets one from stdin, and a save with a non-empty map replaces the set while an empty one keeps it. `Config` carries at most 16 headers, refuses the names the client writes itself and any value with a control character, and writes them beside its own. `an_extra_header_is_carried_and_a_reserved_one_is_refused` and `a_header_is_stored_sealed_shown_by_name_and_kept_by_an_empty_save` prove the request and the sealed row. §7.49.301. | 7.49.301 |
 | 348 | `RUSTSEC-2026-0486` was published against `rustix 1.1.5`, which the desktop's windowing and D-Bus stack reaches, and the gate refused the advisory. | `cargo update -p rustix@1.1.5` moves the crate to 1.1.6, the release whose fix returns an empty result for a zero-length buffer. `cargo deny check` reports `advisories ok, bans ok, licenses ok, sources ok`. The lock is the only change. §7.49.302. | 7.49.302 |
 | 349 | The domain packs shipped as content with two of the design's three surfaces absent: the first run never asked what kind of work the person does, and no window panel listed or managed a pack. | The wizard's "How do you work?" step now also asks the work question and offers the seven shipped packs by their own names; the first run installs, approves, and enables the chosen one, and an unknown id is refused before the owner is written. `GET /packs` lists all seven with whether each is installed, and Settings draws the shipped and installed rows with Install, Approve, Enable, Disable, and Remove. `the_first_run_installs_and_enables_the_pack_it_chose` and `a_pack_is_installed_approved_enabled_and_removed_through_the_panel_calls` prove it. A task that resolves its type to a template remains not built. §7.49.303. | 7.49.303 |
-| 350 | A provider had one credential and the broker quarantined the instance: a second key could not be added, one key could not be taken out of service without disabling the provider, and nothing said what a key spent. | Migration `0130` and `crates/store/src/provider_keys.rs` hold a labelled, sealed key with a day token cap, a month cost cap, a quarantine, and per-key/day/model usage. `next` picks a healthy key under its caps, least-recently-used first; a provider with no keys keeps its own credential and an exhausted pool is refused. `route::choose` returns the key it used and the routed chat records its spend. `aerie-hub provider key add|list|enable|disable|quarantine|clear|remove|usage`. Not built: automatic quarantine on a provider refusal, failover inside one call, and a window panel. §7.49.304. | 7.49.304 |
+| 350 | A provider had one credential and the broker quarantined the instance: a second key could not be added, one key could not be taken out of service without disabling the provider, and nothing said what a key spent. | Migration `0130` and `crates/store/src/provider_keys.rs` hold a labelled, sealed key with a day token cap, a month cost cap, a quarantine, and per-key/day/model usage. `next` picks a healthy key under its caps, least-recently-used first; a provider with no keys keeps its own credential and an exhausted pool is refused. `route::choose` returns the key it used and the routed chat records its spend. `aerie-hub provider key add|list|enable|disable|quarantine|clear|remove|usage`. §7.49.304, §7.49.312. | 7.49.304 |
 | 351 | The design gives every model a latency class and lets a caller demand an answer now; a route could not say that a slow model was unacceptable, so the cheapest capable model could answer even when the person needed it immediately. | Migration `0131` adds `model_traits.latency` (`fast`, `standard`, `slow`); `provider traits set --latency` records it, an unrecorded model is `standard`, and `routing::Limits.max_latency` excludes a slower model before price, exercised by `provider route --latency`. `a_latency_limit_excludes_the_slower_model_and_an_unrecorded_one_is_standard` proves the exclusion and that no limit keeps the old price order. The deferred queue for `batch` work is not built. §7.49.305. | 7.49.305 |
 | 352 | The design gives light, non-urgent work its own queue that runs when a free or discounted model is available, and the tree had schedules that run at a time and no queue that runs at a price. | Migration `0132` and `crates/store/src/deferred.rs` hold text-only tasks with a deadline class, a cost ceiling, and six states; `claim` is a conditional update, the depth is 200, and the prompt never enters the audit. `crates/hub/src/deferred.rs` runs beside the scheduler, respects a $5 hourly cap, and runs a task only on a loopback, free, or discounted route — or a due `by_time` task. `aerie-hub deferred add|list|run|cancel|promote|remove`. Not built: a window view, an interactive run after promotion, and an idle-provider trigger. §7.49.306. | 7.49.306 |
 | 353 | The design asks the hub to notice a request that does not look like its project and ask a person; a project had no notion of what it was for, so there was nothing to disagree with. | Migration `0133` adds `projects.categories_json`, `project_fit_decisions`, and `project_fit_preferences`; `crates/store/src/project_fit.rs` decides a stated `x-aerie-category` against the project's declaration, names the alternatives, and remembers an `allow`/`deny`. The chat route refuses a misfit with the sentence before the provider and records the decision; `project set --category` and `project fit check|allow|deny|forget|preferences|decisions` are the surface. Not built: the window card and its continue/switch/deny answers, the parked decision, other signals, and `propose_project_switch`. §7.49.307. | 7.49.307 |
@@ -4569,6 +4569,7 @@ notification channel, and where fuzzing runs — are decided in
 | 355 | The design parks a project misfit until a person answers a card, with Continue once, Switch, Always allow, Deny, and Cancel; the tree refused the request immediately. | Migration `0135` adds `state`, `expires_at`, and `switched_to`; a misfit opens a `pending` row and the chat request polls it for five minutes, while `GET`/`POST /project-fit` lists and answers it and the window draws the card above the composer. A bound key cannot be switched; only a pending row can be answered; an unanswered question expires. `a_stated_category_that_does_not_fit_waits_for_the_cards_answer` parks a real request, answers it through the route, and sees it finish. The other signals and `propose_project_switch` remain not built. §7.49.309. | 7.49.309 |
 | 356 | The design lets a bot delegate typed, tool-less, depth- and budget-limited work to a cheaper model; the `cheap-subtask` purpose existed and nothing used it, because a model call was either the conversation or a routine. | Migration `0136` and `crates/store/src/subtasks.rs` hold a subtask with a closed kind, an input, a depth, a budget, and three states; a third level is refused, more than eight running is busy. `crates/hub/src/subtask.rs` routes it for `CheapSubtask`, checks the estimate against the budget, calls the model with no tools, and stores the answer and cost; `run_subtask` is R1 in the catalogue and starts one without a card when delegation is on; `0137` adds an output schema the runner checks, and the delegation preference is stored and settable from the command line. Not built: the window tree, escalation, and the secret flow. §7.49.310. | 7.49.310 |
 | 357 | The memory store could pin and edit an entry and no tool could reach either, and both functions took an id with no scope; the expiry was a column and not a behaviour. | `memory::pin` and `memory::edit` take the caller's scope key, and `pin_memory`/`edit_memory` are R1 tools using the same scope derivation as `remember`; an edit is redacted. `memory::expire` marks passed entries forgotten and the serving hub's minute loop calls it. `pin_and_edit_only_touch_the_given_scope` and `an_expired_entry_is_hidden_and_the_sweep_marks_it` prove it. Embeddings, peer sync, and a window remain not built. §7.49.311. | 7.49.311 |
+| 358 | The key pool could quarantine a key by hand, and a routed call that the provider refused returned the error: the status was in the sentence and nothing read it, so a pool could be spent on one refused key while another sat healthy. | `aerie_llm::http_status` reads the status from the client's non-2xx error; the routed chat quarantines a key that answered 401, 403, or 429 for fifteen minutes and retries another of the same provider up to three times, using `provider_keys::next_excluding` and the route's skip list. `the_status_of_a_provider_refusal_is_read_from_the_sentence`, `an_excluded_key_is_not_chosen_again`, and the extended pool-route test prove the pieces. Failover on the pass-through, subtask, and deferred paths, a cross-provider switch, and a window panel are not built. §7.49.312. | 7.49.312 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12304,6 +12305,32 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+#### 7.49.312 A refused key leaves the pool, and the call tries another
+
+§7.49.304 built the pool, selection, caps, and manual quarantine. The design's automatic half — a key
+that answers 401, 403, or 429 is quarantined and the call moves on — was absent because the client's
+error carried the status only in its sentence and nothing read it.
+
+**The status is read in one place.** `aerie_llm::http_status` takes the error the client already builds
+for a non-2xx reply and returns the number; the phrase lives in one module and a test pins it. A failure
+that is not a provider reply has no status, so a missing key is never mistaken for a refusal.
+
+**Selection can skip, and the routed call retries.** `provider_keys::next_excluding` is the selection
+with a list of tried identifiers, and `route::choose_pinned` takes that list. The routed chat loops up
+to three times: it quarantines the key it used for fifteen minutes with the provider's sentence, adds it
+to the skip list, and asks the route again. A non-quota failure is returned unchanged, and a provider
+whose pool is exhausted answers with the pool's own refusal. A provider with no pool keeps its own
+credential and cannot fail over, which is the legacy path and is unchanged.
+
+**What is not built.** The same loop on the pass-through path, in a subtask, and in a deferred task;
+moving to another provider when one provider's whole pool is out; and a window panel. The retry loop is
+compile-checked and its three pieces are tested; an end-to-end 401-then-200 test is not claimed.
+
+**Evidence.** `the_status_of_a_provider_refusal_is_read_from_the_sentence`,
+`an_excluded_key_is_not_chosen_again`, and the extended
+`a_pool_key_is_chosen_and_an_exhausted_pool_is_refused` (skip the first key, get the second; quarantine
+both, get a refusal).
+
 #### 7.49.311 Pin and edit are tools, and an expiry is swept
 
 The memory store could pin and edit an entry and no tool could reach either, because the two functions
@@ -12535,17 +12562,21 @@ write is a warning: the reply is not lost because the ledger is busy. The comman
 `aerie-hub provider key add|list|enable|disable|quarantine|clear|remove|usage`, with the credential on
 standard input and never in an argument.
 
-**Not built, and said.** The automatic quarantine the design asks for — a key that answers 401, 403, or
-429 is quarantined and the call moves on — is not wired: the LLM client does not expose the HTTP status
-in its error, so nothing classifies the failure, and only a person or the broker's own quarantine can
-take a key out today. Failover to a second key inside one call is therefore absent too: the next call
-selects again, and the first one returns the provider's error. There is no window panel; the pool is a
-command-line surface.
+**A refusal takes a key out, and the call moves on.** `aerie_llm::http_status` reads the provider's
+status from the error the client already builds; the routed chat quarantines a key that answered 401,
+403, or 429 for fifteen minutes and retries another key of the same provider, up to three attempts.
+`provider_keys::next_excluding` is the selection that leaves a tried key out, and
+`route::choose_pinned` takes the skip list. Any other failure is returned with the provider's sentence.
+Not built: the same failover on the pass-through, subtask, and deferred paths, a switch to another
+provider when one provider's whole pool is out, and a window panel. This is recorded as §7.49.312.
 
 **Evidence.** Store tests prove the pool spreads calls least-recently-used first, skips a disabled,
 quarantined, or over-budget key, records usage per key and model, sums a month, keeps a failed key's
-history, and refuses a duplicate label. `a_pool_key_is_chosen_and_an_exhausted_pool_is_refused` proves
-the route uses a pool key, returns its identifier, and refuses when every key is quarantined.
+history, and refuses a duplicate label. `an_excluded_key_is_not_chosen_again` proves a tried key is left
+out and an exhausted pool is not a fallback. `the_status_of_a_provider_refusal_is_read_from_the_sentence`
+pins the status reader. `a_pool_key_is_chosen_and_an_exhausted_pool_is_refused` proves the route uses a
+pool key, can be told to skip one, and refuses when every key is quarantined. The retry loop itself is
+compile-checked and its three pieces are tested; an end-to-end 401-then-200 test is not claimed.
 
 #### 7.49.303 The wizard's work question, and a pack panel
 

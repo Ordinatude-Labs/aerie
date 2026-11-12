@@ -58,6 +58,12 @@ pub(crate) const TOOL_TIMEOUT_SECS: u64 = 120;
 /// nobody is watching ends instead of holding the queue until the window closes.
 pub(crate) const CARD_WAIT_SECS: u64 = 300;
 
+/// How many keys one routed call may try before it reports the last provider failure.
+const MAX_KEY_ATTEMPTS: usize = 3;
+
+/// How long a key that answered 401, 403, or 429 stays out of the pool.
+const KEY_QUARANTINE_SECS: i64 = 900;
+
 /// The embedding path.
 const EMBEDDINGS_PATH: &str = "/v1/embeddings";
 
@@ -456,103 +462,143 @@ impl Hub {
         };
         let day = crate::cli::utc_day(aerie_core::now_unix());
         let limits = aerie_store::routing::limits_for(prompt);
-        // `route::choose` applies the installation's policy and the caller's pin, so the chat path
-        // obeys the same rules the `provider route` command describes.
-        let routed = crate::route::choose(
-            &self.pool,
-            data_dir,
-            user_id,
-            aerie_store::grants::Purpose::General,
-            &day,
-            &limits,
-        )
-        .await?;
-        // The gate is the same rule the configured path uses: a credential that belongs to another
-        // account is charged to a grant. Here the chosen provider is usually somebody else's, which
-        // is exactly the case the gate exists for.
-        let gate = routed
-            .provider
-            .owner_user_id
-            .as_deref()
-            .filter(|owner| *owner != user_id)
-            .map(|_| crate::provider::Gate {
-                pool: &self.pool,
-                user_id,
-                provider_name: &routed.provider.name,
-                purpose: aerie_store::grants::Purpose::General,
-                day: &day,
-            });
-        let model = routed.choice.model.clone();
-        // The pool key and the provider are captured before the config is moved, because the usage
-        // row names both and the key may be `None` for a provider with no pool.
-        let key_id = routed.key_id.clone();
-        let provider_id = routed.provider.id.clone();
-        let provider = crate::provider::Context {
-            broker: &self.broker,
-            key: crate::broker::InstanceKey::new("api", "routed"),
-            pace: crate::broker::Pace::default(),
-            gate: gate.as_ref(),
-            config: routed.config,
-        };
-        let context = crate::ask::Context {
-            provider: &provider,
-            pool: &self.pool,
-            owner_user_id: user_id,
-        };
-        let (reply, usage) = crate::ask::ask(&context, None, prompt.to_owned()).await?;
-        // What the pool key spent, for the cap the next selection reads and the bill a person can
-        // add up per key. A failed write is a warning: the reply is not lost because the ledger is
-        // busy, and the provider call has its own audit row.
-        if let Some(key_id) = &key_id {
-            let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
-            let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
-            let cost =
-                aerie_store::prices::cost_micros(&self.pool, &provider_id, &model, input, output)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0);
-            if let Err(error) = aerie_store::provider_keys::record(
+        let mut skip: Vec<String> = Vec::new();
+        let mut last_error: Option<AerieError> = None;
+        // A key that answers 401, 403, or 429 is quarantined and the call moves to the next key of the
+        // same provider. Three attempts is enough for a small pool and bounded for a broken one.
+        for _ in 0..MAX_KEY_ATTEMPTS {
+            let routed = crate::route::choose_pinned(
                 &self.pool,
-                key_id,
-                &aerie_store::provider_keys::Spend {
-                    provider_id: &provider_id,
-                    model: &model,
+                data_dir,
+                user_id,
+                aerie_store::grants::Purpose::General,
+                &day,
+                &limits,
+                None,
+                &skip,
+            )
+            .await?;
+            // The gate is the same rule the configured path uses: a credential that belongs to
+            // another account is charged to a grant. Here the chosen provider is usually somebody
+            // else's, which is exactly the case the gate exists for.
+            let gate = routed
+                .provider
+                .owner_user_id
+                .as_deref()
+                .filter(|owner| *owner != user_id)
+                .map(|_| crate::provider::Gate {
+                    pool: &self.pool,
+                    user_id,
+                    provider_name: &routed.provider.name,
+                    purpose: aerie_store::grants::Purpose::General,
                     day: &day,
-                    input_tokens: input,
-                    output_tokens: output,
-                    cost_micros: cost,
-                },
+                });
+            let model = routed.choice.model.clone();
+            // The pool key and the provider are captured before the config is moved, because the
+            // usage row names both and the key may be `None` for a provider with no pool.
+            let key_id = routed.key_id.clone();
+            let provider_id = routed.provider.id.clone();
+            let provider = crate::provider::Context {
+                broker: &self.broker,
+                key: crate::broker::InstanceKey::new("api", "routed"),
+                pace: crate::broker::Pace::default(),
+                gate: gate.as_ref(),
+                config: routed.config,
+            };
+            let context = crate::ask::Context {
+                provider: &provider,
+                pool: &self.pool,
+                owner_user_id: user_id,
+            };
+            let result = crate::ask::ask(&context, None, prompt.to_owned()).await;
+            let (reply, usage) = match result {
+                Ok(answer) => answer,
+                Err(error) => {
+                    // A provider refusing the key is the pool's question, not the person's: quarantine
+                    // this key for a quarter of an hour and try another. Any other failure is the
+                    // caller's, and is returned with the sentence the provider gave.
+                    let quota = aerie_llm::http_status(&error)
+                        .is_some_and(|status| matches!(status, 401 | 403 | 429));
+                    if quota && let Some(key_id) = &key_id {
+                        let reason = format!("quarantined after {}", error.message());
+                        if let Err(store_error) = aerie_store::provider_keys::quarantine(
+                            &self.pool,
+                            key_id,
+                            KEY_QUARANTINE_SECS,
+                            &reason,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%store_error, "cannot quarantine a provider key");
+                        }
+                        skip.push(key_id.clone());
+                        last_error = Some(error);
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            // What the pool key spent, for the cap the next selection reads and the bill a person
+            // can add up per key. A failed write is a warning: the reply is not lost because the
+            // ledger is busy, and the provider call has its own audit row.
+            if let Some(key_id) = &key_id {
+                let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+                let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+                let cost = aerie_store::prices::cost_micros(
+                    &self.pool,
+                    &provider_id,
+                    &model,
+                    input,
+                    output,
+                )
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+                if let Err(error) = aerie_store::provider_keys::record(
+                    &self.pool,
+                    key_id,
+                    &aerie_store::provider_keys::Spend {
+                        provider_id: &provider_id,
+                        model: &model,
+                        day: &day,
+                        input_tokens: input,
+                        output_tokens: output,
+                        cost_micros: cost,
+                    },
+                )
+                .await
+                {
+                    tracing::warn!(%error, "cannot record a provider key's usage");
+                }
+            }
+            if let Err(error) = aerie_store::append_audit(
+                &self.pool,
+                Some(user_id),
+                None,
+                "routing.decided",
+                &json!({
+                    "purpose": aerie_store::grants::Purpose::General.as_str(),
+                    "provider": routed.choice.provider,
+                    "model": model,
+                    "estimate_micros": routed.choice.estimate_micros,
+                    "reason": routed.choice.reason.as_str(),
+                    "input_tokens": limits.input_tokens,
+                    "output_tokens": limits.output_tokens,
+                }),
             )
             .await
             {
-                tracing::warn!(%error, "cannot record a provider key's usage");
+                tracing::warn!(%error, "cannot write the routing audit row");
             }
+            return Ok(Answered {
+                reply,
+                usage,
+                model,
+            });
         }
-        if let Err(error) = aerie_store::append_audit(
-            &self.pool,
-            Some(user_id),
-            None,
-            "routing.decided",
-            &json!({
-                "purpose": aerie_store::grants::Purpose::General.as_str(),
-                "provider": routed.choice.provider,
-                "model": model,
-                "estimate_micros": routed.choice.estimate_micros,
-                "reason": routed.choice.reason.as_str(),
-                "input_tokens": limits.input_tokens,
-                "output_tokens": limits.output_tokens,
-            }),
-        )
-        .await
-        {
-            tracing::warn!(%error, "cannot write the routing audit row");
-        }
-        Ok(Answered {
-            reply,
-            usage,
-            model,
-        })
+        Err(last_error
+            .unwrap_or_else(|| AerieError::Busy("the provider keys were all tried".to_owned())))
     }
 }
 
@@ -744,6 +790,7 @@ impl Api for Hub {
             &day,
             &aerie_store::routing::limits_for(prompt),
             pin,
+            &[],
         )
         .await
     }
