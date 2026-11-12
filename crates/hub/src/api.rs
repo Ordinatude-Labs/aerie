@@ -3054,6 +3054,44 @@ async fn chat<A: Api>(
         Ok(row) => row,
         Err(response) => return response,
     };
+    // Does the work look like the project it names? The signal is the category the caller states
+    // and the categories the project declares; a misfit is refused with the reason and the projects
+    // that do declare it, and the decision is recorded. A person allows a category with
+    // `aerie-hub project fit allow`, and the answer is remembered; the card that would offer the
+    // choice in the window is not built yet.
+    if let (Some(project), Some(category), Some(pool)) = (
+        project.as_deref(),
+        header_value(headers, CATEGORY_HEADER),
+        state.pool(),
+    ) {
+        match aerie_store::project_fit::evaluate(pool, project, category).await {
+            Ok(fit) if fit.clear => {}
+            Ok(fit) => {
+                let decision = aerie_store::project_fit::record(
+                    pool, project, category, &fit, "refused", None,
+                )
+                .await
+                .ok()
+                .map(|decision| decision.id);
+                let alternatives = if fit.alternatives.is_empty() {
+                    "no project declares it".to_owned()
+                } else {
+                    format!("projects that declare it: {}", fit.alternatives.join(", "))
+                };
+                return error_response(
+                    ApiErrorCode::PolicyDenied,
+                    format!(
+                        "the work does not fit {project}: {}; {alternatives}{}",
+                        fit.reason,
+                        decision.map_or_else(String::new, |id| format!(" (decision {id})"))
+                    ),
+                );
+            }
+            Err(error) => {
+                return error_response(ApiErrorCode::InvalidRequest, error.message());
+            }
+        }
+    }
     // The key's model scope is checked before the provider is reached, so a key that
     // may not use a model never spends a token on it.
     if let Some(requested) = requested_model(&raw[end..])
@@ -3443,6 +3481,13 @@ fn requested_model(body: &[u8]) -> Option<String> {
 
 /// The header that names the project a request is for.
 const PROJECT_HEADER: &str = "x-project";
+
+/// The header that names the category of work a request is.
+///
+/// A project declares the categories it accepts, and this is the caller's claim about the work. It
+/// is not a permission and not a measurement: a misfit is answered with the reason and the projects
+/// that do declare the category, and a person's answer is remembered in `project_fit_preferences`.
+const CATEGORY_HEADER: &str = "x-aerie-category";
 
 /// The header that names the model one call should use, from this machine only.
 ///
@@ -8142,6 +8187,69 @@ mod tests {
         .unwrap();
         assert_eq!(spend.calls, 1);
         assert_eq!(spend.tokens, 12);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_stated_category_that_does_not_fit_is_refused_and_a_remembered_yes_allows_it() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        let (address, state) =
+            project_listener(&store, "Work", aerie_llm::TokenUsage::default()).await;
+        aerie_store::projects::set_categories(
+            store.pool(),
+            "Work",
+            &["change".to_owned(), "review".to_owned()],
+        )
+        .await
+        .unwrap();
+        aerie_store::projects::create(store.pool(), "Personal")
+            .await
+            .unwrap();
+        aerie_store::projects::set_categories(store.pool(), "Personal", &["support".to_owned()])
+            .await
+            .unwrap();
+
+        let request = |category: &str| {
+            head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len()).replace(
+                "Content-Type:",
+                &format!("x-aerie-category: {category}\r\nContent-Type:"),
+            )
+        };
+        let (status, body) = send(address, &request("support"), AUDIT_BODY).await;
+        assert_eq!(status, 403);
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("does not fit Work"), "{message}");
+        assert!(
+            message.contains("Personal"),
+            "the alternative is named: {message}"
+        );
+        assert!(
+            state.prompts.lock().unwrap().is_empty(),
+            "a misfit never reaches the model"
+        );
+        let decisions = aerie_store::project_fit::decisions(store.pool(), Some("Work"))
+            .await
+            .unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].action, "refused");
+
+        // A person allows the category once, and the same request is answered.
+        aerie_store::project_fit::remember(
+            store.pool(),
+            "Work",
+            "support",
+            aerie_store::project_fit::Preference::Allow,
+            "a one-off request",
+            None,
+        )
+        .await
+        .unwrap();
+        let (status, _) = send(address, &request("support"), AUDIT_BODY).await;
+        assert_eq!(status, 200);
+        assert_eq!(state.prompts.lock().unwrap().len(), 1);
         store.close().await;
     }
 

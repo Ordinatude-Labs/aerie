@@ -21,6 +21,9 @@ pub struct Project {
     pub daily_call_budget: Option<i64>,
     /// The tokens the project may spend in one UTC day, when it has a cap.
     pub daily_token_budget: Option<i64>,
+    /// The task categories the project declares. Empty means it declares nothing, which accepts
+    /// any category rather than claiming one.
+    pub categories: Vec<String>,
 }
 
 /// What one project has spent today.
@@ -70,6 +73,7 @@ pub async fn create(pool: &AnyPool, name: &str) -> Result<Project> {
         repository: None,
         daily_call_budget: None,
         daily_token_budget: None,
+        categories: Vec::new(),
     })
 }
 
@@ -88,16 +92,19 @@ pub async fn get(pool: &AnyPool, name: &str) -> Result<Project> {
 }
 
 /// The columns every read of a project shares.
-const SELECT: &str = "SELECT id, name, repository, daily_call_budget, daily_token_budget FROM projects WHERE name =$1";
+const SELECT: &str = "SELECT id, name, repository, daily_call_budget, daily_token_budget, \
+                      categories_json FROM projects WHERE name =$1";
 
 /// Turns one row into a project.
 fn project_of_row(row: &sqlx::any::AnyRow) -> Result<Project> {
+    let categories: String = row.try_get("categories_json")?;
     Ok(Project {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
         repository: row.try_get("repository")?,
         daily_call_budget: row.try_get("daily_call_budget")?,
         daily_token_budget: row.try_get("daily_token_budget")?,
+        categories: serde_json::from_str(&categories).unwrap_or_default(),
     })
 }
 
@@ -108,8 +115,8 @@ fn project_of_row(row: &sqlx::any::AnyRow) -> Result<Project> {
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn list(pool: &AnyPool) -> Result<Vec<Project>> {
     let rows = sqlx::query(
-        "SELECT id, name, repository, daily_call_budget, daily_token_budget FROM projects \
-         ORDER BY name",
+        "SELECT id, name, repository, daily_call_budget, daily_token_budget, categories_json \
+         FROM projects ORDER BY name",
     )
     .fetch_all(pool)
     .await?;
@@ -170,6 +177,49 @@ pub async fn set_scope(
     .bind(&project.id)
     .execute(pool)
     .await?;
+    get(pool, name).await
+}
+
+/// Sets the categories a project declares.
+///
+/// An empty list clears the claim, which makes the project accept any category. A category is a
+/// lowercase word made of letters, digits, `-` and `_`, so it can be a header value and a key in a
+/// JSON document without a second spelling.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty word, a word with a character outside the grammar,
+/// or more than twenty categories, and [`AerieError::NotFound`] when the project is not there.
+pub async fn set_categories(pool: &AnyPool, name: &str, categories: &[String]) -> Result<Project> {
+    if categories.len() > 20 {
+        return Err(AerieError::Invalid(
+            "a project declares at most twenty categories".to_owned(),
+        ));
+    }
+    let mut cleaned = Vec::with_capacity(categories.len());
+    for category in categories {
+        let category = category.trim().to_ascii_lowercase();
+        if category.is_empty()
+            || !category
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(AerieError::Invalid(format!(
+                "the category {category:?} is not one; use letters, digits, - and _"
+            )));
+        }
+        if !cleaned.contains(&category) {
+            cleaned.push(category);
+        }
+    }
+    let project = get(pool, name).await?;
+    let json = serde_json::to_string(&cleaned)
+        .map_err(|e| AerieError::Storage(format!("the categories: {e}")))?;
+    sqlx::query("UPDATE projects SET categories_json = $1 WHERE id = $2")
+        .bind(json)
+        .bind(&project.id)
+        .execute(pool)
+        .await?;
     get(pool, name).await
 }
 

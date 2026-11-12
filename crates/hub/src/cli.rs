@@ -575,6 +575,7 @@ pub enum Command {
         #[command(subcommand)]
         action: DeferredAction,
     },
+
     /// Provider commands.
     Provider {
         /// The provider action.
@@ -1016,6 +1017,61 @@ pub enum DeferredAction {
     Remove {
         /// The task identifier.
         id: String,
+    },
+}
+
+/// Project fit actions: whether a category belongs in a project, and what a person answered.
+#[derive(Clone, Debug, Subcommand)]
+pub enum ProjectFitAction {
+    /// Check whether one category fits one project.
+    Check {
+        /// The project name.
+        #[arg(long)]
+        project: String,
+        /// The category the work is.
+        #[arg(long)]
+        category: String,
+    },
+    /// Remember that a category belongs in a project.
+    Allow {
+        /// The project name.
+        #[arg(long)]
+        project: String,
+        /// The category.
+        #[arg(long)]
+        category: String,
+        /// Why, recorded with the answer.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Remember that a category does not belong in a project.
+    Deny {
+        /// The project name.
+        #[arg(long)]
+        project: String,
+        /// The category.
+        #[arg(long)]
+        category: String,
+        /// Why, recorded with the answer.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Forget a remembered answer.
+    Forget {
+        /// The project name.
+        #[arg(long)]
+        project: String,
+        /// The category.
+        #[arg(long)]
+        category: String,
+    },
+    /// List the remembered answers.
+    Preferences,
+    /// List the recorded decisions.
+    Decisions {
+        /// Only this project.
+        #[arg(long)]
+        project: Option<String>,
     },
 }
 
@@ -2730,6 +2786,15 @@ pub enum ProjectAction {
         /// The tokens the project may spend in one UTC day.
         #[arg(long)]
         tokens_per_day: Option<i64>,
+        /// A task category the project declares. Repeat for each; leaving it out clears the claim.
+        #[arg(long = "category")]
+        categories: Vec<String>,
+    },
+    /// Ask whether a category fits a project, and remember a person's answer.
+    Fit {
+        /// The fit action.
+        #[command(subcommand)]
+        action: ProjectFitAction,
     },
     /// Show one project: its repository, its budget, and today's spend.
     Show {
@@ -12770,15 +12835,20 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
             repository,
             calls_per_day,
             tokens_per_day,
+            categories,
         } => {
-            if repository.is_none() && calls_per_day.is_none() && tokens_per_day.is_none() {
+            if repository.is_none()
+                && calls_per_day.is_none()
+                && tokens_per_day.is_none()
+                && categories.is_empty()
+            {
                 return Err(AerieError::Invalid(
-                    "give --repository, --calls-per-day, or --tokens-per-day; a field left \
-                     out is cleared"
+                    "give --repository, --calls-per-day, --tokens-per-day, or --category; a field \
+                     left out is cleared"
                         .to_owned(),
                 ));
             }
-            let project = aerie_store::projects::set_scope(
+            aerie_store::projects::set_scope(
                 pool,
                 &name,
                 repository.as_deref(),
@@ -12786,6 +12856,7 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
                 tokens_per_day,
             )
             .await?;
+            let project = aerie_store::projects::set_categories(pool, &name, &categories).await?;
             append_audit(
                 pool,
                 local_actor(),
@@ -12816,6 +12887,91 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
             );
             Ok(())
         }
+        ProjectAction::Fit { action } => match action {
+            ProjectFitAction::Check { project, category } => {
+                let fit = aerie_store::project_fit::evaluate(pool, &project, &category).await?;
+                println!(
+                    "{}\t{}\t{}",
+                    if fit.clear { "clear" } else { "mismatch" },
+                    project,
+                    fit.reason
+                );
+                for alternative in fit.alternatives {
+                    println!("switch\t{alternative}");
+                }
+                Ok(())
+            }
+            ProjectFitAction::Allow {
+                project,
+                category,
+                reason,
+            } => {
+                aerie_store::project_fit::remember(
+                    pool,
+                    &project,
+                    &category,
+                    aerie_store::project_fit::Preference::Allow,
+                    &reason,
+                    local_actor(),
+                )
+                .await?;
+                println!("{category} is allowed in {project}");
+                Ok(())
+            }
+            ProjectFitAction::Deny {
+                project,
+                category,
+                reason,
+            } => {
+                aerie_store::project_fit::remember(
+                    pool,
+                    &project,
+                    &category,
+                    aerie_store::project_fit::Preference::Deny,
+                    &reason,
+                    local_actor(),
+                )
+                .await?;
+                println!("{category} is denied in {project}");
+                Ok(())
+            }
+            ProjectFitAction::Forget { project, category } => {
+                if aerie_store::project_fit::forget(pool, &project, &category).await? {
+                    println!("the answer for {category} in {project} is forgotten");
+                } else {
+                    println!("no answer was stored for {category} in {project}");
+                }
+                Ok(())
+            }
+            ProjectFitAction::Preferences => {
+                let answers = aerie_store::project_fit::preferences(pool).await?;
+                if answers.is_empty() {
+                    println!("no answer is stored");
+                }
+                for (project, category, preference) in answers {
+                    println!("{project}\t{category}\t{}", preference.as_str());
+                }
+                Ok(())
+            }
+            ProjectFitAction::Decisions { project } => {
+                let decisions =
+                    aerie_store::project_fit::decisions(pool, project.as_deref()).await?;
+                if decisions.is_empty() {
+                    println!("no decision is recorded");
+                }
+                for decision in decisions {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        decision.decided_at,
+                        decision.project,
+                        decision.category,
+                        decision.verdict,
+                        decision.action
+                    );
+                }
+                Ok(())
+            }
+        },
         ProjectAction::Show { name } => {
             let project = aerie_store::projects::get(pool, &name).await?;
             let day = utc_day(aerie_core::now_unix());

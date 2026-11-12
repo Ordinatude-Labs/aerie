@@ -4564,6 +4564,7 @@ notification channel, and where fuzzing runs — are decided in
 | 350 | A provider had one credential and the broker quarantined the instance: a second key could not be added, one key could not be taken out of service without disabling the provider, and nothing said what a key spent. | Migration `0130` and `crates/store/src/provider_keys.rs` hold a labelled, sealed key with a day token cap, a month cost cap, a quarantine, and per-key/day/model usage. `next` picks a healthy key under its caps, least-recently-used first; a provider with no keys keeps its own credential and an exhausted pool is refused. `route::choose` returns the key it used and the routed chat records its spend. `aerie-hub provider key add|list|enable|disable|quarantine|clear|remove|usage`. Not built: automatic quarantine on a provider refusal, failover inside one call, and a window panel. §7.49.304. | 7.49.304 |
 | 351 | The design gives every model a latency class and lets a caller demand an answer now; a route could not say that a slow model was unacceptable, so the cheapest capable model could answer even when the person needed it immediately. | Migration `0131` adds `model_traits.latency` (`fast`, `standard`, `slow`); `provider traits set --latency` records it, an unrecorded model is `standard`, and `routing::Limits.max_latency` excludes a slower model before price, exercised by `provider route --latency`. `a_latency_limit_excludes_the_slower_model_and_an_unrecorded_one_is_standard` proves the exclusion and that no limit keeps the old price order. The deferred queue for `batch` work is not built. §7.49.305. | 7.49.305 |
 | 352 | The design gives light, non-urgent work its own queue that runs when a free or discounted model is available, and the tree had schedules that run at a time and no queue that runs at a price. | Migration `0132` and `crates/store/src/deferred.rs` hold text-only tasks with a deadline class, a cost ceiling, and six states; `claim` is a conditional update, the depth is 200, and the prompt never enters the audit. `crates/hub/src/deferred.rs` runs beside the scheduler, respects a $5 hourly cap, and runs a task only on a loopback, free, or discounted route — or a due `by_time` task. `aerie-hub deferred add|list|run|cancel|promote|remove`. Not built: a window view, an interactive run after promotion, and an idle-provider trigger. §7.49.306. | 7.49.306 |
+| 353 | The design asks the hub to notice a request that does not look like its project and ask a person; a project had no notion of what it was for, so there was nothing to disagree with. | Migration `0133` adds `projects.categories_json`, `project_fit_decisions`, and `project_fit_preferences`; `crates/store/src/project_fit.rs` decides a stated `x-aerie-category` against the project's declaration, names the alternatives, and remembers an `allow`/`deny`. The chat route refuses a misfit with the sentence before the provider and records the decision; `project set --category` and `project fit check|allow|deny|forget|preferences|decisions` are the surface. Not built: the window card and its continue/switch/deny answers, the parked decision, other signals, and `propose_project_switch`. §7.49.307. | 7.49.307 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12298,6 +12299,40 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.307 A misfit is a sentence, not a score
+
+The design asks the hub to notice when work does not look like the project it is about to run in, and
+to ask a person before spending the wrong key. The tree resolved a project per request and had no
+notion of what a project was *for*, so there was nothing to disagree with.
+
+**A declared category, and a stated one.** Migration `0133` adds `projects.categories_json`; a project
+declares words such as `change`, `review`, or `support`, and `aerie-hub project set --category` writes
+them. A project that declares nothing accepts any category, because no claim is not a claim. A request
+states its category in `x-aerie-category` beside `x-project`, and `crates/store/src/project_fit.rs`
+decides: declared, or allowed by a remembered answer, is clear; otherwise it is a mismatch with a
+sentence naming what the project declares, and the other projects that do declare the category — the
+"switch" a person would be offered.
+
+**What happens on a mismatch.** The chat route refuses before the provider is reached, with `403` and
+the sentence, and records the decision in `project_fit_decisions` with the alternatives and the
+preference that decided it. `aerie-hub project fit allow|deny|forget` remembers an answer for one
+project and category; `project fit check|preferences|decisions` reads it. A remembered `allow` clears
+the category on later requests, and `deny` keeps refusing with the person's reason.
+
+**What is not built, and said.** The window's project-fit card and its answers — continue once,
+switch, allow for this project, deny, cancel — are not built, so a person answers at the command line
+today. A misfit therefore refuses the request rather than parking it in `awaiting_decision` until
+somebody answers; the design's parked state is not a state this build has. The other signals (a
+budget crossing into another project, an account not mapped to the project) and the
+`propose_project_switch` tool are not built either. The preference row is written at the project
+scope; the design's user and installation scopes have columns and no writer.
+
+**Evidence.** `a_declared_category_fits_and_an_undeclared_one_names_the_alternative` proves the
+declaration, the empty declaration, and the alternative. `a_remembered_answer_decides_and_a_decision_
+is_recorded` proves allow, forget, and the decision row. `a_stated_category_that_does_not_fit_is_
+refused_and_a_remembered_yes_allows_it` drives the real chat route: a `403` naming the project and the
+alternative, no prompt sent to the model, one decision row, and then a `200` after an `allow`.
 
 #### 7.49.306 The work that waits for a cheap model
 

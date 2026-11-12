@@ -441,8 +441,9 @@ named after the table. Last update 2026-11-10.
 | A provider key pool, with quotas, quarantine, and per-key usage | partly built | migration `0130` and `crates/store/src/provider_keys.rs` hold a provider's keys with a label, a sealed credential, a day token cap, a month cost cap, a quarantine, and per-key/day/model usage. `provider_keys::next` picks the enabled key that is not quarantined and is under both caps, least-recently-used first; a provider with no keys keeps using its own credential, and a pool whose every key is unavailable is refused rather than silently falling back. `route::choose` returns the key it used, and the routed chat records what it spent. `aerie-hub provider key add\|list\|enable\|disable\|quarantine\|clear\|remove\|usage`. Not built: automatic quarantine on a 401, 403, or 429 (a person or the broker must quarantine one today), failover to a second key within one call, and a window panel. [§7.49.304](implementation-plan.md#749304-a-pool-of-keys-with-a-budget-each) |
 | Latency classes in routing | done | migration `0131` adds `model_traits.latency` (`fast`, `standard`, `slow`), `model_fit::Latency` parses it, and `routing::Limits.max_latency` excludes a model slower than the caller will accept. A model with no recorded class is `standard`, so "nobody recorded it" is not a claim that it is fast. `aerie-hub provider traits set --latency` records the claim and `provider route --latency fast\|standard\|slow` exercises the filter. Not built from the same package: the deferred queue for `batch` work. [§7.49.305](implementation-plan.md#749305-a-latency-class-is-a-claim) |
 | A deferred queue for light work | partly built | migration `0132` and `crates/store/src/deferred.rs` hold a queue of text-only tasks with a deadline class (`none`, `soon`, `by_time`), a cost ceiling, and the states `queued`/`running`/`done`/`failed`/`cancelled`/`promoted`; the depth cap is 200 and a task's prompt is never written to the audit. `crates/hub/src/deferred.rs` runs one task at a time beside the serving hub: a free, local, or discounted route runs it, a due `by_time` task runs on a paid route, and otherwise it is released. The hourly spend cap is $5. `aerie-hub deferred add\|list\|run\|cancel\|promote\|remove`. Not built: a window view of the queue, an actual interactive run after `promote` (the row is marked and the person runs it), and the "provider is idle" trigger. [§7.49.306](implementation-plan.md#749306-the-work-that-waits-for-a-cheap-model) |
+| Project-fit detection | partly built | migration `0133` adds `projects.categories_json` and the `project_fit_decisions`/`project_fit_preferences` tables; `crates/store/src/project_fit.rs` decides whether a stated category fits a project (a project that declares nothing accepts any), names the projects that do declare it, and remembers a person's `allow` or `deny`. The chat route reads `x-aerie-category` beside `x-project`, refuses a misfit with the reason and the alternatives, and records the decision; `aerie-hub project set --category` declares a project's categories and `project fit check\|allow\|deny\|forget\|preferences\|decisions` is the surface. Not built: the window's project-fit card and its continue-once/switch/deny answers, the parked `awaiting_decision` state, other signals (a budget crossing, an account not mapped to the project), and the `propose_project_switch` tool. [§7.49.307](implementation-plan.md#749307-a-misfit-is-a-sentence-not-a-score) |
 
-Not built, from the same design, and tracked in #45: project-fit detection and its card and subtask
+Not built, from the same design, and tracked in #45: the project-fit card and its answers, and subtask
 delegation with typed input and output. Each is a package rather than a defect, and none of them is
 claimed by a row above.
 
@@ -450,14 +451,15 @@ Ten of #45's sixteen packages have been built in full and are claimed by rows ab
 detection, provider residency, context hygiene, the message queue, capability/quality/pins/budgets in
 routing, pricing metadata, the model picker with its reason, right-sizing suggestions, the security
 checklist, and the provider package — presets, custom URL, optional headers, encryption, connection
-test, discovery, and roles (§7.49.233 to §7.49.239, §7.49.298 to §7.49.301). Five are partial: the
+test, discovery, and roles (§7.49.233 to §7.49.239, §7.49.298 to §7.49.301). Six are partial: the
 seven domain packs ship (§7.49.294, §7.49.303) but a task that resolves its type to a template is not
 built; long-term memory has a store and three tools under Phase 7 with its embeddings, expiry, and
 window absent; key pools select, cap, quarantine, and attribute usage but do not quarantine a key
 automatically on a provider refusal or fail over inside one call (§7.49.304); latency classes are
-recorded and enforce a limit, but the queue they name has no window surface (§7.49.305, §7.49.306);
-and the deferred queue runs and waits correctly but has no window view and no interactive run after a
-promotion. #45's body is the view of what is left, not of what was missing in 2026-11-07.
+recorded and enforce a limit but have no window control (§7.49.305); the deferred queue has no window
+view and no interactive run after a promotion (§7.49.306); and project-fit detection, preferences, and
+decisions are built while the card and the parked decision are not (§7.49.307). #45's body is the view
+of what is left, not of what was missing in 2026-11-07.
 
 ## Phase 2 status
 
