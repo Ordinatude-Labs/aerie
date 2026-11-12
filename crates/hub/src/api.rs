@@ -2126,6 +2126,41 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no window surface");
     };
+    // Management is a switch, not a surface that exists for everyone. The usage read is the
+    // ledger the dashboard and the hub cost badge share; when the manager has not enabled the
+    // dashboard, it is as absent as a route this build never shipped.
+    if name == "usage" || name == "overview" {
+        let settings = match aerie_store::management::read(pool).await {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::error!(%error, "the management settings failed");
+                return error_response(ApiErrorCode::Internal, "the read failed");
+            }
+        };
+        if !settings.dashboard_enabled {
+            return error_response(ApiErrorCode::NotFound, "the manager dashboard is off");
+        }
+        let (range, from, to) = match usage_range(path_query(target)) {
+            Ok(range) => range,
+            Err(message) => return error_response(ApiErrorCode::InvalidRequest, message),
+        };
+        if name == "usage" {
+            let group = query_value(path_query(target), "group").unwrap_or("agent");
+            if !["agent", "model", "provider", "user", "project", "hour"].contains(&group) {
+                return error_response(
+                    ApiErrorCode::InvalidRequest,
+                    "group is agent, model, provider, user, project, or hour",
+                );
+            }
+        }
+        return match usage_read(pool, name, path_query(target), &range, from, to).await {
+            Ok(body) => json_response(200, &body),
+            Err(error) => {
+                tracing::error!(%error, name, "the usage read failed");
+                error_response(ApiErrorCode::Internal, "the read failed")
+            }
+        };
+    }
     // The machine on this computer is the one surface that is not an admin read: the fleet list says
     // which machines exist, and this says which of them this window can reach now, which needs the
     // live sessions the admin surface does not have.
@@ -2161,6 +2196,133 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
             error_response(ApiErrorCode::Internal, "the read failed")
         }
     }
+}
+
+/// Resolves the dashboard range query to a half-open Unix interval.
+fn usage_range(query: &str) -> std::result::Result<(String, i64, i64), &'static str> {
+    let range = query_value(query, "range").unwrap_or("1h");
+    let seconds = match range {
+        "1h" => 3_600,
+        "24h" => 86_400,
+        "7d" => 604_800,
+        _ => return Err("range is 1h, 24h, or 7d"),
+    };
+    let to = aerie_core::now_unix();
+    Ok((range.to_owned(), to.saturating_sub(seconds), to))
+}
+
+/// Renders one totals row in the shape every consumer uses.
+fn usage_totals_json(totals: &aerie_store::usage_events::Totals) -> serde_json::Value {
+    serde_json::json!({
+        "calls": totals.calls,
+        "input_tokens": totals.input_tokens,
+        "output_tokens": totals.output_tokens,
+        "tokens": totals.tokens(),
+        "cost_micros": totals.cost_micros,
+        "unpriced_calls": totals.unpriced_calls,
+    })
+}
+
+/// Renders one grouped row.
+fn usage_groups_json(groups: &[aerie_store::usage_events::GroupBucket]) -> serde_json::Value {
+    serde_json::Value::Array(
+        groups
+            .iter()
+            .map(|group| {
+                serde_json::json!({
+                    "key": group.key,
+                    "totals": usage_totals_json(&group.totals),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Reads the ledger for the dashboard's Overview and Costs surfaces.
+async fn usage_read(
+    pool: &sqlx::AnyPool,
+    name: &str,
+    query: &str,
+    range: &str,
+    from: i64,
+    to: i64,
+) -> aerie_core::Result<serde_json::Value> {
+    let totals = aerie_store::usage_events::totals(pool, from, to).await?;
+    if name == "usage" {
+        let group = query_value(query, "group").unwrap_or("agent");
+        let groups = match group {
+            "agent" => aerie_store::usage_events::by_agent(pool, from, to).await?,
+            "model" => aerie_store::usage_events::by_model(pool, from, to).await?,
+            "provider" => aerie_store::usage_events::by_provider(pool, from, to).await?,
+            "user" => aerie_store::usage_events::by_user(pool, from, to).await?,
+            "project" => aerie_store::usage_events::by_project(pool, from, to).await?,
+            "hour" => {
+                let hours = aerie_store::usage_events::by_hour(pool, from, to).await?;
+                let buckets = hours
+                    .iter()
+                    .map(|hour| {
+                        serde_json::json!({
+                            "hour": hour.hour,
+                            "totals": usage_totals_json(&hour.totals),
+                        })
+                    })
+                    .collect();
+                return Ok(serde_json::json!({
+                    "range": range,
+                    "from": from,
+                    "to": to,
+                    "group": group,
+                    "totals": usage_totals_json(&totals),
+                    "buckets": serde_json::Value::Array(buckets),
+                }));
+            }
+            _ => {
+                return Err(aerie_core::AerieError::Invalid(
+                    "group is agent, model, provider, user, project, or hour".to_owned(),
+                ));
+            }
+        };
+        return Ok(serde_json::json!({
+            "range": range,
+            "from": from,
+            "to": to,
+            "group": group,
+            "totals": usage_totals_json(&totals),
+            "groups": usage_groups_json(&groups),
+        }));
+    }
+    let hours = aerie_store::usage_events::by_hour(pool, from, to).await?;
+    let agents = aerie_store::usage_events::by_agent(pool, from, to).await?;
+    let active = aerie_store::usage_events::active(pool).await?;
+    let active_json = active
+        .iter()
+        .map(|event| {
+            serde_json::json!({
+                "id": event.id,
+                "run_id": event.run_id,
+                "bot_id": event.bot_id,
+                "model": event.model,
+                "input_tokens": event.input_tokens,
+                "output_tokens": event.output_tokens,
+                "cost_micros": event.cost_micros,
+                "estimated": event.estimated,
+                "started_at": event.started_at,
+                "status": event.status,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "range": range,
+        "from": from,
+        "to": to,
+        "totals": usage_totals_json(&totals),
+        "hours": hours.iter().map(|hour| serde_json::json!({
+            "hour": hour.hour,
+            "totals": usage_totals_json(&hour.totals),
+        })).collect::<Vec<_>>(),
+        "agents": usage_groups_json(&agents),
+        "active": serde_json::Value::Array(active_json),
+    }))
 }
 
 /// Answers a rename.
@@ -9943,5 +10105,13 @@ mod tests {
         ));
         assert!(!memory_enabled(br#"{"aerie":{"memory":false}}"#));
         assert!(memory_enabled(br#"{"aerie":{"memory":true}}"#));
+    }
+
+    #[test]
+    fn a_usage_range_is_a_half_open_window() {
+        let (range, from, to) = usage_range("range=1h").expect("a known range");
+        assert_eq!(range, "1h");
+        assert_eq!(to - from, 3_600);
+        assert!(usage_range("range=30m").is_err());
     }
 }
