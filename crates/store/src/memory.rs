@@ -284,6 +284,27 @@ pub async fn search(pool: &AnyPool, filter: &Filter<'_>) -> Result<Vec<Entry>> {
     Ok(rows.iter().map(row_to_entry).collect())
 }
 
+/// Marks every entry whose expiry has passed as forgotten. Returns how many.
+///
+/// The reads already hide an expired entry; this is the hygiene that stops the table growing with
+/// rows nothing will ever show again, and it keeps `forgotten` an honest answer to "is this entry
+/// still in force".
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be written.
+pub async fn expire(pool: &AnyPool, now: i64) -> Result<u64> {
+    let changed = sqlx::query(
+        "UPDATE memory SET forgotten = 1, updated_at = $1 \
+         WHERE forgotten = 0 AND expires_at IS NOT NULL AND expires_at <= $1",
+    )
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(changed)
+}
+
 /// Marks one entry forgotten, and returns whether a row changed.
 ///
 /// Forgetting removes the entry from every search and every future prompt. It does not delete the
@@ -316,12 +337,16 @@ pub async fn forget(pool: &AnyPool, id: &str, scope_key: &str) -> Result<bool> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the row cannot be written.
-pub async fn pin(pool: &AnyPool, id: &str, pinned: bool) -> Result<bool> {
+pub async fn pin(pool: &AnyPool, id: &str, scope_key: &str, pinned: bool) -> Result<bool> {
+    // The scope is part of the identifier for the same reason it is in `forget`: an id alone is a
+    // name another bot could have been told.
     let changed = sqlx::query(
-        "UPDATE memory SET pinned = $2, updated_at = $3 WHERE id = $1 AND forgotten = 0",
+        "UPDATE memory SET pinned = $2, updated_at = $4 WHERE id = $1 AND scope_key = $3 \
+         AND forgotten = 0",
     )
     .bind(id.trim())
     .bind(i64::from(pinned))
+    .bind(scope_key.trim())
     .bind(now_unix())
     .execute(pool)
     .await?
@@ -338,7 +363,7 @@ pub async fn pin(pool: &AnyPool, id: &str, pinned: bool) -> Result<bool> {
 ///
 /// Returns [`AerieError::Invalid`] when the new text is empty or too long, and
 /// [`AerieError::Storage`] when the row cannot be written.
-pub async fn edit(pool: &AnyPool, id: &str, text: &str) -> Result<bool> {
+pub async fn edit(pool: &AnyPool, id: &str, scope_key: &str, text: &str) -> Result<bool> {
     let text = text.trim();
     if text.is_empty() {
         return Err(AerieError::Invalid("a memory entry needs text".to_owned()));
@@ -350,10 +375,12 @@ pub async fn edit(pool: &AnyPool, id: &str, text: &str) -> Result<bool> {
     }
     let text = scan(text);
     let changed = sqlx::query(
-        "UPDATE memory SET entry = $2, updated_at = $3 WHERE id = $1 AND forgotten = 0",
+        "UPDATE memory SET entry = $2, updated_at = $4 WHERE id = $1 AND scope_key = $3 \
+         AND forgotten = 0",
     )
     .bind(id.trim())
     .bind(&text)
+    .bind(scope_key.trim())
     .bind(now_unix())
     .execute(pool)
     .await?
@@ -581,7 +608,7 @@ mod memory_tests {
         // An edit is a second way in, so it is redacted too.
         let secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
         assert!(
-            edit(store.pool(), &id, &format!("rotated to {secret}"))
+            edit(store.pool(), &id, "owner", &format!("rotated to {secret}"))
                 .await
                 .unwrap()
         );
@@ -675,6 +702,74 @@ mod memory_tests {
             .is_err()
         );
         assert_eq!(list(store.pool(), None, None).await.unwrap().len(), 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn pin_and_edit_only_touch_the_given_scope() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let id = add(
+            store.pool(),
+            &New {
+                text: "the code word is otter",
+                kind: "fact",
+                scope: "workspace",
+                scope_key: "theirs",
+                source: "",
+                author: "owner",
+                confidence: 1.0,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        // Another bot's scope is the same answer as an id that does not exist.
+        assert!(!pin(store.pool(), &id, "mine", true).await.unwrap());
+        assert!(!edit(store.pool(), &id, "mine", "changed").await.unwrap());
+        assert!(pin(store.pool(), &id, "theirs", true).await.unwrap());
+        assert!(edit(store.pool(), &id, "theirs", "changed").await.unwrap());
+        let entry = list(store.pool(), None, Some("theirs")).await.unwrap();
+        assert!(entry[0].pinned);
+        assert_eq!(entry[0].text, "changed");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_entry_is_hidden_and_the_sweep_marks_it() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let id = add(
+            store.pool(),
+            &New {
+                text: "a fact with a deadline",
+                kind: "fact",
+                scope: "user",
+                scope_key: "owner",
+                source: "",
+                author: "owner",
+                confidence: 1.0,
+                expires_at: Some(now_unix().saturating_add(60)),
+            },
+        )
+        .await
+        .unwrap();
+        // `add` refuses an expiry that has already passed, so the clock is moved after the write.
+        sqlx::query("UPDATE memory SET expires_at = $2 WHERE id = $1")
+            .bind(&id)
+            .bind(now_unix().saturating_sub(1))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        // The read already hides it; the sweep is what makes `forgotten` say so.
+        assert!(list(store.pool(), None, None).await.unwrap().is_empty());
+        assert_eq!(expire(store.pool(), now_unix()).await.unwrap(), 1);
+        let forgotten: i64 = sqlx::query_scalar("SELECT forgotten FROM memory WHERE id = $1")
+            .bind(&id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(forgotten, 1);
+        // A second sweep finds nothing.
+        assert_eq!(expire(store.pool(), now_unix()).await.unwrap(), 0);
         store.close().await;
     }
 
@@ -794,7 +889,7 @@ mod memory_tests {
             list(store.pool(), None, None).await.unwrap()[0].text,
             "a newer note"
         );
-        assert!(pin(store.pool(), &pinned, true).await.unwrap());
+        assert!(pin(store.pool(), &pinned, "aerie", true).await.unwrap());
         assert_eq!(
             list(store.pool(), None, None).await.unwrap()[0].id,
             pinned,
@@ -811,7 +906,9 @@ mod memory_tests {
         assert!(live.iter().all(|entry| entry.id != forgot));
         assert_eq!(live.len(), 2);
         assert!(
-            !edit(store.pool(), &forgot, "something else").await.unwrap(),
+            !edit(store.pool(), &forgot, "this-one", "something else")
+                .await
+                .unwrap(),
             "a forgotten entry is not edited back to life"
         );
         store.close().await;

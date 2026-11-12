@@ -35,6 +35,9 @@ pub const MAX_MICROS_PER_HOUR: i64 = 5_000_000;
 /// next tick is the retry that costs nothing.
 pub async fn run(pool: AnyPool, data_dir: PathBuf) {
     loop {
+        // Memory hygiene rides the same minute: an entry whose expiry passed is marked forgotten,
+        // which is a write every read already behaves as if it had happened.
+        let _ = aerie_store::memory::expire(&pool, now_unix()).await;
         match run_once(&pool, &data_dir).await {
             Ok(Some(task)) => {
                 tracing::info!(task = %task.id, state = %task.state, "deferred task settled");

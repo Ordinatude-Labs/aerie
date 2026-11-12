@@ -86,6 +86,14 @@ pub fn risk_of(tool: &str) -> Why {
             class: RiskClass::R1,
             reason: "removes a memory entry from what the bot will see later",
         },
+        "pin_memory" => Why {
+            class: RiskClass::R1,
+            reason: "changes whether a memory entry is shown first",
+        },
+        "edit_memory" => Why {
+            class: RiskClass::R1,
+            reason: "changes what a memory entry says in later conversations",
+        },
         // A message another bot will act on: a write, inside the mailbox rather than the filesystem,
         // and gated because the recipient acts on it without having seen the sender.
         "send_message" => Why {
@@ -210,6 +218,8 @@ mod tests {
             ("run_subtask", RiskClass::R1),
             ("remember", RiskClass::R1),
             ("forget", RiskClass::R1),
+            ("pin_memory", RiskClass::R1),
+            ("edit_memory", RiskClass::R1),
             ("send_message", RiskClass::R1),
             ("connector_write", RiskClass::R2),
             ("run_host", RiskClass::R2),

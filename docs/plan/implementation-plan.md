@@ -4568,6 +4568,7 @@ notification channel, and where fuzzing runs — are decided in
 | 354 | §7.19 says a task declares its type and the type resolves to a template with an evidence rule; `packs::task_template` existed and nothing called it, because a board task had no type. | Migration `0134` adds `board_tasks.task_type`; `add_task_typed` stores a validated word (empty is allowed), the hub refuses a type no enabled pack supplies, and reading the board resolves the type across enabled packs to `type_title` and `required_evidence`. The window draws the type on the row. `a_task_type_resolves_to_the_enabled_packs_template` proves the resolution and the refusal. §7.49.308. | 7.49.308 |
 | 355 | The design parks a project misfit until a person answers a card, with Continue once, Switch, Always allow, Deny, and Cancel; the tree refused the request immediately. | Migration `0135` adds `state`, `expires_at`, and `switched_to`; a misfit opens a `pending` row and the chat request polls it for five minutes, while `GET`/`POST /project-fit` lists and answers it and the window draws the card above the composer. A bound key cannot be switched; only a pending row can be answered; an unanswered question expires. `a_stated_category_that_does_not_fit_waits_for_the_cards_answer` parks a real request, answers it through the route, and sees it finish. The other signals and `propose_project_switch` remain not built. §7.49.309. | 7.49.309 |
 | 356 | The design lets a bot delegate typed, tool-less, depth- and budget-limited work to a cheaper model; the `cheap-subtask` purpose existed and nothing used it, because a model call was either the conversation or a routine. | Migration `0136` and `crates/store/src/subtasks.rs` hold a subtask with a closed kind, an input, a depth, a budget, and three states; a third level is refused, more than eight running is busy. `crates/hub/src/subtask.rs` routes it for `CheapSubtask`, checks the estimate against the budget, calls the model with no tools, and stores the answer and cost; `run_subtask` is R1 in the catalogue and starts one without a card when delegation is on; `0137` adds an output schema the runner checks, and the delegation preference is stored and settable from the command line. Not built: the window tree, escalation, and the secret flow. §7.49.310. | 7.49.310 |
+| 357 | The memory store could pin and edit an entry and no tool could reach either, and both functions took an id with no scope; the expiry was a column and not a behaviour. | `memory::pin` and `memory::edit` take the caller's scope key, and `pin_memory`/`edit_memory` are R1 tools using the same scope derivation as `remember`; an edit is redacted. `memory::expire` marks passed entries forgotten and the serving hub's minute loop calls it. `pin_and_edit_only_touch_the_given_scope` and `an_expired_entry_is_hidden_and_the_sweep_marks_it` prove it. Embeddings, peer sync, and a window remain not built. §7.49.311. | 7.49.311 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12302,6 +12303,32 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.311 Pin and edit are tools, and an expiry is swept
+
+The memory store could pin and edit an entry and no tool could reach either, because the two functions
+took an id and no scope: a tool built on them would have edited whichever row the model named, including
+another bot's. The same row said the expiry was a column and not a behaviour.
+
+**The scope is part of the identifier.** `memory::pin` and `memory::edit` now take the caller's
+`scope_key`, the same rule `forget` follows: an id alone is a name another bot could have been told, and
+a row filed elsewhere answers exactly as an id that does not exist. `pin_memory` and `edit_memory` are
+in the catalogue as R1, use the same scope-key derivation as `remember`/`recall`, and redact the edited
+text before it is stored. Neither needs the per-conversation memory switch, because neither sends
+anything to a provider.
+
+**The sweep is a write the reads already assume.** `memory::expire` marks every entry whose expiry has
+passed as forgotten, and the serving hub's minute loop calls it beside the deferred queue. Every read
+already filtered an expired row, so this is hygiene rather than a behaviour change: it stops the table
+growing with rows nothing will show again and keeps `forgotten` an honest answer. The tests cover an
+expired entry hidden before the sweep, swept once, and not swept again.
+
+**What is still missing.** Embeddings for a semantic search, peer-to-peer memory sync, and a window
+surface for the entries; the tools and the read route remain the surface.
+
+**Evidence.** `pin_and_edit_only_touch_the_given_scope` proves another scope's id changes nothing and the
+owning scope changes both; `an_expired_entry_is_hidden_and_the_sweep_marks_it` proves the read, the
+sweep, and idempotence. The catalogue test counts the two tools and their "memory" sentence.
 
 #### 7.49.310 A subtask is text with a kind and a depth
 

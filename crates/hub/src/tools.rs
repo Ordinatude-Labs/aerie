@@ -438,6 +438,51 @@ pub fn catalogue() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "pin_memory".to_owned(),
+            description: "Pin one memory entry so it is shown first, or unpin it. It needs the \
+                          entry's identifier, which `recall` returns in the text, and it only \
+                          touches an entry in this bot's own scope."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "The identifier of the entry."
+                    },
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "True to pin it first, false to unpin it. Default true."
+                    }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "edit_memory".to_owned(),
+            description: "Replace the text of one memory entry. The kind, scope, and source stay \
+                          the same; a claim that belongs somewhere else is a new entry. Secrets \
+                          are removed before the text is stored, and it only edits an entry in \
+                          this bot's own scope."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "The identifier of the entry."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "The whole new sentence."
+                    }
+                },
+                "required": ["id", "text"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
             name: "send_message".to_owned(),
             description: "Send a message to another bot in this installation, or to the person \
                           by addressing it to \"human\". Direct only: there is no squad, role, or \
@@ -1864,6 +1909,56 @@ impl Admin {
         }
     }
 
+    /// Pins or unpins one entry, in this bot's own scope only.
+    async fn pin_memory(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused("this hub has no store to pin a memory in");
+        };
+        let Some(id) = arguments["id"].as_str().map(str::trim) else {
+            return Outcome::refused("pin_memory needs `id`, the entry to pin");
+        };
+        let pinned = arguments["pinned"].as_bool().unwrap_or(true);
+        let key = match self.memory_scope_key(arguments) {
+            Ok(key) => key,
+            Err(refusal) => return refusal,
+        };
+        match aerie_store::memory::pin(&gate.pool, id, &key, pinned).await {
+            Ok(true) => Outcome::ran(if pinned {
+                format!("pinned {id}; it is shown first")
+            } else {
+                format!("unpinned {id}")
+            }),
+            Ok(false) => Outcome::ran(format!(
+                "no entry {id} in this bot's scope; nothing changed"
+            )),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// Replaces one entry's text, in this bot's own scope only.
+    async fn edit_memory(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused("this hub has no store to edit a memory in");
+        };
+        let Some(id) = arguments["id"].as_str().map(str::trim) else {
+            return Outcome::refused("edit_memory needs `id`, the entry to change");
+        };
+        let Some(text) = arguments["text"].as_str() else {
+            return Outcome::refused("edit_memory needs `text`, the whole new sentence");
+        };
+        let key = match self.memory_scope_key(arguments) {
+            Ok(key) => key,
+            Err(refusal) => return refusal,
+        };
+        match aerie_store::memory::edit(&gate.pool, id, &key, text).await {
+            Ok(true) => Outcome::ran(format!("edited {id}")),
+            Ok(false) => Outcome::ran(format!(
+                "no entry {id} in this bot's scope; nothing changed"
+            )),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
     async fn remember(&self, arguments: &serde_json::Value) -> Outcome {
         let Some(gate) = self.gate.as_ref() else {
             return Outcome::refused("this hub has no store to keep a memory in");
@@ -2988,6 +3083,8 @@ impl Admin {
             "remember" => self.remember(&arguments).await,
             "recall" => self.recall(&arguments).await,
             "forget" => self.forget(&arguments).await,
+            "pin_memory" => self.pin_memory(&arguments).await,
+            "edit_memory" => self.edit_memory(&arguments).await,
             "send_message" => self.send_message(&arguments).await,
             "read_messages" => self.read_messages(&arguments).await,
             "board_list" => self.board_list(&arguments).await,
@@ -3854,9 +3951,9 @@ mod tests {
         let tools = catalogue();
         assert_eq!(
             tools.len(),
-            23,
+            25,
             "four in the container, one on this machine, one delegated to a cheaper model, two \
-             that schedule work, three that touch memory, two in the mailbox, four on the board, \
+             that schedule work, five that touch memory, two in the mailbox, four on the board, \
              three in the shared workspace, and three on a connector"
         );
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
@@ -3871,8 +3968,10 @@ mod tests {
                 "connector_list",
                 "connector_read",
                 "connector_write",
+                "edit_memory",
                 "forget",
                 "list_files",
+                "pin_memory",
                 "read_file",
                 "read_messages",
                 "recall",
@@ -3899,7 +3998,7 @@ mod tests {
                 // A subtask touches no machine and no file: it is one call to a cheaper model.
                 "run_subtask" => "cheaper model",
                 // A memory is not a file: it is a row the bot owns, and the sentence says so.
-                "remember" | "recall" | "forget" => "memory",
+                "remember" | "recall" | "forget" | "pin_memory" | "edit_memory" => "memory",
                 // The mailbox is the installation, not the filesystem: a message names a bot or the
                 // person, and the workspace only appears as a reference.
                 "send_message" | "read_messages" => "installation",
