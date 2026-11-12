@@ -2992,6 +2992,102 @@ fn usage_groups_of(value: &serde_json::Value) -> Vec<UsageGroup> {
         .unwrap_or_default()
 }
 
+/// The manager switches, as the hub holds them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ManagementState {
+    /// Whether the Manage surface and the cost overlay are on.
+    pub dashboard_enabled: bool,
+    /// Whether the broadcast may run.
+    pub broadcast_enabled: bool,
+    /// `lan` or `public`.
+    pub broadcast_scope: String,
+    /// Whether a broadcast token exists; its value is never returned by a read.
+    pub broadcast_token_present: bool,
+    /// The sentence naming who may change the switches.
+    pub change_rule: String,
+    /// When it last changed.
+    pub updated_at: i64,
+    /// Who last changed it.
+    pub updated_by: String,
+    /// The plaintext token, returned only by the enable call that minted it.
+    pub broadcast_token: String,
+}
+
+fn management_of(parsed: &serde_json::Value) -> ManagementState {
+    ManagementState {
+        dashboard_enabled: parsed["dashboard_enabled"].as_bool().unwrap_or(false),
+        broadcast_enabled: parsed["broadcast_enabled"].as_bool().unwrap_or(false),
+        broadcast_scope: parsed["broadcast_scope"]
+            .as_str()
+            .unwrap_or("lan")
+            .to_owned(),
+        broadcast_token_present: parsed["broadcast_token_present"].as_bool().unwrap_or(false),
+        change_rule: parsed["change_rule"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        updated_at: parsed["updated_at"].as_i64().unwrap_or(0),
+        updated_by: parsed["updated_by"].as_str().unwrap_or_default().to_owned(),
+        broadcast_token: parsed["broadcast_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    }
+}
+
+/// Reads the manager switches.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn management(address: &str) -> Result<ManagementState> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, "/window/management", &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the management state: {e}")))?;
+    Ok(management_of(&parsed))
+}
+
+/// Changes one manager switch.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn management_change(
+    address: &str,
+    action: &str,
+    scope: Option<&str>,
+) -> Result<ManagementState> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = match scope {
+        Some(scope) => serde_json::json!({ "action": action, "scope": scope }),
+        None => serde_json::json!({ "action": action }),
+    };
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the management body: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        "/window/management",
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the management answer: {e}")))?;
+    Ok(management_of(&parsed))
+}
+
+/// Reads the manager dashboard's Overview.
 /// Reads the manager dashboard's Overview.
 ///
 /// The route is behind the dashboard switch; a hub whose manager has not enabled it answers

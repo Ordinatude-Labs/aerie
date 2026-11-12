@@ -270,6 +270,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_lab(&window, &address);
         wire_shared_workspace(&window, &address, &workspace);
         wire_settings(&window, &address, &providers);
+        wire_management(&window, &address);
         // The hub view is a projection of the same data, so it is wired beside the surfaces it reads.
         wire_hub(&window, &address, &workspace);
         // The name is the one the hub stores, so the tray and the title cannot disagree.
@@ -1811,6 +1812,7 @@ fn wire_workspace(
                     // The presets and the model roles come from the same provider page.
                     let meta = block_on(hub::provider_meta(&address));
                     let packs = block_on(hub::packs(&address));
+                    let management = block_on(hub::management(&address));
                     let _ = slint::invoke_from_event_loop(move || {
                         let Some(window) = weak.upgrade() else {
                             return;
@@ -1864,6 +1866,13 @@ fn wire_workspace(
                                 paint_teams(&window, &list, 0);
                             }
                             Err(error) => window.set_teams_message(error.message().into()),
+                        }
+                        match management {
+                            Ok(state) => paint_management(&window, &state),
+                            Err(error) => {
+                                window.set_management_available(false);
+                                window.set_management_message(error.message().into());
+                            }
                         }
                     });
                 });
@@ -5263,6 +5272,99 @@ fn wire_settings(
 /// The UI thread is not a runtime, and the work here is one store read before the window is
 /// updated: a runtime of its own keeps that out of the UI thread's way without a shared handle.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// Paints the manager switches from the hub's answer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_management(window: &AppWindow, state: &hub::ManagementState) {
+    window.set_management_available(true);
+    window.set_management_dashboard(state.dashboard_enabled);
+    window.set_management_broadcast(state.broadcast_enabled);
+    window.set_management_message(slint::SharedString::default());
+}
+
+/// Connects the Settings → Management switches to the hub.
+///
+/// Both controls read a hub property and never toggle themselves. A failed write leaves the switch
+/// showing the hub's old state and puts the refusal in the one-line message.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_management_dashboard_toggle({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |enabled| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            window.set_management_message("Saving…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let action = if enabled {
+                    "dashboard-on"
+                } else {
+                    "dashboard-off"
+                };
+                let outcome = block_on(hub::management_change(&address, action, None));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(state) => paint_management(&window, &state),
+                        Err(error) => window.set_management_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+    window.on_management_broadcast_toggle({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |enabled| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            window.set_management_message("Saving…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let action = if enabled {
+                    "broadcast-on"
+                } else {
+                    "broadcast-off"
+                };
+                let scope = enabled.then_some("lan");
+                let outcome = block_on(hub::management_change(&address, action, scope));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(state) => {
+                            paint_management(&window, &state);
+                            if !state.broadcast_token.is_empty() {
+                                window.set_management_message(
+                                    format!(
+                                        "Broadcast token (shown once): {}",
+                                        state.broadcast_token
+                                    )
+                                    .into(),
+                                );
+                            }
+                        }
+                        Err(error) => window.set_management_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+}
+
 /// Connects the hub view to the window's own data.
 ///
 /// The view has no read path of its own: opening it repaints the bot list, the transcripts, and the
