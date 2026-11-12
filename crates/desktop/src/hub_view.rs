@@ -339,6 +339,16 @@ pub struct NodeData {
     pub model: String,
     /// How many recorded calls the bot has in this window.
     pub calls: i32,
+    /// Input tokens of the calls running now, or zero when nothing is running.
+    pub context_tokens: i64,
+    /// Cost of the calls running now, or the hour's cost when nothing is running.
+    pub cost_micros: i64,
+    /// True when `cost_micros` is the hour's total rather than this run's.
+    pub cost_hourly: bool,
+    /// True when the number is an estimate or an unpriced model.
+    pub estimated: bool,
+    /// How long the running call has been going, in seconds.
+    pub elapsed_seconds: i64,
 }
 
 /// The colour a machine or client node is drawn in: the hub's blue-grey, never a bot's identity.
@@ -402,6 +412,7 @@ pub fn bot_node(bot: &BotInfo, index: usize, messages: Option<&[ChatMessage]>) -
                 .count()
         }))
         .unwrap_or(0),
+        ..NodeData::default()
     }
 }
 

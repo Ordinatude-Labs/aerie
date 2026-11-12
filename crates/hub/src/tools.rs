@@ -3106,6 +3106,8 @@ pub struct Turn {
     pub calls: Vec<Call>,
     /// How many times the model was asked.
     pub turns: u32,
+    /// The provider-reported tokens across every ask in this turn.
+    pub usage: aerie_llm::TokenUsage,
 }
 
 impl<E: Executor> Loop<'_, E> {
@@ -3167,7 +3169,9 @@ impl<E: Executor> Loop<'_, E> {
             if let (Some(trace), Some(run)) = (self.trace, run) {
                 trace.model_asked(run);
             }
-            let (assistant, _usage) = asker.ask(self.config, &messages).await?;
+            let (assistant, usage) = asker.ask(self.config, &messages).await?;
+            turn.usage.input_tokens = turn.usage.input_tokens.saturating_add(usage.input_tokens);
+            turn.usage.output_tokens = turn.usage.output_tokens.saturating_add(usage.output_tokens);
             // The assistant's own message is appended before its results: a provider that re-reads the
             // conversation needs the request and the answer in the order they happened, and a tool
             // message with no request before it is a message no provider will accept.

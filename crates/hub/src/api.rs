@@ -497,6 +497,7 @@ impl Hub {
         // row names both and the key may be `None` for a provider with no pool.
         let key_id = routed.key_id.clone();
         let provider_id = routed.provider.id.clone();
+        let provider_name = routed.provider.name.clone();
         let provider = crate::provider::Context {
             broker: &self.broker,
             key: crate::broker::InstanceKey::new("api", "routed"),
@@ -558,6 +559,17 @@ impl Hub {
         {
             tracing::warn!(%error, "cannot write the routing audit row");
         }
+        record_usage(
+            &self.pool,
+            user_id,
+            None,
+            Some(&provider_id),
+            &provider_name,
+            &model,
+            usage,
+            "done",
+        )
+        .await;
         Ok(Answered {
             reply,
             usage,
@@ -666,6 +678,17 @@ impl Api for Hub {
             owner_user_id: user_id,
         };
         let (reply, usage) = crate::ask::ask(&context, None, prompt.to_owned()).await?;
+        record_usage(
+            &self.pool,
+            user_id,
+            None,
+            provider_row.as_ref().map(|row| row.id.as_str()),
+            provider_row.as_ref().map_or("", |row| row.name.as_str()),
+            &config_model,
+            usage,
+            "done",
+        )
+        .await;
         Ok(Answered {
             reply,
             usage,
@@ -3137,6 +3160,7 @@ async fn tools_turn<A: Api>(
     state: &A,
     data_dir: Option<&std::path::Path>,
     destination: &Destination,
+    user_id: &str,
     bot_name: Option<&str>,
     body: &[u8],
 ) -> Option<Response> {
@@ -3226,35 +3250,106 @@ async fn tools_turn<A: Api>(
             .map(|log| crate::trace::TraceSink::new(log, &bot.name)),
     };
     match tool_loop.run(messages).await {
-        Ok(turn) => Some(Response {
-            status: 200,
-            content_type: "application/json",
-            // The shape the OpenAI route returns, because the window parses this as one: a completion
-            // with one choice and no usage of its own, since the loop does not add up what the
-            // provider reported.
-            body: serde_json::to_vec(&serde_json::json!({
-                "model": config.model,
-                "choices": [{
-                    "index": 0,
-                    "message": { "role": "assistant", "content": turn.content },
-                    "finish_reason": "stop",
-                }],
-                // What the assistant did on the way, under our own key so an OpenAI client ignores it:
-                // a reply that says "done" without saying what was done is one nobody can check.
-                "aerie": {
-                    "calls": turn.calls.iter().map(|call| serde_json::json!({
-                        "tool": call.tool,
-                        "action": call.action,
-                        "decision": call.decision,
-                    })).collect::<Vec<_>>(),
-                },
-            }))
-            .unwrap_or_default(),
-            headers: Vec::new(),
-            events: None,
-            stream: None,
-        }),
+        Ok(turn) => {
+            let provider_row = aerie_store::providers::by_base_url(pool, &destination.base_url)
+                .await
+                .ok()
+                .flatten();
+            record_usage(
+                pool,
+                user_id,
+                Some(&bot.id),
+                provider_row.as_ref().map(|row| row.id.as_str()),
+                provider_row.as_ref().map_or("", |row| row.name.as_str()),
+                &config.model,
+                turn.usage,
+                "done",
+            )
+            .await;
+            Some(Response {
+                status: 200,
+                content_type: "application/json",
+                // The shape the OpenAI route returns, because the window parses this as one: a completion
+                // with one choice and no usage of its own, since the loop does not add up what the
+                // provider reported.
+                body: serde_json::to_vec(&serde_json::json!({
+                    "model": config.model,
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": turn.content },
+                        "finish_reason": "stop",
+                    }],
+                    // What the assistant did on the way, under our own key so an OpenAI client ignores it:
+                    // a reply that says "done" without saying what was done is one nobody can check.
+                    "aerie": {
+                        "calls": turn.calls.iter().map(|call| serde_json::json!({
+                            "tool": call.tool,
+                            "action": call.action,
+                            "decision": call.decision,
+                        })).collect::<Vec<_>>(),
+                    },
+                }))
+                .unwrap_or_default(),
+                headers: Vec::new(),
+                events: None,
+                stream: None,
+            })
+        }
         Err(error) => Some(error_response(ApiErrorCode::PolicyDenied, error.message())),
+    }
+}
+
+/// Records one finished model call in the usage ledger.
+///
+/// A failed ledger write is a warning, never a failed reply: the answer already happened. The cost
+/// is the router's own price; a missing price leaves the row estimated so the UI can say `unpriced`.
+async fn record_usage(
+    pool: &sqlx::AnyPool,
+    user_id: &str,
+    bot_id: Option<&str>,
+    provider_id: Option<&str>,
+    provider: &str,
+    model: &str,
+    usage: aerie_llm::TokenUsage,
+    status: &str,
+) {
+    let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+    let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+    let cost = match provider_id {
+        Some(provider_id) => {
+            aerie_store::prices::cost_micros(pool, provider_id, model, input, output)
+                .await
+                .ok()
+                .flatten()
+        }
+        None => None,
+    };
+    let now = aerie_core::now_unix();
+    if let Err(error) = aerie_store::usage_events::record(
+        pool,
+        &aerie_store::usage_events::New {
+            run_id: None,
+            task_id: None,
+            conversation_id: None,
+            bot_id,
+            user_id: Some(user_id),
+            project_id: None,
+            provider_id,
+            provider,
+            model,
+            kind: "chat",
+            input_tokens: input,
+            output_tokens: output,
+            cost_micros: cost.unwrap_or(0),
+            estimated: cost.is_none(),
+            started_at: now,
+            finished_at: Some(now),
+            status,
+        },
+    )
+    .await
+    {
+        tracing::warn!(%error, "cannot record a model call in the usage ledger");
     }
 }
 
@@ -3476,6 +3571,7 @@ async fn chat<A: Api>(
                     state,
                     options.data_dir.as_deref(),
                     &destination,
+                    &caller.user_id,
                     bot.as_deref(),
                     body,
                 )

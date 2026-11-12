@@ -1533,6 +1533,9 @@ export component AppWindow inherits Window {
     in-out property <string> hub-selected-kind: "";
     in-out property <string> hub-selected-detail: "";
     in-out property <string> hub-selected-model: "";
+    in-out property <string> hub-selected-metric: "";
+    in-out property <string> hub-selected-metric-note: "";
+    in-out property <string> hub-hour-summary: "";
     in-out property <string> hub-selected-command: "";
     in-out property <string> hub-selected-command-detail: "";
     in-out property <string> hub-selected-previous: "";
@@ -3171,6 +3174,9 @@ export component AppWindow inherits Window {
                 selected-kind: root.hub-selected-kind;
                 selected-detail: root.hub-selected-detail;
                 selected-model: root.hub-selected-model;
+                selected-metric: root.hub-selected-metric;
+                selected-metric-note: root.hub-selected-metric-note;
+                hour-summary: root.hub-hour-summary;
                 selected-command: root.hub-selected-command;
                 selected-command-detail: root.hub-selected-command-detail;
                 selected-previous: root.hub-selected-previous;

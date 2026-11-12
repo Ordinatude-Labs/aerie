@@ -180,6 +180,9 @@ struct Workspace {
     trace_running: bool,
     trace_baseline: i64,
     trace_message: String,
+    /// The manager's usage read for the hub map, when the dashboard is enabled. `None` means the
+    /// cost overlay is off or the read failed; the map still draws.
+    hub_usage: Option<hub::UsageOverview>,
     /// The installation's usage profile, which says which surfaces the window draws (§7.15).
     profile: hub::ProfileInfo,
     /// The selected squad's bots, and the squads a person can pick. With squads off this is the
@@ -4080,6 +4083,43 @@ fn hub_colour(value: &str) -> slint::Color {
 /// 2-second refresh while the view is open repaints those same sources, so a bot that answered in the
 /// conversation is visible in its terminal without a second data path.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// The compact cost/context line for one bot node.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn hub_metric(node: &hub_view::NodeData) -> String {
+    if node.kind != "bot" {
+        return String::new();
+    }
+    let has_numbers = node.context_tokens > 0
+        || node.cost_micros > 0
+        || node.elapsed_seconds > 0
+        || node.estimated
+        || node.cost_hourly;
+    if !has_numbers {
+        return String::new();
+    }
+    let cost = if node.cost_micros == 0 && node.estimated {
+        "unpriced".to_owned()
+    } else {
+        fmt_money(node.cost_micros)
+    };
+    let cost = if node.cost_hourly {
+        format!("{cost}/h")
+    } else {
+        cost
+    };
+    let mut parts = Vec::new();
+    if node.context_tokens > 0 {
+        parts.push(format!("ctx {}", fmt_tokens(node.context_tokens)));
+    }
+    if node.cost_micros > 0 || node.estimated {
+        parts.push(cost);
+    }
+    if node.elapsed_seconds > 0 {
+        parts.push(fmt_elapsed(node.elapsed_seconds));
+    }
+    parts.join(" · ")
+}
+
 fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let machines: Vec<MachineRow> = window.get_machines().iter().collect();
     let address = window.get_hub_loopback().to_string();
@@ -4133,12 +4173,44 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         hub_view::hub_node(&address, bots.len(), client_data.len()),
         map.hub,
     ));
+    let usage = {
+        let state = workspace.lock().expect("the workspace lock");
+        state.hub_usage.clone()
+    };
+    let now = aerie_core::now_unix();
     for (index, bot) in bots.iter().enumerate() {
         let messages = histories.get(&bot.name).map(Vec::as_slice);
-        data.push((
-            hub_view::bot_node(bot, index, messages),
-            map.bots.get(index).copied().unwrap_or_default(),
-        ));
+        let mut node = hub_view::bot_node(bot, index, messages);
+        if let Some(usage) = &usage {
+            let running: Vec<&hub::UsageActive> = usage
+                .active
+                .iter()
+                .filter(|call| call.bot_id == bot.id)
+                .collect();
+            if running.is_empty() {
+                if let Some(group) = usage.agents.iter().find(|group| group.key == bot.id) {
+                    node.cost_micros = group.totals.cost_micros;
+                    node.cost_hourly = true;
+                    node.estimated = group.totals.unpriced_calls > 0;
+                }
+            } else {
+                node.context_tokens = running
+                    .iter()
+                    .map(|call| call.input_tokens)
+                    .fold(0_i64, i64::saturating_add);
+                node.cost_micros = running
+                    .iter()
+                    .map(|call| call.cost_micros)
+                    .fold(0_i64, i64::saturating_add);
+                node.estimated = running.iter().any(|call| call.estimated);
+                node.elapsed_seconds = running
+                    .iter()
+                    .map(|call| now.saturating_sub(call.started_at).max(0))
+                    .max()
+                    .unwrap_or(0);
+            }
+        }
+        data.push((node, map.bots.get(index).copied().unwrap_or_default()));
     }
     for (index, client) in client_data.into_iter().enumerate() {
         data.push((client, map.clients.get(index).copied().unwrap_or_default()));
@@ -4203,6 +4275,18 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 detail: node.detail.clone().into(),
                 model: node.model.clone().into(),
                 calls: node.calls,
+                metric: if node.kind == "bot" {
+                    hub_metric(node)
+                } else {
+                    String::new()
+                }
+                .into(),
+                metric_note: if node.kind == "bot" && node.estimated {
+                    "est".to_owned()
+                } else {
+                    String::new()
+                }
+                .into(),
                 icon: if node.kind == "bot" {
                     icon::bot(&node.color)
                 } else {
@@ -4257,6 +4341,36 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 
     window.set_hub_nodes(slint::ModelRc::new(slint::VecModel::from(nodes)));
     window.set_hub_edges(slint::ModelRc::new(slint::VecModel::from(edges)));
+    let selected_metric = hub_metric(&selected_data);
+    let selected_metric_note = if selected_data.kind == "bot" && selected_data.estimated {
+        "est".to_owned()
+    } else {
+        String::new()
+    };
+    let hour_summary = usage.as_ref().map_or_else(String::new, |usage| {
+        let cost = manage_cost_text(
+            usage.totals.cost_micros,
+            usage.totals.unpriced_calls,
+            usage.totals.calls,
+        );
+        let unpriced = manage_unpriced_note(usage.totals.unpriced_calls);
+        format!(
+            "{} calls · {} in / {} out · {}{} · {} running",
+            usage.totals.calls,
+            fmt_tokens(usage.totals.input_tokens),
+            fmt_tokens(usage.totals.output_tokens),
+            cost,
+            if unpriced.is_empty() {
+                String::new()
+            } else {
+                format!(" · {unpriced}")
+            },
+            usage.active.len()
+        )
+    });
+    window.set_hub_selected_metric(selected_metric.into());
+    window.set_hub_selected_metric_note(selected_metric_note.into());
+    window.set_hub_hour_summary(hour_summary.into());
     window.set_hub_mode(mode.into());
     window.set_hub_motion(motion);
     window.set_hub_bot_count(i32::try_from(bots.len()).unwrap_or(0));
@@ -6213,11 +6327,28 @@ fn wire_hub(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mut
                 return;
             }
             let address = slot.lock().expect("the address lock").address.clone();
-            window.set_hub_loopback(address.into());
+            window.set_hub_loopback(address.clone().into());
             window.set_settings_open(false);
             window.set_manage_open(false);
             window.set_hub_open(true);
             paint_hub(&window, &workspace);
+            // The cost overlay reads the manager's ledger. A dashboard that is off answers
+            // not-found; the map still draws, without prices.
+            let weak = weak.clone();
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::usage_overview(&address, "1h"));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        state.hub_usage = outcome.ok();
+                    }
+                    paint_hub(&window, &workspace);
+                });
+            });
         }
     });
 
@@ -6732,5 +6863,26 @@ mod conversation_tests {
             "refused"
         );
         assert!(trace_step(&hub::AuditEvent::default()).is_none());
+    }
+
+    #[test]
+    fn a_hub_bot_metric_is_context_cost_and_elapsed() {
+        let mut node = hub_view::NodeData {
+            kind: "bot".to_owned(),
+            context_tokens: 14_200,
+            cost_micros: 30_000,
+            elapsed_seconds: 42,
+            ..hub_view::NodeData::default()
+        };
+        assert_eq!(hub_metric(&node), "ctx 14.2k · $0.03 · 42s");
+        node.context_tokens = 0;
+        node.estimated = true;
+        node.cost_micros = 0;
+        node.cost_hourly = false;
+        assert_eq!(hub_metric(&node), "unpriced · 42s");
+        node.elapsed_seconds = 0;
+        node.cost_hourly = true;
+        assert_eq!(hub_metric(&node), "unpriced/h");
+        assert_eq!(hub_metric(&hub_view::NodeData::default()), "");
     }
 }

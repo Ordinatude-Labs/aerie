@@ -37,6 +37,9 @@ export struct HubNode {
     model: string,
     calls: int,
     icon: image,
+    // The compact cost/context line under a bot, and whether it is an estimate.
+    metric: string,
+    metric-note: string,
 }
 
 /// One edge from the hub to a node. The Rust projection turns the two scene points into an SVG
@@ -111,6 +114,9 @@ export component HubView inherits Rectangle {
     in property <string> selected-kind;
     in property <string> selected-detail;
     in property <string> selected-model;
+    in property <string> selected-metric;
+    in property <string> selected-metric-note;
+    in property <string> hour-summary;
     in property <string> selected-command;
     in property <string> selected-command-detail;
     in property <string> selected-previous;
@@ -470,6 +476,16 @@ export component HubView inherits Rectangle {
                         horizontal-alignment: center;
                         overflow: elide;
                     }
+                    if node.metric != "" : Text {
+                        text: node.metric + (node.metric-note != "" ? " · " + node.metric-note : "");
+                        x: 0px;
+                        y: 42px + node.radius * root.unit * 1.35 + 28px;
+                        width: parent.width;
+                        color: node.selected ? #a9d1ff : #7fa8d7;
+                        font-size: 9px;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
                 }
 
                 if node.kind == "machine" || node.kind == "client" : Rectangle {
@@ -639,6 +655,12 @@ export component HubView inherits Rectangle {
                         font-size: 10px;
                         overflow: elide;
                     }
+                    if root.selected-metric != "" : Text {
+                        text: root.selected-metric + (root.selected-metric-note != "" ? " · " + root.selected-metric-note : "");
+                        color: #8fb7e8;
+                        font-size: 10px;
+                        overflow: elide;
+                    }
                     Rectangle { height: 1px; background: #1f2936; }
 
                     Text {
@@ -781,6 +803,13 @@ export component HubView inherits Rectangle {
                     font-size: 11px;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if root.hour-summary != "" : Text {
+                    text: root.hour-summary;
+                    color: #8fb7e8;
+                    font-size: 11px;
+                    vertical-alignment: center;
                     overflow: elide;
                 }
                 Text {
