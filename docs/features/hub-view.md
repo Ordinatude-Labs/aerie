@@ -1,7 +1,7 @@
 # Hub view
 
-Status: design. The 2D view is the first shipping slice; the 3D orbit is the optional
-visualisation above it. The concept is in
+Status: partly built. The native 2D map and software 3D orbit are in the window; the cost/context
+overlay and the event-driven message dots are the next slice. The concept is in
 [hub-orbit.html](../architecture/assets/hub-orbit.html), with stills
 [2D](../architecture/assets/hub-orbit-2d.png) and [3D](../architecture/assets/hub-orbit-3d.png).
 
