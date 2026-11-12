@@ -20,6 +20,8 @@ pub mod attach;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod hub;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod hub_view;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod icon;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod machine;
@@ -34,6 +36,8 @@ pub mod transcript;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod watch;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use slint::Model;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::path::Path;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -107,6 +111,37 @@ fn trace_step(event: &hub::AuditEvent) -> Option<TraceStep> {
     })
 }
 
+/// What the hub view remembers between opens: which mode it is in, where the camera points, and
+/// which node is selected.
+///
+/// It lives in [`Workspace`] because it is the same screen's state: a bot selected in the map is the
+/// bot the conversation switches to when the map closes. The camera is a value, not a renderer, so
+/// nothing here holds a graphics context between opens.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Debug)]
+struct HubState {
+    /// `2d` or `3d`. The map is the default.
+    mode: String,
+    /// The orbit camera, kept across mode switches only while the view is open.
+    camera: hub_view::Camera,
+    /// The node identifier the inspector shows, so a rebuilt model keeps the same selection.
+    selected: String,
+    /// Motion is on unless the person turns it off.
+    motion: bool,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl Default for HubState {
+    fn default() -> Self {
+        Self {
+            mode: "2d".to_owned(),
+            camera: hub_view::Camera::for_mode("2d"),
+            selected: String::new(),
+            motion: true,
+        }
+    }
+}
+
 /// What the window holds between clicks: the bots it lists, the one the conversation is held with,
 /// the files the composer carries, and the models the picker offers.
 ///
@@ -159,6 +194,8 @@ struct Workspace {
     /// newest version" — the choice the hub makes, kept here so a redraw asks for the same one.
     shared_path: String,
     shared_version: i64,
+    /// The hub view's own state: the mode, the camera, and the selected node.
+    hub: HubState,
 }
 
 /// The size of the desktop window.
@@ -233,6 +270,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_lab(&window, &address);
         wire_shared_workspace(&window, &address, &workspace);
         wire_settings(&window, &address, &providers);
+        // The hub view is a projection of the same data, so it is wired beside the surfaces it reads.
+        wire_hub(&window, &address, &workspace);
         // The name is the one the hub stores, so the tray and the title cannot disagree.
         //
         // A session with no tray host is a normal session, so the answer is logged and nothing
@@ -1431,6 +1470,10 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .unwrap_or_default();
     drop(state);
     window.set_chat_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    // A new transcript row is a new terminal line if the map is open.
+    if window.get_hub_open() {
+        paint_hub(window, workspace);
+    }
 }
 
 /// Draws the last run from the workspace's trace steps.
@@ -3993,6 +4036,232 @@ fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_bot_index(index);
     window.set_bot_model(model.into());
     paint_permissions(window, full);
+    // An open map is a projection of this list. Repainting it here keeps a bot added or renamed in
+    // the conversation visible in the map without waiting for the two-second data tick.
+    if window.get_hub_open() {
+        paint_hub(window, workspace);
+    }
+}
+
+/// Parses a stored `#rrggbb` into a Slint colour, falling back to the hub blue.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn hub_colour(value: &str) -> slint::Color {
+    let raw = value.trim().trim_start_matches('#');
+    let encoded = u32::from_str_radix(raw, 16)
+        .ok()
+        .filter(|_| raw.len() == 6)
+        .map_or(0xff3b6ea5, |rgb| 0xff00_0000 | rgb);
+    slint::Color::from_argb_encoded(encoded)
+}
+
+/// Draws the hub view from the window's own data.
+///
+/// Nothing is read from the hub here: the bots come from the window's bot list, the commands from each
+/// bot's in-memory transcript, and the machines from the list the network surface already filled. A
+/// 2-second refresh while the view is open repaints those same sources, so a bot that answered in the
+/// conversation is visible in its terminal without a second data path.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    let machines: Vec<MachineRow> = window.get_machines().iter().collect();
+    let address = window.get_hub_loopback().to_string();
+    let machine_line = window.get_machine_line().to_string();
+
+    let (bots, selected_bot, mode, camera, motion, mut selected, histories) = {
+        let state = workspace.lock().expect("the workspace lock");
+        (
+            state.bots.clone(),
+            state.selected,
+            state.hub.mode.clone(),
+            state.hub.camera,
+            state.hub.motion,
+            state.hub.selected.clone(),
+            state.histories.clone(),
+        )
+    };
+
+    // The local machine is always on the map: it is where this window runs, even when the tailnet
+    // has not been asked for anything.
+    let mut client_data = vec![hub_view::client_node(
+        "machine-this",
+        "This machine",
+        if machine_line.is_empty() {
+            "the window's own machine"
+        } else {
+            &machine_line
+        },
+        "local",
+        "machine",
+    )];
+    for machine in &machines {
+        let name = if machine.name.is_empty() {
+            machine.fqdn.to_string()
+        } else {
+            machine.name.to_string()
+        };
+        client_data.push(hub_view::client_node(
+            &format!("client-{}", machine.node),
+            &name,
+            &machine.detail,
+            "reachable",
+            "client",
+        ));
+    }
+
+    let map = hub_view::layout(&mode, bots.len(), client_data.len());
+    let mut data: Vec<(hub_view::NodeData, hub_view::Vec3)> =
+        Vec::with_capacity(1 + bots.len() + client_data.len());
+    data.push((
+        hub_view::hub_node(&address, bots.len(), client_data.len()),
+        map.hub,
+    ));
+    for (index, bot) in bots.iter().enumerate() {
+        let messages = histories.get(&bot.name).map(Vec::as_slice);
+        data.push((
+            hub_view::bot_node(bot, index, messages),
+            map.bots.get(index).copied().unwrap_or_default(),
+        ));
+    }
+    for (index, client) in client_data.into_iter().enumerate() {
+        data.push((client, map.clients.get(index).copied().unwrap_or_default()));
+    }
+
+    // Keep the selection across a rebuild. A bot selected in the conversation is the first choice;
+    // after that the identifier is what survives a reorder.
+    if !data.iter().any(|(node, _)| node.id == selected) {
+        let fallback = format!("bot-{selected_bot}");
+        selected = if data.iter().any(|(node, _)| node.id == fallback) {
+            fallback
+        } else {
+            data.iter()
+                .find(|(node, _)| node.kind == "bot")
+                .map_or_else(|| "hub".to_owned(), |(node, _)| node.id.clone())
+        };
+    }
+
+    let hub_projection = hub_view::project(map.hub, &camera);
+    let mut built: Vec<(HubNode, f32)> = Vec::with_capacity(data.len());
+    let mut edges: Vec<HubEdge> = Vec::with_capacity(data.len().saturating_sub(1));
+    for (node, point) in &data {
+        let projected = hub_view::project(*point, &camera);
+        let (depth_opacity, depth_size) = hub_view::depth_style(projected.depth);
+        let (opacity, size) = if mode == "3d" {
+            (depth_opacity, depth_size)
+        } else {
+            (1.0, 1.0)
+        };
+        let base = match node.kind.as_str() {
+            "hub" => 0.105,
+            "bot" => 0.075,
+            _ => 0.038,
+        };
+        let radius = base * projected.scale * size;
+        let selected_now = node.id == selected;
+        let hex = if node.kind == "bot" {
+            icon::colour_of(&node.color)
+        } else {
+            node.color.clone()
+        };
+        let accent = hub_colour(&hex);
+        built.push((
+            HubNode {
+                id: node.id.clone().into(),
+                name: node.name.clone().into(),
+                role: node.role.clone().into(),
+                state: node.state.clone().into(),
+                kind: node.kind.clone().into(),
+                accent,
+                nx: projected.nx,
+                ny: projected.ny,
+                radius,
+                opacity,
+                selected: selected_now,
+                bot_index: node.bot_index,
+                command: node.command.clone().into(),
+                command_detail: node.command_detail.clone().into(),
+                previous: node.previous.clone().into(),
+                previous_detail: node.previous_detail.clone().into(),
+                has_command: node.has_command,
+                detail: node.detail.clone().into(),
+                model: node.model.clone().into(),
+                calls: node.calls,
+                icon: if node.kind == "bot" {
+                    icon::bot(&node.color)
+                } else {
+                    slint::Image::default()
+                },
+            },
+            projected.depth,
+        ));
+        if node.kind != "hub" {
+            edges.push(HubEdge {
+                commands: format!(
+                    "M {:.2} {:.2} L {:.2} {:.2}",
+                    (hub_projection.nx + 1.0) * 1000.0,
+                    (hub_projection.ny + 1.0) * 1000.0,
+                    (projected.nx + 1.0) * 1000.0,
+                    (projected.ny + 1.0) * 1000.0,
+                )
+                .into(),
+                accent,
+                opacity: if selected_now {
+                    0.55
+                } else if node.kind == "bot" {
+                    0.26
+                } else {
+                    0.16
+                },
+                selected: selected_now,
+            });
+        }
+    }
+
+    // The model's order is the draw order: far first, near last, so a nearer card covers a farther
+    // one in the orbit exactly as the depth says it should.
+    built.sort_by(|left, right| {
+        right
+            .1
+            .partial_cmp(&left.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let nodes: Vec<HubNode> = built.into_iter().map(|(node, _)| node).collect();
+
+    let selected_data = data
+        .iter()
+        .find(|(node, _)| node.id == selected)
+        .map(|(node, _)| node.clone())
+        .unwrap_or_default();
+
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.hub.selected = selected;
+    }
+
+    window.set_hub_nodes(slint::ModelRc::new(slint::VecModel::from(nodes)));
+    window.set_hub_edges(slint::ModelRc::new(slint::VecModel::from(edges)));
+    window.set_hub_mode(mode.into());
+    window.set_hub_motion(motion);
+    window.set_hub_bot_count(i32::try_from(bots.len()).unwrap_or(0));
+    window.set_hub_client_count(
+        i32::try_from(
+            data.iter()
+                .filter(|(node, _)| node.kind == "machine" || node.kind == "client")
+                .count(),
+        )
+        .unwrap_or(0),
+    );
+    window.set_hub_selected_name(selected_data.name.clone().into());
+    window.set_hub_selected_role(selected_data.role.clone().into());
+    window.set_hub_selected_state(selected_data.state.clone().into());
+    window.set_hub_selected_kind(selected_data.kind.clone().into());
+    window.set_hub_selected_detail(selected_data.detail.clone().into());
+    window.set_hub_selected_model(selected_data.model.clone().into());
+    window.set_hub_selected_command(selected_data.command.clone().into());
+    window.set_hub_selected_command_detail(selected_data.command_detail.clone().into());
+    window.set_hub_selected_previous(selected_data.previous.clone().into());
+    window.set_hub_selected_previous_detail(selected_data.previous_detail.clone().into());
+    window.set_hub_selected_has_command(selected_data.has_command);
+    window.set_hub_selected_bot(selected_data.bot_index);
+    window.set_hub_selected_calls(selected_data.calls);
 }
 
 /// Paints the permissions control: always visible, and saying which mode is in force.
@@ -4993,6 +5262,175 @@ fn wire_settings(
 ///
 /// The UI thread is not a runtime, and the work here is one store read before the window is
 /// updated: a runtime of its own keeps that out of the UI thread's way without a shared handle.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// Connects the hub view to the window's own data.
+///
+/// The view has no read path of its own: opening it repaints the bot list, the transcripts, and the
+/// machine list the window already holds. There is no timer: the map is static when idle, and a bot
+/// added, a reply that arrives, or a camera movement is what repaints it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_hub(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_hub_open_request({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if window.get_wizard_open() {
+                return;
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            window.set_hub_loopback(address.into());
+            window.set_settings_open(false);
+            window.set_hub_open(true);
+            paint_hub(&window, &workspace);
+        }
+    });
+
+    window.on_hub_close({
+        let weak = window.as_weak();
+        move || {
+            if let Some(window) = weak.upgrade() {
+                window.set_hub_open(false);
+            }
+        }
+    });
+
+    window.on_hub_pick({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |index| {
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(node) = window.get_hub_nodes().row_data(index) else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.hub.selected = node.id.to_string();
+                if let Ok(bot) = usize::try_from(node.bot_index)
+                    && bot < state.bots.len()
+                {
+                    state.selected = bot;
+                }
+            }
+            paint_hub(&window, &workspace);
+            if node.bot_index >= 0 {
+                paint_bots(&window, &workspace);
+            }
+        }
+    });
+
+    window.on_hub_open_conversation({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let selected = workspace
+                .lock()
+                .expect("the workspace lock")
+                .hub
+                .selected
+                .clone();
+            let Some(node) = window
+                .get_hub_nodes()
+                .iter()
+                .find(|node| node.id.as_str() == selected)
+            else {
+                return;
+            };
+            let Ok(bot) = usize::try_from(node.bot_index) else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                if bot >= state.bots.len() {
+                    return;
+                }
+                state.selected = bot;
+            }
+            window.set_hub_open(false);
+            window.set_bot_index(i32::try_from(bot).unwrap_or(0));
+            paint_bots(&window, &workspace);
+            paint_chat(&window, &workspace);
+            paint_context(&window, &workspace);
+            refresh_selected(&window, &slot, &workspace);
+        }
+    });
+
+    window.on_hub_mode_changed({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |mode| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let mode = if mode.as_str() == "3d" { "3d" } else { "2d" };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.hub.mode = mode.to_owned();
+                state.hub.camera = hub_view::Camera::for_mode(mode);
+            }
+            paint_hub(&window, &workspace);
+        }
+    });
+
+    window.on_hub_motion_toggle({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.hub.motion = !state.hub.motion;
+            }
+            paint_hub(&window, &workspace);
+        }
+    });
+
+    window.on_hub_orbit({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |dx, dy| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.hub.camera = hub_view::orbit(&state.hub.camera, dx, dy);
+            }
+            paint_hub(&window, &workspace);
+        }
+    });
+
+    window.on_hub_zoom({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |delta| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.hub.camera = hub_view::zoom(&state.hub.camera, delta);
+            }
+            paint_hub(&window, &workspace);
+        }
+    });
+}
+
+/// Runs one future to completion on the window's current thread.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()

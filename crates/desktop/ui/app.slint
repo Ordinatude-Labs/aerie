@@ -20,6 +20,7 @@
 // (ADR 0031).
 
 import { LineEdit, Button, ScrollView, CheckBox, ComboBox, TextEdit } from "std-widgets.slint";
+import { HubView, HubNode, HubEdge } from "hub.slint";
 
 // One message in the conversation as the window draws it. The role is the label ("You" or the bot's
 // name) and `mine` says which side of the column it belongs to, so the surface never has to parse
@@ -1288,6 +1289,42 @@ export component AppWindow inherits Window {
     in-out property <bool> settings-open: false;
     callback settings-toggle();
 
+    // The hub view is the installation as a place: the bots, the machines, and the hub around it.
+    // It is a read-only projection of data the window already holds, and it is the whole body while
+    // it is open. `hub-open-request` is a callback rather than a property write so Rust builds the
+    // scene before the view appears.
+    in-out property <bool> hub-open: false;
+    in-out property <[HubNode]> hub-nodes: [];
+    in-out property <[HubEdge]> hub-edges: [];
+    in-out property <string> hub-mode: "2d";
+    in-out property <bool> hub-motion: true;
+    // The loopback address the hub view names in the middle of the map. It is a separate value from
+    // `hub-address`, which is the address a phone types to reach another machine's hub.
+    in-out property <string> hub-loopback: "";
+    in-out property <int> hub-bot-count: 0;
+    in-out property <int> hub-client-count: 0;
+    in-out property <string> hub-selected-name: "";
+    in-out property <string> hub-selected-role: "";
+    in-out property <string> hub-selected-state: "";
+    in-out property <string> hub-selected-kind: "";
+    in-out property <string> hub-selected-detail: "";
+    in-out property <string> hub-selected-model: "";
+    in-out property <string> hub-selected-command: "";
+    in-out property <string> hub-selected-command-detail: "";
+    in-out property <string> hub-selected-previous: "";
+    in-out property <string> hub-selected-previous-detail: "";
+    in-out property <bool> hub-selected-has-command: false;
+    in-out property <int> hub-selected-bot: -1;
+    in-out property <int> hub-selected-calls: 0;
+    callback hub-open-request();
+    callback hub-close();
+    callback hub-pick(index: int);
+    callback hub-open-conversation();
+    callback hub-mode-changed(mode: string);
+    callback hub-motion-toggle();
+    callback hub-orbit(dx: length, dy: length);
+    callback hub-zoom(delta: length);
+
     // The conversation. The window holds it in memory and sends the whole thing with each prompt.
     in-out property <[ChatRow]> chat-rows: [];
     in-out property <string> chat-prompt: "";
@@ -1655,6 +1692,43 @@ export component AppWindow inherits Window {
 
                 Rectangle { horizontal-stretch: 1; }
 
+                // The hub view is the other angle on the installation. It sits beside the menu and
+                // Settings, and it has nothing to show while the wizard is the only legal surface.
+                if !root.wizard-open : hub-focus := FocusScope {
+                    width: 58px;
+                    height: 32px;
+                    accessible-role: button;
+                    accessible-label: "Open the hub view";
+                    key-pressed(event) => {
+                        if (event.text == "\n" || event.text == " ") {
+                            root.hub-open-request();
+                            EventResult.accept
+                        }
+                        EventResult.reject
+                    }
+                    Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        border-radius: 7px;
+                        background: root.hub-open ? #22344e : (hub-area.has-hover ? #2b313b : transparent);
+                        border-width: hub-focus.has-focus ? 2px : 1px;
+                        border-color: hub-focus.has-focus ? #8fb7e8 : (root.hub-open ? #5b9dff : #26303d);
+                        Text {
+                            text: "Hub";
+                            width: parent.width;
+                            height: parent.height;
+                            color: root.hub-open ? #eef3fb : #a3adbb;
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        hub-area := TouchArea {
+                            clicked => { root.hub-open-request(); }
+                        }
+                    }
+                }
+
                 // The picker is the bot list in the phone layout, so the squads toggle governs it
                 // the same way it governs the column: off is one planner, and no list to pick from.
                 if compact && !root.settings-open && root.squads-on : ComboBox {
@@ -1668,7 +1742,7 @@ export component AppWindow inherits Window {
         }
 
         // The body.
-        if root.settings-open : ScrollView {
+        if root.settings-open && !root.hub-open : ScrollView {
             // A settings page is read, not scanned across a desk. The column is capped so a line
             // of explanation stays a sentence instead of a 1,100-pixel rule.
             HorizontalLayout {
@@ -2630,7 +2704,44 @@ export component AppWindow inherits Window {
             }
         }
 
-        if !root.settings-open && !root.wizard-open : HorizontalLayout {
+        if root.hub-open && !root.wizard-open : Rectangle {
+            vertical-stretch: 1;
+            HubView {
+                width: parent.width;
+                height: parent.height;
+                nodes: root.hub-nodes;
+                edges: root.hub-edges;
+                address: root.hub-loopback;
+                mode: root.hub-mode;
+                motion: root.hub-motion;
+                live: root.chat-busy;
+                compact: root.compact;
+                selected-name: root.hub-selected-name;
+                selected-role: root.hub-selected-role;
+                selected-state: root.hub-selected-state;
+                selected-kind: root.hub-selected-kind;
+                selected-detail: root.hub-selected-detail;
+                selected-model: root.hub-selected-model;
+                selected-command: root.hub-selected-command;
+                selected-command-detail: root.hub-selected-command-detail;
+                selected-previous: root.hub-selected-previous;
+                selected-previous-detail: root.hub-selected-previous-detail;
+                selected-has-command: root.hub-selected-has-command;
+                selected-bot: root.hub-selected-bot;
+                selected-calls: root.hub-selected-calls;
+                bot-count: root.hub-bot-count;
+                client-count: root.hub-client-count;
+                close => { root.hub-close(); }
+                pick(index) => { root.hub-pick(index); }
+                open-conversation => { root.hub-open-conversation(); }
+                mode-changed(mode) => { root.hub-mode-changed(mode); }
+                motion-toggle => { root.hub-motion-toggle(); }
+                orbit(dx, dy) => { root.hub-orbit(dx, dy); }
+                zoom(delta) => { root.hub-zoom(delta); }
+            }
+        }
+
+        if !root.settings-open && !root.wizard-open && !root.hub-open : HorizontalLayout {
             // The bots. A conversation is held with one, so this is the navigation.
             if !compact : Rectangle {
                 width: 232px;
@@ -3870,7 +3981,7 @@ export component AppWindow inherits Window {
 
         // The footer: what the hub is and where it keeps its data. A fact, not a place. A first
         // run has nothing to report yet, and the wizard is the only thing that can act.
-        if !root.wizard-open : Rectangle {
+        if !root.wizard-open && !root.hub-open : Rectangle {
             height: compact ? 44px : 30px;
             background: #1b1f26;
             HorizontalLayout {
