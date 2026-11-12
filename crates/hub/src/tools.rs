@@ -2061,12 +2061,31 @@ impl Admin {
             scope_key: (!key.is_empty()).then_some(key.as_str()),
             limit: arguments["limit"].as_i64().unwrap_or(10),
         };
-        match aerie_store::memory::search(&gate.pool, &filter).await {
-            Ok(entries) => match aerie_store::memory::preface(&entries) {
-                Some(block) => Outcome::ran(block),
-                None => Outcome::ran("no memory entries match"),
+        let entries = match filter.text {
+            // A semantic search spends one embedding call; the preference is the person's, and the
+            // word search is the fallback when the installation has no model to embed with.
+            Some(query)
+                if aerie_store::settings::memory_semantic(&gate.pool)
+                    .await
+                    .unwrap_or(false) =>
+            {
+                match crate::memory_index::search(&gate.pool, &self.data_dir, query, &filter).await
+                {
+                    Ok(scored) => scored.into_iter().map(|(entry, _)| entry).collect(),
+                    Err(error) => match aerie_store::memory::search(&gate.pool, &filter).await {
+                        Ok(entries) => entries,
+                        Err(_) => return Outcome::refused(error.message().to_owned()),
+                    },
+                }
+            }
+            _ => match aerie_store::memory::search(&gate.pool, &filter).await {
+                Ok(entries) => entries,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
             },
-            Err(error) => Outcome::refused(error.message().to_owned()),
+        };
+        match aerie_store::memory::preface(&entries) {
+            Some(block) => Outcome::ran(block),
+            None => Outcome::ran("no memory entries match"),
         }
     }
 

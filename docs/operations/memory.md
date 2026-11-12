@@ -87,15 +87,19 @@ next.
 | pin | Shows the entry before the rest, whatever its age. |
 | edit | Replaces the text, redacted again. The kind, scope, source, and author do not change; a claim that moved to another scope is a new entry with a new citation. |
 
-`forget` is a tool. Pinning and editing are store operations and have no tool yet.
+`forget`, `pin_memory`, and `edit_memory` are tools; the last two take the caller's scope key, so another bot's entry is unreachable by identifier.
 
 ## What memory does not do
 
-- **It does not search by meaning.** There are no embeddings behind it; a search is a case-insensitive
-  substring over live entries. The protocol has an embeddings type and nothing stores one.
+- **Search by meaning is opt-in.** `aerie-hub memory embed` embeds live entries that have none, storing
+  the vector and the model that made it; `aerie-hub memory semantic on` lets `recall` embed its query
+  and rank by cosine similarity, and the word search is the fallback when the route or the embed call
+  fails. It is off by default because a search that quietly spends a provider call is a cost a person
+  did not ask for. Vectors from different models are not compared, and a re-embed command that rewrites
+  every vector after a model change is not built.
 - **It does not travel between installations.** There is no export, no import, and no peer sync.
-- **It does not expire on its own.** An expiry is a predicate on every read, not a job that removes
-  rows.
+- **It does not expire on its own.** An expiry is a predicate on every read, and the serving hub marks
+  a passed entry forgotten once a minute; the row is kept.
 - **It does not cross a scope on its own.** A `recall` with no scope and an owner sees the owner's
   entries; it does not fan out to every scope a person belongs to.
 

@@ -9824,6 +9824,7 @@ mod tests {
             created_at: 1,
             expires_at: None,
             pinned: false,
+            embedding_model: String::new(),
         };
         let conversation = vec![aerie_llm::ChatMessage::User {
             content: "what is the code word".to_owned(),

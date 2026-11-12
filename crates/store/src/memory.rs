@@ -26,7 +26,7 @@ use sqlx::{AnyPool, Row as _};
 /// neighbours — and a column added here and forgotten in one of them does not fail to compile. It
 /// panics with `ColumnNotFound` the first time that read runs, which is the bug this constant is.
 const COLUMNS: &str = "id, entry, kind, scope, scope_key, source, author, confidence, created_at, \
-     expires_at, pinned, forgotten";
+     expires_at, pinned, forgotten, embedding_model";
 
 /// Every kind an entry may have.
 pub const KINDS: [&str; 5] = ["fact", "preference", "procedure", "decision", "lesson"];
@@ -65,6 +65,8 @@ pub struct Entry {
     pub expires_at: Option<i64>,
     /// True when it is shown first.
     pub pinned: bool,
+    /// The model that produced its embedding, or empty when it has none.
+    pub embedding_model: String,
 }
 
 /// The fields a new entry is written from.
@@ -305,6 +307,121 @@ pub async fn expire(pool: &AnyPool, now: i64) -> Result<u64> {
     Ok(changed)
 }
 
+/// Stores one entry's embedding and the model that produced it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty vector, and [`AerieError::Storage`] when the row
+/// cannot be written.
+pub async fn set_embedding(pool: &AnyPool, id: &str, model: &str, vector: &[f32]) -> Result<()> {
+    if vector.is_empty() {
+        return Err(AerieError::Invalid("an embedding is not empty".to_owned()));
+    }
+    let json = serde_json::to_string(vector)
+        .map_err(|error| AerieError::Storage(format!("the embedding: {error}")))?;
+    sqlx::query(
+        "UPDATE memory SET embedding_json = $2, embedding_model = $3, updated_at = $4 \
+         WHERE id = $1 AND forgotten = 0",
+    )
+    .bind(id.trim())
+    .bind(json)
+    .bind(model.trim())
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Returns live entries that have no embedding yet, as `(id, text)`, oldest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn without_embedding(pool: &AnyPool, limit: i64) -> Result<Vec<(String, String)>> {
+    let rows = sqlx::query(
+        "SELECT id, entry FROM memory WHERE forgotten = 0 AND embedding_json = '' \
+         ORDER BY created_at ASC, id ASC LIMIT $1",
+    )
+    .bind(limit.clamp(1, 200))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| (row.get::<String, _>("id"), row.get::<String, _>("entry")))
+        .collect())
+}
+
+/// Returns the live entries that match `filter` and have an embedding, newest first.
+///
+/// The filter is the same one [`search`] applies, so a semantic search and a word search narrow by
+/// kind, scope, and owner the same way. The vector is returned with the entry and the caller computes
+/// similarity, because the store does no arithmetic on floats.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a kind or scope the schema does not hold, and
+/// [`AerieError::Storage`] when the rows cannot be read.
+pub async fn embedded(pool: &AnyPool, filter: &Filter<'_>) -> Result<Vec<(Entry, Vec<f32>)>> {
+    let kind = filter.kind.unwrap_or_default().trim();
+    if !kind.is_empty() && !KINDS.contains(&kind) {
+        return Err(AerieError::Invalid(format!(
+            "{kind:?} is not a memory kind; use {}",
+            KINDS.join(", ")
+        )));
+    }
+    let scope = filter.scope.unwrap_or_default().trim();
+    if !scope.is_empty() && !SCOPES.contains(&scope) {
+        return Err(AerieError::Invalid(format!(
+            "{scope:?} is not a memory scope; use {}",
+            SCOPES.join(", ")
+        )));
+    }
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS}, embedding_json FROM memory \
+         WHERE forgotten = 0 AND embedding_json != '' \
+           AND (expires_at IS NULL OR expires_at > $1) \
+           AND ($2 = '' OR kind = $2) \
+           AND ($3 = '' OR scope = $3) \
+           AND ($4 = '' OR scope_key = $4) \
+         ORDER BY pinned DESC, created_at DESC, id \
+         LIMIT 500"
+    )))
+    .bind(now_unix())
+    .bind(kind)
+    .bind(scope)
+    .bind(filter.scope_key.unwrap_or_default().trim())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let vector: Vec<f32> =
+                serde_json::from_str(&row.get::<String, _>("embedding_json")).ok()?;
+            Some((row_to_entry(row), vector))
+        })
+        .collect())
+}
+
+/// Returns the cosine similarity of two vectors, or zero when either is empty or their lengths differ.
+#[must_use]
+pub fn cosine(left: &[f32], right: &[f32]) -> f32 {
+    if left.is_empty() || left.len() != right.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0_f32;
+    let mut left_norm = 0.0_f32;
+    let mut right_norm = 0.0_f32;
+    for (a, b) in left.iter().zip(right) {
+        dot += a * b;
+        left_norm += a * a;
+        right_norm += b * b;
+    }
+    if left_norm == 0.0 || right_norm == 0.0 {
+        return 0.0;
+    }
+    dot / (left_norm.sqrt() * right_norm.sqrt())
+}
+
 /// Marks one entry forgotten, and returns whether a row changed.
 ///
 /// Forgetting removes the entry from every search and every future prompt. It does not delete the
@@ -457,6 +574,7 @@ fn row_to_entry(row: &sqlx::any::AnyRow) -> Entry {
         created_at: row.get("created_at"),
         expires_at: row.get("expires_at"),
         pinned: row.get::<i64, _>("pinned") != 0,
+        embedding_model: row.get("embedding_model"),
     }
 }
 
@@ -702,6 +820,32 @@ mod memory_tests {
             .is_err()
         );
         assert_eq!(list(store.pool(), None, None).await.unwrap().len(), 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_embedding_is_stored_beside_its_model_and_the_backfill_sees_only_the_rest() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let first = new_entry(&store, "the deploy box is at .41").await.id;
+        let second = new_entry(&store, "the build box is at .42").await.id;
+        set_embedding(store.pool(), &first, "small-embed", &[1.0, 0.0, 0.5])
+            .await
+            .unwrap();
+        let missing = without_embedding(store.pool(), 100).await.unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(
+            missing[0].0, second,
+            "the embedded one is not offered again"
+        );
+        let embedded_rows = embedded(store.pool(), &Filter::default()).await.unwrap();
+        assert_eq!(embedded_rows.len(), 1);
+        assert_eq!(embedded_rows[0].0.embedding_model, "small-embed");
+        assert_eq!(embedded_rows[0].1, vec![1.0, 0.0, 0.5]);
+        assert!(
+            set_embedding(store.pool(), &first, "small-embed", &[])
+                .await
+                .is_err()
+        );
         store.close().await;
     }
 

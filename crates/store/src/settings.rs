@@ -17,8 +17,32 @@ pub const PROVIDER_KEY: &str = "provider";
 /// The key the subtask delegation preference is stored under.
 pub const SUBTASK_DELEGATION_KEY: &str = "subtask_delegation";
 
+/// The key the semantic-memory preference is stored under.
+pub const MEMORY_SEMANTIC_KEY: &str = "memory_semantic";
+
 /// The name a hub calls itself before anybody changes it.
 pub const DEFAULT_APP_NAME: &str = "Aerie";
+
+/// Reads whether a memory search may embed the query and compare vectors.
+///
+/// Off by default: a search that quietly spends a provider call is a cost a person did not ask for.
+/// A person turns it on after the backfill has embedded the entries.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the query fails.
+pub async fn memory_semantic(pool: &AnyPool) -> Result<bool> {
+    Ok(stored(pool, MEMORY_SEMANTIC_KEY).await?.as_deref() == Some("on"))
+}
+
+/// Stores whether a memory search may use embeddings.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the write fails.
+pub async fn set_memory_semantic(pool: &AnyPool, on: bool) -> Result<()> {
+    set_value(pool, MEMORY_SEMANTIC_KEY, if on { "on" } else { "off" }).await
+}
 
 /// Reads whether a conversation may delegate typed work to a cheaper model.
 ///
