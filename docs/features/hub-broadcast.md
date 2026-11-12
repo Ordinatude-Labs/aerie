@@ -115,6 +115,24 @@ ffmpeg is the right first pass **as an external program**:
 - H.264 encoding/decoding has patent pools independent of the software licence; a legal review is
   required before shipping an encoder, bundled or not.
 
+## Manager control
+
+The broadcast is off until a manager turns it on in **Settings → Management**. The same switch
+governs the dashboard's use of the broadcast token; the two surfaces are independent but both are
+off by default.
+
+- **Off:** no `aerie-broadcast` process, no HLS listener, no HDHomeRun discovery, no tuner route, and
+  every broadcast token is revoked. A Plex tuner or TV that retries gets not-found.
+- **On:** a manager chooses LAN/tailnet or an explicit public scope, and a read-only token is
+  generated and shown once. The encoder still starts only when a viewer connects.
+- **A member cannot enable it.** In v1 the manager is the owner; in v2 it is a team administrator.
+  The action is audited with the actor, scope, and token id.
+- **Disabling is immediate.** The token is revoked, the listener closes, and the encoder stops after
+  the current segment. The desktop hub and dashboard are unaffected.
+- **The dashboard can be on while the stream is off**, and the reverse. Neither implies the other.
+- **No auto-start.** Opening Aerie never spawns ffmpeg. The binary is optional; a missing ffmpeg is
+  a sentence on the Management page, not a startup failure.
+
 ## Transport and access
 
 - Serve on the LAN or Tailscale address, not the public internet by default.
