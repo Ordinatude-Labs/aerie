@@ -23,6 +23,39 @@ use aerie_store::routing::{Choice, Limits};
 /// The model name a request uses to ask for a route instead of a model.
 pub const AUTO: &str = "auto";
 
+/// How many keys one routed call may try before it reports the last provider failure.
+pub const MAX_KEY_ATTEMPTS: usize = 3;
+
+/// How long a key that answered 401, 403, or 429 stays out of the pool.
+pub const KEY_QUARANTINE_SECS: i64 = 900;
+
+/// Returns true when a provider refused the **key** rather than the request.
+///
+/// A key that is unknown, revoked, or out of quota is the pool's question: another key of the same
+/// provider may answer. Every other failure — a malformed body, a model the provider does not serve,
+/// an unreachable host — is the caller's, and moving to a second key would only spend it on the same
+/// refusal. The statuses are the ones a provider uses for this: 401, 403, and 429.
+#[must_use]
+pub fn key_refused(error: &AerieError) -> bool {
+    aerie_llm::http_status(error).is_some_and(|status| matches!(status, 401 | 403 | 429))
+}
+
+/// Takes a key that refused a call out of the pool and leaves it out of the next selection.
+///
+/// The store quarantine is what a later call sees, and the skip list is what the **current** call
+/// sees: the row it just wrote may not be visible to a selection that began a microsecond later. A
+/// failed write is a warning rather than the caller's error, because the skip list still moves the
+/// call on and the provider's own sentence is what the person should read if every key fails.
+pub async fn retire_key(pool: &AnyPool, key_id: &str, error: &AerieError, skip: &mut Vec<String>) {
+    let reason = format!("quarantined after {}", error.message());
+    if let Err(store_error) =
+        aerie_store::provider_keys::quarantine(pool, key_id, KEY_QUARANTINE_SECS, &reason).await
+    {
+        tracing::warn!(%store_error, "cannot quarantine a provider key");
+    }
+    skip.push(key_id.to_owned());
+}
+
 /// One routed call: where it goes, as what, and with whose key.
 pub struct Routed {
     /// The client configuration for the chosen provider and model.
@@ -306,6 +339,64 @@ mod tests {
         assert_eq!(
             chosen.provider, "zzz-chosen",
             "the installation's choice answers a model two providers serve"
+        );
+        store.close().await;
+    }
+
+    #[test]
+    fn only_a_key_refusal_is_the_pools_question() {
+        for status in [401, 403, 429] {
+            assert!(
+                key_refused(&AerieError::Config(format!(
+                    "the provider returned HTTP {status}: refused"
+                ))),
+                "{status} is the key's refusal"
+            );
+        }
+        // A request the provider dislikes is not fixed by spending another key on it.
+        assert!(!key_refused(&AerieError::Config(
+            "the provider returned HTTP 400: bad body".to_owned()
+        )));
+        assert!(!key_refused(&AerieError::Config(
+            "the provider returned HTTP 500: broken".to_owned()
+        )));
+        assert!(!key_refused(&AerieError::Config(
+            "no master key is available".to_owned()
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_retired_key_is_quarantined_and_left_out_of_the_next_selection() {
+        let (_dir, store, user) = fixture().await;
+        let laptop = aerie_store::providers::resolve(store.pool(), Some(&user), "laptop")
+            .await
+            .unwrap();
+        let master = aerie_store::secret_store::MasterKey::from_bytes([31u8; 32]);
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        let key = aerie_store::provider_keys::add(
+            store.pool(),
+            &laptop.id,
+            "one",
+            &sealer.seal("first-pool-key").unwrap(),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+        let error = AerieError::Config("the provider returned HTTP 429: slow down".to_owned());
+        let mut skip = Vec::new();
+        retire_key(store.pool(), &key.id, &error, &mut skip).await;
+        assert_eq!(skip, vec![key.id.clone()]);
+        let row = aerie_store::provider_keys::list(store.pool(), &laptop.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == key.id)
+            .unwrap();
+        assert!(
+            row.quarantined_until
+                .is_some_and(|until| until > aerie_core::now_unix()),
+            "the retry's key is out of the pool for later calls too"
         );
         store.close().await;
     }

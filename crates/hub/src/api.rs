@@ -58,12 +58,6 @@ pub(crate) const TOOL_TIMEOUT_SECS: u64 = 120;
 /// nobody is watching ends instead of holding the queue until the window closes.
 pub(crate) const CARD_WAIT_SECS: u64 = 300;
 
-/// How many keys one routed call may try before it reports the last provider failure.
-const MAX_KEY_ATTEMPTS: usize = 3;
-
-/// How long a key that answered 401, 403, or 429 stays out of the pool.
-const KEY_QUARANTINE_SECS: i64 = 900;
-
 /// The embedding path.
 const EMBEDDINGS_PATH: &str = "/v1/embeddings";
 
@@ -466,7 +460,7 @@ impl Hub {
         let mut last_error: Option<AerieError> = None;
         // A key that answers 401, 403, or 429 is quarantined and the call moves to the next key of the
         // same provider. Three attempts is enough for a small pool and bounded for a broken one.
-        for _ in 0..MAX_KEY_ATTEMPTS {
+        for _ in 0..crate::route::MAX_KEY_ATTEMPTS {
             let routed = crate::route::choose_pinned(
                 &self.pool,
                 data_dir,
@@ -517,21 +511,10 @@ impl Hub {
                     // A provider refusing the key is the pool's question, not the person's: quarantine
                     // this key for a quarter of an hour and try another. Any other failure is the
                     // caller's, and is returned with the sentence the provider gave.
-                    let quota = aerie_llm::http_status(&error)
-                        .is_some_and(|status| matches!(status, 401 | 403 | 429));
-                    if quota && let Some(key_id) = &key_id {
-                        let reason = format!("quarantined after {}", error.message());
-                        if let Err(store_error) = aerie_store::provider_keys::quarantine(
-                            &self.pool,
-                            key_id,
-                            KEY_QUARANTINE_SECS,
-                            &reason,
-                        )
-                        .await
-                        {
-                            tracing::warn!(%store_error, "cannot quarantine a provider key");
-                        }
-                        skip.push(key_id.clone());
+                    if crate::route::key_refused(&error)
+                        && let Some(key_id) = &key_id
+                    {
+                        crate::route::retire_key(&self.pool, key_id, &error, &mut skip).await;
                         last_error = Some(error);
                         continue;
                     }

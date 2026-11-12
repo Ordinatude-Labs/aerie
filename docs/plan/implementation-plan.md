@@ -4569,7 +4569,8 @@ notification channel, and where fuzzing runs — are decided in
 | 355 | The design parks a project misfit until a person answers a card, with Continue once, Switch, Always allow, Deny, and Cancel; the tree refused the request immediately. | Migration `0135` adds `state`, `expires_at`, and `switched_to`; a misfit opens a `pending` row and the chat request polls it for five minutes, while `GET`/`POST /project-fit` lists and answers it and the window draws the card above the composer. A bound key cannot be switched; only a pending row can be answered; an unanswered question expires. `a_stated_category_that_does_not_fit_waits_for_the_cards_answer` parks a real request, answers it through the route, and sees it finish. The bot's own `propose_project_switch` is built in §7.49.314. The other signals remain not built. §7.49.309. | 7.49.309 |
 | 356 | The design lets a bot delegate typed, tool-less, depth- and budget-limited work to a cheaper model; the `cheap-subtask` purpose existed and nothing used it, because a model call was either the conversation or a routine. | Migration `0136` and `crates/store/src/subtasks.rs` hold a subtask with a closed kind, an input, a depth, a budget, and three states; a third level is refused, more than eight running is busy. `crates/hub/src/subtask.rs` routes it for `CheapSubtask`, checks the estimate against the budget, calls the model with no tools, and stores the answer and cost; `run_subtask` is R1 in the catalogue and starts one without a card when delegation is on; `0137` adds an output schema the runner checks, and the delegation preference is stored and settable from the command line. Not built: the window tree, escalation, and the secret flow. §7.49.310. | 7.49.310 |
 | 357 | The memory store could pin and edit an entry and no tool could reach either, and both functions took an id with no scope; the expiry was a column and not a behaviour. | `memory::pin` and `memory::edit` take the caller's scope key, and `pin_memory`/`edit_memory` are R1 tools using the same scope derivation as `remember`; an edit is redacted. `memory::expire` marks passed entries forgotten and the serving hub's minute loop calls it. `pin_and_edit_only_touch_the_given_scope` and `an_expired_entry_is_hidden_and_the_sweep_marks_it` prove it. Embeddings, peer sync, and a window remain not built. §7.49.311. | 7.49.311 |
-| 358 | The key pool could quarantine a key by hand, and a routed call that the provider refused returned the error: the status was in the sentence and nothing read it, so a pool could be spent on one refused key while another sat healthy. | `aerie_llm::http_status` reads the status from the client's non-2xx error; the routed chat quarantines a key that answered 401, 403, or 429 for fifteen minutes and retries another of the same provider up to three times, using `provider_keys::next_excluding` and the route's skip list. `the_status_of_a_provider_refusal_is_read_from_the_sentence`, `an_excluded_key_is_not_chosen_again`, and the extended pool-route test prove the pieces. Failover on the pass-through, subtask, and deferred paths, a cross-provider switch, and a window panel are not built. §7.49.312. | 7.49.312 |
+| 358 | The key pool could quarantine a key by hand, and a routed call that the provider refused returned the error: the status was in the sentence and nothing read it, so a pool could be spent on one refused key while another sat healthy. | `aerie_llm::http_status` reads the status from the client's non-2xx error; the routed chat quarantines a key that answered 401, 403, or 429 for fifteen minutes and retries another of the same provider up to three times, using `provider_keys::next_excluding` and the route's skip list. `the_status_of_a_provider_refusal_is_read_from_the_sentence`, `an_excluded_key_is_not_chosen_again`, and the extended pool-route test prove the pieces. Failover on the subtask and deferred paths is built in §7.49.316. The pass-through path, a cross-provider switch, and a window panel are not built. §7.49.312. | 7.49.312 |
+| 362 | Failover quarantined a refused key only on the routed chat: a subtask and a deferred task took the provider's 401 as their own failure and left healthy pool keys unused, and neither path recorded what a key spent, so the caps the next selection reads were blind to them. | `route::key_refused` and `route::retire_key` are the shared classification and quarantine, and `route::MAX_KEY_ATTEMPTS`/`KEY_QUARANTINE_SECS` moved there so the routed chat, `subtask::run`, and `deferred::run_once` use one rule. Both workers now route through `choose_pinned` with a skip list, quarantine a refused key and try another (three attempts), and record the winning key's spend. `a_refused_key_is_quarantined_and_the_subtask_tries_the_next_one` drives a loopback provider that answers 401 to the first key and 200 to the second. Failover on the pass-through path, a cross-provider switch, and a window panel are not built. §7.49.316. | 7.49.316 |
 | 359 | The design asks for long-term memory with local embeddings; a search was a case-insensitive substring and the protocol's embeddings type had no writer. | Migration `0138` adds `embedding_json`/`embedding_model`; `aerie-hub memory embed` backfills a vector through the `Summarization` route, `memory search` ranks by cosine, and `recall` uses the same path when `memory semantic on` is set, falling back to the word search. A vector from another model is not compared. Store and hub tests cover storage, the work list, an empty vector refused, cosine, and a no-provider refusal. The rewrite after a model change is built in §7.49.315. Peer sync and a window remain not built. §7.49.313. | 7.49.313 |
 | 361 | A semantic search compares only vectors from one model, and an installation that changed its embedding model had no way to rewrite the old vectors: `memory embed` skipped every entry that already had one, so the search quietly matched nothing. | `memory::clear_embeddings` empties the vector and model on every row, and `aerie-hub memory reembed` chooses the `Summarization` route **before** clearing and then rewrites live entries in batches with the one model, stopping when a batch makes no progress. `clearing_the_embeddings_leaves_every_entry_for_the_rewrite` proves the store half and `a_reembed_with_no_provider_keeps_the_vectors_it_has` proves a refused route clears nothing. Peer sync and a window remain not built. §7.49.315. | 7.49.315 |
 | 360 | The design lets a bot notice by itself that work does not belong in its project and propose a move; the fit check only ran on a stated header, and a model had no way to raise the same question a person sees. | `propose_project_switch` is R1: it validates that the suggestion exists and accepts the category, and that the current project is the mismatch, then writes the same `pending` row the chat route uses and waits for a person. `continue`/`allow` lets the turn go on, `switch` records the choice and tells the model to stop because a turn cannot re-resolve its provider mid-flight, and `deny`/`cancel` is a refusal; no answer runs nothing. `a_project_switch_is_validated_before_anybody_is_asked`, `a_proposed_switch_waits_for_a_person_and_moves_nothing_itself`, and `an_unanswered_project_switch_proposal_runs_nothing` prove it. A bot-project allowlist and the other fit signals are not built. §7.49.314. | 7.49.314 |
@@ -12339,6 +12340,34 @@ proves no question is written. `a_proposed_switch_waits_for_a_person_and_moves_n
 the alternatives. `an_unanswered_project_switch_proposal_runs_nothing` waits out the deadline and finds
 no pending question left.
 
+#### 7.49.316 The same pool rule for the workers
+
+§7.49.312 gave the routed chat a refusal rule: a key that answers 401, 403, or 429 is quarantined and
+the call moves to another key. A subtask and a deferred task still took the provider's refusal as
+their own failure, and neither recorded what its key spent, so a pool could be spent on one refused
+key by the two paths that run with nobody watching.
+
+**One rule, three callers.** The status classification and the quarantine moved to `route` as
+`key_refused` and `retire_key`, and the attempt count and quarantine length live there beside the skip
+list they describe. The routed chat now calls them instead of carrying its own copy.
+
+**The workers route again.** `subtask::run` and `deferred::run_once` loop up to `MAX_KEY_ATTEMPTS`:
+each attempt routes through `choose_pinned` with the keys already tried left out, re-checks the budget
+or the price and deadline against the route it got, and calls the model. A key refusal retires the key
+and loops; any other failure settles the row with the provider's sentence. A successful call records
+the pool key's spend before the row is finished, so the day and month caps the next selection reads
+count these calls too.
+
+**What is not built.** The pass-through path forwards a raw request and still returns the provider's
+refusal without moving to another key; a provider whose whole pool is out refuses rather than moving to
+the next provider, because the router chooses the provider before the key; and there is no window panel.
+
+**Evidence.** `only_a_key_refusal_is_the_pools_question` pins the three statuses and four failures that
+are not the pool's. `a_retired_key_is_quarantined_and_left_out_of_the_next_selection` proves the row and
+the skip list agree. `a_refused_key_is_quarantined_and_the_subtask_tries_the_next_one` runs a loopback
+provider that answers 401 and then 200: the subtask settles `done` with the second key's answer, the
+Authorization header names that key, and the first is quarantined.
+
 #### 7.49.315 A rewrite when the embedding model changes
 
 §7.49.313 stores a vector beside its model, and a semantic search compares only vectors from the model
@@ -12648,8 +12677,9 @@ status from the error the client already builds; the routed chat quarantines a k
 403, or 429 for fifteen minutes and retries another key of the same provider, up to three attempts.
 `provider_keys::next_excluding` is the selection that leaves a tried key out, and
 `route::choose_pinned` takes the skip list. Any other failure is returned with the provider's sentence.
-Not built: the same failover on the pass-through, subtask, and deferred paths, a switch to another
-provider when one provider's whole pool is out, and a window panel. This is recorded as §7.49.312.
+The subtask and deferred paths use the same helpers (§7.49.316). Not built: failover on the
+pass-through path, a switch to another provider when one provider's whole pool is out, and a window
+panel. This is recorded as §7.49.312.
 
 **Evidence.** Store tests prove the pool spreads calls least-recently-used first, skips a disabled,
 quarantined, or over-budget key, records usage per key and model, sums a month, keeps a failed key's

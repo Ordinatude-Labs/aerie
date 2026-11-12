@@ -78,73 +78,6 @@ pub async fn run_once(
     let owner_id = owner.user_id.to_string();
     let day = crate::cli::utc_day(now);
     let limits = aerie_store::routing::limits_for(&task.prompt);
-    let routed = match crate::route::choose(
-        pool,
-        data_dir,
-        &owner_id,
-        aerie_store::grants::Purpose::CheapSubtask,
-        &day,
-        &limits,
-    )
-    .await
-    {
-        Ok(routed) => routed,
-        Err(error) => {
-            aerie_store::deferred::fail(pool, &task.id, error.message()).await?;
-            return aerie_store::deferred::get(pool, &task.id).await.map(Some);
-        }
-    };
-
-    // A task is worth running on a paid route only when its deadline says so.
-    let price =
-        aerie_store::prices::price_of(pool, &routed.provider.id, &routed.choice.model).await?;
-    let local = aerie_store::routing::is_loopback(&routed.provider.base_url);
-    let discounted = price.as_ref().is_some_and(|price| {
-        price.free || (price.discount_percent > 0 && !price.discount_expired(now))
-    });
-    let due = task.by_time.is_some_and(|by| by <= now);
-    if !(local || discounted || due) {
-        aerie_store::deferred::release(pool, &task.id).await?;
-        return Ok(None);
-    }
-    if task.cost_ceiling_micros > 0
-        && routed
-            .choice
-            .estimate_micros
-            .is_some_and(|estimate| estimate > task.cost_ceiling_micros)
-    {
-        aerie_store::deferred::fail(
-            pool,
-            &task.id,
-            "the cheapest route's estimate exceeds the task's cost ceiling",
-        )
-        .await?;
-        return aerie_store::deferred::get(pool, &task.id).await.map(Some);
-    }
-
-    let provider_name = routed.provider.name.clone();
-    let provider_id = routed.provider.id.clone();
-    let model = routed.choice.model.clone();
-    let gate = routed
-        .provider
-        .owner_user_id
-        .as_deref()
-        .filter(|owner| *owner != owner_id)
-        .map(|_| crate::provider::Gate {
-            pool,
-            user_id: &owner_id,
-            provider_name: &provider_name,
-            purpose: aerie_store::grants::Purpose::CheapSubtask,
-            day: &day,
-        });
-    let broker = Broker::new();
-    let provider = crate::provider::Context {
-        broker: &broker,
-        key: InstanceKey::new("deferred", "worker"),
-        pace: Pace::default(),
-        gate: gate.as_ref(),
-        config: routed.config,
-    };
     let messages = [
         Message::System {
             content: "This is a short background task. Reply with the result only, without \
@@ -155,49 +88,167 @@ pub async fn run_once(
             content: task.prompt.clone(),
         },
     ];
-    match crate::provider::call_with_usage(&provider, &messages).await {
-        Ok((reply, usage)) => {
-            let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
-            let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
-            let cost = aerie_store::prices::cost_micros(pool, &provider_id, &model, input, output)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(0);
-            aerie_store::deferred::finish(
+    // A key the provider refuses is the pool's question: quarantine it, leave it out, and route
+    // again. Any other failure is the task's own and is stored with the provider's sentence.
+    let mut skip: Vec<String> = Vec::new();
+    let mut last_error: Option<aerie_core::AerieError> = None;
+    let mut answered: Option<(
+        String,
+        aerie_store::providers::Provider,
+        String,
+        Option<String>,
+        aerie_llm::TokenUsage,
+    )> = None;
+    for _ in 0..crate::route::MAX_KEY_ATTEMPTS {
+        let routed = match crate::route::choose_pinned(
+            pool,
+            data_dir,
+            &owner_id,
+            aerie_store::grants::Purpose::CheapSubtask,
+            &day,
+            &limits,
+            None,
+            &skip,
+        )
+        .await
+        {
+            Ok(routed) => routed,
+            Err(error) => {
+                aerie_store::deferred::fail(pool, &task.id, error.message()).await?;
+                return aerie_store::deferred::get(pool, &task.id).await.map(Some);
+            }
+        };
+        // A task is worth running on a paid route only when its deadline says so.
+        let price =
+            aerie_store::prices::price_of(pool, &routed.provider.id, &routed.choice.model).await?;
+        let local = aerie_store::routing::is_loopback(&routed.provider.base_url);
+        let discounted = price.as_ref().is_some_and(|price| {
+            price.free || (price.discount_percent > 0 && !price.discount_expired(now))
+        });
+        let due = task.by_time.is_some_and(|by| by <= now);
+        if !(local || discounted || due) {
+            aerie_store::deferred::release(pool, &task.id).await?;
+            return Ok(None);
+        }
+        if task.cost_ceiling_micros > 0
+            && routed
+                .choice
+                .estimate_micros
+                .is_some_and(|estimate| estimate > task.cost_ceiling_micros)
+        {
+            aerie_store::deferred::fail(
                 pool,
                 &task.id,
-                &aerie_store::deferred::Outcome {
-                    output: reply,
-                    provider: provider_name.clone(),
-                    model: model.clone(),
-                    tokens: input.saturating_add(output),
-                    cost_micros: cost,
-                },
+                "the cheapest route's estimate exceeds the task's cost ceiling",
             )
             .await?;
-            if let Err(error) = aerie_store::append_audit(
+            return aerie_store::deferred::get(pool, &task.id).await.map(Some);
+        }
+        let provider_name = routed.provider.name.clone();
+        let model = routed.choice.model.clone();
+        let key_id = routed.key_id.clone();
+        let gate = routed
+            .provider
+            .owner_user_id
+            .as_deref()
+            .filter(|owner| *owner != owner_id)
+            .map(|_| crate::provider::Gate {
                 pool,
-                Some(&owner_id),
-                None,
-                "deferred.ran",
-                &serde_json::json!({
-                    "task": task.id,
-                    "kind": task.kind,
-                    "provider": provider_name,
-                    "model": model,
-                    "tokens": input.saturating_add(output),
-                    "cost_micros": cost,
-                }),
-            )
-            .await
-            {
-                tracing::warn!(%error, "cannot write the deferred audit row");
+                user_id: &owner_id,
+                provider_name: &provider_name,
+                purpose: aerie_store::grants::Purpose::CheapSubtask,
+                day: &day,
+            });
+        let broker = Broker::new();
+        let provider = crate::provider::Context {
+            broker: &broker,
+            key: InstanceKey::new("deferred", "worker"),
+            pace: Pace::default(),
+            gate: gate.as_ref(),
+            config: routed.config,
+        };
+        match crate::provider::call_with_usage(&provider, &messages).await {
+            Ok((reply, usage)) => {
+                answered = Some((reply, routed.provider, model, key_id, usage));
+                break;
+            }
+            Err(error) => {
+                if crate::route::key_refused(&error)
+                    && let Some(key_id) = &key_id
+                {
+                    crate::route::retire_key(pool, key_id, &error, &mut skip).await;
+                    last_error = Some(error);
+                    continue;
+                }
+                aerie_store::deferred::fail(pool, &task.id, error.message()).await?;
+                return aerie_store::deferred::get(pool, &task.id).await.map(Some);
             }
         }
-        Err(error) => {
-            aerie_store::deferred::fail(pool, &task.id, error.message()).await?;
-        }
+    }
+    let Some((reply, provider_row, model, key_id, usage)) = answered else {
+        let reason = last_error.map_or_else(
+            || "the provider keys were all refused".to_owned(),
+            |error| error.message().to_owned(),
+        );
+        aerie_store::deferred::fail(pool, &task.id, &reason).await?;
+        return aerie_store::deferred::get(pool, &task.id).await.map(Some);
+    };
+    let provider_name = provider_row.name.clone();
+    let provider_id = provider_row.id.clone();
+    let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+    let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+    let cost = aerie_store::prices::cost_micros(pool, &provider_id, &model, input, output)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    // What the pool key spent, so the cap the next selection reads counts this call too.
+    if let Some(key_id) = &key_id
+        && let Err(error) = aerie_store::provider_keys::record(
+            pool,
+            key_id,
+            &aerie_store::provider_keys::Spend {
+                provider_id: &provider_id,
+                model: &model,
+                day: &day,
+                input_tokens: input,
+                output_tokens: output,
+                cost_micros: cost,
+            },
+        )
+        .await
+    {
+        tracing::warn!(%error, "cannot record a provider key's usage");
+    }
+    aerie_store::deferred::finish(
+        pool,
+        &task.id,
+        &aerie_store::deferred::Outcome {
+            output: reply,
+            provider: provider_name.clone(),
+            model: model.clone(),
+            tokens: input.saturating_add(output),
+            cost_micros: cost,
+        },
+    )
+    .await?;
+    if let Err(error) = aerie_store::append_audit(
+        pool,
+        Some(&owner_id),
+        None,
+        "deferred.ran",
+        &serde_json::json!({
+            "task": task.id,
+            "kind": task.kind,
+            "provider": provider_name,
+            "model": model,
+            "tokens": input.saturating_add(output),
+            "cost_micros": cost,
+        }),
+    )
+    .await
+    {
+        tracing::warn!(%error, "cannot write the deferred audit row");
     }
     aerie_store::deferred::get(pool, &task.id).await.map(Some)
 }
