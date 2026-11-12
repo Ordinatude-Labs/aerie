@@ -191,6 +191,7 @@ whole review is closed.
 | Mailbox bubbles | Done |
 | Settings width and Back to chat | Done (drawer still Phase C) |
 | Empty state and elapsed run line | Done |
+| Audit-backed run trace | Done (tool calls only; the event stream is Phase D) |
 | New conversation, history, Stop/retry | Next |
 | Settings drawer, context tabs | Next |
 | Bot-to-bot thread, live trace, event stream | Phase D |
@@ -215,6 +216,10 @@ Landed:
   model** action when no model can answer.
 - The composer counts the seconds a reply has been running and says “Working · Ns”; there is still
   no Stop, because the hub has no cancel route.
+- The right column draws a **RUN** list while a turn is in flight, read from the hub's existing
+  `/window/audit` rows. A live node marks the turn, a tool appears after it finishes, and the answer
+  replaces the live node when the turn ends. Nothing is invented. This is a bridge to the event
+  stream, not the final live trace: there are no model tokens and no `started` event.
 
 Not landed: conversation history, New conversation, the stop/run bar, the settings drawer, the
 bot-to-bot thread, and the live trace. The last two need the event stream in Phase D.

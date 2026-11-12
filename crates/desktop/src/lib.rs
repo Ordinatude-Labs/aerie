@@ -62,6 +62,51 @@ struct Embedded {
     agent_address: Arc<Mutex<String>>,
 }
 
+/// One step of the run trace: what the hub recorded, in the order it happened.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Debug)]
+struct TraceStep {
+    /// The audit row's identifier. Zero for the rows the window adds itself (the prompt and the
+    /// answer), because those are not audit rows.
+    id: i64,
+    label: String,
+    detail: String,
+    state: String,
+}
+
+/// Turns one audit row into a trace step, or `None` when it is not a tool call.
+///
+/// The trace draws only what the hub recorded. The risk and decision are kept as words so a refused
+/// call is legible without colour, and the label falls back to the action when the tool name is
+/// missing rather than drawing an empty row.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn trace_step(event: &hub::AuditEvent) -> Option<TraceStep> {
+    if event.action != "tool.call" {
+        return None;
+    }
+    let tool = event.detail["tool"]
+        .as_str()
+        .filter(|tool| !tool.is_empty())
+        .unwrap_or("tool");
+    let decision = event.detail["decision"].as_str().unwrap_or_default();
+    let risk = event.detail["risk"].as_str().unwrap_or_default();
+    let detail = if risk.is_empty() {
+        decision.to_owned()
+    } else {
+        format!("{decision} · {risk}")
+    };
+    Some(TraceStep {
+        id: event.id,
+        label: tool.to_owned(),
+        detail,
+        state: if decision == "refused" {
+            "refused".to_owned()
+        } else {
+            "done".to_owned()
+        },
+    })
+}
+
 /// What the window holds between clicks: the bots it lists, the one the conversation is held with,
 /// the files the composer carries, and the models the picker offers.
 ///
@@ -93,6 +138,13 @@ struct Workspace {
     /// The conversation those two sets belong to. Switching bots forgets them, because a group index
     /// means a different run of calls in a different conversation.
     shown: String,
+    /// The last run, drawn from the hub's audit rows. `trace_running` is the poller's switch; the
+    /// baseline is the highest row that existed before the prompt, so an older call is never shown
+    /// as part of this turn.
+    trace: Vec<TraceStep>,
+    trace_running: bool,
+    trace_baseline: i64,
+    trace_message: String,
     /// The installation's usage profile, which says which surfaces the window draws (§7.15).
     profile: hub::ProfileInfo,
     /// The selected squad's bots, and the squads a person can pick. With squads off this is the
@@ -1061,6 +1113,34 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
             window.set_chat_file_message(slint::SharedString::default());
 
             let address = slot.lock().expect("the address lock").address.clone();
+            // Establish the trace before the request leaves. The audit row identifier is monotonic,
+            // so the highest row already present is the line between "before this turn" and "part
+            // of it". A failed read leaves a baseline of zero; the trace is then only the prompt and
+            // the answer, never a guess.
+            let baseline = block_on(hub::audit(&address))
+                .map(|events| events.iter().map(|event| event.id).max().unwrap_or(0))
+                .unwrap_or(0);
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.trace.clear();
+                state.trace_running = true;
+                state.trace_baseline = baseline;
+                state.trace_message.clear();
+                state.trace.push(TraceStep {
+                    id: 0,
+                    label: "You".to_owned(),
+                    detail: text.clone(),
+                    state: "done".to_owned(),
+                });
+                state.trace.push(TraceStep {
+                    id: 0,
+                    label: bot.clone(),
+                    detail: "working".to_owned(),
+                    state: "live".to_owned(),
+                });
+            }
+            paint_trace(&window, &workspace);
+            spawn_trace_poll(&window, address.clone(), Arc::clone(&workspace));
             let weak = weak.clone();
             let workspace = Arc::clone(&workspace);
             let slot_for_queue = Arc::clone(&slot);
@@ -1135,6 +1215,31 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                         }
                     }
                     window.set_chat_busy(false);
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        state.trace_running = false;
+                        let (detail, state_word) = match &outcome {
+                            Ok(_) => ("reply received".to_owned(), "done"),
+                            Err(_) => ("the reply did not arrive".to_owned(), "failed"),
+                        };
+                        if let Some(step) = state
+                            .trace
+                            .iter_mut()
+                            .rev()
+                            .find(|step| step.state == "live")
+                        {
+                            step.detail = detail;
+                            step.state = state_word.to_owned();
+                        } else {
+                            state.trace.push(TraceStep {
+                                id: 0,
+                                label: bot.clone(),
+                                detail,
+                                state: state_word.to_owned(),
+                            });
+                        }
+                    }
+                    paint_trace(&window, &workspace);
                     if let Err(error) = &outcome {
                         window.set_chat_message(error.message().into());
                         window.set_chat_prompt(text.into());
@@ -1326,6 +1431,79 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .unwrap_or_default();
     drop(state);
     window.set_chat_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// Draws the last run from the workspace's trace steps.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_trace(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    let (rows, live, message) = {
+        let state = workspace.lock().expect("the workspace lock");
+        let rows: Vec<TraceRow> = state
+            .trace
+            .iter()
+            .map(|step| TraceRow {
+                label: step.label.clone().into(),
+                detail: step.detail.clone().into(),
+                state: step.state.clone().into(),
+            })
+            .collect();
+        (rows, state.trace_running, state.trace_message.clone())
+    };
+    window.set_trace_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_trace_live(live);
+    window.set_trace_message(message.into());
+}
+
+/// Watches the hub's audit rows while a turn is in flight.
+///
+/// The hub writes one `tool.call` row when a call finishes. Polling that read is the smallest way to
+/// make the trace true now: no new event protocol, no invented step, and a tool that has not happened
+/// cannot appear. The poller stops when the reply path clears `trace_running`.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn spawn_trace_poll(window: &AppWindow, address: String, workspace: Arc<Mutex<Workspace>>) {
+    let weak = window.as_weak();
+    std::thread::spawn(move || {
+        loop {
+            let running = {
+                let state = workspace.lock().expect("the workspace lock");
+                state.trace_running
+            };
+            if !running {
+                return;
+            }
+            if let Ok(events) = block_on(hub::audit(&address)) {
+                let mut changed = false;
+                {
+                    let mut state = workspace.lock().expect("the workspace lock");
+                    let baseline = state.trace_baseline;
+                    let mut new: Vec<hub::AuditEvent> = events
+                        .into_iter()
+                        .filter(|event| event.id > baseline && event.action == "tool.call")
+                        .collect();
+                    new.sort_by_key(|event| event.id);
+                    for event in new {
+                        if let Some(step) = trace_step(&event) {
+                            if state.trace.iter().any(|existing| existing.id == step.id) {
+                                continue;
+                            }
+                            state.trace.push(step);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    let weak = weak.clone();
+                    let workspace = Arc::clone(&workspace);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(window) = weak.upgrade() {
+                            paint_trace(&window, &workspace);
+                        }
+                    });
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+    });
 }
 
 /// Renders an amount in millionths of a dollar, short enough for a picker.
@@ -5043,5 +5221,36 @@ mod conversation_tests {
             "This machine's Tailscale network"
         );
         assert_eq!(team_label("join"), "Join a team with a code");
+    }
+
+    #[test]
+    fn an_audit_row_becomes_a_trace_step() {
+        let event = hub::AuditEvent {
+            id: 7,
+            action: "tool.call".to_owned(),
+            detail: serde_json::json!({
+                "tool": "run",
+                "decision": "allowed",
+                "risk": "R0",
+            }),
+            ..hub::AuditEvent::default()
+        };
+        let step = trace_step(&event).expect("a tool call is a step");
+        assert_eq!(step.id, 7);
+        assert_eq!(step.label, "run");
+        assert_eq!(step.detail, "allowed · R0");
+        assert_eq!(step.state, "done");
+
+        let refused = hub::AuditEvent {
+            id: 8,
+            action: "tool.call".to_owned(),
+            detail: serde_json::json!({ "tool": "run", "decision": "refused" }),
+            ..hub::AuditEvent::default()
+        };
+        assert_eq!(
+            trace_step(&refused).expect("a refusal is a step").state,
+            "refused"
+        );
+        assert!(trace_step(&hub::AuditEvent::default()).is_none());
     }
 }

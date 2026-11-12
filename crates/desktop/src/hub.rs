@@ -2729,6 +2729,23 @@ pub async fn routine_action(
     routines(address).await
 }
 
+/// One recent audit row, as the run trace reads it.
+///
+/// The detail is the row's own JSON and is never a secret by the time it is stored. The trace keeps
+/// only the fields it draws: the event, the tool, the decision, and the risk the gate recorded.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuditEvent {
+    /// The monitor's row identifier, which is monotonic. A trace uses it to ignore rows older than
+    /// the turn it is watching.
+    pub id: i64,
+    /// When the hub recorded it, in seconds since the Unix epoch.
+    pub ts: i64,
+    /// The action, such as `tool.call`.
+    pub action: String,
+    /// The row's detail, which carries `tool`, `decision`, and `risk` for a call.
+    pub detail: serde_json::Value,
+}
+
 /// One message, as the window's right column draws it.
 ///
 /// The badge a person relies on is `origin`: the hub's stamp, never the sender's claim. `to` is kept
@@ -2811,6 +2828,40 @@ pub async fn messages(address: &str, bot: &str) -> Result<Vec<MessageInfo>> {
                     origin: row["origin"].as_str().unwrap_or_default().to_owned(),
                     body: row["body"].as_str().unwrap_or_default().to_owned(),
                     created_at: row["created_at"].as_i64().unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Reads the hub's recent audit rows for the run trace.
+///
+/// This is the window's existing loopback read: `/window/audit` is the admin read, and a loopback
+/// peer is the owner (ADR 0032). The trace does not invent an event stream: it draws the rows the
+/// hub already writes as a tool call finishes.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn audit(address: &str) -> Result<Vec<AuditEvent>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, "/window/audit", &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the audit rows: {e}")))?;
+    Ok(parsed["events"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| AuditEvent {
+                    id: row["id"].as_i64().unwrap_or(0),
+                    ts: row["ts"].as_i64().unwrap_or(0),
+                    action: row["action"].as_str().unwrap_or_default().to_owned(),
+                    detail: row["detail"].clone(),
                 })
                 .collect()
         })

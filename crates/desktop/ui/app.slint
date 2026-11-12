@@ -24,6 +24,16 @@ import { LineEdit, Button, ScrollView, CheckBox, ComboBox, TextEdit } from "std-
 // One message in the conversation as the window draws it. The role is the label ("You" or the bot's
 // name) and `mine` says which side of the column it belongs to, so the surface never has to parse
 // what it was given.
+// One step of the last run, as the right column draws it. The trace is a projection of the audit
+// rows the hub already writes, not a second source of truth: it shows a tool as it finishes, and
+// the reply when the turn does.
+export struct TraceRow {
+    label: string,
+    detail: string,
+    // `done`, `live`, `refused`, or `failed`. The words are drawn; the colour is reinforcement.
+    state: string,
+}
+
 export struct ChatRow {
     role: string,
     text: string,
@@ -1323,6 +1333,10 @@ export component AppWindow inherits Window {
     in-out property <[ProjectFitRow]> project-fit-rows: [];
     in-out property <string> project-fit-message: "";
     callback project-fit-answer(id: string, action: string, project: string);
+    // The last run's steps, and whether a run is still in flight.
+    in-out property <[TraceRow]> trace-rows: [];
+    in-out property <bool> trace-live: false;
+    in-out property <string> trace-message: "";
     // How many messages are waiting behind the reply that is on its way.
     in-out property <int> chat-queued: 0;
     // What the conversation is estimated to cost in context tokens, and the model's window when the
@@ -3237,6 +3251,60 @@ export component AppWindow inherits Window {
                         color: #e8b4b4;
                         font-size: 11px;
                         wrap: word-wrap;
+                    }
+
+                    // The last run: what the hub recorded while the answer was being made. It is
+                    // drawn from audit rows, so it cannot show a step that did not happen, and a
+                    // tool appears as it finishes rather than being invented up front.
+                    if root.trace-rows.length > 0 || root.trace-live : VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "RUN";
+                                color: #6f7885;
+                                font-size: 11px;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.trace-live : Text {
+                                text: "live";
+                                color: #34d399;
+                                font-size: 10px;
+                            }
+                        }
+                        for row[i] in root.trace-rows : HorizontalLayout {
+                            spacing: 7px;
+                            Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 4px;
+                                background: row.state == "refused" ? #e8b4b4
+                                    : (row.state == "live" ? #34d399
+                                    : (row.state == "failed" ? #e8b4b4 : #5b9dff));
+                            }
+                            VerticalLayout {
+                                spacing: 1px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: row.label;
+                                    color: #e8eaed;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: row.detail;
+                                    color: #6f7885;
+                                    font-size: 10px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        if root.trace-message != "" : Text {
+                            text: root.trace-message;
+                            color: #6f7885;
+                            font-size: 10px;
+                            wrap: word-wrap;
+                        }
                     }
 
                     // What is coming up: the bot's schedules, with a switch on each. The list is
