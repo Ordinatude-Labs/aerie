@@ -46,8 +46,11 @@ pub fn key_refused(error: &AerieError) -> bool {
 /// sees: the row it just wrote may not be visible to a selection that began a microsecond later. A
 /// failed write is a warning rather than the caller's error, because the skip list still moves the
 /// call on and the provider's own sentence is what the person should read if every key fails.
-pub async fn retire_key(pool: &AnyPool, key_id: &str, error: &AerieError, skip: &mut Vec<String>) {
-    let reason = format!("quarantined after {}", error.message());
+///
+/// `reason` is one sentence about the refusal; a caller with the provider's error passes its message
+/// and a caller with only an HTTP status names the status.
+pub async fn retire_key(pool: &AnyPool, key_id: &str, reason: &str, skip: &mut Vec<String>) {
+    let reason = format!("quarantined after {reason}");
     if let Err(store_error) =
         aerie_store::provider_keys::quarantine(pool, key_id, KEY_QUARANTINE_SECS, &reason).await
     {
@@ -385,7 +388,7 @@ mod tests {
         .unwrap();
         let error = AerieError::Config("the provider returned HTTP 429: slow down".to_owned());
         let mut skip = Vec::new();
-        retire_key(store.pool(), &key.id, &error, &mut skip).await;
+        retire_key(store.pool(), &key.id, error.message(), &mut skip).await;
         assert_eq!(skip, vec![key.id.clone()]);
         let row = aerie_store::provider_keys::list(store.pool(), &laptop.id)
             .await

@@ -153,7 +153,7 @@ pub async fn run(
                 if crate::route::key_refused(&error)
                     && let Some(key_id) = &key_id
                 {
-                    crate::route::retire_key(pool, key_id, &error, &mut skip).await;
+                    crate::route::retire_key(pool, key_id, error.message(), &mut skip).await;
                     last_error = Some(error);
                     continue;
                 }
