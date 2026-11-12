@@ -6,7 +6,9 @@ built ([ADR 0028](../decisions/0028-phase-7-track-dropped.md), resumed by
 [ADR 0047](../decisions/0047-phase-7-is-resumed.md)).
 
 The store is `mailbox_messages` (migration `0116`); `send_message` (R1, through the gate) and
-`read_messages` (R0) are the tools. The window's right column lists the selected bot's mailbox.
+`read_messages` (R0) are the tools. The window reads recent traffic across mailboxes, groups it into
+threads in the right column's **Messages** tab, and draws the same traffic as dots on the hub map.
+The thread is read-only: the existing human relay route is not wired to a reply control yet.
 
 Parent: [docs/README.md](../README.md).
 

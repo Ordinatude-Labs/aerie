@@ -9,7 +9,7 @@
 //! window, which is the only way to be sure the orbit clamps, the rings stay rings, and a far node is
 //! dimmer than a near one.
 
-use crate::hub::{BotInfo, ChatMessage};
+use crate::hub::{BotInfo, ChatMessage, MessageInfo};
 use crate::transcript;
 
 /// A point in the scene, before the camera.
@@ -241,6 +241,94 @@ pub fn depth_style(depth: f32) -> (f32, f32) {
     let opacity = (1.0 - (depth + 1.5) * 0.15).clamp(0.45, 1.0);
     let size = (1.0 - depth * 0.10).clamp(0.72, 1.22);
     (opacity, size)
+}
+
+/// How long a message counts as recent enough to draw a travelling dot.
+///
+/// One number for the map and its status line. A dot is a recent message, not a replay of the whole
+/// mailbox: after this window the map is a still map again.
+pub const DOT_SECONDS: i64 = 20;
+
+/// One message travelling between two nodes.
+///
+/// `from` and `to` are the node identifiers the dot connects, and the points are the scene positions
+/// the projection turns into pixels. The body is deliberately absent: the map shows traffic, never
+/// what a message said.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dot {
+    /// The sender's node identifier (`bot-2`, or `hub` for the person).
+    pub from: String,
+    /// The recipient's node identifier.
+    pub to: String,
+    /// Where the dot starts, before the camera.
+    pub from_point: Vec3,
+    /// Where it lands, before the camera.
+    pub to_point: Vec3,
+    /// The sender's colour, as `#rrggbb`.
+    pub color: String,
+    /// `Planner → Builder` or `Planner → you`, for the status line and a screen reader.
+    pub label: String,
+    /// When the hub received it, for the age of the animation.
+    pub created_at: i64,
+}
+
+/// Picks the dots for the recent messages, using only names that resolve to nodes.
+///
+/// A bot-to-bot message travels between those two bots. A message to `human` travels to the hub, and
+/// a message from the person travels from the hub. A name the map does not know is skipped rather
+/// than drawn to a guessed node: an unknown endpoint is not traffic on this map.
+#[must_use]
+pub fn dots(messages: &[MessageInfo], bots: &[BotInfo], map: &Layout, now: i64) -> Vec<Dot> {
+    let mut dots = Vec::new();
+    for message in messages {
+        if message.created_at < now.saturating_sub(DOT_SECONDS) || message.created_at > now + 5 {
+            continue;
+        }
+        let person =
+            |from: &str, origin: &str| from == aerie_store::mailbox::HUMAN || origin == "human";
+        let (from, from_point, color) = if person(&message.from, &message.origin) {
+            ("hub".to_owned(), map.hub, "#f5b74e".to_owned())
+        } else {
+            let Some(index) = bots.iter().position(|bot| bot.name == message.from) else {
+                continue;
+            };
+            (
+                format!("bot-{index}"),
+                map.bots.get(index).copied().unwrap_or_default(),
+                bots[index].color.clone(),
+            )
+        };
+        let (to, to_point) = if message.to == aerie_store::mailbox::HUMAN {
+            ("hub".to_owned(), map.hub)
+        } else {
+            let Some(index) = bots.iter().position(|bot| bot.name == message.to) else {
+                continue;
+            };
+            (
+                format!("bot-{index}"),
+                map.bots.get(index).copied().unwrap_or_default(),
+            )
+        };
+        let label = format!(
+            "{} \u{2192} {}",
+            if from == "hub" { "you" } else { &message.from },
+            if to == "hub" { "you" } else { &message.to }
+        );
+        dots.push(Dot {
+            from,
+            to,
+            from_point,
+            to_point,
+            color: if color.is_empty() {
+                "#5b9dff".to_owned()
+            } else {
+                color
+            },
+            label,
+            created_at: message.created_at,
+        });
+    }
+    dots
 }
 
 /// One recorded command, as a bot's terminal shows it.
@@ -683,5 +771,128 @@ mod tests {
         assert!(node.detail.contains("5 bots"));
         assert!(node.detail.contains("4 clients"));
         assert!(node.detail.contains("audit chain live"));
+    }
+
+    fn bot(name: &str, color: &str) -> BotInfo {
+        BotInfo {
+            name: name.to_owned(),
+            color: color.to_owned(),
+            ..BotInfo::default()
+        }
+    }
+
+    fn traffic(id: &str, from: &str, to: &str, at: i64) -> MessageInfo {
+        MessageInfo {
+            message_id: id.to_owned(),
+            thread_id: "t-1".to_owned(),
+            from: from.to_owned(),
+            to: to.to_owned(),
+            kind: "request".to_owned(),
+            priority: "normal".to_owned(),
+            origin: if from == "human" {
+                "human".to_owned()
+            } else {
+                "bot".to_owned()
+            },
+            body: "this must not reach the map".to_owned(),
+            created_at: at,
+        }
+    }
+
+    #[test]
+    fn a_bot_to_bot_message_travels_between_the_two_bot_nodes() {
+        let bots = [bot("Planner", "#8fb7e8"), bot("Builder", "#34d399")];
+        let map = layout_2d(2, 0);
+        let dots = dots(
+            &[traffic("m-1", "Planner", "Builder", 1_000)],
+            &bots,
+            &map,
+            1_000,
+        );
+        assert_eq!(dots.len(), 1);
+        assert_eq!(dots[0].from, "bot-0");
+        assert_eq!(dots[0].to, "bot-1");
+        assert_eq!(dots[0].from_point, map.bots[0]);
+        assert_eq!(dots[0].to_point, map.bots[1]);
+        assert_eq!(dots[0].label, "Planner \u{2192} Builder");
+        assert!(
+            !dots[0].label.contains("this must not"),
+            "the body never travels"
+        );
+    }
+
+    #[test]
+    fn a_message_to_the_person_pulses_toward_the_hub() {
+        let bots = [bot("Aerie", "#8fb7e8")];
+        let map = layout_2d(1, 0);
+        let dots = dots(
+            &[traffic("m-1", "Aerie", "human", 1_000)],
+            &bots,
+            &map,
+            1_000,
+        );
+        assert_eq!(dots.len(), 1);
+        assert_eq!(dots[0].from, "bot-0");
+        assert_eq!(dots[0].to, "hub");
+        assert_eq!(dots[0].to_point, map.hub);
+        assert_eq!(dots[0].label, "Aerie \u{2192} you");
+    }
+
+    #[test]
+    fn a_message_from_the_person_travels_from_the_hub() {
+        let bots = [bot("Aerie", "#8fb7e8")];
+        let map = layout_2d(1, 0);
+        let dots = dots(
+            &[traffic("m-1", "human", "Aerie", 1_000)],
+            &bots,
+            &map,
+            1_000,
+        );
+        assert_eq!(dots.len(), 1);
+        assert_eq!(dots[0].from, "hub");
+        assert_eq!(dots[0].to, "bot-0");
+        assert_eq!(dots[0].from_point, map.hub);
+        assert_eq!(dots[0].label, "you \u{2192} Aerie");
+    }
+
+    #[test]
+    fn no_messages_and_stale_messages_draw_no_dots() {
+        let bots = [bot("Planner", "#8fb7e8"), bot("Builder", "#34d399")];
+        let map = layout_2d(2, 0);
+        assert!(dots(&[], &bots, &map, 1_000).is_empty());
+        assert!(
+            dots(
+                &[traffic("m-1", "Planner", "Builder", 900)],
+                &bots,
+                &map,
+                1_000 + DOT_SECONDS
+            )
+            .is_empty(),
+            "an old message is history, not a travelling dot"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_the_map_does_not_know_is_not_drawn_to_a_guess() {
+        let bots = [bot("Planner", "#8fb7e8")];
+        let map = layout_2d(1, 0);
+        assert!(
+            dots(
+                &[traffic("m-1", "Planner", "Nobody", 1_000)],
+                &bots,
+                &map,
+                1_000
+            )
+            .is_empty()
+        );
+        assert!(
+            dots(
+                &[traffic("m-1", "Nobody", "Planner", 1_000)],
+                &bots,
+                &map,
+                1_000
+            )
+            .is_empty()
+        );
     }
 }

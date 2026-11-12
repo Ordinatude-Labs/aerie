@@ -32,6 +32,8 @@ pub mod qr;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod surfaces;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod thread;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod transcript;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod watch;
@@ -128,6 +130,16 @@ struct HubState {
     selected: String,
     /// Motion is on unless the person turns it off.
     motion: bool,
+    /// True while the map is on screen. The dot read runs only then and stops when it closes.
+    open: bool,
+    /// Recent messages, as the mailbox read last answered them. The map draws dots from these; the
+    /// body is never used here.
+    recent: Vec<hub::MessageInfo>,
+    /// Bumped when `recent` changes, so the view resets its dot animation on new traffic but not on
+    /// a camera move.
+    dots_revision: i64,
+    /// Bumped on each open, so a poller from an earlier open stops instead of racing a new one.
+    open_generation: i64,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -138,6 +150,10 @@ impl Default for HubState {
             camera: hub_view::Camera::for_mode("2d"),
             selected: String::new(),
             motion: true,
+            open: false,
+            recent: Vec::new(),
+            dots_revision: 0,
+            open_generation: 0,
         }
     }
 }
@@ -199,6 +215,11 @@ struct Workspace {
     shared_version: i64,
     /// The hub view's own state: the mode, the camera, and the selected node.
     hub: HubState,
+    /// The last recent-mailbox read, for the Messages tab. It is recent traffic rather than one
+    /// mailbox so a thread with two bots reads in both directions.
+    mailbox: Vec<hub::MessageInfo>,
+    /// The thread the Messages tab is showing. Empty means the newest thread.
+    mailbox_thread: String,
 }
 
 /// The size of the desktop window.
@@ -267,6 +288,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         start_own_hub(&window, &data_dir, &address, &workspace);
         wire_setup(&window, &data_dir, &address, &workspace);
         wire_chat(&window, &address, &workspace);
+        wire_threads(&window, &workspace);
         wire_workspace(&window, &data_dir, &address, &workspace, &providers);
         wire_profile(&window, &address, &workspace);
         wire_squad(&window, &address, &workspace);
@@ -4125,7 +4147,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let address = window.get_hub_loopback().to_string();
     let machine_line = window.get_machine_line().to_string();
 
-    let (bots, selected_bot, mode, camera, motion, mut selected, histories) = {
+    let (bots, selected_bot, mode, camera, motion, mut selected, histories, recent, dots_revision) = {
         let state = workspace.lock().expect("the workspace lock");
         (
             state.bots.clone(),
@@ -4135,6 +4157,8 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             state.hub.motion,
             state.hub.selected.clone(),
             state.histories.clone(),
+            state.hub.recent.clone(),
+            state.hub.dots_revision,
         )
     };
 
@@ -4318,6 +4342,50 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         }
     }
 
+    // The map's dots are the recent messages, projected through the same camera as the nodes. Only
+    // endpoints that resolve to a node are drawn; a message's body is never read here.
+    let recent_dots = hub_view::dots(&recent, &bots, &map, now);
+    let dots_hold = recent_dots
+        .iter()
+        .map(|dot| dot.created_at.saturating_add(hub_view::DOT_SECONDS) - now)
+        .max()
+        .unwrap_or(0)
+        .clamp(0, hub_view::DOT_SECONDS);
+    let dots_summary = if recent_dots.is_empty() {
+        String::new()
+    } else {
+        let newest = recent_dots
+            .iter()
+            .max_by_key(|dot| dot.created_at)
+            .map(|dot| dot.label.clone())
+            .unwrap_or_default();
+        let noun = if recent_dots.len() == 1 {
+            "message"
+        } else {
+            "messages"
+        };
+        format!(
+            "{} {noun} in the last {} s · newest {newest}",
+            recent_dots.len(),
+            hub_view::DOT_SECONDS
+        )
+    };
+    let dots: Vec<HubDot> = recent_dots
+        .iter()
+        .map(|dot| {
+            let from = hub_view::project(dot.from_point, &camera);
+            let to = hub_view::project(dot.to_point, &camera);
+            HubDot {
+                from_x: from.nx,
+                from_y: from.ny,
+                to_x: to.nx,
+                to_y: to.ny,
+                accent: hub_colour(&dot.color),
+                label: dot.label.clone().into(),
+            }
+        })
+        .collect();
+
     // The model's order is the draw order: far first, near last, so a nearer card covers a farther
     // one in the orbit exactly as the depth says it should.
     built.sort_by(|left, right| {
@@ -4341,6 +4409,11 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 
     window.set_hub_nodes(slint::ModelRc::new(slint::VecModel::from(nodes)));
     window.set_hub_edges(slint::ModelRc::new(slint::VecModel::from(edges)));
+    window.set_hub_dots(slint::ModelRc::new(slint::VecModel::from(dots)));
+    window.set_hub_dots_live(!recent_dots.is_empty() && motion);
+    window.set_hub_dots_hold(dots_hold as f32);
+    window.set_hub_dots_revision(i32::try_from(dots_revision).unwrap_or(0));
+    window.set_hub_dots_summary(dots_summary.into());
     let selected_metric = hub_metric(&selected_data);
     let selected_metric_note = if selected_data.kind == "bot" && selected_data.estimated {
         "est".to_owned()
@@ -4742,40 +4815,126 @@ fn load_routines(
     }
 }
 
+/// Connects the Messages tab's thread picker to the window's own read.
+///
+/// Choosing a thread only changes what is drawn: the mailbox was already read, so this is not a
+/// second data path and it writes nothing to the hub.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_threads(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_message_thread_chosen({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |id| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.mailbox_thread = id.to_string();
+            }
+            paint_messages(&window, &workspace);
+        }
+    });
+}
+
 /// Draws the messages addressed to the selected bot.
 ///
-/// The list is a mailbox and not a chat: a row says who wrote it, what it asks, and **the origin the
-/// hub stamped**, which is the badge a person uses to tell a bot's words from their own. An urgent
-/// message is marked, because a `blocking` one is the reason the bot stopped.
+/// A thread is the mailbox grouped by `thread_id`, newest conversation first. Inside a thread the
+/// messages read forwards, and each bubble carries the sender, recipient, kind, origin, and time as
+/// words. A handoff is a capsule between the two ends; an escalation carries the word `decision`
+/// rather than only a colour.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn paint_messages(window: &AppWindow, messages: &[hub::MessageInfo], selected_bot: &str) {
-    let rows: Vec<MessageRow> = messages
-        .iter()
-        .map(|message| MessageRow {
-            from: message.from.clone().into(),
-            // One line: a message can be several, and a list row that grew to eight lines would push
-            // the rest of the column off the screen.
-            body: message.body.replace('\n', " ").into(),
-            kind: format!(
-                "{} · {}",
-                message.kind,
-                if message.is_for_a_person() {
-                    format!("to you from {}", message.from)
-                } else {
-                    format!("to {}", message.to)
-                }
-            )
-            .into(),
-            origin: message.origin.clone().into(),
-            urgent: message.is_urgent(),
+fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    let (messages, selected_bot, chosen) = {
+        let state = workspace.lock().expect("the workspace lock");
+        let selected = state
+            .bots
+            .get(state.selected)
+            .map(|bot| bot.name.clone())
+            .unwrap_or_default();
+        (
+            state.mailbox.clone(),
+            selected,
+            state.mailbox_thread.clone(),
+        )
+    };
+    let now = aerie_core::now_unix();
+    let groups: Vec<thread::Thread> = thread::groups(&messages)
+        .into_iter()
+        .filter(|group| {
+            selected_bot.is_empty() || group.participants.iter().any(|name| name == &selected_bot)
         })
         .collect();
+    let active = if groups.iter().any(|group| group.id == chosen) {
+        chosen
+    } else {
+        groups
+            .first()
+            .map(|group| group.id.clone())
+            .unwrap_or_default()
+    };
+    let rows: Vec<MessageRow> = groups
+        .iter()
+        .find(|group| group.id == active)
+        .map(|group| {
+            group
+                .messages
+                .iter()
+                .map(|message| MessageRow {
+                    thread: message.thread_id.clone().into(),
+                    from: message.from.clone().into(),
+                    to: if message.to == aerie_store::mailbox::HUMAN {
+                        "you".to_owned()
+                    } else {
+                        message.to.clone()
+                    }
+                    .into(),
+                    // The body is drawn whole and wrapped: a thread is for reading, not skimming.
+                    body: message.body.clone().into(),
+                    kind: message.kind.clone().into(),
+                    origin: message.origin.clone().into(),
+                    time: thread::age(message.created_at, now).into(),
+                    side: thread::side(message).as_str().into(),
+                    handoff: message.kind == "handoff",
+                    decision: thread::needs_decision(message),
+                    urgent: message.is_urgent(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let threads: Vec<MessageThread> = groups
+        .iter()
+        .map(|group| MessageThread {
+            id: group.id.clone().into(),
+            title: group.title().into(),
+            detail: group.detail(now).into(),
+            active: group.id == active,
+        })
+        .collect();
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.mailbox_thread = active;
+    }
+    window.set_message_threads(slint::ModelRc::new(slint::VecModel::from(threads)));
     window.set_message_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_message_count(
+        i32::try_from(
+            groups
+                .iter()
+                .map(|group| group.messages.len())
+                .sum::<usize>(),
+        )
+        .unwrap_or(0),
+    );
     window.set_messages_for(selected_bot.into());
     window.set_messages_message(slint::SharedString::default());
 }
 
-/// Reads the selected bot's mailbox and paints it.
+/// Reads recent traffic and paints the Messages tab.
+///
+/// The read spans every mailbox at the window's loopback peer, then keeps the threads the selected
+/// bot is in. That is what makes a two-bot exchange read in both directions: a message the selected
+/// bot sent is not in its own mailbox, but it is in the recent traffic.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn load_messages(
     window: &AppWindow,
@@ -4794,8 +4953,21 @@ fn load_messages(
             .map(|bot| bot.name.clone())
             .unwrap_or_default()
     };
-    match block_on(hub::messages(&address, &selected)) {
-        Ok(list) => paint_messages(window, &list, &selected),
+    let since = aerie_core::now_unix().saturating_sub(86_400);
+    match block_on(hub::recent(&address, since, 200)) {
+        Ok(list) => {
+            let relevant: Vec<hub::MessageInfo> = list
+                .into_iter()
+                .filter(|message| {
+                    selected.is_empty() || message.from == selected || message.to == selected
+                })
+                .collect();
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.mailbox = relevant;
+            }
+            paint_messages(window, workspace);
+        }
         // A hub that cannot be asked says so, rather than drawing an empty mailbox that looks like
         // one nobody has written to.
         Err(error) => window.set_messages_message(error.message().into()),
@@ -4889,6 +5061,8 @@ fn refresh_selected(
         }
         Err(error) => window.set_secrets_message(error.message().into()),
     }
+    // The Messages tab is about this bot, so switching bots reads its threads too.
+    load_messages(window, slot, workspace);
 }
 
 /// Attaches the files a person chose, saying which one could not be read.
@@ -6276,6 +6450,10 @@ fn wire_manage(
             }
             window.set_settings_open(false);
             window.set_hub_open(false);
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.hub.open = false;
+            }
             window.set_manage_open(true);
             window.set_manage_tab(0);
             window.set_manage_message(slint::SharedString::default());
@@ -6457,6 +6635,71 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     });
 }
 
+/// Watches recent mailbox traffic while the map is open.
+///
+/// The map shows dots, not a live trace: one loopback read every two seconds for a view that is on
+/// screen, stopped when it closes. A read that fails is not news; the map keeps its last dots and
+/// the next pass asks again. The frame loop is separate and runs only while a recent dot exists.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn spawn_hub_dots(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let weak = window.as_weak();
+    let slot = Arc::clone(slot);
+    let workspace = Arc::clone(workspace);
+    let generation = workspace
+        .lock()
+        .expect("the workspace lock")
+        .hub
+        .open_generation;
+    let _ = std::thread::Builder::new()
+        .name("aerie-hub-dots".to_owned())
+        .spawn(move || {
+            loop {
+                let open = {
+                    let state = workspace.lock().expect("the workspace lock");
+                    state.hub.open && state.hub.open_generation == generation
+                };
+                if !open {
+                    return;
+                }
+                let address = slot.lock().expect("the address lock").address.clone();
+                if !address.is_empty() {
+                    let since = aerie_core::now_unix().saturating_sub(hub_view::DOT_SECONDS);
+                    if let Ok(list) = block_on(hub::recent(&address, since, 100)) {
+                        let changed = {
+                            let state = workspace.lock().expect("the workspace lock");
+                            state.hub.recent.len() != list.len()
+                                || state
+                                    .hub
+                                    .recent
+                                    .iter()
+                                    .zip(&list)
+                                    .any(|(old, new)| old.message_id != new.message_id)
+                        };
+                        if changed {
+                            {
+                                let mut state = workspace.lock().expect("the workspace lock");
+                                state.hub.recent = list;
+                                state.hub.dots_revision = state.hub.dots_revision.saturating_add(1);
+                            }
+                            let weak = weak.clone();
+                            let workspace = Arc::clone(&workspace);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(window) = weak.upgrade() {
+                                    paint_hub(&window, &workspace);
+                                }
+                            });
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+}
+
 /// Connects the hub view to the window's own data.
 ///
 /// The view has no read path of its own: opening it repaints the bot list, the transcripts, and the
@@ -6484,7 +6727,13 @@ fn wire_hub(
             window.set_settings_open(false);
             window.set_manage_open(false);
             window.set_hub_open(true);
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.hub.open = true;
+                state.hub.open_generation = state.hub.open_generation.saturating_add(1);
+            }
             paint_hub(&window, &workspace);
+            spawn_hub_dots(&window, &slot, &workspace);
             // The cost overlay reads the manager's ledger. A dashboard that is off answers
             // not-found; the map still draws, without prices.
             let weak = weak.clone();
@@ -6507,8 +6756,13 @@ fn wire_hub(
 
     window.on_hub_close({
         let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
         move || {
             if let Some(window) = weak.upgrade() {
+                {
+                    let mut state = workspace.lock().expect("the workspace lock");
+                    state.hub.open = false;
+                }
                 window.set_hub_open(false);
             }
         }
@@ -6573,6 +6827,7 @@ fn wire_hub(
                     return;
                 }
                 state.selected = bot;
+                state.hub.open = false;
             }
             window.set_hub_open(false);
             window.set_bot_index(i32::try_from(bot).unwrap_or(0));

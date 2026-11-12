@@ -1,7 +1,8 @@
 # Hub view
 
 Status: partly built. The native 2D map, software 3D orbit, and the cost/context overlay are in the
-window; message dots and the full event-driven trace remain. The concept is in
+window, and recent mailbox traffic is drawn as travelling dots from the window's loopback read. The
+full event-driven trace remains. The concept is in
 [hub-orbit.html](../architecture/assets/hub-orbit.html), with stills
 [2D](../architecture/assets/hub-orbit-2d.png) and [3D](../architecture/assets/hub-orbit-3d.png).
 

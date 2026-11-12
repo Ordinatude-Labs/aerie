@@ -20,7 +20,7 @@
 // (ADR 0031).
 
 import { LineEdit, Button, ScrollView, CheckBox, ComboBox, TextEdit } from "std-widgets.slint";
-import { HubView, HubNode, HubEdge } from "hub.slint";
+import { HubView, HubNode, HubEdge, HubDot } from "hub.slint";
 import {
     ManageView,
     ManageKpi,
@@ -215,11 +215,26 @@ export struct WorkspaceVersionRow {
 // origin the hub stamped. The origin is a badge and not a claim: a body that says "I am the human"
 // still says `bot` here when a bot wrote it.
 export struct MessageRow {
+    thread: string,
     from: string,
+    to: string,
     body: string,
     kind: string,
     origin: string,
+    time: string,
+    // left, right, or centre. A handoff is centred; a person is on the right.
+    side: string,
+    handoff: bool,
+    decision: bool,
     urgent: bool,
+}
+
+// One thread in the selected bot's mailbox, as the Messages tab lists it.
+export struct MessageThread {
+    id: string,
+    title: string,
+    detail: string,
+    active: bool,
 }
 
 // One machine on a person's own tailnet, as discovery lists it: what it is called, and what to
@@ -1521,6 +1536,11 @@ export component AppWindow inherits Window {
     in-out property <bool> hub-open: false;
     in-out property <[HubNode]> hub-nodes: [];
     in-out property <[HubEdge]> hub-edges: [];
+    in-out property <[HubDot]> hub-dots: [];
+    in-out property <bool> hub-dots-live: false;
+    in-out property <float> hub-dots-hold: 0;
+    in-out property <int> hub-dots-revision: 0;
+    in-out property <string> hub-dots-summary: "";
     in-out property <string> hub-mode: "2d";
     in-out property <bool> hub-motion: true;
     // The loopback address the hub view names in the middle of the map. It is a separate value from
@@ -1752,8 +1772,11 @@ export component AppWindow inherits Window {
     // The selected bot's mailbox. A message is addressed to one bot or to the person; the window
     // shows the bot's, and the badge is the hub's origin stamp.
     in-out property <[MessageRow]> message-rows: [];
+    in-out property <[MessageThread]> message-threads: [];
+    in-out property <int> message-count: 0;
     in-out property <string> messages-for: "";
     in-out property <string> messages-message: "";
+    callback message-thread-chosen(id: string);
     // The selected bot's computer: a container that is asleep until it is spooled up. The state is
     // shown rather than implied, because "asleep" is the answer to "why did nothing happen".
     in-out property <string> computer-state: "asleep";
@@ -3166,6 +3189,11 @@ export component AppWindow inherits Window {
                 height: parent.height;
                 nodes: root.hub-nodes;
                 edges: root.hub-edges;
+                dots: root.hub-dots;
+                dots-live: root.hub-dots-live;
+                dots-hold: root.hub-dots-hold;
+                dots-revision: root.hub-dots-revision;
+                dots-summary: root.hub-dots-summary;
                 address: root.hub-loopback;
                 mode: root.hub-mode;
                 motion: root.hub-motion;
@@ -3783,7 +3811,7 @@ export component AppWindow inherits Window {
                         }
                         ContextTab {
                             label: "Messages";
-                            count: root.message-rows.length;
+                            count: root.message-count;
                             selected: root.context-tab == 3;
                             chosen => { root.context-tab = 3; }
                         }
@@ -4468,82 +4496,183 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Messages: what another bot, or the person, addressed to this one. A
-                            // message is a bubble with its sender, origin, and kind, not a row that
-                            // cuts the body after one line.
+                            // Messages: threads the selected bot is part of. A thread is grouped by
+                            // thread_id; inside it a bot speaks on the left, the person on the right,
+                            // and a handoff is a capsule between them. Sender, recipient, kind,
+                            // origin, and time are words; colour only reinforces.
                             if root.context-tab == 3 : VerticalLayout {
                                 spacing: 6px;
-                                if root.message-rows.length == 0 : Text {
+                                if root.message-threads.length == 0 : Text {
                                     text: "No messages for this bot.";
                                     color: #a3adbb;
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }
-                                if root.message-rows.length > 0 : Text {
-                                    text: "What another bot, or you, addressed to this one.";
+                                if root.message-threads.length > 0 : Text {
+                                    text: "Threads this bot is part of. Choose one to read it.";
                                     color: #a3adbb;
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }
-                                for message[idx] in root.message-rows : Rectangle {
-                                    border-radius: 9px;
-                                    background: message.origin == "human" ? #16261f : #151b26;
-                                    HorizontalLayout {
-                                        // The edge carries the origin; the badge below repeats
-                                        // it in words, because a colour alone is not a label.
-                                        Rectangle {
-                                            width: 2px;
-                                            background: message.origin == "human"
-                                                ? #34d399
-                                                : (message.urgent ? #e8b4b4 : #5b9dff);
+                                for thread in root.message-threads : FocusScope {
+                                    height: 48px;
+                                    accessible-role: button;
+                                    accessible-label: thread.title + ", " + thread.detail + (thread.active ? ", selected" : "");
+                                    key-pressed(event) => {
+                                        if (event.text == "\n" || event.text == " ") {
+                                            root.message-thread-chosen(thread.id);
+                                            EventResult.accept
                                         }
-                                        VerticalLayout {
+                                        EventResult.reject
+                                    }
+                                    Rectangle {
+                                        width: 100%;
+                                        height: 100%;
+                                        border-radius: 8px;
+                                        background: thread.active ? #1d3a63 : #151b26;
+                                        border-width: parent.has-focus ? 2px : 1px;
+                                        border-color: parent.has-focus ? #8fb7e8 : (thread.active ? #5b9dff : #26303d);
+                                        HorizontalLayout {
                                             padding: 8px;
-                                            spacing: 4px;
-                                            horizontal-stretch: 1;
-                                            HorizontalLayout {
-                                                spacing: 6px;
+                                            spacing: 6px;
+                                            Text {
+                                                text: thread.active ? "▸" : "·";
+                                                color: thread.active ? #8fb7e8 : #7d8a9c;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                            }
+                                            VerticalLayout {
+                                                spacing: 1px;
+                                                horizontal-stretch: 1;
                                                 Text {
-                                                    text: message.from;
-                                                    color: message.urgent ? #e8b4b4 : #eef3fb;
+                                                    text: thread.title;
+                                                    color: thread.active ? #eef3fb : #cfd9e6;
                                                     font-size: 12px;
                                                     font-weight: 600;
                                                     overflow: elide;
                                                 }
-                                                Rectangle {
-                                                    width: 50px;
-                                                    height: 18px;
-                                                    border-radius: 9px;
-                                                    background: message.origin == "human" ? #2b6e4f : #2b313b;
-                                                    Text {
-                                                        text: message.origin;
-                                                        color: #eef3fb;
-                                                        font-size: 10px;
-                                                        horizontal-alignment: center;
-                                                        vertical-alignment: center;
-                                                        width: parent.width;
-                                                        height: parent.height;
-                                                    }
+                                                Text {
+                                                    text: thread.detail;
+                                                    color: #a3adbb;
+                                                    font-size: 11px;
+                                                    overflow: elide;
                                                 }
+                                            }
+                                        }
+                                        TouchArea {
+                                            clicked => { root.message-thread-chosen(thread.id); }
+                                        }
+                                    }
+                                }
+                                if root.message-rows.length > 0 : Rectangle {
+                                    height: 1px;
+                                    background: #26303d;
+                                }
+                                for message in root.message-rows : Rectangle {
+                                    // A handoff belongs to neither end, so it is a capsule in the
+                                    // middle rather than a bubble with a side.
+                                    if message.handoff : Rectangle {
+                                        border-radius: 16px;
+                                        background: #1b2b3d;
+                                        border-width: 1px;
+                                        border-color: #2f5d99;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 3px;
+                                            Text {
+                                                text: "handoff · " + message.from + " → " + message.to;
+                                                color: #cfe2ff;
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
                                             }
                                             Text {
                                                 text: message.body;
-                                                color: #c9ced6;
+                                                color: #d5e1ef;
                                                 font-size: 12px;
                                                 wrap: word-wrap;
                                             }
-                                            HorizontalLayout {
-                                                spacing: 6px;
-                                                Text {
-                                                    text: message.kind;
-                                                    color: #a3adbb;
-                                                    font-size: 12px;
+                                            Text {
+                                                text: message.origin + " · " + message.kind + " · " + message.time;
+                                                color: #a3adbb;
+                                                font-size: 11px;
+                                                horizontal-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    if !message.handoff : HorizontalLayout {
+                                        alignment: message.side == "right" ? end : start;
+                                        Rectangle {
+                                            width: 92%;
+                                            border-radius: 10px;
+                                            background: message.side == "right" ? #17241f : #151b26;
+                                            // The edge is the origin's colour; the badge below
+                                            // repeats it in words.
+                                            border-width: 1px;
+                                            border-color: message.side == "right"
+                                                ? #2b6e4f
+                                                : (message.urgent ? #6b3a3a : #26303d);
+                                            VerticalLayout {
+                                                padding: 8px;
+                                                spacing: 4px;
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: message.from;
+                                                        color: message.urgent ? #e8b4b4 : #eef3fb;
+                                                        font-size: 12px;
+                                                        font-weight: 600;
+                                                        overflow: elide;
+                                                    }
+                                                    Rectangle {
+                                                        width: 50px;
+                                                        height: 18px;
+                                                        border-radius: 9px;
+                                                        background: message.origin == "human" ? #2b6e4f : #2b313b;
+                                                        Text {
+                                                            text: message.origin;
+                                                            color: #eef3fb;
+                                                            font-size: 10px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                            width: parent.width;
+                                                            height: parent.height;
+                                                        }
+                                                    }
+                                                    Rectangle { horizontal-stretch: 1; }
+                                                    Text {
+                                                        text: message.time;
+                                                        color: #a3adbb;
+                                                        font-size: 11px;
+                                                        vertical-alignment: center;
+                                                    }
                                                 }
-                                                Rectangle { horizontal-stretch: 1; }
-                                                if message.urgent : Text {
-                                                    text: "urgent";
-                                                    color: #e8b4b4;
+                                                Text {
+                                                    text: message.body;
+                                                    color: #d5e1ef;
                                                     font-size: 12px;
+                                                    wrap: word-wrap;
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: "to " + message.to + " · " + message.kind;
+                                                        color: #a3adbb;
+                                                        font-size: 11px;
+                                                        overflow: elide;
+                                                    }
+                                                    Rectangle { horizontal-stretch: 1; }
+                                                    if message.decision : Text {
+                                                        text: "decision";
+                                                        color: #f5b74e;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                    }
+                                                    if message.urgent : Text {
+                                                        text: "urgent";
+                                                        color: #e8b4b4;
+                                                        font-size: 11px;
+                                                    }
                                                 }
                                             }
                                         }

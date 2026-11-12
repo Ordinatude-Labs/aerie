@@ -354,6 +354,12 @@ pub const SCHEDULES: &str = "/schedules";
 /// There is no squad or role route in this build (ADR 0028); `to` is one bot's name or `human`.
 pub const MESSAGES: &str = "/messages";
 
+/// The path that reads recent traffic across every mailbox.
+///
+/// This is the window's map and thread read. It takes `since` (Unix seconds, default the last
+/// minute) and `limit`, and it never delivers, marks, or writes anything.
+pub const RECENT_MESSAGES: &str = "/messages/recent";
+
 /// One message as the window sends it: a person's relay into a bot's mailbox.
 #[derive(serde::Deserialize)]
 struct MessageRequest {
@@ -485,6 +491,32 @@ pub async fn messages(pool: &AnyPool, query: &str, body: Option<&[u8]>) -> Resul
         status: 200,
         body: serde_json::json!({
             "bot": { "id": bot.id, "name": bot.name },
+            "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
+        }),
+    })
+}
+
+/// Answers the recent-traffic read: messages received since `since`, across every mailbox.
+///
+/// It is deliberately separate from [`messages`]: that route is one bot's mailbox and accepts a
+/// relay write, while this one is a window read of what has already happened. It cannot send.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn recent_messages(pool: &AnyPool, query: &str) -> Result<Answer> {
+    let now = aerie_core::now_unix();
+    let since = value_of(query, "since")
+        .and_then(|text| text.parse::<i64>().ok())
+        .unwrap_or_else(|| now.saturating_sub(60));
+    let limit = value_of(query, "limit")
+        .and_then(|text| text.parse::<i64>().ok())
+        .unwrap_or(100)
+        .clamp(1, 200);
+    let rows = aerie_store::mailbox::recent(pool, since, limit).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
             "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
         }),
     })

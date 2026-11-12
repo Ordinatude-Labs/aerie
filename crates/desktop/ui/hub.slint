@@ -51,6 +51,17 @@ export struct HubEdge {
     selected: bool,
 }
 
+/// One message travelling between two nodes. The points are projected scene units, and the view
+/// moves a dot between them while the message is recent.
+export struct HubDot {
+    from-x: float,
+    from-y: float,
+    to-x: float,
+    to-y: float,
+    accent: color,
+    label: string,
+}
+
 /// A small toggle in the hub's own top bar. A rectangle rather than the stock Button so the two
 /// modes read as one segmented control, but it keeps a role, a label, a focus, and a 44-pixel target.
 component HubToggle inherits FocusScope {
@@ -101,11 +112,19 @@ component HubToggle inherits FocusScope {
 export component HubView inherits Rectangle {
     in property <[HubNode]> nodes;
     in property <[HubEdge]> edges;
+    in property <[HubDot]> dots;
     in property <string> address;
     in property <string> mode: "2d";
     in property <bool> motion: true;
     in property <bool> live: false;
     in property <bool> compact: false;
+    // The dot animation runs only while recent traffic is on screen and motion is on. `dots-hold` is
+    // how long the newest message stays recent; the view stops itself after that so a map nobody is
+    // touching cannot become a permanent frame loop.
+    in-out property <bool> dots-live: false;
+    in property <float> dots-hold: 0;
+    in property <int> dots-revision: 0;
+    in property <string> dots-summary: "";
 
     // The selected node, flattened so the inspector does not have to search a model in Slint.
     in property <string> selected-name;
@@ -144,9 +163,18 @@ export component HubView inherits Rectangle {
     property <length> centre-x: self.width / 2;
     property <length> centre-y: self.height / 2 + 8px;
     property <float> pulse: 0;
+    property <float> dot-phase: 0;
+    property <float> dot-elapsed: 0;
     property <bool> dragging: false;
     property <length> last-x: 0px;
     property <length> last-y: 0px;
+
+    // New traffic is a new revision: start the dot from the sender again instead of wherever the
+    // previous message's dot had travelled to.
+    changed dots-revision => {
+        root.dot-phase = 0;
+        root.dot-elapsed = 0;
+    }
 
     // The pulse only runs while a turn is live and motion is on. A closed or idle hub holds no timer
     // and draws no frame; the view is a still map until something changes.
@@ -155,6 +183,23 @@ export component HubView inherits Rectangle {
         running: root.live && root.motion;
         triggered => {
             root.pulse = root.pulse >= 1 ? 0 : root.pulse + 0.04;
+        }
+    }
+
+    // Message dots are the only other motion on the map. The timer runs while a recent message is
+    // on screen, and stops when the newest one ages out or motion is switched off.
+    Timer {
+        interval: 33ms;
+        running: root.dots-live && root.motion;
+        triggered => {
+            root.dot-elapsed += 0.033;
+            root.dot-phase += 0.025;
+            if (root.dot-phase > 1) {
+                root.dot-phase = 0;
+            }
+            if (root.dot-elapsed >= root.dots-hold) {
+                root.dots-live = false;
+            }
         }
     }
 
@@ -320,6 +365,20 @@ export component HubView inherits Rectangle {
                 stroke: edge.accent;
                 stroke-width: edge.selected ? 6px : 3px;
                 opacity: edge.opacity;
+            }
+
+            // A message dot, travelling from the sender's node towards the recipient's. It is drawn
+            // under the nodes so a dot landing on a bot does not cover its name. The map stays
+            // still when `dots-live` is false, which is what keeps the idle rule.
+            for dot in root.dots : Rectangle {
+                visible: root.dots-live;
+                x: root.centre-x + (dot.from-x + (dot.to-x - dot.from-x) * root.dot-phase) * root.unit - 3px;
+                y: root.centre-y + (dot.from-y + (dot.to-y - dot.from-y) * root.dot-phase) * root.unit - 3px;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: dot.accent;
+                opacity: 0.95;
             }
 
             // The nodes. The Rust side sorts them far to near, so a nearer card draws over a farther
@@ -803,6 +862,13 @@ export component HubView inherits Rectangle {
                     font-size: 11px;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if root.dots-summary != "" : Text {
+                    text: root.dots-summary;
+                    color: #8fb7e8;
+                    font-size: 11px;
+                    vertical-alignment: center;
                     overflow: elide;
                 }
                 if root.hour-summary != "" : Text {

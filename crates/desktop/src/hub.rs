@@ -2814,7 +2814,40 @@ pub async fn messages(address: &str, bot: &str) -> Result<Vec<MessageInfo>> {
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the mailbox: {e}")))?;
-    Ok(parsed["messages"]
+    Ok(message_rows(&parsed))
+}
+
+/// Reads recent traffic across every mailbox from the hub, for the thread view and the map's dots.
+///
+/// The window names a time window and a limit; it never names a recipient, so a message between two
+/// bots and a message to the person are both visible. This is the same loopback read as the mailbox:
+/// no key, no write, and no model.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn recent(address: &str, since: i64, limit: i64) -> Result<Vec<MessageInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!(
+        "{}?since={}&limit={}",
+        aerie_hub::workspace::RECENT_MESSAGES,
+        since.max(0),
+        limit.clamp(1, 200)
+    );
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("recent messages: {e}")))?;
+    Ok(message_rows(&parsed))
+}
+
+/// Builds the message rows from a `messages` array.
+fn message_rows(parsed: &serde_json::Value) -> Vec<MessageInfo> {
+    parsed["messages"]
         .as_array()
         .map(|rows| {
             rows.iter()
@@ -2831,7 +2864,7 @@ pub async fn messages(address: &str, bot: &str) -> Result<Vec<MessageInfo>> {
                 })
                 .collect()
         })
-        .unwrap_or_default())
+        .unwrap_or_default()
 }
 
 /// Reads the hub's recent audit rows for the run trace.
