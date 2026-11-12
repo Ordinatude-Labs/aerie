@@ -237,6 +237,7 @@ fn start_privilege_watch(
                     return;
                 }
                 load_privileges(&window, &address, &workspace);
+                load_project_fit(&window, &address);
             },
         );
     }
@@ -2205,6 +2206,42 @@ fn wire_workspace(
     });
 
     // One of the four answers to a privilege card. The id is the only thing sent, because the hub
+    // A project-fit answer. The parked request is polling the row, so the answer is the whole
+    // interaction: after it lands, the request either continues or is refused with the sentence.
+    window.on_project_fit_answer({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, action, project| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match block_on(hub::answer_project_fit(
+                &address,
+                id.as_str(),
+                action.as_str(),
+                project.as_str(),
+            )) {
+                Ok(()) => {
+                    load_project_fit(&window, &address);
+                    window.set_project_fit_message(
+                        match action.as_str() {
+                            "continue" => "Continued once.",
+                            "allow" => "Allowed for this project from now on.",
+                            "switch" => "Switched; the request continues in the other project.",
+                            "deny" => "Denied for this project.",
+                            _ => "Cancelled.",
+                        }
+                        .into(),
+                    );
+                }
+                Err(error) => window.set_project_fit_message(error.message().into()),
+            }
+        }
+    });
     // keys the decision on the request it wrote rather than on anything the window claims.
     window.on_privilege_answer({
         let weak = window.as_weak();
@@ -3534,6 +3571,36 @@ fn load_bots(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
 /// That is why a model cannot raise one: text is drawn in the transcript, and this is not the
 /// transcript.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// Draws the waiting project-fit questions, one card per question.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_project_fit(window: &AppWindow, questions: &[hub::ProjectFitQuestion]) {
+    let rows: Vec<ProjectFitRow> = questions
+        .iter()
+        .map(|question| ProjectFitRow {
+            id: question.id.clone().into(),
+            project: question.project.clone().into(),
+            category: question.category.clone().into(),
+            reason: question.reason.clone().into(),
+            switch_to: question
+                .alternatives
+                .first()
+                .cloned()
+                .unwrap_or_default()
+                .into(),
+        })
+        .collect();
+    window.set_project_fit_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// Reads the waiting project-fit questions. A hub that cannot be asked draws no card.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_project_fit(window: &AppWindow, address: &str) {
+    match block_on(hub::project_fit_pending(address)) {
+        Ok(questions) => paint_project_fit(window, &questions),
+        Err(_) => paint_project_fit(window, &[]),
+    }
+}
+
 fn paint_privileges(window: &AppWindow, rows: &[hub::PrivilegeInfo], selected: &str) {
     let mut ordered: Vec<&hub::PrivilegeInfo> =
         rows.iter().filter(|row| row.subject == selected).collect();

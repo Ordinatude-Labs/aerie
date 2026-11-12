@@ -1060,6 +1060,9 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::model_choice::PATH {
         return model_choice_route(state, method, target, raw, end, peer).await;
     }
+    if path == PROJECT_FIT_PATH {
+        return project_fit_route(state, method, raw, end, peer).await;
+    }
     if path == crate::privileges::PATH || path == crate::privileges::REVOKE_PATH {
         return privileges_route(state, method, path, raw, end, peer).await;
     }
@@ -2507,6 +2510,82 @@ async fn provider_roles_route<A: Api>(
     }
 }
 
+/// Answers the project-fit card: what is waiting, and the five answers.
+///
+/// Loopback only: the person answering is at the machine the hub runs on, and the request that
+/// raised the question is already waiting for this answer.
+async fn project_fit_route<A: Api>(
+    state: &A,
+    method: &str,
+    raw: &[u8],
+    end: usize,
+    peer: SocketAddr,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "a project-fit question is answered at the machine the hub runs on",
+        );
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no projects");
+    };
+    if method == "GET" {
+        let now = aerie_core::now_unix();
+        let _ = aerie_store::project_fit::expire(pool, now).await;
+        return match aerie_store::project_fit::pending(pool, now).await {
+            Ok(rows) => json_response(
+                200,
+                &serde_json::json!({
+                    "pending": rows.iter().map(|row| {
+                        serde_json::json!({
+                            "id": row.id,
+                            "project": row.project,
+                            "category": row.category,
+                            "reason": row.reason,
+                            "alternatives": row.alternatives,
+                            "expires_at": row.expires_at,
+                        })
+                    }).collect::<Vec<_>>(),
+                }),
+            ),
+            Err(error) => {
+                tracing::error!(%error, "the project-fit pending list failed");
+                error_response(ApiErrorCode::Internal, "the read failed")
+            }
+        };
+    }
+    if method != "POST" {
+        return method_not_allowed("use GET or POST for the project-fit card");
+    }
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        id: String,
+        action: String,
+        #[serde(default)]
+        project: String,
+    }
+    let Ok(answer) = serde_json::from_slice::<Answer>(raw.get(end..).unwrap_or_default()) else {
+        return error_response(
+            ApiErrorCode::InvalidRequest,
+            "the body needs an id and an action",
+        );
+    };
+    let project = (!answer.project.trim().is_empty()).then_some(answer.project.as_str());
+    match aerie_store::project_fit::answer(pool, &answer.id, &answer.action, None, project).await {
+        Ok(row) => json_response(
+            200,
+            &serde_json::json!({
+                "id": row.id,
+                "state": row.state,
+                "action": row.action,
+                "switched_to": row.switched_to,
+            }),
+        ),
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
 /// Answers the first-run route, which is the one route that works before an owner exists.
 ///
 /// `GET` says whether the wizard is open. `POST` completes it, and it requires the token the hub
@@ -3042,7 +3121,7 @@ async fn chat<A: Api>(
     // The project is resolved first, because both modes attribute the request to one
     // and both are held to its budget. An unattributed pass-through request would be
     // work the owner cannot see the cost of.
-    let project = match projects_known(state).await {
+    let mut project = match projects_known(state).await {
         Ok(known) => match project_of(&caller, headers, &known) {
             Ok(project) => project,
             Err(response) => return response,
@@ -3050,42 +3129,92 @@ async fn chat<A: Api>(
         Err(_) => caller.project.clone(),
     };
     let day = crate::cli::utc_day(aerie_core::now_unix());
-    let row = match project_row(state, project.as_deref()).await {
+    let mut row = match project_row(state, project.as_deref()).await {
         Ok(row) => row,
         Err(response) => return response,
     };
     // Does the work look like the project it names? The signal is the category the caller states
-    // and the categories the project declares; a misfit is refused with the reason and the projects
-    // that do declare it, and the decision is recorded. A person allows a category with
-    // `aerie-hub project fit allow`, and the answer is remembered; the card that would offer the
-    // choice in the window is not built yet.
-    if let (Some(project), Some(category), Some(pool)) = (
-        project.as_deref(),
+    // and the categories the project declares. A misfit raises a question that waits for a person:
+    // the window's card answers it, the command line answers it, and a request nobody answers is
+    // closed as expired rather than refused on the spot.
+    if let (Some(current), Some(category), Some(pool)) = (
+        project.clone(),
         header_value(headers, CATEGORY_HEADER),
         state.pool(),
     ) {
-        match aerie_store::project_fit::evaluate(pool, project, category).await {
+        match aerie_store::project_fit::evaluate(pool, &current, category).await {
             Ok(fit) if fit.clear => {}
             Ok(fit) => {
-                let decision = aerie_store::project_fit::record(
-                    pool, project, category, &fit, "refused", None,
+                let Ok(question) = aerie_store::project_fit::open_pending(
+                    pool,
+                    &current,
+                    category,
+                    &fit,
+                    PENDING_DECISION_SECS,
                 )
                 .await
-                .ok()
-                .map(|decision| decision.id);
-                let alternatives = if fit.alternatives.is_empty() {
-                    "no project declares it".to_owned()
-                } else {
-                    format!("projects that declare it: {}", fit.alternatives.join(", "))
+                else {
+                    return error_response(
+                        ApiErrorCode::Internal,
+                        "the project-fit question could not be recorded",
+                    );
                 };
-                return error_response(
-                    ApiErrorCode::PolicyDenied,
-                    format!(
-                        "the work does not fit {project}: {}; {alternatives}{}",
-                        fit.reason,
-                        decision.map_or_else(String::new, |id| format!(" (decision {id})"))
-                    ),
-                );
+                let deadline = aerie_core::now_unix().saturating_add(PENDING_DECISION_SECS);
+                loop {
+                    let Ok(answered) = aerie_store::project_fit::decision(pool, &question.id).await
+                    else {
+                        return error_response(
+                            ApiErrorCode::Internal,
+                            "the project-fit question could not be read",
+                        );
+                    };
+                    if answered.state != "pending" {
+                        match answered.action.as_str() {
+                            "continue" | "allow" => break,
+                            "switch" => {
+                                let target = answered.switched_to.clone().unwrap_or_default();
+                                // A bound key cannot be switched: the binding is the key's rule and
+                                // a card is not a second way to change it.
+                                if let Some(bound) = caller.project.as_deref()
+                                    && bound != target
+                                {
+                                    return error_response(
+                                        ApiErrorCode::PolicyDenied,
+                                        format!(
+                                            "this API key is bound to the project {bound}, not {target}"
+                                        ),
+                                    );
+                                }
+                                project = Some(target);
+                                row = match project_row(state, project.as_deref()).await {
+                                    Ok(row) => row,
+                                    Err(response) => return response,
+                                };
+                                break;
+                            }
+                            other => {
+                                return error_response(
+                                    ApiErrorCode::PolicyDenied,
+                                    format!(
+                                        "the work does not fit {current}: {}; the request was {other}",
+                                        fit.reason
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    if aerie_core::now_unix() >= deadline {
+                        let _ = aerie_store::project_fit::expire(pool, deadline).await;
+                        return error_response(
+                            ApiErrorCode::PolicyDenied,
+                            format!(
+                                "nobody answered the project-fit question for {current}: {}",
+                                fit.reason
+                            ),
+                        );
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
             }
             Err(error) => {
                 return error_response(ApiErrorCode::InvalidRequest, error.message());
@@ -3488,6 +3617,12 @@ const PROJECT_HEADER: &str = "x-project";
 /// is not a permission and not a measurement: a misfit is answered with the reason and the projects
 /// that do declare the category, and a person's answer is remembered in `project_fit_preferences`.
 const CATEGORY_HEADER: &str = "x-aerie-category";
+
+/// The path a window reads waiting project-fit questions from and answers them on.
+const PROJECT_FIT_PATH: &str = "/project-fit";
+
+/// How long a request waits for an answer to a project-fit question.
+const PENDING_DECISION_SECS: i64 = 300;
 
 /// The header that names the model one call should use, from this machine only.
 ///
@@ -8191,7 +8326,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stated_category_that_does_not_fit_is_refused_and_a_remembered_yes_allows_it() {
+    async fn a_stated_category_that_does_not_fit_waits_for_the_cards_answer() {
         let store = Store::open_memory().await.unwrap();
         aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
             .await
@@ -8218,36 +8353,45 @@ mod tests {
                 &format!("x-aerie-category: {category}\r\nContent-Type:"),
             )
         };
-        let (status, body) = send(address, &request("support"), AUDIT_BODY).await;
-        assert_eq!(status, 403);
-        let message = body["error"]["message"].as_str().unwrap_or_default();
-        assert!(message.contains("does not fit Work"), "{message}");
-        assert!(
-            message.contains("Personal"),
-            "the alternative is named: {message}"
-        );
+        // The request waits while nobody has answered, and the card's list names the question.
+        let chat_head = request("support");
+        let waiting = tokio::spawn(async move { send(address, &chat_head, AUDIT_BODY).await });
+        let started = std::time::Instant::now();
+        let question = loop {
+            let pending = aerie_store::project_fit::pending(store.pool(), aerie_core::now_unix())
+                .await
+                .unwrap();
+            if let Some(question) = pending.into_iter().next() {
+                break question;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "no question was raised"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(question.project, "Work");
+        assert_eq!(question.alternatives, vec!["Personal".to_owned()]);
+        assert!(question.reason.contains("declares change, review"));
         assert!(
             state.prompts.lock().unwrap().is_empty(),
-            "a misfit never reaches the model"
+            "a misfit never reaches the model while it waits"
         );
-        let decisions = aerie_store::project_fit::decisions(store.pool(), Some("Work"))
-            .await
-            .unwrap();
-        assert_eq!(decisions.len(), 1);
-        assert_eq!(decisions[0].action, "refused");
 
-        // A person allows the category once, and the same request is answered.
-        aerie_store::project_fit::remember(
-            store.pool(),
-            "Work",
-            "support",
-            aerie_store::project_fit::Preference::Allow,
-            "a one-off request",
-            None,
-        )
-        .await
-        .unwrap();
-        let (status, _) = send(address, &request("support"), AUDIT_BODY).await;
+        // The card reads the question and answers `allow`; the parked request then continues and the
+        // answer is remembered for the next one.
+        let (status, listed) = send(address, &head("GET", PROJECT_FIT_PATH, None, 0), b"").await;
+        assert_eq!(status, 200);
+        assert_eq!(listed["pending"][0]["id"], question.id);
+        let answer =
+            serde_json::to_vec(&serde_json::json!({"id": question.id, "action": "allow"})).unwrap();
+        let answer_head = format!(
+            "POST {PROJECT_FIT_PATH} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            answer.len()
+        );
+        let (status, body) = send(address, &answer_head, &answer).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, _) = waiting.await.unwrap();
         assert_eq!(status, 200);
         assert_eq!(state.prompts.lock().unwrap().len(), 1);
         store.close().await;

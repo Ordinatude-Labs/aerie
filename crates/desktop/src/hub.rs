@@ -1330,6 +1330,67 @@ pub async fn providers(address: &str) -> Result<Vec<ProviderInfo>> {
     Ok(providers_in(&parsed))
 }
 
+/// One waiting project-fit question, as the card draws it.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProjectFitQuestion {
+    /// The decision identifier the answer names.
+    pub id: String,
+    /// The project the request named.
+    pub project: String,
+    /// The category the request stated.
+    pub category: String,
+    /// Why it does not fit.
+    pub reason: String,
+    /// The projects that declare the category.
+    pub alternatives: Vec<String>,
+    /// When the question stops waiting.
+    pub expires_at: Option<i64>,
+}
+
+/// Reads the waiting project-fit questions.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn project_fit_pending(address: &str) -> Result<Vec<ProjectFitQuestion>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, "/project-fit", &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the project-fit answer: {e}")))?;
+    Ok(serde_json::from_value(parsed["pending"].clone()).unwrap_or_default())
+}
+
+/// Answers one project-fit question.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the sentence it gave.
+pub async fn answer_project_fit(
+    address: &str,
+    id: &str,
+    action: &str,
+    project: &str,
+) -> Result<()> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = serde_json::json!({ "id": id, "action": action, "project": project });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the answer: {e}")))?;
+    let request =
+        aerie_hub::http::post_request(&target, "/project-fit", &[], "application/json", &bytes)?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    Ok(())
+}
+
 /// One provider preset the wizard and the form offer. A preset fills the form and writes nothing.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(default)]

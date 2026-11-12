@@ -114,6 +114,16 @@ export struct PackRow {
     primary-label: string,
 }
 
+// One project-fit question: which project, which category, why, and the first project that declares
+// the category (drawn as the switch when there is one).
+export struct ProjectFitRow {
+    id: string,
+    project: string,
+    category: string,
+    reason: string,
+    switch-to: string,
+}
+
 // One schedule in the right column: what it is, when it fires, and whether it is on.
 export struct ScheduleRow {
     name: string,
@@ -1243,6 +1253,12 @@ export component AppWindow inherits Window {
     ];
     // `allow-once`, `allow-session`, `allow-always`, or `refuse`. The four the card offers.
     callback privilege-answer(id: string, answer: string);
+    // The project-fit question the conversation is waiting on: the work does not look like the
+    // project it named. The card offers the same answers the command line does, and the first
+    // alternative is the switch it draws.
+    in-out property <[ProjectFitRow]> project-fit-rows: [];
+    in-out property <string> project-fit-message: "";
+    callback project-fit-answer(id: string, action: string, project: string);
     // How many messages are waiting behind the reply that is on its way.
     in-out property <int> chat-queued: 0;
     // What the conversation is estimated to cost in context tokens, and the model's window when the
@@ -2606,6 +2622,82 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                }
+
+                // The project-fit card, above the composer: the request is parked until one of these
+                // is clicked, and the first project that declares the category is the switch offered.
+                for fit[i] in root.project-fit-rows : Rectangle {
+                    border-radius: 10px;
+                    background: #18212b;
+                    border-width: 1px;
+                    border-color: #2a3d52;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: "This looks like " + fit.category + ", but the request names " + fit.project;
+                            color: #e8eaed;
+                            font-size: 13px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: fit.reason;
+                            color: #9aa4b2;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Rectangle {
+                                width: 110px;
+                                height: 28px;
+                                border-radius: 6px;
+                                background: #2b313b;
+                                Text { text: "Continue once"; color: #e8eaed; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.project-fit-answer(fit.id, "continue", ""); } }
+                            }
+                            Rectangle {
+                                width: 96px;
+                                height: 28px;
+                                border-radius: 6px;
+                                background: #2b313b;
+                                Text { text: "Allow here"; color: #e8eaed; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.project-fit-answer(fit.id, "allow", ""); } }
+                            }
+                            if fit.switch-to != "" : Rectangle {
+                                width: 130px;
+                                height: 28px;
+                                border-radius: 6px;
+                                background: #2b313b;
+                                Text { text: "Switch to " + fit.switch-to; color: #6ea8fe; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.project-fit-answer(fit.id, "switch", fit.switch-to); } }
+                            }
+                            Rectangle {
+                                width: 74px;
+                                height: 28px;
+                                border-radius: 6px;
+                                background: #2b2620;
+                                Text { text: "Deny"; color: #e8b4b4; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.project-fit-answer(fit.id, "deny", ""); } }
+                            }
+                            Rectangle {
+                                width: 74px;
+                                height: 28px;
+                                border-radius: 6px;
+                                background: transparent;
+                                Text { text: "Cancel"; color: #9aa4b2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.project-fit-answer(fit.id, "cancel", ""); } }
+                            }
+                        }
+                    }
+                }
+                if root.project-fit-message != "" : Text {
+                    text: root.project-fit-message;
+                    color: #e8b4b4;
+                    font-size: 12px;
+                    wrap: word-wrap;
                 }
 
                 // The privilege card, above the composer where the conversation is waiting on it.

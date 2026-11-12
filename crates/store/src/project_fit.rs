@@ -76,6 +76,14 @@ pub struct Decision {
     pub decided_by: Option<String>,
     /// When.
     pub decided_at: i64,
+    /// `pending` while a person is being asked, `decided` once answered or expired.
+    pub state: String,
+    /// When the question stops waiting.
+    pub expires_at: Option<i64>,
+    /// The project a switch chose, when the answer was `switch`.
+    pub switched_to: Option<String>,
+    /// The other projects that declare the category, as the question recorded them.
+    pub alternatives: Vec<String>,
 }
 
 fn row_to_decision(row: &sqlx::any::AnyRow) -> Decision {
@@ -88,6 +96,21 @@ fn row_to_decision(row: &sqlx::any::AnyRow) -> Decision {
         reason: row.get("reason"),
         decided_by: row.get("decided_by"),
         decided_at: row.get("decided_at"),
+        state: row.get("state"),
+        expires_at: row.get("expires_at"),
+        switched_to: row.get("switched_to"),
+        alternatives: serde_json::from_str::<serde_json::Value>(
+            &row.get::<String, _>("signals_json"),
+        )
+        .ok()
+        .and_then(|signals| signals["alternatives"].as_array().cloned())
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default(),
     }
 }
 
@@ -318,6 +341,161 @@ pub async fn decisions(pool: &AnyPool, project: Option<&str>) -> Result<Vec<Deci
     Ok(rows.iter().map(row_to_decision).collect())
 }
 
+/// Opens a question that waits for a person, and returns the row its identifier names.
+///
+/// The request that found the misfit polls this row; a window reads [`pending`] and answers with
+/// [`answer`]. A question that nobody answers is closed by [`expire`] with the action `expired`, so a
+/// parked request has a deadline rather than a wait that never ends.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be written.
+pub async fn open_pending(
+    pool: &AnyPool,
+    project: &str,
+    category: &str,
+    fit: &Fit,
+    seconds: i64,
+) -> Result<Decision> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_unix();
+    sqlx::query(
+        "INSERT INTO project_fit_decisions (id, project, category, verdict, signals_json, action, \
+         reason, decided_at, state, expires_at) VALUES ($1, $2, $3, 'mismatch', $4, 'pending', $5, \
+         $6, 'pending', $7)",
+    )
+    .bind(&id)
+    .bind(project)
+    .bind(category.trim().to_ascii_lowercase())
+    .bind(
+        serde_json::to_string(&serde_json::json!({
+            "alternatives": fit.alternatives,
+        }))
+        .unwrap_or_else(|_| "{}".to_owned()),
+    )
+    .bind(&fit.reason)
+    .bind(now)
+    .bind(now.saturating_add(seconds))
+    .execute(pool)
+    .await?;
+    decision(pool, &id).await
+}
+
+/// Returns the questions that are still waiting at `now`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn pending(pool: &AnyPool, now: i64) -> Result<Vec<Decision>> {
+    let rows = sqlx::query(
+        "SELECT * FROM project_fit_decisions WHERE state = 'pending' AND expires_at > $1 \
+         ORDER BY decided_at ASC",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(row_to_decision).collect())
+}
+
+/// Returns one decision.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when it is not there.
+pub async fn decision(pool: &AnyPool, id: &str) -> Result<Decision> {
+    let row = sqlx::query("SELECT * FROM project_fit_decisions WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("the project-fit decision {id}")))?;
+    Ok(row_to_decision(&row))
+}
+
+/// Answers a waiting question.
+///
+/// `action` is `continue` (this request once), `allow` (and remember it for the project), `switch`
+/// (with `switched_to`), `deny`, or `cancel`. Only a pending row can be answered, so two answers
+/// cannot both win.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an action that is not one of the five or a switch with no
+/// project, and [`AerieError::NotFound`] when the row is missing or already decided.
+pub async fn answer(
+    pool: &AnyPool,
+    id: &str,
+    action: &str,
+    by: Option<&str>,
+    switched_to: Option<&str>,
+) -> Result<Decision> {
+    let action = action.trim().to_ascii_lowercase();
+    if !["continue", "allow", "switch", "deny", "cancel"].contains(&action.as_str()) {
+        return Err(AerieError::Invalid(format!(
+            "{action:?} is not an answer; use continue, allow, switch, deny, or cancel"
+        )));
+    }
+    if action == "switch" && switched_to.is_none() {
+        return Err(AerieError::Invalid(
+            "a switch names the project to switch to".to_owned(),
+        ));
+    }
+    let current = decision(pool, id).await?;
+    if current.state != "pending" {
+        return Err(AerieError::NotFound(format!(
+            "the project-fit decision {id} is already {}",
+            current.state
+        )));
+    }
+    if action == "allow" {
+        remember(
+            pool,
+            &current.project,
+            &current.category,
+            Preference::Allow,
+            "allowed from the project-fit card",
+            by,
+        )
+        .await?;
+    }
+    let switched_to = if action == "switch" {
+        let target = switched_to.unwrap_or_default().trim();
+        // A switch has to name a project that exists; an answer that points nowhere would run the
+        // request in the project the person just rejected.
+        let target = crate::projects::get(pool, target).await?.name;
+        Some(target)
+    } else {
+        None
+    };
+    sqlx::query(
+        "UPDATE project_fit_decisions SET state = 'decided', action = $2, decided_by = $3, \
+         decided_at = $4, switched_to = $5 WHERE id = $1 AND state = 'pending'",
+    )
+    .bind(id)
+    .bind(&action)
+    .bind(by)
+    .bind(now_unix())
+    .bind(&switched_to)
+    .execute(pool)
+    .await?;
+    decision(pool, id).await
+}
+
+/// Closes questions whose deadline passed. Returns how many.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be written.
+pub async fn expire(pool: &AnyPool, now: i64) -> Result<u64> {
+    let result = sqlx::query(
+        "UPDATE project_fit_decisions SET state = 'decided', action = 'expired', \
+         decided_at = $1 WHERE state = 'pending' AND expires_at <= $1",
+    )
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// The other projects that declare one category, for a switch a person may want.
 async fn alternatives_for(pool: &AnyPool, project: &str, category: &str) -> Result<Vec<String>> {
     Ok(crate::projects::list(pool)
@@ -408,6 +586,69 @@ mod tests {
         assert!(!forget(store.pool(), "Work", "support").await.unwrap());
         let fit = evaluate(store.pool(), "Work", "support").await.unwrap();
         assert!(!fit.clear, "forgetting the answer asks again");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_pending_question_waits_for_one_answer_and_then_expires() {
+        let store = store_with_projects().await;
+        let fit = evaluate(store.pool(), "Work", "support").await.unwrap();
+        let question = open_pending(store.pool(), "Work", "support", &fit, 300)
+            .await
+            .unwrap();
+        assert_eq!(question.state, "pending");
+        assert_eq!(question.action, "pending");
+        assert_eq!(question.expires_at, Some(question.decided_at + 300));
+        assert_eq!(pending(store.pool(), now_unix()).await.unwrap().len(), 1);
+
+        let answered = answer(store.pool(), &question.id, "allow", Some("owner"), None)
+            .await
+            .unwrap();
+        assert_eq!(answered.state, "decided");
+        assert_eq!(answered.action, "allow");
+        assert_eq!(
+            preference_of(store.pool(), "Work", "support")
+                .await
+                .unwrap(),
+            Some(Preference::Allow)
+        );
+        // A second answer is refused, and the first stands.
+        assert!(
+            answer(store.pool(), &question.id, "deny", None, None)
+                .await
+                .is_err()
+        );
+        assert!(pending(store.pool(), now_unix()).await.unwrap().is_empty());
+
+        // An unanswered question past its deadline is closed as `expired`.
+        let fit = evaluate(store.pool(), "Work", "review").await.unwrap();
+        let waiting = open_pending(store.pool(), "Work", "review", &fit, 1)
+            .await
+            .unwrap();
+        assert_eq!(expire(store.pool(), now_unix() + 2).await.unwrap(), 1);
+        let closed = decision(store.pool(), &waiting.id).await.unwrap();
+        assert_eq!(closed.action, "expired");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_switch_names_an_existing_project_and_records_it() {
+        let store = store_with_projects().await;
+        let fit = evaluate(store.pool(), "Work", "support").await.unwrap();
+        let question = open_pending(store.pool(), "Work", "support", &fit, 300)
+            .await
+            .unwrap();
+        assert!(
+            answer(store.pool(), &question.id, "switch", None, Some("Nowhere"))
+                .await
+                .is_err(),
+            "a switch to a project that does not exist is refused"
+        );
+        let switched = answer(store.pool(), &question.id, "switch", None, Some("Personal"))
+            .await
+            .unwrap();
+        assert_eq!(switched.action, "switch");
+        assert_eq!(switched.switched_to.as_deref(), Some("Personal"));
         store.close().await;
     }
 }

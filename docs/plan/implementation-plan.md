@@ -4566,6 +4566,7 @@ notification channel, and where fuzzing runs — are decided in
 | 352 | The design gives light, non-urgent work its own queue that runs when a free or discounted model is available, and the tree had schedules that run at a time and no queue that runs at a price. | Migration `0132` and `crates/store/src/deferred.rs` hold text-only tasks with a deadline class, a cost ceiling, and six states; `claim` is a conditional update, the depth is 200, and the prompt never enters the audit. `crates/hub/src/deferred.rs` runs beside the scheduler, respects a $5 hourly cap, and runs a task only on a loopback, free, or discounted route — or a due `by_time` task. `aerie-hub deferred add|list|run|cancel|promote|remove`. Not built: a window view, an interactive run after promotion, and an idle-provider trigger. §7.49.306. | 7.49.306 |
 | 353 | The design asks the hub to notice a request that does not look like its project and ask a person; a project had no notion of what it was for, so there was nothing to disagree with. | Migration `0133` adds `projects.categories_json`, `project_fit_decisions`, and `project_fit_preferences`; `crates/store/src/project_fit.rs` decides a stated `x-aerie-category` against the project's declaration, names the alternatives, and remembers an `allow`/`deny`. The chat route refuses a misfit with the sentence before the provider and records the decision; `project set --category` and `project fit check|allow|deny|forget|preferences|decisions` are the surface. Not built: the window card and its continue/switch/deny answers, the parked decision, other signals, and `propose_project_switch`. §7.49.307. | 7.49.307 |
 | 354 | §7.19 says a task declares its type and the type resolves to a template with an evidence rule; `packs::task_template` existed and nothing called it, because a board task had no type. | Migration `0134` adds `board_tasks.task_type`; `add_task_typed` stores a validated word (empty is allowed), the hub refuses a type no enabled pack supplies, and reading the board resolves the type across enabled packs to `type_title` and `required_evidence`. The window draws the type on the row. `a_task_type_resolves_to_the_enabled_packs_template` proves the resolution and the refusal. §7.49.308. | 7.49.308 |
+| 355 | The design parks a project misfit until a person answers a card, with Continue once, Switch, Always allow, Deny, and Cancel; the tree refused the request immediately. | Migration `0135` adds `state`, `expires_at`, and `switched_to`; a misfit opens a `pending` row and the chat request polls it for five minutes, while `GET`/`POST /project-fit` lists and answers it and the window draws the card above the composer. A bound key cannot be switched; only a pending row can be answered; an unanswered question expires. `a_stated_category_that_does_not_fit_waits_for_the_cards_answer` parks a real request, answers it through the route, and sees it finish. The other signals and `propose_project_switch` remain not built. §7.49.309. | 7.49.309 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12300,6 +12301,38 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.309 The card that parks a request
+
+§7.49.307 decided a misfit and refused the request. The design says the request is **parked** and the
+person answers a card, with Continue once, Switch, Always allow, Deny, and Cancel, and the default
+answer Cancel. This adds the waiting half without moving the decision out of the store.
+
+**The row is the channel.** Migration `0135` adds `state`, `expires_at`, and `switched_to` to
+`project_fit_decisions`. A misfit opens a `pending` row and the chat request polls it every 200 ms for
+up to five minutes. The window's card reads `GET /project-fit` and posts to `POST /project-fit`; the
+command line can answer the same row. Only a `pending` row can be answered — the update is
+conditional — so two answers cannot both win, and a question nobody answers is closed as `expired` by
+the read that lists it.
+
+**What each answer means.** `continue` lets this request run once; `allow` also remembers the
+category for the project; `switch` moves the request to a named project and re-resolves its budget,
+but a key bound to a project cannot be switched (the binding is the key's rule, not a card's); `deny`
+and `cancel` refuse with the reason. The window draws Continue once, Allow here, the first alternative
+as Switch, Deny, and Cancel above the composer; a card exists only while the request is parked, so
+nothing in a transcript can raise one.
+
+**What is not built.** The other fit signals (a budget crossing into another project, an account not
+mapped to the active project) and the `propose_project_switch` tool. The card offers the first
+alternative as the switch; a board with several alternatives shows one button, and the command line
+can name any of them.
+
+**Evidence.** `a_pending_question_waits_for_one_answer_and_then_expires` and
+`a_switch_names_an_existing_project_and_records_it` cover the store. The API test
+`a_stated_category_that_does_not_fit_waits_for_the_cards_answer` sends a real chat request, sees it
+park with no prompt at the model, reads the question from `GET /project-fit`, answers `allow` through
+`POST /project-fit`, and sees the same request return `200`. `a_waiting_question_is_listed_and_answered_
+through_the_window_calls` runs the window's own two calls against an embedded hub.
 
 #### 7.49.308 A task type that resolves to its template
 
