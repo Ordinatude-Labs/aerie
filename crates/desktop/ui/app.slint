@@ -273,7 +273,9 @@ component Panel inherits Rectangle {
     }
 }
 
-// One choice on a wizard step: a title, what it means, and whether it is the chosen one.
+// One choice on a wizard step: a title, what it means, and whether it is the chosen one. The ring
+// and the check are not decoration: a selected card is a state a person can see without comparing
+// two shades of grey, which is what a radio button is for.
 component SetupOption inherits Rectangle {
     in property <string> title;
     in property <string> detail;
@@ -282,13 +284,36 @@ component SetupOption inherits Rectangle {
     min-height: 56px;
     border-radius: 8px;
     border-width: 1px;
-    border-color: selected ? #3b4553 : transparent;
-    background: selected ? #2b313b : #1b1f26;
-    VerticalLayout {
+    border-color: selected ? #5b9dff : #2a3441;
+    background: selected ? #1d2a3c : #1b1f26;
+    HorizontalLayout {
         padding: 12px;
-        spacing: 4px;
-        Text { text: root.title; color: #e8eaed; font-size: 14px; }
-        Text { text: root.detail; color: #9aa4b2; font-size: 12px; wrap: word-wrap; }
+        spacing: 10px;
+        alignment: start;
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            border-width: 1.5px;
+            border-color: selected ? #5b9dff : #4a5566;
+            background: selected ? #5b9dff : transparent;
+            Text {
+                text: selected ? "✓" : "";
+                width: parent.width;
+                height: parent.height;
+                color: #07111f;
+                font-size: 12px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            horizontal-stretch: 1;
+            Text { text: root.title; color: #e8eaed; font-size: 14px; }
+            Text { text: root.detail; color: #9aa4b2; font-size: 12px; wrap: word-wrap; }
+        }
     }
     TouchArea { clicked => { root.chosen(); } }
 }
@@ -737,11 +762,24 @@ component Wizard inherits Rectangle {
                         padding-right: compact ? 16px : 20px;
                         padding-top: 12px;
                         spacing: 6px;
-                        Text {
-                            text: step < titles.length ? titles[step] : "";
-                            color: #e8eaed;
-                            font-size: compact ? 18px : 20px;
-                            font-weight: 600;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: start;
+                            Text {
+                                text: step < titles.length ? titles[step] : "";
+                                color: #e8eaed;
+                                font-size: compact ? 18px : 20px;
+                                font-weight: 600;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: "\{(step + 1)} of \{titles.length}";
+                                color: #8d9aac;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                            }
                         }
                         HorizontalLayout {
                             spacing: 6px;
@@ -750,7 +788,7 @@ component Wizard inherits Rectangle {
                                 height: 4px;
                                 horizontal-stretch: 1;
                                 border-radius: 2px;
-                                background: idx <= step ? #3b6ea5 : #2b313b;
+                                background: idx <= step ? #5b9dff : #2b313b;
                             }
                         }
                     }
@@ -929,6 +967,29 @@ component Wizard inherits Rectangle {
                                     text: root.busy ? "Fetching…" : "Fetch models";
                                     enabled: !root.busy;
                                     clicked => { root.wants-models(root.base-url, root.api-key); }
+                                }
+                            }
+                            // A provider with no key is a valid choice to make later, not a wall.
+                            // Say what is missing and offer the other branch where the fields are,
+                            // instead of leaving the only way forward as a Skip that looks like it
+                            // abandons the step.
+                            if root.provider-mode != "none" && !root.models-valid : VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: "Next needs a base URL, at least one model, and an API key — or continue without a model.";
+                                    color: #f5b74e;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Button {
+                                        text: "Continue without a model";
+                                        clicked => {
+                                            root.provider-mode = "none";
+                                            root.next();
+                                        }
+                                    }
                                 }
                             }
                             SetupOption {
@@ -1544,6 +1605,7 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                     }
                     menu-area := TouchArea {
+                        enabled: !root.wizard-open;
                         clicked => { root.settings-toggle(); }
                     }
                 }
@@ -1574,6 +1636,7 @@ export component AppWindow inherits Window {
                     model: root.bot-names;
                     current-index <=> root.bot-index;
                     width: 180px;
+                    enabled: !root.wizard-open;
                     selected(value) => { root.bot-chosen(root.bot-index); }
                 }
             }
@@ -1581,10 +1644,36 @@ export component AppWindow inherits Window {
 
         // The body.
         if root.settings-open : ScrollView {
-            VerticalLayout {
-                alignment: start;
-                padding: compact ? 16px : 28px;
-                spacing: 12px;
+            // A settings page is read, not scanned across a desk. The column is capped so a line
+            // of explanation stays a sentence instead of a 1,100-pixel rule.
+            HorizontalLayout {
+                alignment: center;
+                VerticalLayout {
+                    width: min(root.width - (compact ? 32px : 56px), 860px);
+                    alignment: start;
+                    padding: compact ? 16px : 28px;
+                    spacing: 12px;
+
+                // The menu icon still toggles this page, but it should not be the only way out.
+                // A named back action is cheaper than learning that the hamburger is a toggle.
+                Rectangle {
+                    width: 116px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: settings-back.has-hover ? #2b313b : transparent;
+                    Text {
+                        text: "← Back to chat";
+                        width: parent.width;
+                        height: parent.height;
+                        color: #9aa4b2;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                    settings-back := TouchArea {
+                        clicked => { root.settings-toggle(); }
+                    }
+                }
 
                 Text {
                     text: "Settings";
@@ -2512,10 +2601,11 @@ export component AppWindow inherits Window {
                     font-size: 13px;
                     wrap: word-wrap;
                 }
+                }
             }
         }
 
-        if !root.settings-open : HorizontalLayout {
+        if !root.settings-open && !root.wizard-open : HorizontalLayout {
             // The bots. A conversation is held with one, so this is the navigation.
             if !compact : Rectangle {
                 width: 232px;
@@ -3562,8 +3652,8 @@ export component AppWindow inherits Window {
                         }
                     }
                     // The bot's mailbox: what another bot, or the person, has addressed to it. A
-                    // message is drawn here rather than in the transcript because it belongs to the
-                    // bot and not to the conversation the person happens to have open.
+                    // message is drawn as a small bubble, not a 56-pixel row: a body that is cut
+                    // after one line is a message a person cannot answer without a terminal.
                     if root.message-rows.length > 0 : VerticalLayout {
                         spacing: 6px;
                         Text {
@@ -3571,50 +3661,73 @@ export component AppWindow inherits Window {
                             color: #6f7885;
                             font-size: 11px;
                         }
+                        Text {
+                            text: "What another bot, or you, addressed to this one.";
+                            color: #6f7885;
+                            font-size: 10px;
+                            wrap: word-wrap;
+                        }
                         for message[idx] in root.message-rows : Rectangle {
-                            height: 56px;
-                            border-radius: 8px;
-                            background: #15181d;
-                            VerticalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                padding-top: 6px;
-                                padding-bottom: 6px;
-                                spacing: 2px;
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    Text {
-                                        text: message.from;
-                                        color: message.urgent ? #e8b4b4 : #e8eaed;
-                                        font-size: 12px;
-                                        overflow: elide;
-                                    }
-                                    Rectangle {
-                                        width: 46px;
-                                        height: 16px;
-                                        border-radius: 8px;
-                                        background: message.origin == "human" ? #2b6e4f : #2b313b;
+                            border-radius: 9px;
+                            background: message.origin == "human" ? #16261f : #151b26;
+                            HorizontalLayout {
+                                // The edge carries the origin; the badge below repeats it in
+                                // words, because a colour alone is not a label.
+                                Rectangle {
+                                    width: 2px;
+                                    background: message.origin == "human"
+                                        ? #34d399
+                                        : (message.urgent ? #e8b4b4 : #5b9dff);
+                                }
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
+                                    horizontal-stretch: 1;
+                                    HorizontalLayout {
+                                        spacing: 6px;
                                         Text {
-                                            text: message.origin;
-                                            color: #e8eaed;
-                                            font-size: 10px;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                                            text: message.from;
+                                            color: message.urgent ? #e8b4b4 : #e8eaed;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        Rectangle {
+                                            width: 46px;
+                                            height: 16px;
+                                            border-radius: 8px;
+                                            background: message.origin == "human" ? #2b6e4f : #2b313b;
+                                            Text {
+                                                text: message.origin;
+                                                color: #e8eaed;
+                                                font-size: 9px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                width: parent.width;
+                                                height: parent.height;
+                                            }
                                         }
                                     }
-                                }
-                                Text {
-                                    text: message.body;
-                                    color: #c9ced6;
-                                    font-size: 12px;
-                                    overflow: elide;
-                                    horizontal-stretch: 1;
-                                }
-                                Text {
-                                    text: message.kind;
-                                    color: #6f7885;
-                                    font-size: 10px;
-                                    overflow: elide;
+                                    Text {
+                                        text: message.body;
+                                        color: #c9ced6;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: message.kind;
+                                            color: #6f7885;
+                                            font-size: 10px;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        if message.urgent : Text {
+                                            text: "urgent";
+                                            color: #e8b4b4;
+                                            font-size: 10px;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3636,8 +3749,9 @@ export component AppWindow inherits Window {
             }
         }
 
-        // The footer: what the hub is and where it keeps its data. A fact, not a place.
-        Rectangle {
+        // The footer: what the hub is and where it keeps its data. A fact, not a place. A first
+        // run has nothing to report yet, and the wizard is the only thing that can act.
+        if !root.wizard-open : Rectangle {
             height: compact ? 44px : 30px;
             background: #1b1f26;
             HorizontalLayout {

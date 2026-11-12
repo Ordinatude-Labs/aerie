@@ -380,6 +380,43 @@ fn start_own_hub(
     });
 }
 
+/// The word a person reads for a usage profile, not the word the store keeps.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn profile_label(value: &str) -> String {
+    match value {
+        "solo" => "Solo",
+        "small_team" => "Small team",
+        "release_squad" => "Release squad",
+        "custom" => "Custom",
+        other => other,
+    }
+    .to_owned()
+}
+
+/// The network answer as the wizard offered it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn network_label(value: &str) -> String {
+    match value {
+        "skip" => "Not now",
+        "credential" => "This machine's Tailscale network",
+        "join" => "Join a network with a code",
+        other => other,
+    }
+    .to_owned()
+}
+
+/// The team answer as the wizard offered it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn team_label(value: &str) -> String {
+    match value {
+        "skip" => "Not now",
+        "create" => "Create a team",
+        "join" => "Join a team with a code",
+        other => other,
+    }
+    .to_owned()
+}
+
 /// Fills the wizard's summary with the answers and the deployment facts a person should see before
 /// they press Finish.
 ///
@@ -394,7 +431,9 @@ fn fill_wizard_summary(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         (embedded.address.clone(), key)
     };
     let models = if window.get_setup_provider_mode() == "none" {
-        "not now".to_owned()
+        "No model provider".to_owned()
+    } else if window.get_setup_base_url().is_empty() || window.get_setup_models().is_empty() {
+        "Not configured".to_owned()
     } else {
         format!(
             "{} · {}",
@@ -413,7 +452,7 @@ fn fill_wizard_summary(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         },
         PanelRow {
             title: "How you work".into(),
-            detail: window.get_setup_profile().to_string().into(),
+            detail: profile_label(&window.get_setup_profile()).into(),
         },
         PanelRow {
             title: "Models".into(),
@@ -421,11 +460,11 @@ fn fill_wizard_summary(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         },
         PanelRow {
             title: "Network".into(),
-            detail: window.get_setup_network_mode().to_string().into(),
+            detail: network_label(&window.get_setup_network_mode()).into(),
         },
         PanelRow {
             title: "Team".into(),
-            detail: window.get_setup_team_mode().to_string().into(),
+            detail: team_label(&window.get_setup_team_mode()).into(),
         },
         PanelRow {
             title: "Hub address".into(),
@@ -1270,7 +1309,7 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .histories
         .get(&name)
         .map(|history| {
-            transcript::rows(history, &state.open_groups, &state.open_steps)
+            transcript::rows_named(history, &name, &state.open_groups, &state.open_steps)
                 .into_iter()
                 .map(|row| ChatRow {
                     role: row.role.into(),
@@ -3784,7 +3823,14 @@ fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_permissions(window: &AppWindow, full: bool) {
     window.set_permissions_full(full);
-    window.set_permissions_label(if full { "Allow all" } else { "Ask" }.into());
+    window.set_permissions_label(
+        if full {
+            "Allow all tools"
+        } else {
+            "Ask before tools"
+        }
+        .into(),
+    );
 }
 
 /// Draws the schedules the right column lists, for the selected bot first.
@@ -4982,5 +5028,19 @@ mod conversation_tests {
             suggestion_line(&suggestion),
             "Cheaper: provider/small costs less"
         );
+    }
+
+    #[test]
+    fn the_summary_speaks_the_wizards_words() {
+        assert_eq!(profile_label("solo"), "Solo");
+        assert_eq!(profile_label("small_team"), "Small team");
+        assert_eq!(profile_label("release_squad"), "Release squad");
+        assert_eq!(profile_label("custom"), "Custom");
+        assert_eq!(network_label("skip"), "Not now");
+        assert_eq!(
+            network_label("credential"),
+            "This machine's Tailscale network"
+        );
+        assert_eq!(team_label("join"), "Join a team with a code");
     }
 }

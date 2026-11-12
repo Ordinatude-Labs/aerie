@@ -1,18 +1,53 @@
 # Agent messaging
 
-Status: not built. The Phase 7 track is dropped for this version
-([ADR 0028](../decisions/0028-phase-7-track-dropped.md)), so no squad exists and the protocol
-carries no agent-to-agent frame.
+Status: partly built. The mailbox exists — direct messages and a human relay, with the `origin`
+stamped by the hub. Squads, roles, broadcast, and a direct bot-to-bot frame across processes are not
+built ([ADR 0028](../decisions/0028-phase-7-track-dropped.md), resumed by
+[ADR 0047](../decisions/0047-phase-7-is-resumed.md)).
 
-Agents in a squad would send typed messages to each other. The human would relay a message through
-a coordinator, and a human origin would be signed and could not be forged.
+The store is `mailbox_messages` (migration `0116`); `send_message` (R1, through the gate) and
+`read_messages` (R0) are the tools. The window's right column lists the selected bot's mailbox.
 
 Parent: [docs/README.md](../README.md).
 
 ## Design source
 
 - [7.26 Agent-to-agent messaging and human relay](../plan/implementation-plan.md#726-agent-to-agent-messaging-and-human-relay)
+- [The mailbox](../operations/messaging.md)
+- [UI design](../architecture/ui.md)
+
+## How the window draws it
+
+The envelope is the source; the interface is a projection of it. The same message must look the same
+in the thread, the mailbox, and the live trace. The design is in
+[bot-communication.svg](../architecture/assets/bot-communication.svg).
+
+- **Identity.** Sender, recipient, role, kind, origin, and time are text. A bot's colour is on its
+  avatar ring, name, and bubble edge — never the only difference between two states.
+- **A message** is a bubble: human on the right, bot on the left. Tool work stays a compact activity
+  line with the actor beside it; the answer comes first.
+- **A handoff** is a centred capsule between the two bots (`Planner → Implementer · packaging · 1 of
+  3`), not a bubble from either one. It is the UI for `kind: handoff`.
+- **An approval** is an amber card with the exact action, the risk class, and Deny/Approve. It names
+  the requesting bot; the Approve control is never drawn in that bot's colour.
+- **A long exchange** collapses into “N messages between Planner and Verifier” and expands in place.
+- **The mailbox badge** says unread or undelivered. It does not promote every message into the
+  human's conversation.
+- **A secret** is a reference, never a value in a bubble.
+
+The transcript currently labels every assistant “Aerie”; the sender must come from the message
+before a second bot can speak in it. That is finding UX-02 in the
+[desktop usability review](../quality/desktop-usability-review.md).
+
+## What is not built
+
+- A cross-process bot-to-bot frame, squads, roles, broadcast, and a group thread.
+- A reply control in the window; `send_message` exists, but the UI does not yet send one.
+- The live trace; it needs a hub event stream (review Phase D).
+- Loop detection, hop limits, and per-thread quotas as UI state. They are design rules in §7.26.
 
 ## Open items
 
-- This document is a stub. Fill it from the design source at the phase gate that implements the area.
+- Decide whether a squad thread is a first-class conversation or a filtered view of the human thread.
+- Decide where a mailbox message opens: in the right rail, as a bubble in the thread, or both.
+- Fill the routing and delivery sections at the phase gate that implements squads.

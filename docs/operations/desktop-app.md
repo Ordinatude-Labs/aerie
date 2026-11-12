@@ -4,7 +4,8 @@ Status: implemented.
 
 The product is a native Rust window that starts its own hub on loopback (ADR 0030). There is no
 service to install and no second command. This page is what a person does with it, and what the
-window can and cannot change.
+window can and cannot change. The visual review and the open usability work are in the
+[desktop usability review](../quality/desktop-usability-review.md).
 
 ## Starting it
 
@@ -58,17 +59,22 @@ the files rather than their contents.
 
 ## The first run: a wizard
 
-A hub with no owner opens a **modal wizard** over the window, in six steps (ADR 0040). It is a modal
-and not a page because there is nothing behind it yet: no owner, no provider, no conversation.
+A hub with no owner opens a **modal wizard** over the window, in seven screens (ADR 0040). It is a
+modal and not a page because there is nothing behind it yet: no owner, no provider, no conversation.
 
 | Step | What it asks | Skippable |
 |---|---|---|
 | 1 | The installation's name | No |
 | 2 | The owner account and its password (ten characters or more) | No |
-| 3 | Where models come from — base URL, key, models, with `Fetch models` — **or** no provider at all | **Yes** |
-| 4 | The network: a Tailscale credential, a join code, or neither | **Yes** |
-| 5 | A team: create one, join with an invite code, or neither | **Yes** |
-| 6 | A summary of every answer, including what was skipped | No |
+| 3 | How you work — Solo, Small team, Release squad, or Custom | **Yes** |
+| 4 | Where models come from — base URL, key, models, with `Fetch models` — **or** no provider at all | **Yes** |
+| 5 | The network: a Tailscale credential, a join code, or neither | **Yes** |
+| 6 | A team: create one, join with an invite code, or neither | **Yes** |
+| 7 | A summary of every answer, including what was skipped | No |
+
+A choice is a radio, not a shade of grey: the selected card carries a check and a blue ring. The
+models step names what is missing when the provider is incomplete, and offers **Continue without a
+model** beside the fields; skipping is never the only way forward.
 
 **Nothing needs the internet.** Every network step can be skipped, and a skipped step is recorded as
 "not now" rather than left blank, so Settings says what is missing and how to do it later.

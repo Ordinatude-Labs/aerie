@@ -1,15 +1,152 @@
 # User interface
 
-Status: draft.
-
-The web UI is chat-first with a two-column layout and a slide-over inspector. This document covers the layout, the visual language, the interaction model, and the stack conventions.
+Status: draft. This page describes the desktop window as it should look and behave. The build is
+ahead of parts of it: the usability review carries the gap list and the phases.
 
 Parent: [docs/README.md](../README.md).
 
 ## Design source
 
 - [9. UI design](../plan/implementation-plan.md#9-ui-design)
+- [7.26 Agent-to-agent messaging and human relay](../plan/implementation-plan.md#726-agent-to-agent-messaging-and-human-relay)
+- [Desktop usability review](../quality/desktop-usability-review.md)
+- [The desktop application](../operations/desktop-app.md)
 
-## Open items
+## Artifacts
 
-- This document is a stub. Fill it from the design source at the phase gate that implements the area.
+- [Concept, interactive](assets/aerie-concept.html) and
+  [as a still](assets/aerie-concept.png)
+- [Bot communication: envelope, thread, flow](assets/bot-communication.svg)
+- [The reviewed build](assets/aerie-current.png)
+
+## The idea
+
+**Calm cockpit, vivid work.** The frame is quiet: ink surfaces, one accent, one conversation. The
+work is vivid: bot colours, activity, a live trace, and a human decision that looks different from
+everything else.
+
+The window has three columns, but only one of them is the product:
+
+1. **Bots** — the personas, and the filter for the conversation. A bot is a row, not a page.
+2. **Conversation** — always present. Chat is not a destination. A thread can be started, returned
+   to, and stopped here.
+3. **Context** — what the selected bot or run touches: files, secrets, messages, the live trace.
+
+Below about 1024 logical pixels the context column folds into a drawer and the bot column becomes a
+picker in the top bar. The conversation never becomes the narrowest thing on the screen.
+
+## Visual language
+
+| Token | Value | Use |
+|---|---|---|
+| `bg` | `#0b0e13` | The window |
+| `surface` | `#111722` | A panel |
+| `raised` | `#151d2a` | A composer, a card |
+| `line` | `rgba(255,255,255,.075)` | A border, a divider |
+| `text` | `#eef3fb` | Body and headings |
+| `muted` | `#a3adbb` | Secondary text (6.5:1 on the panel) |
+| `faint` | `#7d8a9c` | Only 12 px or larger; never the only signal |
+| `accent` | `#5b9dff` | The action, focus, the current run |
+| `human` | `#f5b74e` | A decision that is the person's |
+| `success` | `#34d399` | Verified, delivered |
+| `danger` | `#fb7185` | Refused, failed |
+
+A bot's body colour is its identity. Use it on the avatar ring, the name, and the bubble's edge —
+never as the fill of a whole message, and never as the only difference between two states.
+
+Type: Lato or Inter for the interface, a mono for code and identifiers. Sizes 12 / 13 / 15 / 18 /
+24. Body line height 1.45. Uppercase only for overlines, with 0.08–0.14 em tracking. A hint is never
+smaller than 12 px, and a hint that carries a state is never colour-only.
+
+Spacing: an 8-point grid, with 4 px for dense rows and 12/16/24 for panels. Radii: 6 px for a chip,
+10 px for a card, 16 px for the window.
+
+## Components
+
+### A choice
+
+A wizard choice or a settings option has a title, a sentence, and a radio/check. Selected is a fill,
+a 1 px accent border, and a check; hover is a slightly lighter fill. A disabled choice says what
+would enable it. There is no selection by background alone.
+
+### A message
+
+A message has a sender, a time, and a body. Human messages are on the right; bot messages are on the
+left with the bot's avatar and role. Tool work is a compact line, not a bubble: “3 steps · 1 refused”.
+A handoff is a capsule between the two ends, with both names and the task. An approval is a card with
+the exact action, the risk class, and the two answers.
+
+A message bubble has a 12 px radius, one 3 px corner toward the speaker, and a body of 15 px. The
+edge is the bot's hue; the fill is the surface. No message fills the whole column.
+
+### The composer
+
+One box holds the message, the attachments, the project, the model, and the permission state. The
+send button becomes **Stop** while a run is active. “Ask before tools” is a shield, not the word
+“Ask”. The token count and queue depth are one quiet line. Every control is at least 44 px on touch
+and has an accessible label.
+
+### The context panel
+
+Tabs with counts: **Overview**, **Files**, **Secrets**, **Messages**. Empty is one line and one
+action. The computer state is a chip in the top bar. Operational paths, the key method, and the audit
+detail live in a status popover or in Settings, not in the footer.
+
+### The wizard
+
+Seven screens: name, owner, how you work, models, network, team, summary. A segmented progress bar
+and “Step N of 7” in the head. The body is content-height up to 620 px, with the footer below it and
+a bottom pad so the last row is never clipped. The primary action is the accent; Skip is a text
+action; Back is secondary. The model step can proceed without a provider through an explicit action,
+not a hidden skip. The summary uses human labels and offers Edit on each row.
+
+## Bot-to-bot communication
+
+The envelope in §7.26 is the source. The UI does not invent a message shape.
+
+- **Thread:** human right, bots left, handoff capsule centred, approval card amber.
+- **Identity:** sender, role, recipient, time, kind, and origin are text. Colour reinforces.
+- **Tool work:** compact activity lines; open one to read the full action.
+- **Origin:** the hub stamps `human`, `bot`, `system`, or `trigger`; a body that claims to be human
+  still says `bot`.
+- **Secrecy:** a message never carries a value. It may carry a reference.
+- **Long threads:** collapse into “N messages between A and B”, expandable.
+- **The same component** draws the thread, the mailbox, and the trace's message node.
+
+See [the diagram](assets/bot-communication.svg) for the envelope, the thread, and the
+flow side by side.
+
+## The live trace
+
+A run is one event list. The thread and the trace are two projections of it.
+
+- **Nodes:** You, the selected bot, tools (folded under their bot), each handoff, the approval gate,
+  the result.
+- **State:** queued, running, waiting, blocked, failed, done. A state is a word and a colour.
+- **Edges:** solid for a message, dashed for a handoff, amber for a human decision.
+- **Actions:** click a node to filter the thread; open the event log; replay a finished run.
+- **Layout:** right column on wide windows; a bottom sheet or a horizontal step strip on a phone.
+- **Honesty:** no invented progress. If the hub has not emitted an event, the node is queued.
+
+The trace needs a hub event stream. Until the hub emits events, the window must not pretend to be
+live; it can show the last completed steps, labelled as history.
+
+## Accessibility
+
+- Every control has an `accessible-role` and an `accessible-label`; a glyph on a `TouchArea` is not a
+  button until it says so.
+- Focus is visible on every surface, including the composer and the rail.
+- Contrast is 4.5:1 for body text and 3:1 for large text; an urgent message also carries the word
+  “urgent”.
+- A reduced-motion setting stops the pulse, the travel dot, and the streaming caret.
+- Keyboard: Tab reaches every control; Enter sends; Shift+Enter is a new line; Escape closes a
+  drawer, not the wizard.
+
+## Implementation notes
+
+- The window is Slint. The tokens above should become one `global Palette` or a small include, not
+  a literal on every rectangle.
+- `crates/desktop/src/transcript.rs` owns the folding and the row labels. A second bot must not need
+  a second transcript renderer.
+- The hub's event stream is the prerequisite for the live trace; see the review's Phase D.
+- The UI writes nothing new for a visual change. A settings drawer reuses the existing callbacks.

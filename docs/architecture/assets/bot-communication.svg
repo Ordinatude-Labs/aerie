@@ -1,0 +1,206 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-labelledby="title desc">
+  <title id="title">Bot-to-bot communication in Aerie</title>
+  <desc id="desc">A message envelope on the left, the same exchange drawn as chat bubbles in the middle, and the live request flow on the right. A handoff between Planner and Implementer is drawn as a capsule; the Verifier's approval request is an amber card.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#101722"/>
+      <stop offset="1" stop-color="#090d13"/>
+    </linearGradient>
+    <linearGradient id="human" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2d538c"/>
+      <stop offset="1" stop-color="#1e375e"/>
+    </linearGradient>
+    <linearGradient id="planner" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a2636"/>
+      <stop offset="1" stop-color="#141d2a"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3a2d16"/>
+      <stop offset="1" stop-color="#241c0f"/>
+    </linearGradient>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="18"/>
+    </filter>
+    <style>
+      .title{font-family:Lato,"Inter",sans-serif;font-size:27px;font-weight:700;letter-spacing:-.02em;fill:#eef3fb}
+      .sub{font-family:Lato,"Inter",sans-serif;font-size:13px;fill:#8d9aac}
+      .overline{font-family:Lato,"Inter",sans-serif;font-size:9.5px;font-weight:700;letter-spacing:.16em;fill:#6f7c8f}
+      .label{font-family:Lato,"Inter",sans-serif;font-size:11px;fill:#79879a}
+      .value{font-family:"DejaVu Sans Mono",monospace;font-size:10.5px;fill:#c9d5e5}
+      .name{font-family:Lato,"Inter",sans-serif;font-size:11.5px;font-weight:700;fill:#e7eef9}
+      .role{font-family:Lato,"Inter",sans-serif;font-size:8.5px;font-weight:700;letter-spacing:.07em}
+      .body{font-family:Lato,"Inter",sans-serif;font-size:12px;fill:#d3dde9}
+      .small{font-family:Lato,"Inter",sans-serif;font-size:10px;fill:#8d9aac}
+      .mono{font-family:"DejaVu Sans Mono",monospace;font-size:9.5px;fill:#9fb0c5}
+      .card{fill:#111925;stroke:#26313f;stroke-width:1}
+      .rule{stroke:#2a3441;stroke-width:1}
+    </style>
+  </defs>
+
+  <rect width="1200" height="760" rx="22" fill="url(#bg)"/>
+  <ellipse cx="740" cy="-40" rx="360" ry="200" fill="#4b8ee8" opacity=".08" filter="url(#soft)"/>
+  <ellipse cx="1100" cy="760" rx="300" ry="180" fill="#a78bfa" opacity=".055" filter="url(#soft)"/>
+
+  <text x="46" y="58" class="title">Bot-to-bot communication</text>
+  <text x="46" y="82" class="sub">One envelope, one thread, one live flow. The same event is never drawn two different ways.</text>
+
+  <g>
+    <circle cx="1002" cy="40" r="4" fill="#5b9dff"/>
+    <text x="1014" y="44" class="small">message</text>
+    <line x1="1076" y1="40" x2="1100" y2="40" stroke="#5b9dff" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="1108" y="44" class="small">handoff</text>
+    <circle cx="1002" cy="64" r="4" fill="#f5b74e"/>
+    <text x="1014" y="68" class="small">human decision</text>
+    <circle cx="1108" cy="64" r="4" fill="#34d399"/>
+    <text x="1120" y="68" class="small">verified</text>
+  </g>
+
+  <!-- Envelope -->
+  <rect x="40" y="118" width="260" height="568" rx="14" class="card"/>
+  <text x="62" y="148" class="overline">THE ENVELOPE</text>
+  <text x="62" y="170" class="small">Every message has the same shape.</text>
+  <line x1="62" y1="186" x2="278" y2="186" class="rule"/>
+
+  <g>
+    <text x="62" y="212" class="label">message_id</text><text x="159" y="212" class="value">8f2a-…-c19</text>
+    <text x="62" y="240" class="label">thread_id</text><text x="159" y="240" class="value">release-2.4.1</text>
+    <text x="62" y="268" class="label">from</text><text x="159" y="268" class="value">planner</text>
+    <text x="62" y="296" class="label">to</text><text x="159" y="296" class="value">implementer</text>
+    <text x="62" y="324" class="label">kind</text><text x="159" y="324" class="value">handoff</text>
+    <text x="62" y="352" class="label">origin</text><text x="159" y="352" class="value">bot</text>
+    <text x="62" y="380" class="label">reply_to</text><text x="159" y="380" class="value">7c1e-…-40b</text>
+    <text x="62" y="408" class="label">visibility</text><text x="159" y="408" class="value">squad</text>
+    <text x="62" y="436" class="label">status</text><text x="159" y="436" class="value">delivered 12:05</text>
+  </g>
+
+  <line x1="62" y1="458" x2="278" y2="458" class="rule"/>
+  <text x="62" y="485" class="small">origin is stamped by the hub,</text>
+  <text x="62" y="501" class="small">never by the sender.</text>
+  <rect x="62" y="528" width="216" height="66" rx="8" fill="#241c0f" stroke="#5a4620"/>
+  <text x="76" y="550" class="small" fill="#f5d08a">The body is scanned for secrets.</text>
+  <text x="76" y="566" class="small" fill="#b39b6f">A message never carries a value —</text>
+  <text x="76" y="582" class="small" fill="#b39b6f">only a reference to one.</text>
+
+  <text x="62" y="636" class="overline">THE RULE</text>
+  <text x="62" y="658" class="small">The UI draws from the envelope.</text>
+  <text x="62" y="674" class="small">A missing sender is not “Aerie”.</text>
+
+  <!-- Thread -->
+  <rect x="324" y="118" width="560" height="568" rx="14" class="card"/>
+  <text x="346" y="148" class="overline">THE THREAD</text>
+  <text x="346" y="170" class="small">Bubbles for what was said; capsules for a handoff; a card for a decision.</text>
+
+  <!-- Human -->
+  <rect x="576" y="188" width="286" height="56" rx="12" fill="url(#human)" stroke="#3f6ba8"/>
+  <text x="594" y="210" class="small" fill="#9dc0ef">You · 12:04</text>
+  <text x="594" y="228" class="body" fill="#eaf2ff">Check the checklist against Friday's build.</text>
+
+  <!-- Planner -->
+  <circle cx="366" cy="282" r="15" fill="#1a2a40" stroke="#5b9dff"/>
+  <circle cx="361" cy="280" r="1.8" fill="#bcd8ff"/><circle cx="371" cy="280" r="1.8" fill="#bcd8ff"/>
+  <path d="M361 287q5 3 10 0" stroke="#bcd8ff" stroke-width="1.2" fill="none" stroke-linecap="round"/>
+  <path d="M366 267v-4" stroke="#5b9dff" stroke-width="1.2"/><circle cx="366" cy="262" r="2" fill="#5b9dff"/>
+  <text x="390" y="258" class="name">Planner</text>
+  <rect x="438" y="248" width="58" height="14" rx="4" fill="#1e3550"/>
+  <text x="446" y="258" class="role" fill="#8fc0ff">PLANNER</text>
+  <text x="533" y="258" class="small">12:04</text>
+  <rect x="348" y="270" width="492" height="62" rx="12" fill="url(#planner)" stroke="#2f3c4c"/>
+  <rect x="348" y="270" width="3" height="62" rx="1.5" fill="#5b9dff"/>
+  <text x="366" y="292" class="body">Splitting this into packaging, signatures, and rollback.</text>
+  <text x="366" y="310" class="body">Implementer takes packaging; Verifier checks the artefact.</text>
+
+  <!-- Handoff -->
+  <line x1="348" y1="352" x2="840" y2="352" stroke="#324055" stroke-width="1.2" stroke-dasharray="5 6"/>
+  <rect x="472" y="338" width="248" height="28" rx="14" fill="#0e141d" stroke="#344255"/>
+  <circle cx="490" cy="352" r="6" fill="#1a2a40" stroke="#5b9dff"/>
+  <text x="502" y="356" class="small">Planner</text>
+  <text x="550" y="356" class="small" fill="#6f7f94">→</text>
+  <circle cx="570" cy="352" r="6" fill="#2a2145" stroke="#a78bfa"/>
+  <text x="582" y="356" class="small">Implementer</text>
+  <text x="648" y="356" class="small" fill="#6f7f94">· task 1 of 3</text>
+
+  <!-- Implementer -->
+  <circle cx="366" cy="396" r="15" fill="#261f3e" stroke="#a78bfa"/>
+  <circle cx="361" cy="394" r="1.8" fill="#e2d5ff"/><circle cx="371" cy="394" r="1.8" fill="#e2d5ff"/>
+  <path d="M361 401q5 3 10 0" stroke="#e2d5ff" stroke-width="1.2" fill="none" stroke-linecap="round"/>
+  <text x="390" y="372" class="name">Implementer</text>
+  <rect x="466" y="362" width="86" height="14" rx="4" fill="#2d2548"/>
+  <text x="474" y="372" class="role" fill="#c4b5fd">IMPLEMENTER</text>
+  <text x="571" y="372" class="small">12:05</text>
+  <rect x="348" y="384" width="492" height="62" rx="12" fill="url(#planner)" stroke="#2f3c4c"/>
+  <rect x="348" y="384" width="3" height="62" rx="1.5" fill="#a78bfa"/>
+  <text x="366" y="406" class="body">Patched the reproducibility flag; rebuilt a clean artefact.</text>
+  <text x="366" y="424" class="body">6 files changed · tests pass · sending to Verifier.</text>
+
+  <!-- Verifier -->
+  <circle cx="366" cy="486" r="15" fill="#142c25" stroke="#34d399"/>
+  <circle cx="361" cy="484" r="1.8" fill="#b8f5de"/><circle cx="371" cy="484" r="1.8" fill="#b8f5de"/>
+  <path d="M361 491q5 3 10 0" stroke="#b8f5de" stroke-width="1.2" fill="none" stroke-linecap="round"/>
+  <text x="390" y="462" class="name">Verifier</text>
+  <rect x="446" y="452" width="60" height="14" rx="4" fill="#17362c"/>
+  <text x="454" y="462" class="role" fill="#7ee7bf">VERIFIER</text>
+  <text x="516" y="462" class="small">12:06</text>
+  <rect x="348" y="474" width="420" height="46" rx="12" fill="url(#planner)" stroke="#2f3c4c"/>
+  <rect x="348" y="474" width="3" height="46" rx="1.5" fill="#34d399"/>
+  <text x="366" y="496" class="body">Six checks passed. Staging is the only step that needs you.</text>
+  <text x="366" y="512" class="small" fill="#7ee7bf">✓ 6 / 6 checks passed   ·   1 approval</text>
+
+  <!-- Approval -->
+  <rect x="348" y="544" width="492" height="88" rx="11" fill="url(#amber)" stroke="#6a5225"/>
+  <path d="M370 562l-7 2.5v5c0 4.3 3 7.2 7 8.5 4-1.3 7-4.2 7-8.5v-5l-7-2.5z" fill="none" stroke="#f5b74e" stroke-width="1.4"/>
+  <text x="388" y="570" class="name" fill="#ffe2a8">Approval needed · publish 2.4.1 to staging</text>
+  <text x="366" y="588" class="small" fill="#c4af88">The artefact is signed, the rollback plan is attached, and nothing is live yet.</text>
+  <text x="366" y="612" class="small" fill="#a89678">R2 · asks every time</text>
+  <rect x="718" y="596" width="52" height="24" rx="6" fill="#2a2419" stroke="#524329"/>
+  <text x="732" y="612" class="small">Deny</text>
+  <rect x="778" y="596" width="48" height="24" rx="6" fill="#5b9dff"/>
+  <text x="789" y="612" class="small" style="fill:#07111f">Approve</text>
+
+  <text x="346" y="662" class="small">The trace is not a second transcript: clicking a node filters the same messages.</text>
+
+  <!-- Flow -->
+  <rect x="908" y="118" width="252" height="330" rx="14" class="card"/>
+  <text x="930" y="148" class="overline">THE FLOW</text>
+  <text x="930" y="170" class="small">Live, not a diagram of the design.</text>
+
+  <line x1="944" y1="198" x2="944" y2="404" stroke="#2a3441" stroke-width="1.5"/>
+  <circle cx="944" cy="202" r="7" fill="#0e141d" stroke="#5b9dff"/><circle cx="944" cy="202" r="2.5" fill="#5b9dff"/>
+  <rect x="960" y="190" width="176" height="26" rx="7" fill="#131c28" stroke="#26313f"/>
+  <text x="972" y="207" class="small">You</text><text x="1102" y="207" class="mono">0.0s</text>
+
+  <circle cx="944" cy="250" r="7" fill="#0e141d" stroke="#5b9dff"/><circle cx="944" cy="250" r="2.5" fill="#5b9dff"/>
+  <rect x="960" y="238" width="176" height="26" rx="7" fill="#131c28" stroke="#26313f"/>
+  <text x="972" y="255" class="small">Planner</text><text x="1102" y="255" class="mono">3.2s</text>
+
+  <circle cx="944" cy="298" r="7" fill="#0e141d" stroke="#a78bfa"/><circle cx="944" cy="298" r="2.5" fill="#a78bfa"/>
+  <rect x="960" y="286" width="176" height="26" rx="7" fill="#131c28" stroke="#26313f"/>
+  <text x="972" y="303" class="small">Implementer · tools</text><text x="1102" y="303" class="mono">9.1s</text>
+
+  <circle cx="944" cy="348" r="9" fill="#0e141d" stroke="#34d399"/><circle cx="944" cy="348" r="3" fill="#34d399"/>
+  <rect x="960" y="334" width="176" height="28" rx="7" fill="#10261f" stroke="#2f6a56"/>
+  <text x="972" y="352" class="small" fill="#a7f3d0">Verifier · running</text><text x="1102" y="352" class="mono" fill="#7ee7bf">12.4s</text>
+
+  <circle cx="944" cy="398" r="7" fill="#0e141d" stroke="#f5b74e"/><circle cx="944" cy="398" r="2.5" fill="#f5b74e"/>
+  <rect x="960" y="386" width="176" height="26" rx="7" fill="#241c0f" stroke="#5a4620"/>
+  <text x="972" y="403" class="small" fill="#ffe2a8">Approval</text><text x="1102" y="403" class="mono">waiting</text>
+
+  <text x="930" y="430" class="small">Click a node to filter the thread.</text>
+
+  <!-- Constraints -->
+  <rect x="908" y="466" width="252" height="220" rx="14" class="card"/>
+  <text x="930" y="496" class="overline">WHAT THE UI MUST KEEP</text>
+  <text x="930" y="522" class="small">· sender and recipient, in words</text>
+  <text x="930" y="542" class="small">· kind and origin, not just colour</text>
+  <text x="930" y="562" class="small">· reply_to, so a thread is a thread</text>
+  <text x="930" y="582" class="small">· delivery and read state</text>
+  <text x="930" y="602" class="small">· the human's decision is never a bot's</text>
+  <line x1="930" y1="618" x2="1138" y2="618" class="rule"/>
+  <text x="930" y="642" class="small">A bot cannot approve. A bot cannot</text>
+  <text x="930" y="658" class="small">forge a human origin. The marker on</text>
+  <text x="930" y="674" class="small">the bubble is the proof.</text>
+
+  <!-- Footer -->
+  <line x1="46" y1="712" x2="1154" y2="712" class="rule"/>
+  <text x="46" y="736" class="small">Source: docs/plan/implementation-plan.md §7.26 · The envelope is stored in <tspan class="mono">mailbox_messages</tspan>.</text>
+  <text x="928" y="736" class="small">Aerie · UI concept 2026-11-12</text>
+</svg>
