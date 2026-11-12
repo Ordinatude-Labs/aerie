@@ -129,10 +129,10 @@ A run is one event list. The thread and the trace are two projections of it.
 - **Layout:** right column on wide windows; a bottom sheet or a horizontal step strip on a phone.
 - **Honesty:** no invented progress. If the hub has not emitted an event, the node is queued.
 
-The first trace in the build is audit-backed: the window polls `/window/audit` while a turn is in
-flight and draws each `tool.call` row as it appears. It is honest about what it has — a tool appears
-after it finishes, and there is no model-token stream — and it is labelled as the last run, not as
-the final live trace. The event stream in Phase D replaces it.
+The hub now exposes `/window/trace?since=<id>` with `tool.started` and `tool.finished` events, a
+clipped action, and no result text. The first desktop trace can use that instead of the audit poll;
+the audit-backed path remains the fallback when the event endpoint is unavailable. There is still no
+token-level stream and no cancel route, so the trace is step-level and read-only.
 
 Until the hub emits events, the window must not pretend to be live; it can show the last completed
 steps, labelled as history.

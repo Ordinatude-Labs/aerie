@@ -56,14 +56,15 @@ fact that the audit chain is live. A click on the hub opens Settings → Install
 | Bots, names, roles, colours, models | the bot list the window already reads | on open and on a bot change |
 | Machines and connected clients | the window's machine read, plus the session registry | 2 s while the view is open |
 | Message arcs | the mailbox for the selected squad, plus the live event stream when it exists | event-driven |
-| Commands | the transcript for the selected bot, and `tool.call` audit rows for other bots | 400 ms while a turn is in flight |
+| Commands | the transcript for the selected bot, and `/window/trace` `tool.started` / `tool.finished` events for other bots | event-driven; a 400 ms poll is the fallback |
 | Current task | the board task owned by the bot, or the last prompt | on a board or transcript change |
 | Run state | the audit-backed run trace, then the event stream | event-driven |
 
-**The honest gap.** The audit row contains the tool, its risk, and its decision, not the action text.
-A command shown for another bot is therefore a tool plus a decision until the event stream carries a
-clipped action. The terminal must not invent a command. The selected bot's own commands come from
-its transcript, where the action is already stored.
+The hub's `GET /window/trace?since=<id>` now carries `run.started`, `model.asked`,
+`tool.started`, `tool.finished`, `run.finished`, and `run.failed`, with a clipped action and no
+result text. That is enough for the terminal and the trace to show the action while it runs. The
+older `/window/audit` rows remain the fallback; they carry the tool, risk, and decision but not the
+action. The terminal must not invent a command.
 
 ## Performance and the GPU
 
