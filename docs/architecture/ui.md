@@ -137,6 +137,20 @@ the final live trace. The event stream in Phase D replaces it.
 Until the hub emits events, the window must not pretend to be live; it can show the last completed
 steps, labelled as history.
 
+## Hub view
+
+The hub view is the installation seen as a place: the hub in the centre, bots and machines around it,
+messages travelling between them, and a small terminal under each bot. The default is a **2D map**;
+**3D orbit** is optional and starts no graphics context until it is chosen. The concept is in
+[hub-orbit.html](assets/hub-orbit.html), with [2D](assets/hub-orbit-2d.png) and
+[3D](assets/hub-orbit-3d.png) stills. The product and performance rules are in
+[hub-view.md](../features/hub-view.md).
+
+The view is read-only. It selects a bot and opens its conversation; it never sends, approves, or
+changes a model. In 3D, the selected bot opens the full terminal and every other bot gets one line;
+the toggle “Terminals: all” is remembered for the session. The software projection is the first
+shipping path because it keeps the GPU idle; an optional GL backend is a feature-gated later slice.
+
 ## Accessibility
 
 - Every control has an `accessible-role` and an `accessible-label`; a glyph on a `TouchArea` is not a

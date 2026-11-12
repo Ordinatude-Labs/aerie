@@ -85,6 +85,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [signed-transfers.md](features/signed-transfers.md) | Signed file transfer between machines. |
 | [updates.md](features/updates.md) | Signed releases, canary, rollback. |
 | [desktop-containers.md](features/desktop-containers.md) | Headless Linux desktop and user takeover. |
+| [hub-view.md](features/hub-view.md) | The 2D hub map and optional 3D orbit, with the GPU budget. Design; the 2D view ships first. |
 | [resource-broker.md](features/resource-broker.md) | Cross-machine resource discovery and grants. |
 | [mobile.md](features/mobile.md) | Why the mobile track is dropped, and what a phone user gets instead. |
 | [assistant-actions.md](features/assistant-actions.md) | Email, calendar, scheduling, reservations. |
