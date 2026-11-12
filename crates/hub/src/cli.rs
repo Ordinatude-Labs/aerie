@@ -575,6 +575,12 @@ pub enum Command {
         #[command(subcommand)]
         action: DeferredAction,
     },
+    /// Typed work delegated to a cheaper model.
+    Subtask {
+        /// The subtask action.
+        #[command(subcommand)]
+        action: SubtaskAction,
+    },
 
     /// Provider commands.
     Provider {
@@ -971,6 +977,44 @@ pub enum ProviderAction {
         /// The model identifier.
         #[arg(long)]
         model: String,
+    },
+}
+
+/// Typed subtask actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum SubtaskAction {
+    /// Run one subtask on a cheap model and print its answer.
+    Run {
+        /// The kind: summarize, classify, extract, draft, review_short, verify_format,
+        /// search_synthesize, or translate.
+        #[arg(long)]
+        kind: String,
+        /// The input. Used when `--input-file` is not given.
+        #[arg(long, default_value = "")]
+        input: String,
+        /// Read the input from this file instead.
+        #[arg(long)]
+        input_file: Option<std::path::PathBuf>,
+        /// The conversation the work belongs to.
+        #[arg(long)]
+        conversation: Option<String>,
+        /// The subtask that is delegating, for the depth rule.
+        #[arg(long)]
+        parent: Option<String>,
+        /// The most it may cost, in millionths of a dollar. Zero is no ceiling.
+        #[arg(long, default_value_t = 0)]
+        budget_micros: i64,
+    },
+    /// List a conversation's subtasks.
+    List {
+        /// The conversation identifier.
+        #[arg(long)]
+        conversation: String,
+    },
+    /// Show one subtask.
+    Show {
+        /// The subtask identifier.
+        id: String,
     },
 }
 
@@ -4310,6 +4354,7 @@ impl Cli {
                 run_message(store.pool(), action, &actor.id.to_string()).await
             }
             Command::Deferred { action } => run_deferred(&data_dir, store.pool(), action).await,
+            Command::Subtask { action } => run_subtask(&data_dir, store.pool(), action).await,
             Command::Provider { action } => {
                 let actor = local_actor().ok_or_else(|| {
                     AerieError::Config(
@@ -13240,6 +13285,90 @@ async fn run_deferred(
                 println!("the task {id} is removed");
             } else {
                 println!("no task {id}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Runs one subtask action.
+async fn run_subtask(
+    data_dir: &std::path::Path,
+    pool: &sqlx::AnyPool,
+    action: SubtaskAction,
+) -> Result<()> {
+    match action {
+        SubtaskAction::Run {
+            kind,
+            input,
+            input_file,
+            conversation,
+            parent,
+            budget_micros,
+        } => {
+            let input = match input_file {
+                Some(path) => std::fs::read_to_string(&path)
+                    .map_err(|e| AerieError::Invalid(format!("read {}: {e}", path.display())))?,
+                None => input,
+            };
+            let task = crate::subtask::run(
+                pool,
+                data_dir,
+                &aerie_store::subtasks::New {
+                    kind: &kind,
+                    input: &input,
+                    parent_conversation: conversation.as_deref(),
+                    parent_subtask: parent.as_deref(),
+                    budget_micros,
+                },
+            )
+            .await?;
+            match task.status.as_str() {
+                "done" => {
+                    println!("{}", task.output);
+                    eprintln!(
+                        "{} · {} · {} tokens · {} micros",
+                        task.provider, task.model, task.tokens, task.cost_micros
+                    );
+                    Ok(())
+                }
+                _ => {
+                    eprintln!("{}", task.error);
+                    Err(AerieError::PolicyDenied(format!(
+                        "the subtask {} did not finish",
+                        task.id
+                    )))
+                }
+            }
+        }
+        SubtaskAction::List { conversation } => {
+            let tasks = aerie_store::subtasks::list(pool, &conversation).await?;
+            if tasks.is_empty() {
+                println!("no subtask belongs to {conversation}");
+            }
+            for task in tasks {
+                println!(
+                    "{}\t{}\t{}\tdepth {}\t{} micros",
+                    task.id, task.kind, task.status, task.depth, task.cost_micros
+                );
+            }
+            Ok(())
+        }
+        SubtaskAction::Show { id } => {
+            let task = aerie_store::subtasks::get(pool, &id).await?;
+            println!("id\t{}", task.id);
+            println!("kind\t{}", task.kind);
+            println!("status\t{}", task.status);
+            println!("depth\t{}", task.depth);
+            println!("provider\t{}", task.provider);
+            println!("model\t{}", task.model);
+            println!("tokens\t{}", task.tokens);
+            println!("cost\t{} micros", task.cost_micros);
+            if !task.output.is_empty() {
+                println!("output\t{}", task.output);
+            }
+            if !task.error.is_empty() {
+                println!("error\t{}", task.error);
             }
             Ok(())
         }

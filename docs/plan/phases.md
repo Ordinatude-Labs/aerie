@@ -443,24 +443,19 @@ named after the table. Last update 2026-11-10.
 | A deferred queue for light work | partly built | migration `0132` and `crates/store/src/deferred.rs` hold a queue of text-only tasks with a deadline class (`none`, `soon`, `by_time`), a cost ceiling, and the states `queued`/`running`/`done`/`failed`/`cancelled`/`promoted`; the depth cap is 200 and a task's prompt is never written to the audit. `crates/hub/src/deferred.rs` runs one task at a time beside the serving hub: a free, local, or discounted route runs it, a due `by_time` task runs on a paid route, and otherwise it is released. The hourly spend cap is $5. `aerie-hub deferred add\|list\|run\|cancel\|promote\|remove`. Not built: a window view of the queue, an actual interactive run after `promote` (the row is marked and the person runs it), and the "provider is idle" trigger. [§7.49.306](implementation-plan.md#749306-the-work-that-waits-for-a-cheap-model) |
 | Project-fit detection | partly built | migration `0133` adds `projects.categories_json` and the `project_fit_decisions`/`project_fit_preferences` tables; `crates/store/src/project_fit.rs` decides whether a stated category fits a project (a project that declares nothing accepts any), names the projects that do declare it, and remembers a person's `allow` or `deny`. The chat route reads `x-aerie-category` beside `x-project`, refuses a misfit with the reason and the alternatives, and records the decision; `aerie-hub project set --category` declares a project's categories and `project fit check\|allow\|deny\|forget\|preferences\|decisions` is the surface. The card and the parked question are built: `GET`/`POST /project-fit` lists a waiting question and answers continue/allow/switch/deny/cancel, the chat request waits up to five minutes for it, and the window draws the card above the composer. Not built: other signals (a budget crossing, an account not mapped to the project) and the `propose_project_switch` tool. [§7.49.307](implementation-plan.md#749307-a-misfit-is-a-sentence-not-a-score), [§7.49.309](implementation-plan.md#749309-the-card-that-parks-a-request) |
 
-Not built, from the same design, and tracked in #45: the project-fit card and its answers, and subtask
-delegation with typed input and output. Each is a package rather than a defect, and none of them is
-claimed by a row above.
+Not built, from the same design, and tracked in #45: nothing is wholly absent; the remaining work is
+the named partials below.
 
-Ten of #45's sixteen packages have been built in full and are claimed by rows above: cost anomaly
+Eleven of #45's sixteen packages have been built in full and are claimed by rows above: cost anomaly
 detection, provider residency, context hygiene, the message queue, capability/quality/pins/budgets in
 routing, pricing metadata, the model picker with its reason, right-sizing suggestions, the security
-checklist, and the provider package — presets, custom URL, optional headers, encryption, connection
-test, discovery, and roles (§7.49.233 to §7.49.239, §7.49.298 to §7.49.301). Eleven are complete:
-the seven domain packs now include the wizard's question, the panel, and a task type that resolves to
-its template (§7.49.294, §7.49.303, §7.49.308). Five are partial: long-term memory has a store and
-three tools under Phase 7 with its embeddings, expiry, and window absent; key pools select, cap,
-quarantine, and attribute usage but do not quarantine a key automatically on a provider refusal or fail
-over inside one call (§7.49.304); latency classes are recorded and enforce a limit but have no window
-control (§7.49.305); the deferred queue has no window view and no interactive run after a promotion
-(§7.49.306); and project-fit detection, preferences, decisions, the card, and the parked question are
-built while the extra signals and the propose tool are not (§7.49.307, §7.49.309). #45's body is the view of what is left, not of what was missing
-in 2026-11-07.
+checklist, the provider package — presets, custom URL, optional headers, encryption, connection test,
+discovery, and roles — and the seven domain packs with their template (§7.49.233 to §7.49.239,
+§7.49.294 to §7.49.308). Six are partial: long-term memory's embeddings/expiry/window; key-pool
+auto-quarantine and failover; the latency window control; the deferred queue's window and interactive
+promotion; project-fit's extra signals and propose tool; and subtask delegation's tool, tree, and
+validation (§7.49.304 to §7.49.310). #45's body is the view of what is left, not of what was missing in
+2026-11-07.
 
 ## Phase 2 status
 

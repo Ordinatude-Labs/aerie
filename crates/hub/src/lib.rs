@@ -68,6 +68,7 @@ pub mod setup;
 pub mod shared_workspace;
 pub mod smtp;
 pub mod squad;
+pub mod subtask;
 pub mod tailscale;
 pub mod tasks;
 pub mod tls;
