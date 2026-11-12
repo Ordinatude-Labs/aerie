@@ -2969,6 +2969,7 @@ async fn hook<A: Api>(
 async fn tools_turn<A: Api>(
     state: &A,
     data_dir: Option<&std::path::Path>,
+    project: Option<&str>,
     destination: &Destination,
     bot_name: Option<&str>,
     body: &[u8],
@@ -3046,6 +3047,7 @@ async fn tools_turn<A: Api>(
         consent: std::time::Duration::from_secs(CARD_WAIT_SECS),
         timeout: std::time::Duration::from_secs(TOOL_TIMEOUT_SECS),
         delegation,
+        project: project.map(str::to_owned),
     };
     let tool_loop = crate::tools::Loop {
         config: &config,
@@ -3303,6 +3305,7 @@ async fn chat<A: Api>(
                 match tools_turn(
                     state,
                     options.data_dir.as_deref(),
+                    project.as_deref(),
                     &destination,
                     bot.as_deref(),
                     body,

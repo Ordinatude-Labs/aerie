@@ -53,6 +53,12 @@ pub fn risk_of(tool: &str) -> Why {
             class: RiskClass::R1,
             reason: "delegates one text task to a cheaper model",
         },
+        // A proposal is a row a person answers. It moves nothing by itself, but it changes what a
+        // person is asked to decide, so it is recorded like any other write inside the installation.
+        "propose_project_switch" => Why {
+            class: RiskClass::R1,
+            reason: "asks a person to move work to another project",
+        },
         // Outside the box, and work that runs with nobody watching.
         "run_host" => Why {
             class: RiskClass::R2,
@@ -216,6 +222,7 @@ mod tests {
             ("connector_read", RiskClass::R1),
             ("run", RiskClass::R1),
             ("run_subtask", RiskClass::R1),
+            ("propose_project_switch", RiskClass::R1),
             ("remember", RiskClass::R1),
             ("forget", RiskClass::R1),
             ("pin_memory", RiskClass::R1),
