@@ -29,6 +29,7 @@ import {
     ManageActiveRow,
     ManageAttentionRow,
     ManageCostRow,
+    ManageRunRow,
     ManageTeamRow,
 } from "manage.slint";
 
@@ -1565,6 +1566,7 @@ export component AppWindow inherits Window {
     in-out property <[ManageAgentRow]> manage-agents: [];
     in-out property <[ManageActiveRow]> manage-active: [];
     in-out property <[ManageAttentionRow]> manage-attention: [];
+    in-out property <[ManageRunRow]> manage-runs: [];
     in-out property <[ManageCostRow]> manage-costs: [];
     in-out property <string> manage-cost-total: "";
     in-out property <string> manage-cost-detail: "";
@@ -3143,6 +3145,7 @@ export component AppWindow inherits Window {
                 agents: root.manage-agents;
                 active: root.manage-active;
                 attention: root.manage-attention;
+                runs: root.manage-runs;
                 costs: root.manage-costs;
                 cost-total: root.manage-cost-total;
                 cost-detail: root.manage-cost-detail;

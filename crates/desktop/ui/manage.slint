@@ -47,6 +47,18 @@ export struct ManageActiveRow {
     state: string,
 }
 
+/// One run in the run history: a run_id, or a call that named none.
+export struct ManageRunRow {
+    name: string,
+    model: string,
+    agent: string,
+    duration: string,
+    tokens: string,
+    cost: string,
+    outcome: string,
+    detail: string,
+}
+
 /// One real condition a manager should look at. This surface does not invent queue or approval
 /// counts: an item is here only when the ledger says it.
 export struct ManageAttentionRow {
@@ -209,7 +221,7 @@ export component ManageView inherits Rectangle {
     // The range is the query parameter the hub resolved: `1h`, `24h`, or `7d`.
     in property <string> range: "1h";
     in property <string> range-label: "Last hour";
-    // 0 Overview, 1 Costs, 2 Team.
+    // 0 Overview, 1 Costs, 2 Runs, 3 Team.
     in property <int> tab: 0;
     // 0 agent, 1 model, 2 provider: the Costs grouping.
     in property <int> cost-group: 0;
@@ -219,6 +231,7 @@ export component ManageView inherits Rectangle {
     in property <[ManageAgentRow]> agents;
     in property <[ManageActiveRow]> active;
     in property <[ManageAttentionRow]> attention;
+    in property <[ManageRunRow]> runs;
     in property <[ManageCostRow]> costs;
     in property <string> cost-total: "";
     in property <string> cost-detail: "";
@@ -363,10 +376,16 @@ export component ManageView inherits Rectangle {
                     chosen => { root.tab-changed(1); }
                 }
                 ManageChoice {
-                    label: "Team";
+                    label: "Runs";
                     on: root.tab == 2;
                     width: 70px;
                     chosen => { root.tab-changed(2); }
+                }
+                ManageChoice {
+                    label: "Team";
+                    on: root.tab == 3;
+                    width: 70px;
+                    chosen => { root.tab-changed(3); }
                 }
                 Rectangle { horizontal-stretch: 1; }
                 if !root.compact && root.as-of != "" : Text {
@@ -619,13 +638,6 @@ export component ManageView inherits Rectangle {
                     }
                 }
 
-                ManageCard {
-                    title: "Runs";
-                    ManageEmpty {
-                        text: "Run history is next: this screen has no read-only run list yet, so no run rows are drawn.";
-                    }
-                }
-
                 Rectangle { height: 4px; }
             }
         }
@@ -750,8 +762,82 @@ export component ManageView inherits Rectangle {
             }
         }
 
-        // Team.
+        // Runs.
         if root.tab == 2 : ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                alignment: start;
+
+                ManageCard {
+                    title: "Runs";
+                    detail: "one row per run · a call with no run is labelled single call";
+                    if root.runs.length == 0 : ManageEmpty {
+                        text: "No run has a call in this range. The ledger writes a row when a model call starts.";
+                    }
+                    if root.runs.length > 0 : HorizontalLayout {
+                        height: 22px;
+                        spacing: 8px;
+                        Text { width: root.compact ? 92px : 120px; text: "RUN"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; }
+                        if !root.compact : Text { width: 110px; text: "AGENT"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; }
+                        Text { text: "MODEL"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; horizontal-stretch: 1; }
+                        Text { width: 64px; text: "DURATION"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; horizontal-alignment: right; }
+                        Text { width: root.compact ? 58px : 86px; text: "TOKENS"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; horizontal-alignment: right; }
+                        Text { width: 72px; text: "COST"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; horizontal-alignment: right; }
+                        Text { width: 64px; text: "OUTCOME"; color: #7d8a9c; font-size: 9px; font-weight: 700; letter-spacing: 1px; horizontal-alignment: right; }
+                    }
+                    for run in root.runs : Rectangle {
+                        height: 44px;
+                        border-radius: 6px;
+                        background: #0d141d;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                width: root.compact ? 92px : 120px;
+                                spacing: 0px;
+                                alignment: center;
+                                Text { text: run.name; color: #e2ebf7; font-size: 11px; font-weight: 700; overflow: elide; }
+                                Text { text: run.detail; color: #7d8a9c; font-size: 9px; overflow: elide; }
+                            }
+                            if !root.compact : Text {
+                                width: 110px;
+                                text: run.agent;
+                                color: #b9c7d9;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: run.model != "" ? run.model : "the router chooses";
+                                color: #a3adbb;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            Text { width: 64px; text: run.duration; color: #a3adbb; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                            Text { width: root.compact ? 58px : 86px; text: run.tokens; color: #a3adbb; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                            Text { width: 72px; text: run.cost; color: #d5e2f1; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                            Text {
+                                width: 64px;
+                                text: run.outcome;
+                                color: run.outcome == "failed" || run.outcome == "refused" ? #ffb4b4 : (run.outcome == "running" ? #a7f3d0 : #a3adbb);
+                                font-size: 11px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 4px; }
+            }
+        }
+
+        // Team.
+        if root.tab == 3 : ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 padding: 12px;

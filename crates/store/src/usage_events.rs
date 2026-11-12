@@ -184,6 +184,43 @@ pub struct GroupBucket {
     pub totals: Totals,
 }
 
+/// One run's totals, as the dashboard's Runs table reads them.
+///
+/// A run is the calls that share a `run_id`. A call with no `run_id` is a run of one: it is grouped
+/// under its own row and marked [`RunBucket::synthetic`], so the table can label it "single call"
+/// rather than inventing a run identifier.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunBucket {
+    /// The run identifier, or the call's own identifier for a call that named no run.
+    pub run_id: String,
+    /// True when the run identifier is synthetic because the row had none.
+    pub synthetic: bool,
+    /// The bot that made the calls, or an empty string when they named none.
+    pub bot_id: String,
+    /// The model the calls used, or an empty string when they named none.
+    pub model: String,
+    /// The provider the calls went to.
+    pub provider: String,
+    /// The calls in the run.
+    pub calls: i64,
+    /// Input tokens across the run.
+    pub input_tokens: i64,
+    /// Output tokens across the run.
+    pub output_tokens: i64,
+    /// Millionths of a dollar across the run.
+    pub cost_micros: i64,
+    /// Calls an unpriced model answered, whose cost is zero because it is not known.
+    pub unpriced_calls: i64,
+    /// When the first call started.
+    pub started_at: i64,
+    /// When the last call finished, or `None` while any call is running.
+    pub finished_at: Option<i64>,
+    /// `running`, `failed`, `refused`, or `done`, in that order of precedence.
+    pub status: String,
+    /// True when any call in the run has no price.
+    pub unpriced: bool,
+}
+
 /// Validates the numbers a caller supplies.
 ///
 /// A negative count is not a count, and two counts that cannot be added are a value the aggregates
@@ -597,6 +634,71 @@ pub async fn active(pool: &AnyPool) -> Result<Vec<UsageEvent>> {
     .await
 }
 
+/// Returns recent runs, newest first, one row per `run_id`.
+///
+/// A call that named no run is its own run of one: grouping by `COALESCE(run_id, id)` keeps such a
+/// call separate instead of folding every unattributed call into one invented run. The caller can
+/// tell the two apart with [`RunBucket::synthetic`].
+///
+/// The status of a run is the most serious state any of its calls reached: a run with one failed
+/// call is failed even when its other calls finished. A run with a call still running is running.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn by_run(pool: &AnyPool, from: i64, to: i64, limit: i64) -> Result<Vec<RunBucket>> {
+    let rows = sqlx::query(
+        "SELECT COALESCE(run_id, id) AS run_key, \
+         (CASE WHEN run_id IS NULL THEN 1 ELSE 0 END) AS synthetic, \
+         COALESCE(MIN(bot_id), '') AS bot_id, \
+         COALESCE(MIN(model), '') AS model, \
+         COALESCE(MIN(provider), '') AS provider, \
+         COUNT(*) AS calls, \
+         CAST(COALESCE(SUM(input_tokens), 0) AS BIGINT) AS input_tokens, \
+         CAST(COALESCE(SUM(output_tokens), 0) AS BIGINT) AS output_tokens, \
+         CAST(COALESCE(SUM(cost_micros), 0) AS BIGINT) AS cost_micros, \
+         CAST(COALESCE(SUM(CASE WHEN estimated = 1 AND cost_micros = 0 THEN 1 ELSE 0 END), 0) \
+              AS BIGINT) AS unpriced_calls, \
+         MIN(started_at) AS started_at, \
+         CASE WHEN SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) > 0 THEN NULL \
+              ELSE MAX(finished_at) END AS finished_at, \
+         CASE WHEN SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) > 0 THEN 'running' \
+              WHEN SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) > 0 THEN 'failed' \
+              WHEN SUM(CASE WHEN status = 'refused' THEN 1 ELSE 0 END) > 0 THEN 'refused' \
+              ELSE 'done' END AS status \
+         FROM usage_events WHERE started_at >= $1 AND started_at < $2 \
+         GROUP BY run_id, COALESCE(run_id, id) \
+         ORDER BY started_at DESC, run_key DESC LIMIT $3",
+    )
+    .bind(from)
+    .bind(to)
+    .bind(limit.clamp(1, 500))
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let synthetic: i64 = row.try_get("synthetic")?;
+            let unpriced_calls: i64 = row.try_get("unpriced_calls")?;
+            Ok(RunBucket {
+                run_id: row.try_get("run_key")?,
+                synthetic: synthetic != 0,
+                bot_id: row.try_get("bot_id")?,
+                model: row.try_get("model")?,
+                provider: row.try_get("provider")?,
+                calls: row.try_get("calls")?,
+                input_tokens: row.try_get("input_tokens")?,
+                output_tokens: row.try_get("output_tokens")?,
+                cost_micros: row.try_get("cost_micros")?,
+                unpriced_calls,
+                started_at: row.try_get("started_at")?,
+                finished_at: row.try_get("finished_at")?,
+                status: row.try_get("status")?,
+                unpriced: unpriced_calls > 0,
+            })
+        })
+        .collect()
+}
+
 /// Returns every call of one run, oldest first.
 ///
 /// This is the selected node's context and cost. The caller sums the rows with [`totals_of`] when it
@@ -899,6 +1001,110 @@ mod tests {
         assert_eq!(run_totals.cost_micros, 100);
         assert_eq!(run_totals.tokens(), 330);
         assert_eq!(totals(store.pool(), 0, 10).await.unwrap().calls, 3);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn recent_runs_group_by_run_and_label_a_call_with_no_run() {
+        let store = store().await;
+        let mut first = new("run-a", "builder", "qwen");
+        first.started_at = 10;
+        first.finished_at = Some(12);
+        first.input_tokens = 100;
+        first.output_tokens = 10;
+        first.cost_micros = 40;
+        record(store.pool(), &first).await.unwrap();
+        let mut second = new("run-a", "builder", "qwen");
+        second.started_at = 11;
+        second.finished_at = Some(13);
+        second.input_tokens = 200;
+        second.output_tokens = 20;
+        second.cost_micros = 60;
+        record(store.pool(), &second).await.unwrap();
+        // A call that named no run is its own run, not part of a made-up one.
+        let mut single = new("unused", "reviewer", "unknown");
+        single.run_id = None;
+        single.started_at = 14;
+        single.finished_at = Some(15);
+        single.input_tokens = 30;
+        single.output_tokens = 3;
+        single.cost_micros = 0;
+        single.estimated = true;
+        let single = record(store.pool(), &single).await.unwrap();
+
+        let runs = by_run(store.pool(), 0, 100, 10).await.unwrap();
+        assert_eq!(runs.len(), 2);
+        let run = runs.iter().find(|run| run.run_id == "run-a").unwrap();
+        assert!(!run.synthetic);
+        assert_eq!(run.calls, 2);
+        assert_eq!(run.input_tokens, 300);
+        assert_eq!(run.output_tokens, 30);
+        assert_eq!(run.cost_micros, 100);
+        assert_eq!(run.started_at, 10);
+        assert_eq!(run.finished_at, Some(13));
+        assert_eq!(run.status, "done");
+        let lone = runs.iter().find(|run| run.run_id == single.id).unwrap();
+        assert!(lone.synthetic);
+        assert_eq!(lone.calls, 1);
+        assert_eq!(lone.bot_id, "reviewer");
+        assert!(lone.unpriced);
+        assert_eq!(lone.unpriced_calls, 1);
+        // Newest first.
+        assert_eq!(runs[0].run_id, single.id);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_running_run_says_running_and_a_failed_one_outranks_a_done_one() {
+        let store = store().await;
+        let mut done = new("run-b", "builder", "qwen");
+        done.started_at = 20;
+        done.finished_at = Some(21);
+        record(store.pool(), &done).await.unwrap();
+        let mut failed = new("run-b", "builder", "qwen");
+        failed.status = "failed";
+        failed.started_at = 21;
+        failed.finished_at = Some(22);
+        record(store.pool(), &failed).await.unwrap();
+
+        let mut estimate = new("run-c", "builder", "qwen");
+        estimate.status = "running";
+        estimate.started_at = 30;
+        estimate.finished_at = None;
+        estimate.input_tokens = 1_000;
+        estimate.estimated = true;
+        let running = record(store.pool(), &estimate).await.unwrap();
+        assert_eq!(active(store.pool()).await.unwrap().len(), 1);
+
+        let runs = by_run(store.pool(), 0, 100, 10).await.unwrap();
+        let failed_run = runs.iter().find(|run| run.run_id == "run-b").unwrap();
+        assert_eq!(failed_run.status, "failed");
+        let running_run = runs.iter().find(|run| run.run_id == "run-c").unwrap();
+        assert_eq!(running_run.status, "running");
+        assert_eq!(running_run.finished_at, None);
+        assert_eq!(running_run.input_tokens, 1_000);
+
+        // Finishing the same row keeps one run row and no duplicate.
+        finish(
+            store.pool(),
+            &running.id,
+            &Finish {
+                input_tokens: 1_200,
+                output_tokens: 100,
+                cost_micros: 5,
+                estimated: false,
+                status: "done",
+                finished_at: Some(31),
+            },
+        )
+        .await
+        .unwrap();
+        let runs = by_run(store.pool(), 0, 100, 10).await.unwrap();
+        let run = runs.iter().find(|run| run.run_id == "run-c").unwrap();
+        assert_eq!(run.calls, 1);
+        assert_eq!(run.status, "done");
+        assert_eq!(run.finished_at, Some(31));
+        assert!(active(store.pool()).await.unwrap().is_empty());
         store.close().await;
     }
 

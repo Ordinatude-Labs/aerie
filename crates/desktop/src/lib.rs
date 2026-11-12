@@ -275,9 +275,9 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_settings(&window, &address, &providers);
         wire_management(&window, &address);
         // The hub view is a projection of the same data, so it is wired beside the surfaces it reads.
-        wire_hub(&window, &address, &workspace);
+        let _hub_timer = wire_hub(&window, &address, &workspace);
         // Manage is read-only and exists only while the manager dashboard switch is on.
-        wire_manage(&window, &address, &workspace);
+        let _manage_timer = wire_manage(&window, &address, &workspace);
         // The name is the one the hub stores, so the tray and the title cannot disagree.
         //
         // A session with no tray host is a normal session, so the answer is logged and nothing
@@ -5669,6 +5669,22 @@ fn paint_manage_overview(
             .into(),
         },
         ManageKpi {
+            label: "Queue · approvals".into(),
+            value: format!("{} / {}", overview.queue_depth, overview.approvals_pending).into(),
+            detail: format!(
+                "{} message{} waiting · {} approval{} pending",
+                overview.queue_depth,
+                if overview.queue_depth == 1 { "" } else { "s" },
+                overview.approvals_pending,
+                if overview.approvals_pending == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            )
+            .into(),
+        },
+        ManageKpi {
             label: "Calls".into(),
             value: totals.calls.to_string().into(),
             detail: if totals.unpriced_calls > 0 {
@@ -5857,6 +5873,30 @@ fn paint_manage_overview(
     window.set_manage_active(slint::ModelRc::new(slint::VecModel::from(calls)));
 
     let mut attention: Vec<ManageAttentionRow> = Vec::new();
+    if overview.approvals_pending > 0 {
+        attention.push(ManageAttentionRow {
+            title: "Approvals waiting".into(),
+            detail: format!(
+                "{} approval{} usable now. The dashboard cannot approve one; the decision belongs where the action is.",
+                overview.approvals_pending,
+                if overview.approvals_pending == 1 { "" } else { "s" }
+            )
+            .into(),
+            tone: "warn".into(),
+        });
+    }
+    if overview.queue_depth > 0 {
+        attention.push(ManageAttentionRow {
+            title: "Messages queued".into(),
+            detail: format!(
+                "{} message{} waiting behind a running turn.",
+                overview.queue_depth,
+                if overview.queue_depth == 1 { "" } else { "s" }
+            )
+            .into(),
+            tone: "info".into(),
+        });
+    }
     if totals.unpriced_calls > 0 {
         attention.push(ManageAttentionRow {
             title: "Calls without a price".into(),
@@ -5982,6 +6022,72 @@ fn paint_manage_costs(
     window.set_manage_costs(slint::ModelRc::new(slint::VecModel::from(rows)));
 }
 
+/// Draws the Runs table from the ledger's run history.
+///
+/// A call that named no run is labelled "single call"; it is not given an invented run name. A
+/// running row shows its elapsed time against the read's clock, and its cost stays an estimate.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_manage_runs(window: &AppWindow, runs: &hub::UsageRuns, bots: &[hub::BotInfo], now: i64) {
+    let rows: Vec<ManageRunRow> = runs
+        .runs
+        .iter()
+        .map(|run| {
+            let name = if run.synthetic {
+                "single call".to_owned()
+            } else {
+                let short: String = run.run_id.chars().take(8).collect();
+                if run.run_id.chars().count() > 8 {
+                    format!("{short}…")
+                } else {
+                    short
+                }
+            };
+            let end = if run.finished_at > 0 {
+                run.finished_at
+            } else {
+                now
+            };
+            let cost = if run.cost_micros == 0 && (run.unpriced || run.unpriced_calls > 0) {
+                "unpriced".to_owned()
+            } else {
+                fmt_money(run.cost_micros)
+            };
+            let detail = if run.synthetic {
+                format!(
+                    "no run id · {} · started {} UTC",
+                    if run.calls == 1 {
+                        "1 call".to_owned()
+                    } else {
+                        format!("{} calls", run.calls)
+                    },
+                    utc_clock(run.started_at)
+                )
+            } else {
+                format!(
+                    "{} · started {} UTC",
+                    if run.calls == 1 {
+                        "1 call".to_owned()
+                    } else {
+                        format!("{} calls", run.calls)
+                    },
+                    utc_clock(run.started_at)
+                )
+            };
+            ManageRunRow {
+                name: name.into(),
+                model: run.model.clone().into(),
+                agent: manage_bot_name(&run.bot_id, bots).into(),
+                duration: fmt_elapsed(end.saturating_sub(run.started_at).max(0)).into(),
+                tokens: fmt_tokens(run.tokens()).into(),
+                cost: cost.into(),
+                outcome: run.status.clone().into(),
+                detail: detail.into(),
+            }
+        })
+        .collect();
+    window.set_manage_runs(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
 /// Draws the Team view. V1 has one owner and the installation's agents; no member is invented.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo]) {
@@ -6090,6 +6196,7 @@ fn load_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<
     std::thread::spawn(move || {
         let overview = block_on(hub::usage_overview(&address, &range));
         let costs = block_on(hub::usage_grouped(&address, &range, &group));
+        let runs = block_on(hub::usage_runs(&address, &range));
         let now = aerie_core::now_unix();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(window) = weak.upgrade() else {
@@ -6118,15 +6225,35 @@ fn load_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<
                     }
                 }
             }
+            match runs {
+                Ok(runs) => paint_manage_runs(&window, &runs, &bots, now),
+                Err(error) => {
+                    window.set_manage_runs(slint::ModelRc::new(slint::VecModel::from(Vec::<
+                        ManageRunRow,
+                    >::new(
+                    ))));
+                    if window.get_manage_message().is_empty() {
+                        window.set_manage_message(error.message().into());
+                    }
+                }
+            }
             paint_manage_team(&window, &bots);
             window.set_manage_as_of(format!("read-only · updated {} UTC", utc_clock(now)).into());
         });
     });
 }
 
-/// Connects the Manage view to the window and the ledger.
+/// Connects the Manage view to the window and the ledger, and keeps it current while it is open.
+///
+/// The timer is returned because a Slint timer stops when it is dropped: the caller keeps it for
+/// the life of the window. A tick while Manage is closed does nothing, so a hidden surface makes no
+/// request (the rule the hub view follows too).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn wire_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+fn wire_manage(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) -> std::rc::Rc<slint::Timer> {
     window.on_manage_open_request({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6188,7 +6315,7 @@ fn wire_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            window.set_manage_tab(tab.clamp(0, 2));
+            window.set_manage_tab(tab.clamp(0, 3));
             // Entering Costs re-reads the selected grouping, so a tab is never stale against the
             // range it is labelled with.
             load_manage(&window, &slot, &workspace);
@@ -6208,6 +6335,28 @@ fn wire_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<
             load_manage(&window, &slot, &workspace);
         }
     });
+
+    // The ledger changes while a call runs. A five-second tick is the same fallback the design
+    // names, and it does nothing while the surface is closed.
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    {
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_secs(5),
+            move || {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.get_manage_open() {
+                    load_manage(&window, &slot, &workspace);
+                }
+            },
+        );
+    }
+    timer
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -6314,7 +6463,11 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
 /// machine list the window already holds. There is no timer: the map is static when idle, and a bot
 /// added, a reply that arrives, or a camera movement is what repaints it.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn wire_hub(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+fn wire_hub(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) -> std::rc::Rc<slint::Timer> {
     window.on_hub_open_request({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6491,6 +6644,48 @@ fn wire_hub(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mut
             paint_hub(&window, &workspace);
         }
     });
+
+    // A running call's badge has to move while it runs: the ledger is re-read every five seconds,
+    // and only while the map is open. Finishing the call replaces the estimate in the same row, so
+    // the next tick shows the provider's numbers.
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    {
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_secs(5),
+            move || {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if !window.get_hub_open() {
+                    return;
+                }
+                let address = slot.lock().expect("the address lock").address.clone();
+                if address.is_empty() {
+                    return;
+                }
+                let weak = weak.clone();
+                let workspace = Arc::clone(&workspace);
+                std::thread::spawn(move || {
+                    let outcome = block_on(hub::usage_overview(&address, "1h"));
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(window) = weak.upgrade() else {
+                            return;
+                        };
+                        {
+                            let mut state = workspace.lock().expect("the workspace lock");
+                            state.hub_usage = outcome.ok();
+                        }
+                        paint_hub(&window, &workspace);
+                    });
+                });
+            },
+        );
+    }
+    timer
 }
 
 /// Runs one future to completion on the window's current thread.

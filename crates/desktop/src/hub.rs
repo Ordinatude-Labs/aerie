@@ -2949,6 +2949,64 @@ pub struct UsageOverview {
     pub agents: Vec<UsageGroup>,
     /// Calls still running.
     pub active: Vec<UsageActive>,
+    /// Messages waiting behind a turn for the installation's owner.
+    pub queue_depth: i64,
+    /// Approvals usable now, waiting on a person.
+    pub approvals_pending: i64,
+}
+
+/// One run in the dashboard's run history.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageRun {
+    /// The run identifier, or the call's own identifier when the row named no run.
+    pub run_id: String,
+    /// True when the identifier is synthetic because the call had no run.
+    pub synthetic: bool,
+    /// The bot that made the calls.
+    pub bot_id: String,
+    /// The model the calls used.
+    pub model: String,
+    /// The provider the calls went to.
+    pub provider: String,
+    /// The calls in the run.
+    pub calls: i64,
+    /// Input tokens.
+    pub input_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
+    /// Millionths of a dollar.
+    pub cost_micros: i64,
+    /// Calls with no price.
+    pub unpriced_calls: i64,
+    /// True when any call has no price.
+    pub unpriced: bool,
+    /// When the first call started.
+    pub started_at: i64,
+    /// When the last call finished, or zero while the run is running.
+    pub finished_at: i64,
+    /// `running`, `failed`, `refused`, or `done`.
+    pub status: String,
+}
+
+impl UsageRun {
+    /// Input and output together.
+    #[must_use]
+    pub fn tokens(&self) -> i64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// The dashboard's Runs read.
+#[derive(Clone, Debug, Default)]
+pub struct UsageRuns {
+    /// The range the hub resolved.
+    pub range: String,
+    /// Start, inclusive.
+    pub from: i64,
+    /// End, exclusive.
+    pub to: i64,
+    /// Newest first.
+    pub runs: Vec<UsageRun>,
 }
 
 /// The grouped Costs read.
@@ -3137,6 +3195,57 @@ pub async fn usage_overview(address: &str, range: &str) -> Result<UsageOverview>
                         cost_micros: row["cost_micros"].as_i64().unwrap_or(0),
                         estimated: row["estimated"].as_bool().unwrap_or(true),
                         started_at: row["started_at"].as_i64().unwrap_or(0),
+                        status: row["status"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        queue_depth: parsed["queue_depth"].as_i64().unwrap_or(0),
+        approvals_pending: parsed["approvals_pending"].as_i64().unwrap_or(0),
+    })
+}
+
+/// Reads the manager dashboard's run history.
+///
+/// The route is behind the dashboard switch, like the overview, so a hub whose manager has not
+/// enabled it answers not-found and this returns that sentence rather than an empty table.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn usage_runs(address: &str, range: &str) -> Result<UsageRuns> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/runs?range={range}");
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the runs: {e}")))?;
+    Ok(UsageRuns {
+        range: parsed["range"].as_str().unwrap_or(range).to_owned(),
+        from: parsed["from"].as_i64().unwrap_or(0),
+        to: parsed["to"].as_i64().unwrap_or(0),
+        runs: parsed["runs"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| UsageRun {
+                        run_id: row["run_id"].as_str().unwrap_or_default().to_owned(),
+                        synthetic: row["synthetic"].as_bool().unwrap_or(false),
+                        bot_id: row["bot_id"].as_str().unwrap_or_default().to_owned(),
+                        model: row["model"].as_str().unwrap_or_default().to_owned(),
+                        provider: row["provider"].as_str().unwrap_or_default().to_owned(),
+                        calls: row["calls"].as_i64().unwrap_or(0),
+                        input_tokens: row["input_tokens"].as_i64().unwrap_or(0),
+                        output_tokens: row["output_tokens"].as_i64().unwrap_or(0),
+                        cost_micros: row["cost_micros"].as_i64().unwrap_or(0),
+                        unpriced_calls: row["unpriced_calls"].as_i64().unwrap_or(0),
+                        unpriced: row["unpriced"].as_bool().unwrap_or(false),
+                        started_at: row["started_at"].as_i64().unwrap_or(0),
+                        finished_at: row["finished_at"].as_i64().unwrap_or(0),
                         status: row["status"].as_str().unwrap_or_default().to_owned(),
                     })
                     .collect()

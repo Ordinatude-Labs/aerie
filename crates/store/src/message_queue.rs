@@ -299,6 +299,25 @@ pub async fn waiting(pool: &AnyPool, conversation_id: &str) -> Result<i64> {
     .await?)
 }
 
+/// Returns how many messages one person has waiting across every conversation.
+///
+/// The queue is per conversation, but the dashboard's attention card asks about the installation's
+/// owner: a message waiting behind a turn is work the manager cannot see otherwise. A conversation
+/// identifier is not required because the row already names the person who wrote it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn waiting_for(pool: &AnyPool, user_id: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM message_queue WHERE user_id = $1 \
+         AND state IN ('pending', 'steering')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 fn row_to_queued(row: &sqlx::any::AnyRow) -> Result<Queued> {
     let state: String = row.try_get("state")?;
     Ok(Queued {
@@ -381,6 +400,29 @@ mod tests {
             "{}",
             refused.message()
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_owner_s_waiting_count_spans_every_conversation() {
+        let store = crate::Store::open_memory().await.unwrap();
+        enqueue(store.pool(), "conv-1", "owner", "one")
+            .await
+            .unwrap();
+        enqueue(store.pool(), "conv-2", "owner", "two")
+            .await
+            .unwrap();
+        enqueue(store.pool(), "conv-2", "someone-else", "not the owner")
+            .await
+            .unwrap();
+        assert_eq!(waiting_for(store.pool(), "owner").await.unwrap(), 2);
+        assert_eq!(waiting_for(store.pool(), "someone-else").await.unwrap(), 1);
+        // A sent or cancelled message no longer waits.
+        let id = enqueue(store.pool(), "conv-1", "owner", "three")
+            .await
+            .unwrap();
+        cancel(store.pool(), "conv-1", &id).await.unwrap();
+        assert_eq!(waiting_for(store.pool(), "owner").await.unwrap(), 2);
         store.close().await;
     }
 

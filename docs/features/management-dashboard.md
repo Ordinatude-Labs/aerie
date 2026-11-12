@@ -1,7 +1,7 @@
 # Management dashboard and cost telemetry
 
-Status: partly built. Overview, Costs, Team, the range control, and the manager switches are in the
-window; run history, queue/approval counts, member roles, and CSV are not yet.
+Status: partly built. Overview, Costs, Team, Runs, the range control, and the manager switches are in the
+window; member roles and CSV are not yet.
 
 The hub view answers "what is happening now?" The management dashboard answers "what did it cost, who
 is doing what, and is the work healthy?" It is a read-only surface for the owner, and later for a
@@ -183,9 +183,11 @@ owner opens Settings → Management.
 
 ## Data access
 
-- `GET /window/overview?range=1h|24h|7d` — KPIs, hour buckets, top agents, attention items.
+- `GET /window/overview?range=1h|24h|7d` — KPIs, hour buckets, top agents, attention items, and the
+  `queue_depth`/`approvals_pending` counts the attention area reads.
 - `GET /window/usage?range=…&group=agent|user|model|provider|hour` — grouped totals.
-- `GET /window/runs?range=…` — run rows with cost and outcome.
+- `GET /window/runs?range=…` — run rows with cost and outcome, grouped by `run_id`; a call with no
+  run id is returned as its own `synthetic` row so the table can label it "single call".
 - `GET /window/team` — members, roles, agents; empty or owner-only until teams are built.
 - All loopback reads, the same rule as the other window surfaces. No write route is added.
 - A team role decides whether a person may see another person's spend. The default is aggregate

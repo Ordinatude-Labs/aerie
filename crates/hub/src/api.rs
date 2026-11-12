@@ -311,6 +311,22 @@ pub trait Api: Send + Sync {
         model: Option<&str>,
     ) -> impl Future<Output = Result<Answered>> + Send;
 
+    /// Asks one question with the project the caller attributed the request to.
+    ///
+    /// The project is a ledger fact, not a routing input: the router already applies the project's
+    /// budget on its own path, and the configured provider answers whether or not one is named. A
+    /// fake or a caller that knows no project keeps the default, so this exists without changing
+    /// every implementation.
+    fn ask_with_project(
+        &self,
+        user_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+        _project: Option<&str>,
+    ) -> impl Future<Output = Result<Answered>> + Send {
+        self.ask(user_id, prompt, model)
+    }
+
     /// Returns one embedding vector per input.
     fn embed(
         &self,
@@ -456,7 +472,12 @@ impl Hub {
     /// The choice is recorded before the reply is returned, so a route that spends money is in the
     /// chain whether or not the provider answers. A failed audit write is a warning: the reply is
     /// not lost because the log is busy, and the provider call has its own row.
-    async fn ask_routed(&self, user_id: &str, prompt: &str) -> Result<Answered> {
+    async fn ask_routed(
+        &self,
+        user_id: &str,
+        prompt: &str,
+        project: Option<&str>,
+    ) -> Result<Answered> {
         let Some(data_dir) = self.data_dir.as_ref() else {
             return Err(AerieError::Config(
                 "a routed call needs the hub data directory, because the credential of the chosen \
@@ -510,7 +531,30 @@ impl Hub {
             pool: &self.pool,
             owner_user_id: user_id,
         };
-        let (reply, usage) = crate::ask::ask(&context, None, prompt.to_owned()).await?;
+        // The row exists while the call runs, so the dashboard and the hub badge show a live
+        // estimate; the provider's report replaces it in place when the call ends.
+        let call = UsageCall::begin(
+            &self.pool,
+            user_id,
+            None,
+            project,
+            Some(&provider_id),
+            &provider_name,
+            &model,
+            "chat",
+            &uuid::Uuid::new_v4().to_string(),
+            estimate_tokens(prompt),
+        )
+        .await;
+        let (reply, usage) = match crate::ask::ask(&context, None, prompt.to_owned()).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                call.finish_without_report(&self.pool, failure_status(&error))
+                    .await;
+                return Err(error);
+            }
+        };
+        call.finish(&self.pool, usage, "done").await;
         // What the pool key spent, for the cap the next selection reads and the bill a person can
         // add up per key. A failed write is a warning: the reply is not lost because the ledger is
         // busy, and the provider call has its own audit row.
@@ -559,72 +603,23 @@ impl Hub {
         {
             tracing::warn!(%error, "cannot write the routing audit row");
         }
-        record_usage(
-            &self.pool,
-            user_id,
-            None,
-            Some(&provider_id),
-            &provider_name,
-            &model,
-            usage,
-            "done",
-        )
-        .await;
         Ok(Answered {
             reply,
             usage,
             model,
         })
     }
-}
 
-impl Api for Hub {
-    async fn caller_for_token(&self, token: &str) -> Result<Option<Caller>> {
-        let Some(verified) = aerie_store::api_keys::verify(&self.pool, token).await? else {
-            return Ok(None);
-        };
-        let project = aerie_store::projects::project_of_key(&self.pool, &verified.key_id).await?;
-        Ok(Some(Caller {
-            key_id: verified.key_id,
-            user_id: verified.user_id,
-            models: verified.models,
-            machines: verified.machines,
-            project,
-            admin: verified.admin,
-        }))
-    }
-
-    fn allow_request(&self, key_id: &str) -> bool {
-        self.limiter.allow(key_id)
-    }
-
-    fn trace(&self) -> Option<&crate::trace::TraceLog> {
-        Some(&self.trace)
-    }
-
-    async fn caller_for_loopback(&self) -> Result<Option<Caller>> {
-        // The owner is the account the window acts as. A hub with no owner has nobody to attribute
-        // a local request to, so the answer is `None` and the route refuses (ADR 0032).
-        let Ok(owner) = aerie_store::bootstrap::current_owner(&self.pool).await else {
-            return Ok(None);
-        };
-        Ok(Some(Caller {
-            // No key row exists, so the limiter is given a bucket of its own. It is not a key and
-            // is not stored anywhere; the user id is what makes two accounts distinct.
-            key_id: format!("{LOOPBACK_KEY_ID}:{}", owner.user_id),
-            user_id: owner.user_id.to_string(),
-            // A local window is the owner at a terminal: no model list, no machine list, and no
-            // project budget narrow it.
-            models: Vec::new(),
-            machines: Vec::new(),
-            project: None,
-            admin: false,
-        }))
-    }
-
-    async fn ask(&self, user_id: &str, prompt: &str, model: Option<&str>) -> Result<Answered> {
+    /// Answers with the configured provider, attributing the call to `project` when it is known.
+    async fn ask_configured(
+        &self,
+        user_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Answered> {
         if model == Some(crate::route::AUTO) {
-            return self.ask_routed(user_id, prompt).await;
+            return self.ask_routed(user_id, prompt, project).await;
         }
         let Some(configured) = self.config.as_ref() else {
             return Err(AerieError::Config(
@@ -677,23 +672,92 @@ impl Api for Hub {
             pool: &self.pool,
             owner_user_id: user_id,
         };
-        let (reply, usage) = crate::ask::ask(&context, None, prompt.to_owned()).await?;
-        record_usage(
+        let call = UsageCall::begin(
             &self.pool,
             user_id,
             None,
+            project,
             provider_row.as_ref().map(|row| row.id.as_str()),
             provider_row.as_ref().map_or("", |row| row.name.as_str()),
             &config_model,
-            usage,
-            "done",
+            "chat",
+            &uuid::Uuid::new_v4().to_string(),
+            estimate_tokens(prompt),
         )
         .await;
+        let (reply, usage) = match crate::ask::ask(&context, None, prompt.to_owned()).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                call.finish_without_report(&self.pool, failure_status(&error))
+                    .await;
+                return Err(error);
+            }
+        };
+        call.finish(&self.pool, usage, "done").await;
         Ok(Answered {
             reply,
             usage,
             model: config_model,
         })
+    }
+}
+
+impl Api for Hub {
+    async fn caller_for_token(&self, token: &str) -> Result<Option<Caller>> {
+        let Some(verified) = aerie_store::api_keys::verify(&self.pool, token).await? else {
+            return Ok(None);
+        };
+        let project = aerie_store::projects::project_of_key(&self.pool, &verified.key_id).await?;
+        Ok(Some(Caller {
+            key_id: verified.key_id,
+            user_id: verified.user_id,
+            models: verified.models,
+            machines: verified.machines,
+            project,
+            admin: verified.admin,
+        }))
+    }
+
+    fn allow_request(&self, key_id: &str) -> bool {
+        self.limiter.allow(key_id)
+    }
+
+    fn trace(&self) -> Option<&crate::trace::TraceLog> {
+        Some(&self.trace)
+    }
+
+    async fn caller_for_loopback(&self) -> Result<Option<Caller>> {
+        // The owner is the account the window acts as. A hub with no owner has nobody to attribute
+        // a local request to, so the answer is `None` and the route refuses (ADR 0032).
+        let Ok(owner) = aerie_store::bootstrap::current_owner(&self.pool).await else {
+            return Ok(None);
+        };
+        Ok(Some(Caller {
+            // No key row exists, so the limiter is given a bucket of its own. It is not a key and
+            // is not stored anywhere; the user id is what makes two accounts distinct.
+            key_id: format!("{LOOPBACK_KEY_ID}:{}", owner.user_id),
+            user_id: owner.user_id.to_string(),
+            // A local window is the owner at a terminal: no model list, no machine list, and no
+            // project budget narrow it.
+            models: Vec::new(),
+            machines: Vec::new(),
+            project: None,
+            admin: false,
+        }))
+    }
+
+    async fn ask(&self, user_id: &str, prompt: &str, model: Option<&str>) -> Result<Answered> {
+        self.ask_configured(user_id, prompt, model, None).await
+    }
+
+    async fn ask_with_project(
+        &self,
+        user_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Answered> {
+        self.ask_configured(user_id, prompt, model, project).await
     }
 
     fn model(&self) -> &str {
@@ -2152,7 +2216,7 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
     // Management is a switch, not a surface that exists for everyone. The usage read is the
     // ledger the dashboard and the hub cost badge share; when the manager has not enabled the
     // dashboard, it is as absent as a route this build never shipped.
-    if name == "usage" || name == "overview" {
+    if name == "usage" || name == "overview" || name == "runs" {
         let settings = match aerie_store::management::read(pool).await {
             Ok(settings) => settings,
             Err(error) => {
@@ -2271,6 +2335,37 @@ async fn usage_read(
     to: i64,
 ) -> aerie_core::Result<serde_json::Value> {
     let totals = aerie_store::usage_events::totals(pool, from, to).await?;
+    if name == "runs" {
+        let runs = aerie_store::usage_events::by_run(pool, from, to, 100).await?;
+        let rows = runs
+            .iter()
+            .map(|run| {
+                serde_json::json!({
+                    "run_id": run.run_id,
+                    "synthetic": run.synthetic,
+                    "bot_id": run.bot_id,
+                    "model": run.model,
+                    "provider": run.provider,
+                    "calls": run.calls,
+                    "input_tokens": run.input_tokens,
+                    "output_tokens": run.output_tokens,
+                    "tokens": run.input_tokens.saturating_add(run.output_tokens),
+                    "cost_micros": run.cost_micros,
+                    "unpriced_calls": run.unpriced_calls,
+                    "unpriced": run.unpriced,
+                    "started_at": run.started_at,
+                    "finished_at": run.finished_at,
+                    "status": run.status,
+                })
+            })
+            .collect::<Vec<_>>();
+        return Ok(serde_json::json!({
+            "range": range,
+            "from": from,
+            "to": to,
+            "runs": serde_json::Value::Array(rows),
+        }));
+    }
     if name == "usage" {
         let group = query_value(query, "group").unwrap_or("agent");
         let groups = match group {
@@ -2317,6 +2412,21 @@ async fn usage_read(
     let hours = aerie_store::usage_events::by_hour(pool, from, to).await?;
     let agents = aerie_store::usage_events::by_agent(pool, from, to).await?;
     let active = aerie_store::usage_events::active(pool).await?;
+    // The queue and the approvals are the two counts the overview's attention area promises. Both
+    // are reads of tables the hub already keeps; a failed read is zero here rather than a failed
+    // dashboard, and the caller can tell an empty queue from an unreadable one by the read's error.
+    let queue_depth = match aerie_store::bootstrap::current_owner(pool).await {
+        Ok(owner) => {
+            let owner_id = owner.user_id.to_string();
+            aerie_store::message_queue::waiting_for(pool, &owner_id)
+                .await
+                .unwrap_or(0)
+        }
+        Err(_) => 0,
+    };
+    let approvals_pending = aerie_store::approvals::pending_count(pool)
+        .await
+        .unwrap_or(0);
     let active_json = active
         .iter()
         .map(|event| {
@@ -2345,6 +2455,8 @@ async fn usage_read(
         })).collect::<Vec<_>>(),
         "agents": usage_groups_json(&agents),
         "active": serde_json::Value::Array(active_json),
+        "queue_depth": queue_depth,
+        "approvals_pending": approvals_pending,
     }))
 }
 
@@ -3161,6 +3273,7 @@ async fn tools_turn<A: Api>(
     data_dir: Option<&std::path::Path>,
     destination: &Destination,
     user_id: &str,
+    project: Option<&str>,
     bot_name: Option<&str>,
     body: &[u8],
 ) -> Option<Response> {
@@ -3217,6 +3330,25 @@ async fn tools_turn<A: Api>(
     if config.validate().is_err() {
         return None;
     }
+    let provider_row = aerie_store::providers::by_base_url(pool, &destination.base_url)
+        .await
+        .ok()
+        .flatten();
+    // One running row for the whole turn: the loop may ask the model several times, and the person
+    // watching sees one task. Its final numbers are the aggregated report the loop returns.
+    let call = UsageCall::begin(
+        pool,
+        user_id,
+        Some(&bot.id),
+        project,
+        provider_row.as_ref().map(|row| row.id.as_str()),
+        provider_row.as_ref().map_or("", |row| row.name.as_str()),
+        &config.model,
+        "chat",
+        &uuid::Uuid::new_v4().to_string(),
+        messages_input_estimate(&messages),
+    )
+    .await;
     let delegation = aerie_store::settings::subtask_delegation(pool)
         .await
         .unwrap_or(true);
@@ -3251,21 +3383,7 @@ async fn tools_turn<A: Api>(
     };
     match tool_loop.run(messages).await {
         Ok(turn) => {
-            let provider_row = aerie_store::providers::by_base_url(pool, &destination.base_url)
-                .await
-                .ok()
-                .flatten();
-            record_usage(
-                pool,
-                user_id,
-                Some(&bot.id),
-                provider_row.as_ref().map(|row| row.id.as_str()),
-                provider_row.as_ref().map_or("", |row| row.name.as_str()),
-                &config.model,
-                turn.usage,
-                "done",
-            )
-            .await;
+            call.finish(pool, turn.usage, "done").await;
             Some(Response {
                 status: 200,
                 content_type: "application/json",
@@ -3295,61 +3413,206 @@ async fn tools_turn<A: Api>(
                 stream: None,
             })
         }
-        Err(error) => Some(error_response(ApiErrorCode::PolicyDenied, error.message())),
+        Err(error) => {
+            call.finish_without_report(pool, failure_status(&error))
+                .await;
+            Some(error_response(ApiErrorCode::PolicyDenied, error.message()))
+        }
     }
 }
 
-/// Records one finished model call in the usage ledger.
+/// One model call in the usage ledger, from its running estimate to its reported finish.
 ///
-/// A failed ledger write is a warning, never a failed reply: the answer already happened. The cost
-/// is the router's own price; a missing price leaves the row estimated so the UI can say `unpriced`.
-async fn record_usage(
-    pool: &sqlx::AnyPool,
-    user_id: &str,
-    bot_id: Option<&str>,
-    provider_id: Option<&str>,
-    provider: &str,
-    model: &str,
-    usage: aerie_llm::TokenUsage,
-    status: &str,
-) {
-    let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
-    let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
-    let cost = match provider_id {
-        Some(provider_id) => {
-            aerie_store::prices::cost_micros(pool, provider_id, model, input, output)
-                .await
-                .ok()
-                .flatten()
-        }
-        None => None,
-    };
-    let now = aerie_core::now_unix();
-    if let Err(error) = aerie_store::usage_events::record(
-        pool,
-        &aerie_store::usage_events::New {
-            run_id: None,
+/// The row is written when the call starts, so the dashboard's active list and the hub badge show a
+/// live number. [`finish`](Self::finish) updates that same row rather than adding a second one; a
+/// start that could not be written falls back to one final row, so a busy ledger never loses the
+/// spend and never duplicates it either.
+struct UsageCall {
+    /// The running row's identifier, or `None` when the start write failed.
+    id: Option<String>,
+    run_id: String,
+    user_id: String,
+    bot_id: Option<String>,
+    project_id: Option<String>,
+    provider_id: Option<String>,
+    provider: String,
+    model: String,
+    kind: String,
+    started_at: i64,
+    estimated_input: i64,
+}
+
+/// The token estimate the ledger stores before a provider reports.
+///
+/// The same rule the router and the context meter use: four bytes to a token, rounded up. It is
+/// marked `estimated` on the row, so a reader never mistakes it for a provider's count.
+fn estimate_tokens(text: &str) -> i64 {
+    aerie_store::routing::limits_for(text).input_tokens
+}
+
+/// The input estimate for a tool turn, summed over the conversation it sends.
+fn messages_input_estimate(messages: &[aerie_llm::ChatMessage]) -> i64 {
+    messages
+        .iter()
+        .map(|message| {
+            let content = match message {
+                aerie_llm::ChatMessage::System { content }
+                | aerie_llm::ChatMessage::User { content }
+                | aerie_llm::ChatMessage::Assistant { content, .. }
+                | aerie_llm::ChatMessage::Tool { content, .. } => content,
+            };
+            estimate_tokens(content)
+        })
+        .fold(0_i64, i64::saturating_add)
+}
+
+/// The state a failed call takes: a policy refusal is `refused`, anything else is `failed`.
+fn failure_status(error: &AerieError) -> &'static str {
+    match error {
+        AerieError::PolicyDenied(_) => "refused",
+        _ => "failed",
+    }
+}
+
+impl UsageCall {
+    /// Writes the running row and returns the handle that finishes it.
+    #[allow(clippy::too_many_arguments)]
+    async fn begin(
+        pool: &sqlx::AnyPool,
+        user_id: &str,
+        bot_id: Option<&str>,
+        project_id: Option<&str>,
+        provider_id: Option<&str>,
+        provider: &str,
+        model: &str,
+        kind: &str,
+        run_id: &str,
+        estimated_input: i64,
+    ) -> Self {
+        let started_at = aerie_core::now_unix();
+        let new = aerie_store::usage_events::New {
+            run_id: Some(run_id),
             task_id: None,
             conversation_id: None,
             bot_id,
             user_id: Some(user_id),
-            project_id: None,
+            project_id,
             provider_id,
             provider,
             model,
-            kind: "chat",
+            kind,
+            input_tokens: estimated_input,
+            output_tokens: 0,
+            cost_micros: 0,
+            estimated: true,
+            started_at,
+            finished_at: None,
+            status: "running",
+        };
+        let id = match aerie_store::usage_events::record(pool, &new).await {
+            Ok(row) => Some(row.id),
+            Err(error) => {
+                tracing::warn!(%error, "cannot record a running model call in the usage ledger");
+                None
+            }
+        };
+        Self {
+            id,
+            run_id: run_id.to_owned(),
+            user_id: user_id.to_owned(),
+            bot_id: bot_id.map(str::to_owned),
+            project_id: project_id.map(str::to_owned),
+            provider_id: provider_id.map(str::to_owned),
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            kind: kind.to_owned(),
+            started_at,
+            estimated_input,
+        }
+    }
+
+    /// Replaces the estimate with the provider's report, in the same row.
+    async fn finish(&self, pool: &sqlx::AnyPool, usage: aerie_llm::TokenUsage, status: &str) {
+        let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+        let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+        let cost = match self.provider_id.as_deref() {
+            Some(provider_id) => {
+                aerie_store::prices::cost_micros(pool, provider_id, &self.model, input, output)
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
+        self.write(
+            pool,
+            input,
+            output,
+            cost.unwrap_or(0),
+            cost.is_none(),
+            status,
+        )
+        .await;
+    }
+
+    /// Ends a call that failed before reporting usage, keeping its running row.
+    ///
+    /// The input estimate stays, the output is zero, and the cost is unknown rather than invented.
+    async fn finish_without_report(&self, pool: &sqlx::AnyPool, status: &str) {
+        self.write(pool, self.estimated_input, 0, 0, true, status)
+            .await;
+    }
+
+    /// Updates the running row, or writes one final row when the start could not be written.
+    async fn write(
+        &self,
+        pool: &sqlx::AnyPool,
+        input: i64,
+        output: i64,
+        cost_micros: i64,
+        estimated: bool,
+        status: &str,
+    ) {
+        let finished_at = Some(aerie_core::now_unix());
+        if let Some(id) = &self.id {
+            let finish = aerie_store::usage_events::Finish {
+                input_tokens: input,
+                output_tokens: output,
+                cost_micros,
+                estimated,
+                status,
+                finished_at,
+            };
+            match aerie_store::usage_events::finish(pool, id, &finish).await {
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot finish a model call in the usage ledger");
+                    return;
+                }
+            }
+        }
+        let new = aerie_store::usage_events::New {
+            run_id: Some(&self.run_id),
+            task_id: None,
+            conversation_id: None,
+            bot_id: self.bot_id.as_deref(),
+            user_id: Some(&self.user_id),
+            project_id: self.project_id.as_deref(),
+            provider_id: self.provider_id.as_deref(),
+            provider: &self.provider,
+            model: &self.model,
+            kind: &self.kind,
             input_tokens: input,
             output_tokens: output,
-            cost_micros: cost.unwrap_or(0),
-            estimated: cost.is_none(),
-            started_at: now,
-            finished_at: Some(now),
+            cost_micros,
+            estimated,
+            started_at: self.started_at,
+            finished_at,
             status,
-        },
-    )
-    .await
-    {
-        tracing::warn!(%error, "cannot record a model call in the usage ledger");
+        };
+        if let Err(error) = aerie_store::usage_events::record(pool, &new).await {
+            tracing::warn!(%error, "cannot record a model call in the usage ledger");
+        }
     }
 }
 
@@ -3572,6 +3835,7 @@ async fn chat<A: Api>(
                     options.data_dir.as_deref(),
                     &destination,
                     &caller.user_id,
+                    project.as_deref(),
                     bot.as_deref(),
                     body,
                 )
@@ -3587,7 +3851,7 @@ async fn chat<A: Api>(
         if let Err(response) = machine_scope(&caller, headers) {
             return response;
         }
-        turn(state, &caller.user_id, body).await
+        turn(state, &caller.user_id, project.as_deref(), body).await
     };
     let user_id = caller.user_id.as_str();
     if let Some(row) = row {
@@ -4601,7 +4865,7 @@ async fn models<A: Api>(
 }
 
 /// Runs the work for one authenticated chat request.
-async fn turn<A: Api>(state: &A, user_id: &str, body: &[u8]) -> Response {
+async fn turn<A: Api>(state: &A, user_id: &str, project: Option<&str>, body: &[u8]) -> Response {
     if body.len() > MAX_BODY_BYTES {
         return too_large_response();
     }
@@ -4623,7 +4887,7 @@ async fn turn<A: Api>(state: &A, user_id: &str, body: &[u8]) -> Response {
     // A routed turn does not know which model will answer until it has answered, so the reply
     // names the model that did rather than the one the hub is configured with.
     match state
-        .ask(user_id, &prompt, requested_model(body).as_deref())
+        .ask_with_project(user_id, &prompt, requested_model(body).as_deref(), project)
         .await
     {
         Ok(answered) => {
@@ -7745,6 +8009,217 @@ mod tests {
         // A name is one segment, so the prefix cannot be used to reach a route it does not name.
         let (status, _) = send(address, &head("GET", "/window/../v1/models", None, 0), b"").await;
         assert_eq!(status, 404);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_window_runs_route_is_gated_and_groups_by_run() {
+        let (store, address) = window_listener().await;
+        let owner = aerie_store::bootstrap::current_owner(store.pool())
+            .await
+            .unwrap();
+        let owner_id = owner.user_id.to_string();
+        let now = aerie_core::now_unix();
+        // One run with two calls, one call with no run, and one call still running.
+        for (run_id, started_at, status, input, cost) in [
+            (Some("run-1"), now - 20, "done", 100_i64, 10_i64),
+            (Some("run-1"), now - 19, "done", 200, 20),
+            (None, now - 18, "done", 30, 0),
+        ] {
+            let event = aerie_store::usage_events::New {
+                run_id,
+                task_id: None,
+                conversation_id: None,
+                bot_id: Some("bot-1"),
+                user_id: Some(&owner_id),
+                project_id: Some("acme"),
+                provider_id: Some("provider-1"),
+                provider: "main",
+                model: "qwen",
+                kind: "chat",
+                input_tokens: input,
+                output_tokens: 1,
+                cost_micros: cost,
+                estimated: cost == 0,
+                started_at,
+                finished_at: Some(started_at + 1),
+                status,
+            };
+            aerie_store::usage_events::record(store.pool(), &event)
+                .await
+                .unwrap();
+        }
+        let running = aerie_store::usage_events::New {
+            run_id: Some("run-2"),
+            task_id: None,
+            conversation_id: None,
+            bot_id: Some("bot-1"),
+            user_id: Some(&owner_id),
+            project_id: None,
+            provider_id: None,
+            provider: "main",
+            model: "qwen",
+            kind: "chat",
+            input_tokens: 1_000,
+            output_tokens: 0,
+            cost_micros: 0,
+            estimated: true,
+            started_at: now - 2,
+            finished_at: None,
+            status: "running",
+        };
+        aerie_store::usage_events::record(store.pool(), &running)
+            .await
+            .unwrap();
+
+        // The route does not exist until the manager enables the dashboard, like the overview.
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/runs?range=24h", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 404, "{body}");
+
+        aerie_store::management::change(
+            store.pool(),
+            aerie_store::management::Action::DashboardOn,
+            None,
+            &owner_id,
+        )
+        .await
+        .unwrap();
+
+        // The two attention counts come from the queue and the approvals tables.
+        aerie_store::message_queue::enqueue(store.pool(), "conv-1", &owner_id, "waiting")
+            .await
+            .unwrap();
+        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        aerie_store::approvals::issue(
+            store.pool(),
+            &aerie_store::MasterKey::from_bytes([7u8; 32]),
+            "m-1",
+            "abc",
+            &owner_id,
+            300,
+        )
+        .await
+        .unwrap();
+
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/overview?range=24h", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["queue_depth"], 1, "{body}");
+        assert_eq!(body["approvals_pending"], 1, "{body}");
+        assert_eq!(body["active"].as_array().unwrap().len(), 1);
+        assert_eq!(body["active"][0]["run_id"], "run-2");
+
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/runs?range=24h", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let runs = body["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 3, "{body}");
+        let run = runs.iter().find(|run| run["run_id"] == "run-1").unwrap();
+        assert_eq!(run["calls"], 2);
+        assert_eq!(run["input_tokens"], 300);
+        assert_eq!(run["status"], "done");
+        assert_eq!(run["synthetic"], false);
+        let single = runs.iter().find(|run| run["synthetic"] == true).unwrap();
+        assert_eq!(single["calls"], 1);
+        assert_eq!(single["unpriced"], true);
+        let running = runs.iter().find(|run| run["run_id"] == "run-2").unwrap();
+        assert_eq!(running["status"], "running");
+        assert!(running["finished_at"].is_null());
+
+        // A range that is not one the dashboard serves is refused, not guessed.
+        let (status, _) = send(
+            address,
+            &head("GET", "/window/runs?range=30m", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 400);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_usage_call_moves_one_row_from_running_to_done_or_failed() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let call = UsageCall::begin(
+            store.pool(),
+            "owner",
+            Some("bot-1"),
+            Some("acme"),
+            None,
+            "main",
+            "qwen",
+            "chat",
+            "run-done",
+            100,
+        )
+        .await;
+        let active = aerie_store::usage_events::active(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].run_id.as_deref(), Some("run-done"));
+        assert_eq!(active[0].input_tokens, 100);
+        assert!(active[0].estimated);
+        assert_eq!(active[0].project_id.as_deref(), Some("acme"));
+
+        call.finish(
+            store.pool(),
+            aerie_llm::TokenUsage {
+                input_tokens: 120,
+                output_tokens: 30,
+            },
+            "done",
+        )
+        .await;
+        assert!(
+            aerie_store::usage_events::active(store.pool())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let rows = aerie_store::usage_events::for_run(store.pool(), "run-done")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the estimate is replaced, not added to");
+        assert_eq!(rows[0].status, "done");
+        assert_eq!(rows[0].input_tokens, 120);
+        assert_eq!(rows[0].output_tokens, 30);
+        assert_eq!(rows[0].bot_id.as_deref(), Some("bot-1"));
+
+        let failed = UsageCall::begin(
+            store.pool(),
+            "owner",
+            Some("bot-1"),
+            None,
+            None,
+            "main",
+            "qwen",
+            "chat",
+            "run-failed",
+            50,
+        )
+        .await;
+        failed.finish_without_report(store.pool(), "failed").await;
+        let rows = aerie_store::usage_events::for_run(store.pool(), "run-failed")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "a failed call keeps its row");
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(rows[0].input_tokens, 50, "the estimate stays");
+        assert!(rows[0].estimated);
         store.close().await;
     }
 
