@@ -134,6 +134,14 @@ export struct MemberRow {
     status: string,
 }
 
+// One role binding: the only place a permission exists. A role alone grants nothing.
+export struct TeamBindingRow {
+    id: string,
+    member: string,
+    role: string,
+    scope: string,
+}
+
 // One domain pack: what it is, and the one action its state offers. `primary` is the action word
 // (`install`, `approve`, `enable`, `disable`) and `primary-label` is what the button says.
 // One model's usage on one key today, for the expanded row.
@@ -1856,7 +1864,15 @@ export component AppWindow inherits Window {
     in-out property <int> message-count: 0;
     in-out property <string> messages-for: "";
     in-out property <string> messages-message: "";
+    // The reply composer. A reply goes to the bot whose mailbox is open, in the thread already on
+    // screen. `failed` keeps the text and offers one Retry after the hub refused or did not answer.
+    in-out property <string> message-reply: "";
+    in-out property <string> message-reply-to: "";
+    in-out property <bool> message-reply-pending: false;
+    in-out property <bool> message-reply-failed: false;
     callback message-thread-chosen(id: string);
+    callback message-reply-send(body: string);
+    callback message-reply-retry();
     // The selected bot's computer: a container that is asleep until it is spooled up. The state is
     // shown rather than implied, because "asleep" is the answer to "why did nothing happen".
     in-out property <string> computer-state: "asleep";
@@ -1875,6 +1891,13 @@ export component AppWindow inherits Window {
     in-out property <[TeamRow]> teams: [];
     in-out property <int> team-index: 0;
     in-out property <[MemberRow]> team-members: [];
+    // Roles and bindings. A member with a role but no binding has no permission anywhere, so the
+    // page shows both lists together.
+    in-out property <[string]> team-roles: [];
+    in-out property <int> team-role-index: 0;
+    in-out property <[string]> team-member-names: [];
+    in-out property <int> team-member-index: 0;
+    in-out property <[TeamBindingRow]> team-bindings: [];
     in-out property <string> form-team-name: "";
     in-out property <string> form-team-member: "";
     in-out property <string> teams-message: "";
@@ -1908,6 +1931,8 @@ export component AppWindow inherits Window {
     callback team-chosen(index: int);
     callback team-add-member(team: string, username: string);
     callback team-remove-member(team: string, username: string);
+    callback team-grant-role(team: string, member: string, role: string);
+    callback team-revoke-role(team: string, binding: string);
     callback provider-chosen(name: string);
     callback provider-save(name: string, base-url: string, models: string, api-key: string, enabled: bool, headers: string);
     // The name travels with it, because an empty key field means "use the key that is stored for
@@ -2908,6 +2933,80 @@ export component AppWindow inherits Window {
                                             text: root.team-token;
                                             read-only: true;
                                             min-height: root.field-height;
+                                        }
+                                    }
+                                    // Roles are data; a binding is where one applies. The list is
+                                    // deliberately beside the members so "why can this person do
+                                    // that" has an answer on the same screen.
+                                    Text { text: "Roles and bindings"; color: #eef3fb; font-size: 15px; }
+                                    Text {
+                                        text: "A role grants nothing until it is bound to a member on a scope. The team scope covers this team; project and machine scopes are narrower.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    for binding in root.team-bindings : Rectangle {
+                                        height: 34px;
+                                        border-radius: 6px;
+                                        background: #111722;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 6px;
+                                            spacing: 8px;
+                                            Text {
+                                                text: binding.member;
+                                                color: #eef3fb;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: binding.role + " · " + binding.scope;
+                                                color: #a3adbb;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            Button {
+                                                text: "Revoke";
+                                                width: 68px;
+                                                clicked => {
+                                                    root.team-revoke-role(
+                                                        root.teams[root.team-index].name,
+                                                        binding.id,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.team-bindings.length == 0 : Text {
+                                        text: "No role is bound yet. A member can be in the team and still have no permission on it.";
+                                        color: #718096;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.team-member-names.length > 0 && root.team-roles.length > 0 : HorizontalLayout {
+                                        spacing: 6px;
+                                        ComboBox {
+                                            model: root.team-member-names;
+                                            current-index <=> root.team-member-index;
+                                            width: 150px;
+                                        }
+                                        ComboBox {
+                                            model: root.team-roles;
+                                            current-index <=> root.team-role-index;
+                                            width: 150px;
+                                        }
+                                        Button {
+                                            text: "Bind role";
+                                            clicked => {
+                                                root.team-grant-role(
+                                                    root.teams[root.team-index].name,
+                                                    root.team-member-names[root.team-member-index],
+                                                    root.team-roles[root.team-role-index],
+                                                );
+                                            }
                                         }
                                     }
                                     // The team's own network. A node is recorded once, by whoever set
@@ -4983,6 +5082,44 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                                if root.message-reply-to != "" : VerticalLayout {
+                                    spacing: 6px;
+                                    Rectangle { height: 1px; background: #26303d; }
+                                    Text {
+                                        text: "Reply to " + root.message-reply-to;
+                                        color: #a3adbb;
+                                        font-size: 11px;
+                                    }
+                                    LineEdit {
+                                        text <=> root.message-reply;
+                                        min-height: root.field-height;
+                                        placeholder-text: "Write a reply…";
+                                        accepted => {
+                                            if (root.message-reply != "" && !root.message-reply-pending) {
+                                                root.message-reply-send(root.message-reply);
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        PrimaryButton {
+                                            text: root.message-reply-pending ? "Sending…" : "Send";
+                                            enabled: !root.message-reply-pending && root.message-reply != "";
+                                            clicked => { root.message-reply-send(root.message-reply); }
+                                        }
+                                        if root.message-reply-failed : Button {
+                                            text: "Retry";
+                                            enabled: !root.message-reply-pending;
+                                            clicked => { root.message-reply-retry(); }
+                                        }
+                                    }
+                                    if root.message-reply-failed : Text {
+                                        text: "The reply was not delivered. The text is kept; Retry sends it again.";
+                                        color: #f5b74e;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
                                     }
                                 }
                                 if root.messages-message != "" : Text {

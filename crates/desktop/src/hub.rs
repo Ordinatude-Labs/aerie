@@ -3029,22 +3029,61 @@ pub async fn recent(address: &str, since: i64, limit: i64) -> Result<Vec<Message
 fn message_rows(parsed: &serde_json::Value) -> Vec<MessageInfo> {
     parsed["messages"]
         .as_array()
-        .map(|rows| {
-            rows.iter()
-                .map(|row| MessageInfo {
-                    message_id: row["message_id"].as_str().unwrap_or_default().to_owned(),
-                    thread_id: row["thread_id"].as_str().unwrap_or_default().to_owned(),
-                    from: row["from"].as_str().unwrap_or_default().to_owned(),
-                    to: row["to"].as_str().unwrap_or_default().to_owned(),
-                    kind: row["kind"].as_str().unwrap_or_default().to_owned(),
-                    priority: row["priority"].as_str().unwrap_or_default().to_owned(),
-                    origin: row["origin"].as_str().unwrap_or_default().to_owned(),
-                    body: row["body"].as_str().unwrap_or_default().to_owned(),
-                    created_at: row["created_at"].as_i64().unwrap_or(0),
-                })
-                .collect()
-        })
+        .map(|rows| rows.iter().map(message_info).collect())
         .unwrap_or_default()
+}
+
+fn message_info(row: &serde_json::Value) -> MessageInfo {
+    MessageInfo {
+        message_id: row["message_id"].as_str().unwrap_or_default().to_owned(),
+        thread_id: row["thread_id"].as_str().unwrap_or_default().to_owned(),
+        from: row["from"].as_str().unwrap_or_default().to_owned(),
+        to: row["to"].as_str().unwrap_or_default().to_owned(),
+        kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+        priority: row["priority"].as_str().unwrap_or_default().to_owned(),
+        origin: row["origin"].as_str().unwrap_or_default().to_owned(),
+        body: row["body"].as_str().unwrap_or_default().to_owned(),
+        created_at: row["created_at"].as_i64().unwrap_or(0),
+    }
+}
+
+/// Sends one human relay into a bot's mailbox and returns the stored envelope.
+///
+/// The route stamps the origin as `human`; a caller cannot claim it. The thread is the one already
+/// on screen, so a reply stays in its conversation rather than starting a second one.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses the body or cannot be reached.
+pub async fn send_message(
+    address: &str,
+    to: &str,
+    body: &str,
+    thread_id: &str,
+) -> Result<MessageInfo> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "to": to,
+        "body": body,
+        "thread_id": thread_id,
+        "kind": "relay",
+    }))
+    .map_err(|error| aerie_core::AerieError::Storage(format!("the message body: {error}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::MESSAGES,
+        &[],
+        "application/json",
+        &payload,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|error| aerie_core::AerieError::Storage(format!("the message: {error}")))?;
+    Ok(message_info(&parsed["message"]))
 }
 
 /// Reads the hub's recent audit rows for the run trace.
@@ -4146,6 +4185,23 @@ pub struct TeamInfo {
     pub node_name: String,
     /// Who the node is shared with, and whether they accepted.
     pub shares: Vec<(String, bool)>,
+    /// The role names this team can grant.
+    pub roles: Vec<String>,
+    /// The role bindings: the only place a permission exists.
+    pub bindings: Vec<TeamBinding>,
+}
+
+/// One role binding as the team page draws it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TeamBinding {
+    /// The binding identifier a revoke names.
+    pub id: String,
+    /// The person's name.
+    pub member: String,
+    /// The role name.
+    pub role: String,
+    /// `project`, `team`, or `machine`.
+    pub scope_type: String,
 }
 
 impl TeamInfo {
@@ -4348,6 +4404,35 @@ fn teams_in(body: &serde_json::Value) -> Vec<TeamInfo> {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    roles: row["roles"]
+                        .as_array()
+                        .map(|roles| {
+                            roles
+                                .iter()
+                                .filter_map(|role| role.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    bindings: row["bindings"]
+                        .as_array()
+                        .map(|bindings| {
+                            bindings
+                                .iter()
+                                .map(|binding| TeamBinding {
+                                    id: binding["id"].as_str().unwrap_or_default().to_owned(),
+                                    member: binding["member"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    role: binding["role"].as_str().unwrap_or_default().to_owned(),
+                                    scope_type: binding["scope_type"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 })
                 .collect()
         })
@@ -4369,13 +4454,60 @@ pub async fn save_team(
     username: &str,
     name: &str,
 ) -> Result<Vec<TeamInfo>> {
-    let body = serde_json::json!({
-        "action": action,
-        "team": team,
-        "username": username,
-        "name": name,
-    });
-    let bytes = serde_json::to_vec(&body)
+    post_team_change(
+        address,
+        &serde_json::json!({
+            "action": action,
+            "team": team,
+            "username": username,
+            "name": name,
+        }),
+    )
+    .await
+}
+
+/// Grants one role to one member on the team scope.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn grant_team_role(
+    address: &str,
+    team: &str,
+    member: &str,
+    role: &str,
+) -> Result<Vec<TeamInfo>> {
+    post_team_change(
+        address,
+        &serde_json::json!({
+            "action": "grant-role",
+            "team": team,
+            "username": member,
+            "role": role,
+        }),
+    )
+    .await
+}
+
+/// Revokes one role binding.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn revoke_team_role(address: &str, team: &str, binding: &str) -> Result<Vec<TeamInfo>> {
+    post_team_change(
+        address,
+        &serde_json::json!({
+            "action": "revoke-role",
+            "team": team,
+            "binding": binding,
+        }),
+    )
+    .await
+}
+
+async fn post_team_change(address: &str, body: &serde_json::Value) -> Result<Vec<TeamInfo>> {
+    let bytes = serde_json::to_vec(body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the team: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
     let request = aerie_hub::http::post_request(

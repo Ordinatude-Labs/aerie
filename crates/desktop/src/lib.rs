@@ -298,7 +298,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         start_own_hub(&window, &data_dir, &address, &workspace);
         wire_setup(&window, &data_dir, &address, &workspace);
         wire_chat(&window, &address, &workspace);
-        wire_threads(&window, &workspace);
+        wire_threads(&window, &address, &workspace);
         wire_workspace(&window, &data_dir, &address, &workspace, &providers);
         wire_profile(&window, &address, &workspace);
         wire_squad(&window, &address, &workspace);
@@ -2513,6 +2513,8 @@ fn wire_workspace(
     wire_workspace_team_remove_member(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_team_set_node(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_team_share(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_team_grant_role(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_team_revoke_role(window, data_dir, slot, workspace, providers, &teams_cache);
 }
 
 #[allow(unused_variables)]
@@ -3964,7 +3966,7 @@ fn wire_workspace_team_create(
     window.on_team_create({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        let teams_cache = Arc::clone(&teams_cache);
+        let teams_cache = Arc::clone(teams_cache);
         move |name| {
             save_team(&weak, &slot, &teams_cache, "create", "", "", name.as_str());
         }
@@ -3983,7 +3985,7 @@ fn wire_workspace_team_chosen(
     window.on_team_chosen({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        let teams = Arc::clone(&teams_cache);
+        let teams = Arc::clone(teams_cache);
         move |index| {
             let Ok(index) = usize::try_from(index) else {
                 return;
@@ -4009,7 +4011,7 @@ fn wire_workspace_team_add_member(
     window.on_team_add_member({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        let teams_cache = Arc::clone(&teams_cache);
+        let teams_cache = Arc::clone(teams_cache);
         move |team, username| {
             save_team(
                 &weak,
@@ -4036,7 +4038,7 @@ fn wire_workspace_team_invite(
     window.on_team_invite({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        let teams_cache = Arc::clone(&teams_cache);
+        let teams_cache = Arc::clone(teams_cache);
         move |team| {
             let address = slot.lock().expect("the address lock").address.clone();
             if address.is_empty() {
@@ -4081,7 +4083,7 @@ fn wire_workspace_team_accept(
     window.on_team_accept({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        let teams_cache = Arc::clone(&teams_cache);
+        let teams_cache = Arc::clone(teams_cache);
         move |token| {
             let address = slot.lock().expect("the address lock").address.clone();
             if address.is_empty() {
@@ -4125,7 +4127,7 @@ fn wire_workspace_team_revoke(
     window.on_team_revoke({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        let teams_cache = Arc::clone(&teams_cache);
+        let teams_cache = Arc::clone(teams_cache);
         move |invitation| {
             let address = slot.lock().expect("the address lock").address.clone();
             if address.is_empty() {
@@ -4167,7 +4169,7 @@ fn wire_workspace_team_remove_member(
     window.on_team_remove_member({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        let teams_cache = Arc::clone(&teams_cache);
+        let teams_cache = Arc::clone(teams_cache);
         move |team, username| {
             save_team(
                 &weak,
@@ -4194,7 +4196,7 @@ fn wire_workspace_team_set_node(
     window.on_team_set_node({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        let teams_cache = Arc::clone(&teams_cache);
+        let teams_cache = Arc::clone(teams_cache);
         move |team, node, dns_name| {
             save_network_change(
                 &weak,
@@ -4221,7 +4223,7 @@ fn wire_workspace_team_share(
     window.on_team_share({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        let teams_cache = Arc::clone(&teams_cache);
+        let teams_cache = Arc::clone(teams_cache);
         move |team, email| {
             save_network_change(
                 &weak,
@@ -4346,6 +4348,101 @@ fn save_team(
     });
 }
 
+#[allow(unused_variables)]
+fn wire_workspace_team_grant_role(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
+    window.on_team_grant_role({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let teams_cache = Arc::clone(teams_cache);
+        move |team, member, role| {
+            save_team_role(
+                &weak,
+                &slot,
+                &teams_cache,
+                true,
+                team.as_str(),
+                member.as_str(),
+                role.as_str(),
+            );
+        }
+    });
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_team_revoke_role(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
+    window.on_team_revoke_role({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let teams_cache = Arc::clone(teams_cache);
+        move |team, binding| {
+            save_team_role(
+                &weak,
+                &slot,
+                &teams_cache,
+                false,
+                team.as_str(),
+                binding.as_str(),
+                "",
+            );
+        }
+    });
+}
+
+/// Grants or revokes one role binding and repaints the selected team.
+fn save_team_role(
+    weak: &slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+    grant: bool,
+    team: &str,
+    member: &str,
+    role: &str,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let weak = weak.clone();
+    let cache = Arc::clone(cache);
+    let team = team.to_owned();
+    let member = member.to_owned();
+    let role = role.to_owned();
+    std::thread::spawn(move || {
+        let outcome = if grant {
+            block_on(hub::grant_team_role(&address, &team, &member, &role))
+        } else {
+            block_on(hub::revoke_team_role(&address, &team, &member))
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(list) => {
+                    *cache.lock().expect("the team cache") = list.clone();
+                    paint_teams(&window, &list, window.get_team_index() as usize);
+                    window.set_teams_message(slint::SharedString::default());
+                }
+                Err(error) => window.set_teams_message(error.message().into()),
+            }
+        });
+    });
+}
+
 /// Draws the teams, and the members of the chosen one.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
@@ -4440,6 +4537,39 @@ fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
             },
         })
         .collect();
+    let roles: Vec<slint::SharedString> = teams
+        .get(index)
+        .map(|team| team.roles.iter().map(|role| role.clone().into()).collect())
+        .unwrap_or_default();
+    let member_names: Vec<slint::SharedString> = teams
+        .get(index)
+        .map(|team| {
+            team.members
+                .iter()
+                .filter(|(_, status)| status != "left")
+                .map(|(name, _)| name.clone().into())
+                .collect()
+        })
+        .unwrap_or_default();
+    let bindings: Vec<TeamBindingRow> = teams
+        .get(index)
+        .map(|team| {
+            team.bindings
+                .iter()
+                .map(|binding| TeamBindingRow {
+                    id: binding.id.clone().into(),
+                    member: binding.member.clone().into(),
+                    role: binding.role.clone().into(),
+                    scope: binding.scope_type.clone().into(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    window.set_team_roles(slint::ModelRc::new(slint::VecModel::from(roles)));
+    window.set_team_member_names(slint::ModelRc::new(slint::VecModel::from(member_names)));
+    window.set_team_bindings(slint::ModelRc::new(slint::VecModel::from(bindings)));
+    window.set_team_role_index(0);
+    window.set_team_member_index(0);
     window.set_team_node(place.node.into());
     window.set_team_node_name(place.dns_name.into());
     window.set_team_shares(slint::ModelRc::new(slint::VecModel::from(shares)));
@@ -6022,7 +6152,11 @@ fn load_routines(
 /// Choosing a thread only changes what is drawn: the mailbox was already read, so this is not a
 /// second data path and it writes nothing to the hub.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn wire_threads(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+fn wire_threads(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
     window.on_message_thread_chosen({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
@@ -6036,6 +6170,97 @@ fn wire_threads(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             }
             paint_messages(&window, &workspace);
         }
+    });
+    window.on_message_reply_send({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |body| {
+            send_reply(
+                weak.clone(),
+                Arc::clone(&slot),
+                Arc::clone(&workspace),
+                body.to_string(),
+            );
+        }
+    });
+    window.on_message_reply_retry({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            send_reply(
+                weak.clone(),
+                Arc::clone(&slot),
+                Arc::clone(&workspace),
+                window.get_message_reply().to_string(),
+            );
+        }
+    });
+}
+
+/// Sends one human reply into the selected bot's thread, retrying once before offering Retry.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn send_reply(
+    weak: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Embedded>>,
+    workspace: Arc<Mutex<Workspace>>,
+    body: String,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let body = body.trim().to_owned();
+    if body.is_empty() {
+        return;
+    }
+    let to = window.get_messages_for().to_string();
+    if to.is_empty() {
+        return;
+    }
+    let thread = {
+        let state = workspace.lock().expect("the workspace lock");
+        state.mailbox_thread.clone()
+    };
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        window.set_messages_message("the hub is not ready yet".into());
+        return;
+    }
+    window.set_message_reply_pending(true);
+    window.set_message_reply_failed(false);
+    window.set_messages_message(slint::SharedString::default());
+    std::thread::spawn(move || {
+        // One automatic retry covers a hub that was restarting between the click and the write; a
+        // second failure keeps the text and leaves the Retry button in charge.
+        let outcome = block_on(hub::send_message(&address, &to, &body, &thread))
+            .or_else(|_| block_on(hub::send_message(&address, &to, &body, &thread)));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            window.set_message_reply_pending(false);
+            match outcome {
+                Ok(message) => {
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        state.mailbox.push(message);
+                    }
+                    window.set_message_reply("".into());
+                    window.set_message_reply_failed(false);
+                    paint_messages(&window, &workspace);
+                }
+                Err(error) => {
+                    window.set_message_reply_failed(true);
+                    window.set_messages_message(
+                        format!("reply not sent: {}", error.message()).into(),
+                    );
+                }
+            }
+        });
     });
 }
 
@@ -6128,7 +6353,8 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         )
         .unwrap_or(0),
     );
-    window.set_messages_for(selected_bot.into());
+    window.set_messages_for(selected_bot.clone().into());
+    window.set_message_reply_to(selected_bot.into());
     window.set_messages_message(slint::SharedString::default());
 }
 

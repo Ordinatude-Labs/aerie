@@ -741,6 +741,58 @@ pub async fn invitations(pool: &AnyPool, team_id: &str) -> Result<Vec<Invitation
     Ok(out)
 }
 
+/// One role binding as the team page draws it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Binding {
+    /// The binding identifier, which a revoke names.
+    pub id: String,
+    /// The membership identifier.
+    pub member_id: String,
+    /// The person's display name, falling back to the account name.
+    pub member_name: String,
+    /// The role name.
+    pub role: String,
+    /// `project`, `team`, or `machine`.
+    pub scope_type: String,
+    /// The scope's identifier.
+    pub scope_id: String,
+}
+
+/// Returns one team's role bindings, in member then role order.
+///
+/// A binding is the only place a permission exists: a member with a role but no binding has it
+/// nowhere, which is the rule the page has to make visible.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn bindings(pool: &AnyPool, team_id: &str) -> Result<Vec<Binding>> {
+    let rows = sqlx::query(
+        "SELECT b.id, b.member_id, COALESCE(NULLIF(m.display_name, ''), u.username, m.user_id) AS member_name, \
+         r.name AS role, b.scope_type, b.scope_id \
+         FROM role_bindings b \
+         JOIN roles r ON r.id = b.role_id \
+         JOIN team_members m ON m.id = b.member_id \
+         LEFT JOIN users u ON u.id = m.user_id \
+         WHERE b.team_id = $1 ORDER BY member_name, r.name",
+    )
+    .bind(team_id)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(Binding {
+            id: row.try_get("id")?,
+            member_id: row.try_get("member_id")?,
+            member_name: row.try_get("member_name")?,
+            role: row.try_get("role")?,
+            scope_type: row.try_get("scope_type")?,
+            scope_id: row.try_get("scope_id")?,
+        });
+    }
+    Ok(out)
+}
+
 /// Returns the permissions a member holds on one scope.
 ///
 /// A role that is not bound, or a binding that has expired, grants nothing. The

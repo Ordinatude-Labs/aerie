@@ -175,6 +175,10 @@ each cap, and the key that will answer next. A **Manage keys** drawer holds the 
 disable, clear, test, remove (two-step), edit caps, set a rolling rate, pause with a reason, and add.
 Expanding a row shows per-model usage today and the last refusal.
 
+The Messages tab has a **Reply to {bot}** composer. The text is kept when the send fails, one
+automatic retry runs first, and a **Retry** button sends the same text again. Settings → Teams lists
+each role binding and lets a manager bind a role to a member on the team scope or revoke it.
+
 Settings → Management shows the live broadcast switch, the TV token once in a read-only field, and
 the sentence that turning it off revokes the token. The field is empty on every later read. A
 broadcast address field and **Check** action read the separate process's `/health` and show its bot
