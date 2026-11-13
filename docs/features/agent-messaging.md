@@ -1,7 +1,8 @@
 # Agent messaging
 
 Status: partly built. The mailbox exists — direct messages and a human relay, with the `origin`
-stamped by the hub. Squads, roles, broadcast, and a direct bot-to-bot frame across processes are not
+stamped by the hub. The desktop thread groups by `thread_id` and the hub map draws recent traffic.
+A reply action, squads, roles, broadcast, and a direct bot-to-bot frame across processes are not
 built ([ADR 0028](../decisions/0028-phase-7-track-dropped.md), resumed by
 [ADR 0047](../decisions/0047-phase-7-is-resumed.md)).
 

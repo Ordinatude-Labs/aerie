@@ -223,14 +223,12 @@ Landed:
   replaces the live node when the turn ends. Nothing is invented. This is a bridge to the event
   stream, not the final live trace: there are no model tokens and no `started` event.
 
-Not landed: retry, the full bot-to-bot thread, message dots in the hub map, run history in
-Manage, per-person/team roles, and the ffmpeg broadcast. Persisted conversation history and New
-conversation landed in the `feat/conversations` pass; the history list draws the selected bot's
-stored conversations and restores the newest on open. Stop/cancel landed as cooperative
-cancellation at loop boundaries and an aborted in-flight provider call: the composer's send slot
-becomes Stop, the loopback owner-only `POST /window/cancel` route signals the running turn, and the
-hub reports it as cancelled rather than refused. The event feed is step-level and the usage ledger
-starts at its migration date.
+Not landed: retry, a reply action in the bot thread, per-person/team roles, the optional ffmpeg
+broadcast, and the visual-token unification. Persisted conversation history and New conversation
+landed; the history list draws the selected bot's stored conversations and restores the newest on
+open. Stop/cancel landed as cooperative cancellation at loop boundaries and an aborted in-flight
+provider call. The event feed is step-level and the usage ledger starts at its migration date; a
+tool call already running cannot be killed, only the next one prevented.
 
 ## Wave 2
 
@@ -242,7 +240,11 @@ starts at its migration date.
 | Management switches | Landed: dashboard and broadcast off by default, owner-only, audited, broadcast token minted once and revoked on disable |
 | Native hub view | Landed: Hub entry, 2D map, software-projected 3D orbit, selection, transcript-backed terminal, keyboard focus |
 | Cost/context badges and hourly tally | Landed: provider usage is written to the ledger; the hub reads the 1-hour overview and draws the badge and strip |
-| Manage dashboard UI | Landed: Overview, Costs, Team, range control, agent table; Runs/queue/approvals remain absent reads |
+| Usage running rows and run history | Landed: running row at start, finish in place; `/window/runs`; queue/approval counts in overview |
+| Manage dashboard UI | Landed: Overview, Costs, Team, Runs, range control, agent table, active calls, queue/approvals |
+| Persisted conversations | Landed: New, History, restored latest, stored turns; tool steps remain transcript-only |
+| Bot thread and map dots | Landed: thread grouped by `thread_id`, sender/recipient/kind/origin, handoff capsule; dots for the last 20 s |
+| Broadcast token UX | Backend and one-time message; scope control and ffmpeg stream remain |
 | Settings drawer and Context tabs | Landed: section navigation, Context tabs, Management switches wired to the hub |
 | Broadcast token UX | Backend and a one-time message; scope control and the ffmpeg stream remain |
 
