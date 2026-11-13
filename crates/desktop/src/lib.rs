@@ -1860,72 +1860,107 @@ fn drain_queue(
         // The window does not claim the message itself: the hub's `next` marks it sent, so a window
         // that restarts mid-drain cannot read the same message twice.
         let _ = id;
-        let started = block_on(async {
-            let messages = {
-                let mut state = workspace.lock().expect("the workspace lock");
-                let key = conversation::key(&bot, stored.as_deref());
-                let history = state.histories.entry(key).or_default();
-                history.push(hub::ChatMessage {
-                    role: "user",
-                    content: body.clone(),
-                });
-                history.clone()
-            };
-            match hub::chat(&address, &messages).await {
-                Ok(reply) => Ok(reply),
-                Err(error) => {
-                    // A refusal is not a turn: the question leaves the transcript so the next
-                    // prompt does not carry a message the hub never answered.
-                    let mut state = workspace.lock().expect("the workspace lock");
-                    let key = conversation::key(&bot, stored.as_deref());
-                    if let Some(history) = state.histories.get_mut(&key) {
-                        history.pop();
-                    }
-                    Err(error)
-                }
-            }
-        });
-        if let (Ok(reply), Some(id)) = (&started, stored.as_deref()) {
-            if let Err(error) = block_on(hub::append_turn(&address, id, "user", &body)) {
-                tracing::warn!(%error, "cannot store the queued question");
-            } else if let Err(error) =
-                block_on(hub::append_turn(&address, id, "assistant", &reply.content))
-            {
-                tracing::warn!(%error, "cannot store the queued reply");
-            }
-        }
+        let started = block_on(queued_turn(
+            &address,
+            &workspace,
+            &bot,
+            stored.as_deref(),
+            &body,
+        ));
+        store_queued_turn(&address, stored.as_deref(), &body, &started);
         let key = conversation::key(&bot, stored.as_deref());
         let _ = slint::invoke_from_event_loop(move || {
             let Some(window) = weak.upgrade() else {
                 return;
             };
             window.set_chat_queued(i32::try_from(waiting.saturating_sub(1)).unwrap_or(0));
-            match started {
-                Ok(reply) => {
-                    {
-                        let mut state = workspace.lock().expect("the workspace lock");
-                        let history = state.histories.entry(key).or_default();
-                        for call in &reply.calls {
-                            history.push(hub::ChatMessage {
-                                role: transcript::CALL_ROLE,
-                                content: transcript::encode(&transcript::Step {
-                                    tool: call.tool.clone(),
-                                    action: call.action.clone(),
-                                    decision: call.decision.clone(),
-                                }),
-                            });
-                        }
-                        history.push(hub::ChatMessage {
-                            role: "assistant",
-                            content: reply.content,
-                        });
-                    }
-                    paint_chat(&window, &workspace);
-                }
-                Err(error) => window.set_chat_message(error.message().into()),
-            }
+            apply_queued_reply(&window, &workspace, key, started);
         });
     });
+}
+
+/// Asks the hub one queued question, keeping the transcript in step when the hub refuses.
+async fn queued_turn(
+    address: &str,
+    workspace: &Arc<Mutex<Workspace>>,
+    bot: &str,
+    stored: Option<&str>,
+    body: &str,
+) -> std::result::Result<hub::Reply, aerie_core::AerieError> {
+    let messages = {
+        let mut state = workspace.lock().expect("the workspace lock");
+        let key = conversation::key(bot, stored);
+        let history = state.histories.entry(key).or_default();
+        history.push(hub::ChatMessage {
+            role: "user",
+            content: body.to_owned(),
+        });
+        history.clone()
+    };
+    match hub::chat(address, &messages).await {
+        Ok(reply) => Ok(reply),
+        Err(error) => {
+            // A refusal is not a turn: the question leaves the transcript so the next prompt does
+            // not carry a message the hub never answered.
+            let mut state = workspace.lock().expect("the workspace lock");
+            let key = conversation::key(bot, stored);
+            if let Some(history) = state.histories.get_mut(&key) {
+                history.pop();
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Stores the queued question and its answer, when the turn produced one.
+fn store_queued_turn(
+    address: &str,
+    stored: Option<&str>,
+    body: &str,
+    started: &std::result::Result<hub::Reply, aerie_core::AerieError>,
+) {
+    let (Ok(reply), Some(id)) = (started, stored) else {
+        return;
+    };
+    if let Err(error) = block_on(hub::append_turn(address, id, "user", body)) {
+        tracing::warn!(%error, "cannot store the queued question");
+    } else if let Err(error) = block_on(hub::append_turn(address, id, "assistant", &reply.content))
+    {
+        tracing::warn!(%error, "cannot store the queued reply");
+    }
+}
+
+/// Draws the queued answer, or the refusal, into the transcript.
+fn apply_queued_reply(
+    window: &AppWindow,
+    workspace: &Arc<Mutex<Workspace>>,
+    key: String,
+    started: std::result::Result<hub::Reply, aerie_core::AerieError>,
+) {
+    match started {
+        Ok(reply) => {
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                let history = state.histories.entry(key).or_default();
+                for call in &reply.calls {
+                    history.push(hub::ChatMessage {
+                        role: transcript::CALL_ROLE,
+                        content: transcript::encode(&transcript::Step {
+                            tool: call.tool.clone(),
+                            action: call.action.clone(),
+                            decision: call.decision.clone(),
+                        }),
+                    });
+                }
+                history.push(hub::ChatMessage {
+                    role: "assistant",
+                    content: reply.content,
+                });
+            }
+            paint_chat(window, workspace);
+        }
+        Err(error) => window.set_chat_message(error.message().into()),
+    }
 }
 
 /// The transcript key for one bot's current conversation.
@@ -2054,47 +2089,56 @@ fn paint_trace(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 fn spawn_trace_poll(window: &AppWindow, address: String, workspace: Arc<Mutex<Workspace>>) {
     let weak = window.as_weak();
     std::thread::spawn(move || {
-        loop {
-            let running = {
-                let state = workspace.lock().expect("the workspace lock");
-                state.trace_running
-            };
-            if !running {
-                return;
-            }
-            if let Ok(events) = block_on(hub::audit(&address)) {
-                let mut changed = false;
-                {
-                    let mut state = workspace.lock().expect("the workspace lock");
-                    let baseline = state.trace_baseline;
-                    let mut new: Vec<hub::AuditEvent> = events
-                        .into_iter()
-                        .filter(|event| event.id > baseline && event.action == "tool.call")
-                        .collect();
-                    new.sort_by_key(|event| event.id);
-                    for event in new {
-                        if let Some(step) = trace_step(&event) {
-                            if state.trace.iter().any(|existing| existing.id == step.id) {
-                                continue;
-                            }
-                            state.trace.push(step);
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
-                    let weak = weak.clone();
-                    let workspace = Arc::clone(&workspace);
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(window) = weak.upgrade() {
-                            paint_trace(&window, &workspace);
-                        }
-                    });
-                }
-            }
+        while trace_running(&workspace) {
+            poll_trace(&weak, &address, &workspace);
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
     });
+}
+
+/// Whether the window is still drawing a running turn's trace.
+fn trace_running(workspace: &Arc<Mutex<Workspace>>) -> bool {
+    workspace.lock().expect("the workspace lock").trace_running
+}
+
+/// One audit read, applied only when it added a step.
+fn poll_trace(weak: &slint::Weak<AppWindow>, address: &str, workspace: &Arc<Mutex<Workspace>>) {
+    let Ok(events) = block_on(hub::audit(address)) else {
+        return;
+    };
+    if !apply_trace_events(workspace, events) {
+        return;
+    }
+    let weak = weak.clone();
+    let workspace = Arc::clone(workspace);
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = weak.upgrade() {
+            paint_trace(&window, &workspace);
+        }
+    });
+}
+
+/// Adds the audit rows the transcript has not drawn yet, and says whether it added any.
+fn apply_trace_events(workspace: &Arc<Mutex<Workspace>>, events: Vec<hub::AuditEvent>) -> bool {
+    let mut changed = false;
+    let mut state = workspace.lock().expect("the workspace lock");
+    let baseline = state.trace_baseline;
+    let mut new: Vec<hub::AuditEvent> = events
+        .into_iter()
+        .filter(|event| event.id > baseline && event.action == "tool.call")
+        .collect();
+    new.sort_by_key(|event| event.id);
+    for event in new {
+        let Some(step) = trace_step(&event) else {
+            continue;
+        };
+        if state.trace.iter().any(|existing| existing.id == step.id) {
+            continue;
+        }
+        state.trace.push(step);
+        changed = true;
+    }
+    changed
 }
 
 /// Renders an amount in millionths of a dollar, short enough for a picker.
@@ -4764,35 +4808,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         );
         let messages = histories.get(&key).map(Vec::as_slice);
         let mut node = hub_view::bot_node(bot, index, messages);
-        if let Some(usage) = &usage {
-            let running: Vec<&hub::UsageActive> = usage
-                .active
-                .iter()
-                .filter(|call| call.bot_id == bot.id)
-                .collect();
-            if running.is_empty() {
-                if let Some(group) = usage.agents.iter().find(|group| group.key == bot.id) {
-                    node.cost_micros = group.totals.cost_micros;
-                    node.cost_hourly = true;
-                    node.estimated = group.totals.unpriced_calls > 0;
-                }
-            } else {
-                node.context_tokens = running
-                    .iter()
-                    .map(|call| call.input_tokens)
-                    .fold(0_i64, i64::saturating_add);
-                node.cost_micros = running
-                    .iter()
-                    .map(|call| call.cost_micros)
-                    .fold(0_i64, i64::saturating_add);
-                node.estimated = running.iter().any(|call| call.estimated);
-                node.elapsed_seconds = running
-                    .iter()
-                    .map(|call| now.saturating_sub(call.started_at).max(0))
-                    .max()
-                    .unwrap_or(0);
-            }
-        }
+        apply_hub_usage(&mut node, usage.as_ref(), bot, now);
         data.push((node, map.bots.get(index).copied().unwrap_or_default()));
     }
     for (index, client) in client_data.into_iter().enumerate() {
@@ -4802,14 +4818,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     // Keep the selection across a rebuild. A bot selected in the conversation is the first choice;
     // after that the identifier is what survives a reorder.
     if !data.iter().any(|(node, _)| node.id == selected) {
-        let fallback = format!("bot-{selected_bot}");
-        selected = if data.iter().any(|(node, _)| node.id == fallback) {
-            fallback
-        } else {
-            data.iter()
-                .find(|(node, _)| node.kind == "bot")
-                .map_or_else(|| "hub".to_owned(), |(node, _)| node.id.clone())
-        };
+        selected = hub_selection(&data, selected_bot);
     }
 
     let hub_projection = hub_view::project(map.hub, &camera);
@@ -4817,133 +4826,15 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let mut edges: Vec<HubEdge> = Vec::with_capacity(data.len().saturating_sub(1));
     for (node, point) in &data {
         let projected = hub_view::project(*point, &camera);
-        let (depth_opacity, depth_size) = hub_view::depth_style(projected.depth);
-        let (opacity, size) = if mode == "3d" {
-            (depth_opacity, depth_size)
-        } else {
-            (1.0, 1.0)
-        };
-        let base = match node.kind.as_str() {
-            "hub" => 0.105,
-            "bot" => 0.075,
-            _ => 0.038,
-        };
-        let radius = base * projected.scale * size;
-        let selected_now = node.id == selected;
-        let hex = if node.kind == "bot" {
-            icon::colour_of(&node.color)
-        } else {
-            node.color.clone()
-        };
-        let accent = hub_colour(&hex);
-        built.push((
-            HubNode {
-                id: node.id.clone().into(),
-                name: node.name.clone().into(),
-                role: node.role.clone().into(),
-                state: node.state.clone().into(),
-                kind: node.kind.clone().into(),
-                accent,
-                nx: projected.nx,
-                ny: projected.ny,
-                radius,
-                opacity,
-                selected: selected_now,
-                bot_index: node.bot_index,
-                command: node.command.clone().into(),
-                command_detail: node.command_detail.clone().into(),
-                previous: node.previous.clone().into(),
-                previous_detail: node.previous_detail.clone().into(),
-                has_command: node.has_command,
-                detail: node.detail.clone().into(),
-                model: node.model.clone().into(),
-                calls: node.calls,
-                metric: if node.kind == "bot" {
-                    hub_metric(node)
-                } else {
-                    String::new()
-                }
-                .into(),
-                metric_note: if node.kind == "bot" && node.estimated {
-                    "est".to_owned()
-                } else {
-                    String::new()
-                }
-                .into(),
-                icon: if node.kind == "bot" {
-                    icon::bot(&node.color)
-                } else {
-                    slint::Image::default()
-                },
-            },
-            projected.depth,
-        ));
-        if node.kind != "hub" {
-            edges.push(HubEdge {
-                commands: format!(
-                    "M {:.2} {:.2} L {:.2} {:.2}",
-                    (hub_projection.nx + 1.0) * 1000.0,
-                    (hub_projection.ny + 1.0) * 1000.0,
-                    (projected.nx + 1.0) * 1000.0,
-                    (projected.ny + 1.0) * 1000.0,
-                )
-                .into(),
-                accent,
-                opacity: if selected_now {
-                    0.55
-                } else if node.kind == "bot" {
-                    0.26
-                } else {
-                    0.16
-                },
-                selected: selected_now,
-            });
+        built.push(hub_node(node, projected, &mode, &selected, hub_projection));
+        if let Some(edge) = hub_edge(node, projected, hub_projection, &selected) {
+            edges.push(edge);
         }
     }
 
     // The map's dots are the recent messages, projected through the same camera as the nodes. Only
     // endpoints that resolve to a node are drawn; a message's body is never read here.
-    let recent_dots = hub_view::dots(&recent, &bots, &map, now);
-    let dots_hold = recent_dots
-        .iter()
-        .map(|dot| dot.created_at.saturating_add(hub_view::DOT_SECONDS) - now)
-        .max()
-        .unwrap_or(0)
-        .clamp(0, hub_view::DOT_SECONDS);
-    let dots_summary = if recent_dots.is_empty() {
-        String::new()
-    } else {
-        let newest = recent_dots
-            .iter()
-            .max_by_key(|dot| dot.created_at)
-            .map(|dot| dot.label.clone())
-            .unwrap_or_default();
-        let noun = if recent_dots.len() == 1 {
-            "message"
-        } else {
-            "messages"
-        };
-        format!(
-            "{} {noun} in the last {} s · newest {newest}",
-            recent_dots.len(),
-            hub_view::DOT_SECONDS
-        )
-    };
-    let dots: Vec<HubDot> = recent_dots
-        .iter()
-        .map(|dot| {
-            let from = hub_view::project(dot.from_point, &camera);
-            let to = hub_view::project(dot.to_point, &camera);
-            HubDot {
-                from_x: from.nx,
-                from_y: from.ny,
-                to_x: to.nx,
-                to_y: to.ny,
-                accent: hub_colour(&dot.color),
-                label: dot.label.clone().into(),
-            }
-        })
-        .collect();
+    let (dots, dots_summary, dots_hold) = hub_dots(&recent, &bots, &map, &camera, now);
 
     // The model's order is the draw order: far first, near last, so a nearer card covers a farther
     // one in the orbit exactly as the depth says it should.
@@ -4966,10 +4857,11 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         state.hub.selected = selected;
     }
 
+    let dots_live = !dots.is_empty() && motion;
     window.set_hub_nodes(slint::ModelRc::new(slint::VecModel::from(nodes)));
     window.set_hub_edges(slint::ModelRc::new(slint::VecModel::from(edges)));
     window.set_hub_dots(slint::ModelRc::new(slint::VecModel::from(dots)));
-    window.set_hub_dots_live(!recent_dots.is_empty() && motion);
+    window.set_hub_dots_live(dots_live);
     window.set_hub_dots_hold(dots_hold as f32);
     window.set_hub_dots_revision(i32::try_from(dots_revision).unwrap_or(0));
     window.set_hub_dots_summary(dots_summary.into());
@@ -5027,6 +4919,214 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_hub_selected_has_command(selected_data.has_command);
     window.set_hub_selected_bot(selected_data.bot_index);
     window.set_hub_selected_calls(selected_data.calls);
+}
+
+/// Applies the manager's usage to one bot node: its hourly total, or its running calls.
+fn apply_hub_usage(
+    node: &mut hub_view::NodeData,
+    usage: Option<&hub::UsageOverview>,
+    bot: &hub::BotInfo,
+    now: i64,
+) {
+    let Some(usage) = usage else {
+        return;
+    };
+    let running: Vec<&hub::UsageActive> = usage
+        .active
+        .iter()
+        .filter(|call| call.bot_id == bot.id)
+        .collect();
+    if running.is_empty() {
+        if let Some(group) = usage.agents.iter().find(|group| group.key == bot.id) {
+            node.cost_micros = group.totals.cost_micros;
+            node.cost_hourly = true;
+            node.estimated = group.totals.unpriced_calls > 0;
+        }
+        return;
+    }
+    node.context_tokens = running
+        .iter()
+        .map(|call| call.input_tokens)
+        .fold(0_i64, i64::saturating_add);
+    node.cost_micros = running
+        .iter()
+        .map(|call| call.cost_micros)
+        .fold(0_i64, i64::saturating_add);
+    node.estimated = running.iter().any(|call| call.estimated);
+    node.elapsed_seconds = running
+        .iter()
+        .map(|call| now.saturating_sub(call.started_at).max(0))
+        .max()
+        .unwrap_or(0);
+}
+
+/// The selection a rebuilt map keeps: the bot, then its identifier, then any bot, then the hub.
+fn hub_selection(data: &[(hub_view::NodeData, hub_view::Vec3)], selected_bot: usize) -> String {
+    let fallback = format!("bot-{selected_bot}");
+    if data.iter().any(|(node, _)| node.id == fallback) {
+        return fallback;
+    }
+    data.iter()
+        .find(|(node, _)| node.kind == "bot")
+        .map_or_else(|| "hub".to_owned(), |(node, _)| node.id.clone())
+}
+
+/// One drawn node: its place, size, colour, and the metric the card shows.
+fn hub_node(
+    node: &hub_view::NodeData,
+    projected: hub_view::Projection,
+    mode: &str,
+    selected: &str,
+    _hub_projection: hub_view::Projection,
+) -> (HubNode, f32) {
+    let (depth_opacity, depth_size) = hub_view::depth_style(projected.depth);
+    let (opacity, size) = if mode == "3d" {
+        (depth_opacity, depth_size)
+    } else {
+        (1.0, 1.0)
+    };
+    let base = match node.kind.as_str() {
+        "hub" => 0.105,
+        "bot" => 0.075,
+        _ => 0.038,
+    };
+    let selected_now = node.id == selected;
+    let accent = hub_node_accent(node);
+    (
+        HubNode {
+            id: node.id.clone().into(),
+            name: node.name.clone().into(),
+            role: node.role.clone().into(),
+            state: node.state.clone().into(),
+            kind: node.kind.clone().into(),
+            accent,
+            nx: projected.nx,
+            ny: projected.ny,
+            radius: base * projected.scale * size,
+            opacity,
+            selected: selected_now,
+            bot_index: node.bot_index,
+            command: node.command.clone().into(),
+            command_detail: node.command_detail.clone().into(),
+            previous: node.previous.clone().into(),
+            previous_detail: node.previous_detail.clone().into(),
+            has_command: node.has_command,
+            detail: node.detail.clone().into(),
+            model: node.model.clone().into(),
+            calls: node.calls,
+            metric: if node.kind == "bot" {
+                hub_metric(node)
+            } else {
+                String::new()
+            }
+            .into(),
+            metric_note: if node.kind == "bot" && node.estimated {
+                "est".to_owned()
+            } else {
+                String::new()
+            }
+            .into(),
+            icon: if node.kind == "bot" {
+                icon::bot(&node.color)
+            } else {
+                slint::Image::default()
+            },
+        },
+        projected.depth,
+    )
+}
+
+/// The colour a node is drawn in.
+fn hub_node_accent(node: &hub_view::NodeData) -> slint::Color {
+    if node.kind == "bot" {
+        hub_colour(&icon::colour_of(&node.color))
+    } else {
+        hub_colour(&node.color)
+    }
+}
+
+/// The line from the hub to one node, or nothing for the hub itself.
+fn hub_edge(
+    node: &hub_view::NodeData,
+    projected: hub_view::Projection,
+    hub: hub_view::Projection,
+    selected: &str,
+) -> Option<HubEdge> {
+    if node.kind == "hub" {
+        return None;
+    }
+    let selected_now = node.id == selected;
+    Some(HubEdge {
+        commands: format!(
+            "M {:.2} {:.2} L {:.2} {:.2}",
+            (hub.nx + 1.0) * 1000.0,
+            (hub.ny + 1.0) * 1000.0,
+            (projected.nx + 1.0) * 1000.0,
+            (projected.ny + 1.0) * 1000.0,
+        )
+        .into(),
+        accent: hub_node_accent(node),
+        opacity: if selected_now {
+            0.55
+        } else if node.kind == "bot" {
+            0.26
+        } else {
+            0.16
+        },
+        selected: selected_now,
+    })
+}
+
+/// The recent-message dots, their status line, and how long the frame loop must keep running.
+fn hub_dots(
+    recent: &[hub::MessageInfo],
+    bots: &[hub::BotInfo],
+    map: &hub_view::Layout,
+    camera: &hub_view::Camera,
+    now: i64,
+) -> (Vec<HubDot>, String, i64) {
+    let recent_dots = hub_view::dots(recent, bots, map, now);
+    let dots_hold = recent_dots
+        .iter()
+        .map(|dot| dot.created_at.saturating_add(hub_view::DOT_SECONDS) - now)
+        .max()
+        .unwrap_or(0)
+        .clamp(0, hub_view::DOT_SECONDS);
+    let dots_summary = if recent_dots.is_empty() {
+        String::new()
+    } else {
+        let newest = recent_dots
+            .iter()
+            .max_by_key(|dot| dot.created_at)
+            .map(|dot| dot.label.clone())
+            .unwrap_or_default();
+        let noun = if recent_dots.len() == 1 {
+            "message"
+        } else {
+            "messages"
+        };
+        format!(
+            "{} {noun} in the last {} s · newest {newest}",
+            recent_dots.len(),
+            hub_view::DOT_SECONDS
+        )
+    };
+    let dots: Vec<HubDot> = recent_dots
+        .iter()
+        .map(|dot| {
+            let from = hub_view::project(dot.from_point, camera);
+            let to = hub_view::project(dot.to_point, camera);
+            HubDot {
+                from_x: from.nx,
+                from_y: from.ny,
+                to_x: to.nx,
+                to_y: to.ny,
+                accent: hub_colour(&dot.color),
+                label: dot.label.clone().into(),
+            }
+        })
+        .collect();
+    (dots, dots_summary, dots_hold)
 }
 
 /// Paints the permissions control: always visible, and saying which mode is in force.
@@ -5884,142 +5984,121 @@ fn parse_tokens(text: &str) -> Option<i64> {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_keys(window: &AppWindow, keys: &hub::ProviderKeys) {
     let now = aerie_core::now_unix();
-    let rows: Vec<KeyRow> = keys
-        .keys
-        .iter()
-        .map(|key| {
-            let status = match key.status.as_str() {
-                "disabled" => "Disabled",
-                "quarantined" => "Quarantined",
-                "daily_cap" => "Daily cap",
-                "monthly_cap" => "Monthly cap",
-                _ => "Healthy",
-            };
-            let detail = key.last_error.clone().unwrap_or_default();
-            let today = if key.tokens_per_day > 0 {
-                format!(
-                    "{} / {} tokens",
-                    fmt_tokens(key.today.tokens),
-                    fmt_tokens(key.tokens_per_day)
-                )
-            } else {
-                format!("{} tokens", fmt_tokens(key.today.tokens))
-            };
-            let month = if key.micros_per_month > 0 {
-                format!(
-                    "{} / {}",
-                    fmt_money(key.month_cost_micros),
-                    fmt_money(key.micros_per_month)
-                )
-            } else {
-                fmt_money(key.month_cost_micros)
-            };
-            let last = key
-                .last_used_at
-                .map(|used| format!("{} ago", fmt_elapsed(now.saturating_sub(used))))
-                .unwrap_or_else(|| "never".to_owned());
-            let models: Vec<KeyModel> = key
-                .models
-                .iter()
-                .map(|model| KeyModel {
-                    model: model.model.clone().into(),
-                    calls: i32::try_from(model.calls).unwrap_or(i32::MAX),
-                    tokens: i32::try_from(model.input_tokens.saturating_add(model.output_tokens))
-                        .unwrap_or(i32::MAX),
-                    cost: if model.cost_micros > 0 {
-                        fmt_money(model.cost_micros)
-                    } else {
-                        "cost not reported".to_owned()
-                    }
-                    .into(),
-                })
-                .collect();
-            KeyRow {
-                id: key.id.clone().into(),
-                label: key.label.clone().into(),
-                status: status.into(),
-                detail: detail.into(),
-                today: today.into(),
-                month: month.into(),
-                last: last.into(),
-                rate: if key.requests_per_minute > 0 {
-                    format!("{}/min", key.requests_per_minute)
-                } else {
-                    "no rate".to_owned()
-                }
-                .into(),
-                rate_value: i32::try_from(key.requests_per_minute).unwrap_or(i32::MAX),
-                tokens_cap: i32::try_from(key.tokens_per_day).unwrap_or(i32::MAX),
-                micros_cap: (key.micros_per_month as f32) / 1_000_000.0,
-                quarantine_ends: key
-                    .quarantined_until
-                    .filter(|until| *until > now)
-                    .map(|until| fmt_elapsed(until.saturating_sub(now)))
-                    .unwrap_or_default()
-                    .into(),
-                models: slint::ModelRc::new(slint::VecModel::from(models)),
-                next: key.next,
-                enabled: key.enabled,
-                quarantined: key.status == "quarantined",
-            }
-        })
-        .collect();
-    // The summary is the one line a person reads without opening the drawer.
-    let total = keys.keys.len();
-    let healthy = keys
-        .keys
-        .iter()
-        .filter(|key| key.status == "healthy")
-        .count();
-    let quarantined = keys
-        .keys
-        .iter()
-        .filter(|key| key.status == "quarantined")
-        .count();
-    let disabled = keys
-        .keys
-        .iter()
-        .filter(|key| key.status == "disabled")
-        .count();
-    let at_cap = keys
-        .keys
-        .iter()
-        .filter(|key| key.status == "daily_cap" || key.status == "monthly_cap")
-        .count();
-    let next = keys
-        .keys
-        .iter()
-        .find(|key| key.next)
-        .map(|key| key.label.clone())
-        .unwrap_or_default();
-    let mut parts = vec![format!("{total} key{}", if total == 1 { "" } else { "s" })];
-    parts.push(format!("{healthy} healthy"));
-    if quarantined > 0 {
-        parts.push(format!("{quarantined} quarantined"));
-    }
-    if at_cap > 0 {
-        parts.push(format!("{at_cap} at cap"));
-    }
-    if disabled > 0 {
-        parts.push(format!("{disabled} disabled"));
-    }
-    if !next.is_empty() {
-        parts.push(format!("Next: {next}"));
-    }
+    let rows: Vec<KeyRow> = keys.keys.iter().map(|key| key_row(key, now)).collect();
     window.set_key_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_key_pool_provider_key_in_use(keys.provider_key_in_use);
     window.set_key_pool_provider(keys.provider.clone().into());
     window.set_key_pool_provider_url(window.get_settings_base_url());
-    window.set_key_pool_summary(
-        if total == 0 {
-            String::new()
-        } else {
-            parts.join(" · ")
-        }
-        .into(),
-    );
+    window.set_key_pool_summary(key_summary(&keys.keys).into());
     window.set_key_remove_pending(slint::SharedString::default());
     window.set_key_pool_message(slint::SharedString::default());
+}
+
+/// Draws one key's state, caps, usage, and today's model split.
+fn key_row(key: &hub::ProviderKey, now: i64) -> KeyRow {
+    let status = match key.status.as_str() {
+        "disabled" => "Disabled",
+        "quarantined" => "Quarantined",
+        "daily_cap" => "Daily cap",
+        "monthly_cap" => "Monthly cap",
+        _ => "Healthy",
+    };
+    let today = if key.tokens_per_day > 0 {
+        format!(
+            "{} / {} tokens",
+            fmt_tokens(key.today.tokens),
+            fmt_tokens(key.tokens_per_day)
+        )
+    } else {
+        format!("{} tokens", fmt_tokens(key.today.tokens))
+    };
+    let month = if key.micros_per_month > 0 {
+        format!(
+            "{} / {}",
+            fmt_money(key.month_cost_micros),
+            fmt_money(key.micros_per_month)
+        )
+    } else {
+        fmt_money(key.month_cost_micros)
+    };
+    let models: Vec<KeyModel> = key
+        .models
+        .iter()
+        .map(|model| KeyModel {
+            model: model.model.clone().into(),
+            calls: i32::try_from(model.calls).unwrap_or(i32::MAX),
+            tokens: i32::try_from(model.input_tokens.saturating_add(model.output_tokens))
+                .unwrap_or(i32::MAX),
+            cost: if model.cost_micros > 0 {
+                fmt_money(model.cost_micros)
+            } else {
+                "cost not reported".to_owned()
+            }
+            .into(),
+        })
+        .collect();
+    KeyRow {
+        id: key.id.clone().into(),
+        label: key.label.clone().into(),
+        status: status.into(),
+        detail: key.last_error.clone().unwrap_or_default().into(),
+        today: today.into(),
+        month: month.into(),
+        last: key
+            .last_used_at
+            .map(|used| format!("{} ago", fmt_elapsed(now.saturating_sub(used))))
+            .unwrap_or_else(|| "never".to_owned())
+            .into(),
+        rate: if key.requests_per_minute > 0 {
+            format!("{}/min", key.requests_per_minute)
+        } else {
+            "no rate".to_owned()
+        }
+        .into(),
+        rate_value: i32::try_from(key.requests_per_minute).unwrap_or(i32::MAX),
+        tokens_cap: i32::try_from(key.tokens_per_day).unwrap_or(i32::MAX),
+        micros_cap: (key.micros_per_month as f32) / 1_000_000.0,
+        quarantine_ends: key
+            .quarantined_until
+            .filter(|until| *until > now)
+            .map(|until| fmt_elapsed(until.saturating_sub(now)))
+            .unwrap_or_default()
+            .into(),
+        models: slint::ModelRc::new(slint::VecModel::from(models)),
+        next: key.next,
+        enabled: key.enabled,
+        quarantined: key.status == "quarantined",
+    }
+}
+
+/// The one line a person reads without opening the drawer: counts and the next key.
+fn key_summary(keys: &[hub::ProviderKey]) -> String {
+    if keys.is_empty() {
+        return String::new();
+    }
+    let count = |status: &str| keys.iter().filter(|key| key.status == status).count();
+    let mut parts = vec![format!(
+        "{} key{}",
+        keys.len(),
+        if keys.len() == 1 { "" } else { "s" }
+    )];
+    parts.push(format!("{} healthy", count("healthy")));
+    let quarantined = count("quarantined");
+    if quarantined > 0 {
+        parts.push(format!("{quarantined} quarantined"));
+    }
+    let at_cap = count("daily_cap") + count("monthly_cap");
+    if at_cap > 0 {
+        parts.push(format!("{at_cap} at cap"));
+    }
+    let disabled = count("disabled");
+    if disabled > 0 {
+        parts.push(format!("{disabled} disabled"));
+    }
+    if let Some(next) = keys.iter().find(|key| key.next) {
+        parts.push(format!("Next: {}", next.label));
+    }
+    parts.join(" · ")
 }
 
 fn paint_providers(
@@ -6851,12 +6930,31 @@ fn paint_manage_overview(
 ) {
     let range = manage_range_key(window.get_manage_range().as_str());
     let totals = overview.totals;
+    window.set_manage_kpis(slint::ModelRc::new(slint::VecModel::from(manage_kpis(
+        overview, range,
+    ))));
+    window.set_manage_hours(slint::ModelRc::new(slint::VecModel::from(manage_hours(
+        overview, range,
+    ))));
+    window.set_manage_agents(slint::ModelRc::new(slint::VecModel::from(
+        manage_agent_rows(overview, bots),
+    )));
+    window.set_manage_active(slint::ModelRc::new(slint::VecModel::from(
+        manage_active_rows(overview, bots, now),
+    )));
+    window.set_manage_attention(slint::ModelRc::new(slint::VecModel::from(
+        manage_attention(overview, bots, totals),
+    )));
+}
+
+/// The five headline numbers of the Overview.
+fn manage_kpis(overview: &hub::UsageOverview, range: &str) -> Vec<ManageKpi> {
+    let totals = overview.totals;
     let active_agents: std::collections::BTreeSet<&str> = overview
         .active
         .iter()
         .map(|call| call.bot_id.as_str())
         .collect();
-
     let spend_detail = if totals.calls == 0 {
         "no calls in this range".to_owned()
     } else {
@@ -6867,7 +6965,7 @@ fn paint_manage_overview(
             format!("{} calls · {unpriced} · estimates marked", totals.calls)
         }
     };
-    let kpis = vec![
+    vec![
         ManageKpi {
             label: manage_spend_label(range).into(),
             value: manage_cost_text(totals.cost_micros, totals.unpriced_calls, totals.calls).into(),
@@ -6926,11 +7024,12 @@ fn paint_manage_overview(
             }
             .into(),
         },
-    ];
-    window.set_manage_kpis(slint::ModelRc::new(slint::VecModel::from(kpis)));
+    ]
+}
 
-    let buckets = manage_buckets(&overview.hours, range);
-    let hours: Vec<ManageHour> = buckets
+/// The hourly spend bars.
+fn manage_hours(overview: &hub::UsageOverview, range: &str) -> Vec<ManageHour> {
+    manage_buckets(&overview.hours, range)
         .into_iter()
         .map(|bucket| ManageHour {
             label: bucket.label.into(),
@@ -6938,12 +7037,11 @@ fn paint_manage_overview(
             calls: bucket.calls.into(),
             fraction: bucket.fraction,
         })
-        .collect();
-    window.set_manage_hours(slint::ModelRc::new(slint::VecModel::from(hours)));
+        .collect()
+}
 
-    // The table follows every bot, then any ledger row whose bot the window cannot resolve. A group
-    // is matched by identifier first and by name second, because a ledger written before a rename
-    // still belongs to the same agent.
+/// One row per bot, then any ledger group whose bot the window cannot resolve.
+fn manage_agent_rows(overview: &hub::UsageOverview, bots: &[hub::BotInfo]) -> Vec<ManageAgentRow> {
     let mut rows: Vec<(i64, String, ManageAgentRow)> = Vec::new();
     let mut matched = std::collections::BTreeSet::new();
     for bot in bots {
@@ -6960,90 +7058,20 @@ fn paint_manage_overview(
             .active
             .iter()
             .find(|call| call.bot_id == bot.id || call.bot_id == bot.name);
-        let task = running.map_or_else(String::new, |call| {
-            // The ledger has no task title and this screen never reads a prompt. The current
-            // activity it can prove is the model call itself.
-            if call.model.is_empty() {
-                "model call running".to_owned()
-            } else {
-                format!("model call · {}", call.model)
-            }
-        });
-        let context = running.map_or_else(
-            || "—".to_owned(),
-            |call| {
-                if call.estimated {
-                    format!("~{}", fmt_tokens(call.input_tokens))
-                } else {
-                    fmt_tokens(call.input_tokens)
-                }
-            },
-        );
-        let state = if !bot.enabled {
-            "disabled".to_owned()
-        } else if bot.computer.is_empty() {
-            "ready".to_owned()
-        } else {
-            bot.computer.clone()
-        };
-        let role = if bot.role.is_empty() {
-            "bot".to_owned()
-        } else {
-            bot.role.clone()
-        };
-        let detail = if totals.calls == 0 {
-            "no calls in this range".to_owned()
-        } else {
-            let unpriced = manage_unpriced_note(totals.unpriced_calls);
-            if unpriced.is_empty() {
-                format!("{} calls", totals.calls)
-            } else {
-                format!("{} calls · {unpriced}", totals.calls)
-            }
-        };
         rows.push((
             totals.cost_micros,
             bot.name.clone(),
-            ManageAgentRow {
-                name: bot.name.clone().into(),
-                role: role.into(),
-                state: state.into(),
-                task: task.into(),
-                context: context.into(),
-                cost: manage_cost_text(totals.cost_micros, totals.unpriced_calls, totals.calls)
-                    .into(),
-                detail: detail.into(),
-            },
+            manage_agent_for_bot(bot, totals, running),
         ));
     }
     for (index, group) in overview.agents.iter().enumerate() {
         if matched.contains(&index) {
             continue;
         }
-        let totals = group.totals;
-        let detail = if totals.calls == 0 {
-            "no calls in this range".to_owned()
-        } else {
-            let unpriced = manage_unpriced_note(totals.unpriced_calls);
-            if unpriced.is_empty() {
-                format!("{} calls", totals.calls)
-            } else {
-                format!("{} calls · {unpriced}", totals.calls)
-            }
-        };
         rows.push((
-            totals.cost_micros,
+            group.totals.cost_micros,
             manage_bot_name(&group.key, bots),
-            ManageAgentRow {
-                name: manage_bot_name(&group.key, bots).into(),
-                role: "unlisted bot".into(),
-                state: "—".into(),
-                task: "".into(),
-                context: "—".into(),
-                cost: manage_cost_text(totals.cost_micros, totals.unpriced_calls, totals.calls)
-                    .into(),
-                detail: detail.into(),
-            },
+            manage_agent_for_unlisted(group, bots),
         ));
     }
     rows.sort_by(|left, right| {
@@ -7052,10 +7080,96 @@ fn paint_manage_overview(
             .cmp(&left.0)
             .then_with(|| left.1.to_lowercase().cmp(&right.1.to_lowercase()))
     });
-    let agents: Vec<ManageAgentRow> = rows.into_iter().map(|(_, _, row)| row).collect();
-    window.set_manage_agents(slint::ModelRc::new(slint::VecModel::from(agents)));
+    rows.into_iter().map(|(_, _, row)| row).collect()
+}
 
-    let calls: Vec<ManageActiveRow> = overview
+/// One bot's row in the Team table.
+fn manage_agent_for_bot(
+    bot: &hub::BotInfo,
+    totals: hub::UsageTotals,
+    running: Option<&hub::UsageActive>,
+) -> ManageAgentRow {
+    let task = running.map_or_else(String::new, |call| {
+        // The ledger has no task title and this screen never reads a prompt. The current activity
+        // it can prove is the model call itself.
+        if call.model.is_empty() {
+            "model call running".to_owned()
+        } else {
+            format!("model call · {}", call.model)
+        }
+    });
+    let context = running.map_or_else(
+        || "—".to_owned(),
+        |call| {
+            if call.estimated {
+                format!("~{}", fmt_tokens(call.input_tokens))
+            } else {
+                fmt_tokens(call.input_tokens)
+            }
+        },
+    );
+    let state = if !bot.enabled {
+        "disabled".to_owned()
+    } else if bot.computer.is_empty() {
+        "ready".to_owned()
+    } else {
+        bot.computer.clone()
+    };
+    let role = if bot.role.is_empty() {
+        "bot".to_owned()
+    } else {
+        bot.role.clone()
+    };
+    ManageAgentRow {
+        name: bot.name.clone().into(),
+        role: role.into(),
+        state: state.into(),
+        task: task.into(),
+        context: context.into(),
+        cost: manage_cost_text(totals.cost_micros, totals.unpriced_calls, totals.calls).into(),
+        detail: manage_calls_detail(totals).into(),
+    }
+}
+
+/// A ledger group whose bot the window cannot resolve.
+fn manage_agent_for_unlisted(group: &hub::UsageGroup, bots: &[hub::BotInfo]) -> ManageAgentRow {
+    let name = manage_bot_name(&group.key, bots);
+    ManageAgentRow {
+        name: name.clone().into(),
+        role: "unlisted bot".into(),
+        state: "—".into(),
+        task: "".into(),
+        context: "—".into(),
+        cost: manage_cost_text(
+            group.totals.cost_micros,
+            group.totals.unpriced_calls,
+            group.totals.calls,
+        )
+        .into(),
+        detail: manage_calls_detail(group.totals).into(),
+    }
+}
+
+/// The short "how many calls, and were any unpriced" line.
+fn manage_calls_detail(totals: hub::UsageTotals) -> String {
+    if totals.calls == 0 {
+        return "no calls in this range".to_owned();
+    }
+    let unpriced = manage_unpriced_note(totals.unpriced_calls);
+    if unpriced.is_empty() {
+        format!("{} calls", totals.calls)
+    } else {
+        format!("{} calls · {unpriced}", totals.calls)
+    }
+}
+
+/// The calls running right now.
+fn manage_active_rows(
+    overview: &hub::UsageOverview,
+    bots: &[hub::BotInfo],
+    now: i64,
+) -> Vec<ManageActiveRow> {
+    overview
         .active
         .iter()
         .map(|call| {
@@ -7098,9 +7212,15 @@ fn paint_manage_overview(
                 state: state.into(),
             }
         })
-        .collect();
-    window.set_manage_active(slint::ModelRc::new(slint::VecModel::from(calls)));
+        .collect()
+}
 
+/// The things a manager should look at now.
+fn manage_attention(
+    overview: &hub::UsageOverview,
+    bots: &[hub::BotInfo],
+    totals: hub::UsageTotals,
+) -> Vec<ManageAttentionRow> {
     let mut attention: Vec<ManageAttentionRow> = Vec::new();
     if overview.approvals_pending > 0 {
         attention.push(ManageAttentionRow {
@@ -7155,7 +7275,7 @@ fn paint_manage_overview(
             tone: "info".into(),
         });
     }
-    window.set_manage_attention(slint::ModelRc::new(slint::VecModel::from(attention)));
+    attention
 }
 
 /// Draws the Costs view from one grouped read.
@@ -7260,61 +7380,56 @@ fn paint_manage_runs(window: &AppWindow, runs: &hub::UsageRuns, bots: &[hub::Bot
     let rows: Vec<ManageRunRow> = runs
         .runs
         .iter()
-        .map(|run| {
-            let name = if run.synthetic {
-                "single call".to_owned()
-            } else {
-                let short: String = run.run_id.chars().take(8).collect();
-                if run.run_id.chars().count() > 8 {
-                    format!("{short}…")
-                } else {
-                    short
-                }
-            };
-            let end = if run.finished_at > 0 {
-                run.finished_at
-            } else {
-                now
-            };
-            let cost = if run.cost_micros == 0 && (run.unpriced || run.unpriced_calls > 0) {
-                "unpriced".to_owned()
-            } else {
-                fmt_money(run.cost_micros)
-            };
-            let detail = if run.synthetic {
-                format!(
-                    "no run id · {} · started {} UTC",
-                    if run.calls == 1 {
-                        "1 call".to_owned()
-                    } else {
-                        format!("{} calls", run.calls)
-                    },
-                    utc_clock(run.started_at)
-                )
-            } else {
-                format!(
-                    "{} · started {} UTC",
-                    if run.calls == 1 {
-                        "1 call".to_owned()
-                    } else {
-                        format!("{} calls", run.calls)
-                    },
-                    utc_clock(run.started_at)
-                )
-            };
-            ManageRunRow {
-                name: name.into(),
-                model: run.model.clone().into(),
-                agent: manage_bot_name(&run.bot_id, bots).into(),
-                duration: fmt_elapsed(end.saturating_sub(run.started_at).max(0)).into(),
-                tokens: fmt_tokens(run.tokens()).into(),
-                cost: cost.into(),
-                outcome: run.status.clone().into(),
-                detail: detail.into(),
-            }
-        })
+        .map(|run| manage_run_row(run, bots, now))
         .collect();
     window.set_manage_runs(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// One row of the run history: what ran, for how long, and what it cost.
+fn manage_run_row(run: &hub::UsageRun, bots: &[hub::BotInfo], now: i64) -> ManageRunRow {
+    let name = if run.synthetic {
+        "single call".to_owned()
+    } else {
+        let short: String = run.run_id.chars().take(8).collect();
+        if run.run_id.chars().count() > 8 {
+            format!("{short}…")
+        } else {
+            short
+        }
+    };
+    let end = if run.finished_at > 0 {
+        run.finished_at
+    } else {
+        now
+    };
+    let cost = if run.cost_micros == 0 && (run.unpriced || run.unpriced_calls > 0) {
+        "unpriced".to_owned()
+    } else {
+        fmt_money(run.cost_micros)
+    };
+    let calls = if run.calls == 1 {
+        "1 call".to_owned()
+    } else {
+        format!("{} calls", run.calls)
+    };
+    let detail = if run.synthetic {
+        format!(
+            "no run id · {calls} · started {} UTC",
+            utc_clock(run.started_at)
+        )
+    } else {
+        format!("{calls} · started {} UTC", utc_clock(run.started_at))
+    };
+    ManageRunRow {
+        name: name.into(),
+        model: run.model.clone().into(),
+        agent: manage_bot_name(&run.bot_id, bots).into(),
+        duration: fmt_elapsed(end.saturating_sub(run.started_at).max(0)).into(),
+        tokens: fmt_tokens(run.tokens()).into(),
+        cost: cost.into(),
+        outcome: run.status.clone().into(),
+        detail: detail.into(),
+    }
 }
 
 /// Draws the Team view. V1 has one owner and the installation's agents; no member is invented.
@@ -7421,55 +7536,106 @@ fn load_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<
         let state = workspace.lock().expect("the workspace lock");
         state.bots.clone()
     };
-    let weak = window.as_weak();
+    spawn_manage_read(window.as_weak(), address, range, group, bots);
+}
+
+/// Reads the three ledger views on a thread, then applies them on the window's thread.
+fn spawn_manage_read(
+    weak: slint::Weak<AppWindow>,
+    address: String,
+    range: String,
+    group: String,
+    bots: Vec<hub::BotInfo>,
+) {
     std::thread::spawn(move || {
         let overview = block_on(hub::usage_overview(&address, &range));
         let costs = block_on(hub::usage_grouped(&address, &range, &group));
         let runs = block_on(hub::usage_runs(&address, &range));
         let now = aerie_core::now_unix();
         let _ = slint::invoke_from_event_loop(move || {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            match overview {
-                Ok(overview) => {
-                    paint_manage_overview(&window, &overview, &bots, now);
-                }
-                Err(error) => {
-                    clear_manage_overview(&window);
-                    window.set_manage_message(error.message().into());
-                }
-            }
-            match costs {
-                Ok(costs) => paint_manage_costs(&window, &costs, &range, &bots),
-                Err(error) => {
-                    window.set_manage_costs(slint::ModelRc::new(slint::VecModel::from(Vec::<
-                        ManageCostRow,
-                    >::new(
-                    ))));
-                    window.set_manage_cost_total("".into());
-                    window.set_manage_cost_detail("".into());
-                    if window.get_manage_message().is_empty() {
-                        window.set_manage_message(error.message().into());
-                    }
-                }
-            }
-            match runs {
-                Ok(runs) => paint_manage_runs(&window, &runs, &bots, now),
-                Err(error) => {
-                    window.set_manage_runs(slint::ModelRc::new(slint::VecModel::from(Vec::<
-                        ManageRunRow,
-                    >::new(
-                    ))));
-                    if window.get_manage_message().is_empty() {
-                        window.set_manage_message(error.message().into());
-                    }
-                }
-            }
-            paint_manage_team(&window, &bots);
-            window.set_manage_as_of(format!("read-only · updated {} UTC", utc_clock(now)).into());
+            apply_manage_read(&weak, overview, costs, runs, &bots, &range, now);
         });
     });
+}
+
+/// Puts the three reads on the screen, each keeping the last good view when it fails.
+fn apply_manage_read(
+    weak: &slint::Weak<AppWindow>,
+    overview: std::result::Result<hub::UsageOverview, aerie_core::AerieError>,
+    costs: std::result::Result<hub::UsageGrouped, aerie_core::AerieError>,
+    runs: std::result::Result<hub::UsageRuns, aerie_core::AerieError>,
+    bots: &[hub::BotInfo],
+    range: &str,
+    now: i64,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    apply_manage_overview(&window, overview, bots, now);
+    apply_manage_costs(&window, costs, range, bots);
+    apply_manage_runs(&window, runs, bots, now);
+    paint_manage_team(&window, bots);
+    window.set_manage_as_of(format!("read-only · updated {} UTC", utc_clock(now)).into());
+}
+
+/// Draws the Overview, or empties it so a failed read does not leave yesterday's numbers.
+fn apply_manage_overview(
+    window: &AppWindow,
+    overview: std::result::Result<hub::UsageOverview, aerie_core::AerieError>,
+    bots: &[hub::BotInfo],
+    now: i64,
+) {
+    match overview {
+        Ok(overview) => paint_manage_overview(window, &overview, bots, now),
+        Err(error) => {
+            clear_manage_overview(window);
+            window.set_manage_message(error.message().into());
+        }
+    }
+}
+
+/// Draws the Costs view, or clears it and keeps any earlier message.
+fn apply_manage_costs(
+    window: &AppWindow,
+    costs: std::result::Result<hub::UsageGrouped, aerie_core::AerieError>,
+    range: &str,
+    bots: &[hub::BotInfo],
+) {
+    match costs {
+        Ok(costs) => paint_manage_costs(window, &costs, range, bots),
+        Err(error) => {
+            window.set_manage_costs(slint::ModelRc::new(slint::VecModel::from(Vec::<
+                ManageCostRow,
+            >::new(
+            ))));
+            window.set_manage_cost_total("".into());
+            window.set_manage_cost_detail("".into());
+            if window.get_manage_message().is_empty() {
+                window.set_manage_message(error.message().into());
+            }
+        }
+    }
+}
+
+/// Draws the run history, or clears it and keeps any earlier message.
+fn apply_manage_runs(
+    window: &AppWindow,
+    runs: std::result::Result<hub::UsageRuns, aerie_core::AerieError>,
+    bots: &[hub::BotInfo],
+    now: i64,
+) {
+    match runs {
+        Ok(runs) => paint_manage_runs(window, &runs, bots, now),
+        Err(error) => {
+            window.set_manage_runs(slint::ModelRc::new(slint::VecModel::from(Vec::<
+                ManageRunRow,
+            >::new(
+            ))));
+            if window.get_manage_message().is_empty() {
+                window.set_manage_message(error.message().into());
+            }
+        }
+    }
 }
 
 /// Connects the Manage view to the window and the ledger, and keeps it current while it is open.
@@ -7616,77 +7782,73 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         move |enabled| {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            window.set_management_message("Saving…".into());
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let action = if enabled {
+            submit_management(
+                weak.clone(),
+                Arc::clone(&slot),
+                if enabled {
                     "dashboard-on"
                 } else {
                     "dashboard-off"
-                };
-                let outcome = block_on(hub::management_change(&address, action, None));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(state) => paint_management(&window, &state),
-                        Err(error) => window.set_management_message(error.message().into()),
-                    }
-                });
-            });
+                },
+                None,
+                false,
+            );
         }
     });
     window.on_management_broadcast_toggle({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         move |enabled| {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            window.set_management_message("Saving…".into());
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let action = if enabled {
+            submit_management(
+                weak.clone(),
+                Arc::clone(&slot),
+                if enabled {
                     "broadcast-on"
                 } else {
                     "broadcast-off"
-                };
-                let scope = enabled.then_some("lan");
-                let outcome = block_on(hub::management_change(&address, action, scope));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(state) => {
-                            paint_management(&window, &state);
-                            if !state.broadcast_token.is_empty() {
-                                window.set_management_message(
-                                    format!(
-                                        "Broadcast token (shown once): {}",
-                                        state.broadcast_token
-                                    )
-                                    .into(),
-                                );
-                            }
-                        }
-                        Err(error) => window.set_management_message(error.message().into()),
-                    }
-                });
-            });
+                },
+                enabled.then_some("lan"),
+                true,
+            );
         }
+    });
+}
+
+/// Sends one manager switch to the hub and paints the state it answers with.
+fn submit_management(
+    weak: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Embedded>>,
+    action: &'static str,
+    scope: Option<&'static str>,
+    show_token: bool,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    window.set_management_message("Saving…".into());
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::management_change(&address, action, scope));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(state) => {
+                    paint_management(&window, &state);
+                    if show_token && !state.broadcast_token.is_empty() {
+                        window.set_management_message(
+                            format!("Broadcast token (shown once): {}", state.broadcast_token)
+                                .into(),
+                        );
+                    }
+                }
+                Err(error) => window.set_management_message(error.message().into()),
+            }
+        });
     });
 }
 
@@ -7713,46 +7875,60 @@ fn spawn_hub_dots(
         .name("aerie-hub-dots".to_owned())
         .spawn(move || {
             loop {
-                let open = {
-                    let state = workspace.lock().expect("the workspace lock");
-                    state.hub.open && state.hub.open_generation == generation
-                };
-                if !open {
+                if !hub_dots_open(&workspace, generation) {
                     return;
                 }
-                let address = slot.lock().expect("the address lock").address.clone();
-                if !address.is_empty() {
-                    let since = aerie_core::now_unix().saturating_sub(hub_view::DOT_SECONDS);
-                    if let Ok(list) = block_on(hub::recent(&address, since, 100)) {
-                        let changed = {
-                            let state = workspace.lock().expect("the workspace lock");
-                            state.hub.recent.len() != list.len()
-                                || state
-                                    .hub
-                                    .recent
-                                    .iter()
-                                    .zip(&list)
-                                    .any(|(old, new)| old.message_id != new.message_id)
-                        };
-                        if changed {
-                            {
-                                let mut state = workspace.lock().expect("the workspace lock");
-                                state.hub.recent = list;
-                                state.hub.dots_revision = state.hub.dots_revision.saturating_add(1);
-                            }
-                            let weak = weak.clone();
-                            let workspace = Arc::clone(&workspace);
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(window) = weak.upgrade() {
-                                    paint_hub(&window, &workspace);
-                                }
-                            });
-                        }
-                    }
-                }
+                poll_hub_dots(&weak, &slot, &workspace);
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
         });
+}
+
+/// Whether the map is still the same open view that started this watcher.
+fn hub_dots_open(workspace: &Arc<Mutex<Workspace>>, generation: i64) -> bool {
+    let state = workspace.lock().expect("the workspace lock");
+    state.hub.open && state.hub.open_generation == generation
+}
+
+/// One loopback read of recent traffic, applied only when the dots changed.
+fn poll_hub_dots(
+    weak: &slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let since = aerie_core::now_unix().saturating_sub(hub_view::DOT_SECONDS);
+    let Ok(list) = block_on(hub::recent(&address, since, 100)) else {
+        return;
+    };
+    let changed = {
+        let state = workspace.lock().expect("the workspace lock");
+        state.hub.recent.len() != list.len()
+            || state
+                .hub
+                .recent
+                .iter()
+                .zip(&list)
+                .any(|(old, new)| old.message_id != new.message_id)
+    };
+    if !changed {
+        return;
+    }
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.hub.recent = list;
+        state.hub.dots_revision = state.hub.dots_revision.saturating_add(1);
+    }
+    let weak = weak.clone();
+    let workspace = Arc::clone(workspace);
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = weak.upgrade() {
+            paint_hub(&window, &workspace);
+        }
+    });
 }
 
 /// Connects the hub view to the window's own data.
@@ -7770,189 +7946,50 @@ fn wire_hub(
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move || {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            if window.get_wizard_open() {
-                return;
-            }
-            let address = slot.lock().expect("the address lock").address.clone();
-            window.set_hub_loopback(address.clone().into());
-            window.set_settings_open(false);
-            window.set_manage_open(false);
-            window.set_hub_open(true);
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                state.hub.open = true;
-                state.hub.open_generation = state.hub.open_generation.saturating_add(1);
-            }
-            paint_hub(&window, &workspace);
-            spawn_hub_dots(&window, &slot, &workspace);
-            // The cost overlay reads the manager's ledger. A dashboard that is off answers
-            // not-found; the map still draws, without prices.
-            let weak = weak.clone();
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::usage_overview(&address, "1h"));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    {
-                        let mut state = workspace.lock().expect("the workspace lock");
-                        state.hub_usage = outcome.ok();
-                    }
-                    paint_hub(&window, &workspace);
-                });
-            });
-        }
+        move || open_hub(weak.clone(), Arc::clone(&slot), Arc::clone(&workspace))
     });
 
     window.on_hub_close({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
-        move || {
-            if let Some(window) = weak.upgrade() {
-                {
-                    let mut state = workspace.lock().expect("the workspace lock");
-                    state.hub.open = false;
-                }
-                window.set_hub_open(false);
-            }
-        }
+        move || close_hub(weak.clone(), Arc::clone(&workspace))
     });
 
     window.on_hub_pick({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
-        move |index| {
-            let Ok(index) = usize::try_from(index) else {
-                return;
-            };
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            let Some(node) = window.get_hub_nodes().row_data(index) else {
-                return;
-            };
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                state.hub.selected = node.id.to_string();
-                if let Ok(bot) = usize::try_from(node.bot_index)
-                    && bot < state.bots.len()
-                {
-                    state.selected = bot;
-                }
-            }
-            paint_hub(&window, &workspace);
-            if node.bot_index >= 0 {
-                paint_bots(&window, &workspace);
-            }
-        }
+        move |index| pick_hub_node(weak.clone(), Arc::clone(&workspace), index)
     });
 
     window.on_hub_open_conversation({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move || {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            let selected = workspace
-                .lock()
-                .expect("the workspace lock")
-                .hub
-                .selected
-                .clone();
-            let Some(node) = window
-                .get_hub_nodes()
-                .iter()
-                .find(|node| node.id.as_str() == selected)
-            else {
-                return;
-            };
-            let Ok(bot) = usize::try_from(node.bot_index) else {
-                return;
-            };
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                if bot >= state.bots.len() {
-                    return;
-                }
-                state.selected = bot;
-                state.hub.open = false;
-            }
-            window.set_hub_open(false);
-            window.set_bot_index(i32::try_from(bot).unwrap_or(0));
-            paint_bots(&window, &workspace);
-            paint_chat(&window, &workspace);
-            paint_context(&window, &workspace);
-            refresh_selected(&window, &slot, &workspace);
-        }
+        move || open_hub_conversation(weak.clone(), Arc::clone(&slot), Arc::clone(&workspace))
     });
 
     window.on_hub_mode_changed({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
-        move |mode| {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            let mode = if mode.as_str() == "3d" { "3d" } else { "2d" };
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                state.hub.mode = mode.to_owned();
-                state.hub.camera = hub_view::Camera::for_mode(mode);
-            }
-            paint_hub(&window, &workspace);
-        }
+        move |mode| set_hub_mode(weak.clone(), Arc::clone(&workspace), mode)
     });
 
     window.on_hub_motion_toggle({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
-        move || {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                state.hub.motion = !state.hub.motion;
-            }
-            paint_hub(&window, &workspace);
-        }
+        move || toggle_hub_motion(weak.clone(), Arc::clone(&workspace))
     });
 
     window.on_hub_orbit({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
-        move |dx, dy| {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                state.hub.camera = hub_view::orbit(&state.hub.camera, dx, dy);
-            }
-            paint_hub(&window, &workspace);
-        }
+        move |dx, dy| orbit_hub(weak.clone(), Arc::clone(&workspace), dx, dy)
     });
 
     window.on_hub_zoom({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
-        move |delta| {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                state.hub.camera = hub_view::zoom(&state.hub.camera, delta);
-            }
-            paint_hub(&window, &workspace);
-        }
+        move |delta| zoom_hub(weak.clone(), Arc::clone(&workspace), delta)
     });
 
     // A running call's badge has to move while it runs: the ledger is re-read every five seconds,
@@ -7966,36 +8003,212 @@ fn wire_hub(
         timer.start(
             slint::TimerMode::Repeated,
             std::time::Duration::from_secs(5),
-            move || {
-                let Some(window) = weak.upgrade() else {
-                    return;
-                };
-                if !window.get_hub_open() {
-                    return;
-                }
-                let address = slot.lock().expect("the address lock").address.clone();
-                if address.is_empty() {
-                    return;
-                }
-                let weak = weak.clone();
-                let workspace = Arc::clone(&workspace);
-                std::thread::spawn(move || {
-                    let outcome = block_on(hub::usage_overview(&address, "1h"));
-                    let _ = slint::invoke_from_event_loop(move || {
-                        let Some(window) = weak.upgrade() else {
-                            return;
-                        };
-                        {
-                            let mut state = workspace.lock().expect("the workspace lock");
-                            state.hub_usage = outcome.ok();
-                        }
-                        paint_hub(&window, &workspace);
-                    });
-                });
-            },
+            move || tick_hub_usage(weak.clone(), Arc::clone(&slot), Arc::clone(&workspace)),
         );
     }
     timer
+}
+
+/// Opens the hub map and starts the reads that decorate it.
+fn open_hub(
+    weak: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Embedded>>,
+    workspace: Arc<Mutex<Workspace>>,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    if window.get_wizard_open() {
+        return;
+    }
+    let address = slot.lock().expect("the address lock").address.clone();
+    window.set_hub_loopback(address.clone().into());
+    window.set_settings_open(false);
+    window.set_manage_open(false);
+    window.set_hub_open(true);
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.hub.open = true;
+        state.hub.open_generation = state.hub.open_generation.saturating_add(1);
+    }
+    paint_hub(&window, &workspace);
+    spawn_hub_dots(&window, &slot, &workspace);
+    // The cost overlay reads the manager's ledger. A dashboard that is off answers not-found;
+    // the map still draws, without prices.
+    refresh_hub_usage(weak, workspace, address);
+}
+
+/// Closes the hub map. The conversation behind it was never unmounted.
+fn close_hub(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.hub.open = false;
+    }
+    window.set_hub_open(false);
+}
+
+/// Selects one node on the map, and the bot it stands for when it stands for one.
+fn pick_hub_node(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>, index: i32) {
+    let Ok(index) = usize::try_from(index) else {
+        return;
+    };
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let Some(node) = window.get_hub_nodes().row_data(index) else {
+        return;
+    };
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.hub.selected = node.id.to_string();
+        if let Ok(bot) = usize::try_from(node.bot_index)
+            && bot < state.bots.len()
+        {
+            state.selected = bot;
+        }
+    }
+    paint_hub(&window, &workspace);
+    if node.bot_index >= 0 {
+        paint_bots(&window, &workspace);
+    }
+}
+
+/// Leaves the map for the conversation of the selected bot.
+fn open_hub_conversation(
+    weak: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Embedded>>,
+    workspace: Arc<Mutex<Workspace>>,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let selected = workspace
+        .lock()
+        .expect("the workspace lock")
+        .hub
+        .selected
+        .clone();
+    let Some(node) = window
+        .get_hub_nodes()
+        .iter()
+        .find(|node| node.id.as_str() == selected)
+    else {
+        return;
+    };
+    let Ok(bot) = usize::try_from(node.bot_index) else {
+        return;
+    };
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        if bot >= state.bots.len() {
+            return;
+        }
+        state.selected = bot;
+        state.hub.open = false;
+    }
+    window.set_hub_open(false);
+    window.set_bot_index(i32::try_from(bot).unwrap_or(0));
+    paint_bots(&window, &workspace);
+    paint_chat(&window, &workspace);
+    paint_context(&window, &workspace);
+    refresh_selected(&window, &slot, &workspace);
+}
+
+/// Switches the map between its 2D and 3D projection.
+fn set_hub_mode(
+    weak: slint::Weak<AppWindow>,
+    workspace: Arc<Mutex<Workspace>>,
+    mode: slint::SharedString,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let mode = if mode.as_str() == "3d" { "3d" } else { "2d" };
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.hub.mode = mode.to_owned();
+        state.hub.camera = hub_view::Camera::for_mode(mode);
+    }
+    paint_hub(&window, &workspace);
+}
+
+/// Pauses or resumes the orbit's motion.
+fn toggle_hub_motion(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.hub.motion = !state.hub.motion;
+    }
+    paint_hub(&window, &workspace);
+}
+
+/// Turns the orbit.
+fn orbit_hub(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>, dx: f32, dy: f32) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.hub.camera = hub_view::orbit(&state.hub.camera, dx, dy);
+    }
+    paint_hub(&window, &workspace);
+}
+
+/// Zooms the orbit.
+fn zoom_hub(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>, delta: f32) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.hub.camera = hub_view::zoom(&state.hub.camera, delta);
+    }
+    paint_hub(&window, &workspace);
+}
+
+/// Reads the manager's hourly ledger into the map's cost overlay.
+fn refresh_hub_usage(
+    weak: slint::Weak<AppWindow>,
+    workspace: Arc<Mutex<Workspace>>,
+    address: String,
+) {
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::usage_overview(&address, "1h"));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.hub_usage = outcome.ok();
+            }
+            paint_hub(&window, &workspace);
+        });
+    });
+}
+
+/// The five-second ledger read, only while the map is open and the hub has an address.
+fn tick_hub_usage(
+    weak: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Embedded>>,
+    workspace: Arc<Mutex<Workspace>>,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    if !window.get_hub_open() {
+        return;
+    }
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    refresh_hub_usage(weak, workspace, address);
 }
 
 /// Runs one future to completion on the window's current thread.

@@ -1179,226 +1179,26 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     };
     let path = target.split('?').next().unwrap_or(target);
     let headers: Vec<&str> = lines.collect();
-    let origin = allowed_origin(header_value(&headers, "origin"), &options.allow_origins);
-
-    if path == FEDERATION_PATH {
-        if method != "POST" {
-            return method_not_allowed("use POST for a peer message");
-        }
-        return federation_message(state.pool(), raw, end).await;
-    }
-    if path == crate::setup::PATH {
-        return setup(state, method, &headers, raw, end, options).await;
-    }
-    if path == RENAME_PATH {
-        if method != "POST" {
-            return method_not_allowed("use POST to rename the installation");
-        }
-        return rename(state, raw, end, peer).await;
-    }
-    if path == crate::management::PATH {
-        let Some(pool) = state.pool() else {
-            return error_response(
-                ApiErrorCode::NotFound,
-                "this hub has no management switches",
-            );
-        };
-        let answer = crate::management::answer(
-            pool,
-            method,
-            &headers,
-            raw.get(end..).unwrap_or_default(),
-            peer,
-        )
-        .await;
-        return json_response(answer.status, &answer.body);
-    }
-    if path == crate::provider_config::PATH {
-        return providers_route(state, method, raw, end, options, peer).await;
-    }
-    if path == crate::provider_config::MODELS_PATH {
-        return provider_models_route(state, method, raw, end, options, peer).await;
-    }
-    if path == crate::provider_config::ROLES_PATH {
-        return provider_roles_route(state, method, raw, end, peer).await;
-    }
-    if path == crate::provider_config::KEYS_PATH {
-        return provider_keys_route(state, method, target, raw, end, options, peer).await;
-    }
-    if path == crate::model_choice::PATH {
-        return model_choice_route(state, method, target, raw, end, peer).await;
-    }
-    if path == PROJECT_FIT_PATH {
-        return project_fit_route(state, method, raw, end, peer).await;
-    }
-    if path == crate::privileges::PATH || path == crate::privileges::REVOKE_PATH {
-        return privileges_route(state, method, path, raw, end, peer).await;
-    }
-    if path == crate::packs::PATH {
-        return packs_route(state, method, raw, end, peer).await;
-    }
-    if path == crate::workspace::BOTS
-        || path == crate::workspace::BOT_PERMISSIONS
-        || path == crate::workspace::COMPUTER
-        || path == crate::workspace::APPEARANCE
-        || path == crate::workspace::BOT_WORKSPACE
-        || path == crate::workspace::BOT_NETWORK
-        || path == crate::workspace::SCHEDULES
-        || path == crate::workspace::MESSAGES
-        || path == crate::workspace::RECENT_MESSAGES
-        || path == crate::workspace::VAULT
-        || path == crate::workspace::TEAMS
-        || path == crate::workspace::NETWORK
-        || path == crate::profile::PATH
-        || path == crate::routine::PATH
-        || path == crate::board::PATH
-        || path == crate::squad::PATH
-        || path == crate::lab::PATH
-        || path == crate::shared_workspace::PATH
-    {
-        return workspace_route(state, method, path, target, raw, end, options, peer).await;
-    }
-    // The window's stored conversations are the one place on this prefix that writes: the
-    // transcript needs a new conversation and its turns. It is the same loopback owner rule the
-    // reads follow, and it is checked inside the module before anything is read or written.
-    if path == crate::conversations::PATH || path.starts_with(crate::conversations::ITEM_PREFIX) {
-        let Some(pool) = state.pool() else {
-            return error_response(ApiErrorCode::NotFound, "this hub has no conversation store");
-        };
-        let answer = crate::conversations::answer(
-            pool,
-            method,
-            target,
-            raw.get(end..).unwrap_or_default(),
-            peer,
-        )
-        .await;
-        return json_response(answer.status, &answer.body);
-    }
-    if path == CANCEL_PATH {
-        if method != "POST" {
-            return method_not_allowed("use POST to stop a turn");
-        }
-        return cancel_turn(state, raw, end, peer).await;
-    }
-    if let Some(name) = path.strip_prefix(WINDOW_PATH_PREFIX) {
-        if method != "GET" {
-            return method_not_allowed("the window's view is read only");
-        }
-        return window_view(state, name, target, peer).await;
-    }
-    if path.starts_with("/admin/") {
-        // One write, and it is not the surface changing its mind: adding a provider needs a setup
-        // token issued at the hub's own terminal, so the browser is still not trusted with the
-        // decision on its own (ADR 0021).
-        let write = path == crate::admin_api::PROVIDERS && method == "POST";
-        if !write && method != "GET" {
-            return method_not_allowed("the admin surface is read only; use the command line");
-        }
-        return admin(state, method, path, &headers, raw, end, options, peer).await;
-    }
-    if let Some(name) = path.strip_prefix(crate::hooks::PING_PREFIX) {
-        if method != "POST" {
-            return method_not_allowed("use POST for a ping");
-        }
-        return ping(state, name, &headers, raw, end, options, peer).await;
-    }
-    if let Some(name) = path.strip_prefix(crate::hooks::PATH_PREFIX) {
-        if method != "POST" {
-            return method_not_allowed("use POST for a hook");
-        }
-        return hook(state, name, &headers, raw, end, options).await;
-    }
-    if path == HEALTH_PATH {
-        if method != "GET" {
-            return method_not_allowed("use GET for the health check");
-        }
-        return json_response(200, &json!({"status": "ok"}));
-    }
-    if path == QUEUE_PATH || path.starts_with(QUEUE_ITEM_PREFIX) {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        // The whole target, because the conversation of a read travels in its query string and
-        // `path` has already had it removed.
-        let mut response = queue(state, method, target, &headers, raw, end, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
+    let origin =
+        allowed_origin(header_value(&headers, "origin"), &options.allow_origins).map(str::to_owned);
+    let request = Incoming {
+        method,
+        path,
+        target,
+        headers: &headers,
+        raw,
+        end,
+        options,
+        peer,
+        origin,
+    };
+    if let Some(response) = setup_route(state, &request).await {
         return response;
     }
-    if path == CHAT_PATH {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = chat(state, method, &headers, raw, end, peer, options).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
+    if let Some(response) = window_route(state, &request).await {
         return response;
     }
-    if path == EMBEDDINGS_PATH {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = embeddings(state, method, &headers, raw, end, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
-        return response;
-    }
-    if path == SECRET_REQUEST_PATH {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = secret_request(state, &headers, raw, end, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
-        return response;
-    }
-    if let Some(id) = path.strip_prefix(SECRET_LEASE_PATH_PREFIX) {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = secret_state(state, id, &headers, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
-        return response;
-    }
-    if let Some(id) = path.strip_prefix(APPROVAL_PATH_PREFIX) {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = approval(state, id, &headers, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
-        return response;
-    }
-    if path == MODELS_PATH || path.starts_with(MODEL_PATH_PREFIX) {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = models(state, method, path, &headers, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
+    if let Some(response) = openai_route(state, &request).await {
         return response;
     }
     if path.starts_with("/v1/") {
@@ -1408,6 +1208,419 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         return method_not_allowed("use GET for the user interface");
     }
     serve_static(path, options).await
+}
+
+/// One parsed request, so the route groups take one argument instead of nine.
+struct Incoming<'a> {
+    method: &'a str,
+    path: &'a str,
+    target: &'a str,
+    headers: &'a [&'a str],
+    raw: &'a [u8],
+    end: usize,
+    options: &'a Options,
+    peer: SocketAddr,
+    origin: Option<String>,
+}
+
+/// The setup, provider, pack, and policy routes.
+async fn setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path == FEDERATION_PATH {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST for a peer message"));
+        }
+        return Some(federation_message(state.pool(), request.raw, request.end).await);
+    }
+    if request.path == crate::setup::PATH {
+        return Some(
+            setup(
+                state,
+                request.method,
+                request.headers,
+                request.raw,
+                request.end,
+                request.options,
+            )
+            .await,
+        );
+    }
+    if request.path == RENAME_PATH {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST to rename the installation"));
+        }
+        return Some(rename(state, request.raw, request.end, request.peer).await);
+    }
+    if request.path == crate::management::PATH {
+        return Some(management_route(state, request).await);
+    }
+    if request.path == crate::provider_config::PATH {
+        return Some(
+            providers_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.options,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::provider_config::MODELS_PATH {
+        return Some(
+            provider_models_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.options,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::provider_config::ROLES_PATH {
+        return Some(
+            provider_roles_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::provider_config::KEYS_PATH {
+        return Some(
+            provider_keys_route(
+                state,
+                request.method,
+                request.target,
+                request.raw,
+                request.end,
+                request.options,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::model_choice::PATH {
+        return Some(
+            model_choice_route(
+                state,
+                request.method,
+                request.target,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == PROJECT_FIT_PATH {
+        return Some(
+            project_fit_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::privileges::PATH || request.path == crate::privileges::REVOKE_PATH {
+        return Some(
+            privileges_route(
+                state,
+                request.method,
+                request.path,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::packs::PATH {
+        return Some(
+            packs_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    None
+}
+
+/// The manager switches, which need a store before they can answer.
+async fn management_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(
+            ApiErrorCode::NotFound,
+            "this hub has no management switches",
+        );
+    };
+    let answer = crate::management::answer(
+        pool,
+        request.method,
+        request.headers,
+        request.raw.get(request.end..).unwrap_or_default(),
+        request.peer,
+    )
+    .await;
+    json_response(answer.status, &answer.body)
+}
+
+/// The window, workspace, conversation, admin, and hook routes.
+async fn window_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if is_workspace_path(request.path) {
+        return Some(
+            workspace_route(
+                state,
+                request.method,
+                request.path,
+                request.target,
+                request.raw,
+                request.end,
+                request.options,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::conversations::PATH
+        || request.path.starts_with(crate::conversations::ITEM_PREFIX)
+    {
+        return Some(conversations_route(state, request).await);
+    }
+    if request.path == CANCEL_PATH {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST to stop a turn"));
+        }
+        return Some(cancel_turn(state, request.raw, request.end, request.peer).await);
+    }
+    if let Some(name) = request.path.strip_prefix(WINDOW_PATH_PREFIX) {
+        if request.method != "GET" {
+            return Some(method_not_allowed("the window's view is read only"));
+        }
+        return Some(window_view(state, name, request.target, request.peer).await);
+    }
+    if request.path.starts_with("/admin/") {
+        return Some(admin_route(state, request).await);
+    }
+    if let Some(name) = request.path.strip_prefix(crate::hooks::PING_PREFIX) {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST for a ping"));
+        }
+        return Some(
+            ping(
+                state,
+                name,
+                request.headers,
+                request.raw,
+                request.end,
+                request.options,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if let Some(name) = request.path.strip_prefix(crate::hooks::PATH_PREFIX) {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST for a hook"));
+        }
+        return Some(
+            hook(
+                state,
+                name,
+                request.headers,
+                request.raw,
+                request.end,
+                request.options,
+            )
+            .await,
+        );
+    }
+    if request.path == HEALTH_PATH {
+        if request.method != "GET" {
+            return Some(method_not_allowed("use GET for the health check"));
+        }
+        return Some(json_response(200, &json!({"status": "ok"})));
+    }
+    None
+}
+
+/// The admin surface, whose only write is adding a provider with a setup token.
+async fn admin_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+    // One write, and it is not the surface changing its mind: adding a provider needs a setup
+    // token issued at the hub's own terminal, so the browser is still not trusted with the
+    // decision on its own (ADR 0021).
+    let write = request.path == crate::admin_api::PROVIDERS && request.method == "POST";
+    if !write && request.method != "GET" {
+        return method_not_allowed("the admin surface is read only; use the command line");
+    }
+    admin(
+        state,
+        request.method,
+        request.path,
+        request.headers,
+        request.raw,
+        request.end,
+        request.options,
+        request.peer,
+    )
+    .await
+}
+
+/// The stored conversations, which are the one write on the window prefix.
+async fn conversations_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no conversation store");
+    };
+    let answer = crate::conversations::answer(
+        pool,
+        request.method,
+        request.target,
+        request.raw.get(request.end..).unwrap_or_default(),
+        request.peer,
+    )
+    .await;
+    json_response(answer.status, &answer.body)
+}
+
+/// The OpenAI-compatible and secret routes, each carrying the caller's CORS origin.
+async fn openai_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path == QUEUE_PATH || request.path.starts_with(QUEUE_ITEM_PREFIX) {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = queue(
+            state,
+            request.method,
+            request.target,
+            request.headers,
+            request.raw,
+            request.end,
+            request.peer,
+        )
+        .await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    if request.path == CHAT_PATH {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = chat(
+            state,
+            request.method,
+            request.headers,
+            request.raw,
+            request.end,
+            request.peer,
+            request.options,
+        )
+        .await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    if request.path == EMBEDDINGS_PATH {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = embeddings(
+            state,
+            request.method,
+            request.headers,
+            request.raw,
+            request.end,
+            request.peer,
+        )
+        .await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    if request.path == SECRET_REQUEST_PATH {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = secret_request(
+            state,
+            request.headers,
+            request.raw,
+            request.end,
+            request.peer,
+        )
+        .await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    if let Some(id) = request.path.strip_prefix(SECRET_LEASE_PATH_PREFIX) {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = secret_state(state, id, request.headers, request.peer).await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    if let Some(id) = request.path.strip_prefix(APPROVAL_PATH_PREFIX) {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = approval(state, id, request.headers, request.peer).await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    if request.path == MODELS_PATH || request.path.starts_with(MODEL_PATH_PREFIX) {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = models(
+            state,
+            request.method,
+            request.path,
+            request.headers,
+            request.peer,
+        )
+        .await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    None
+}
+
+/// Adds the caller's origin to a response that a browser is allowed to read.
+fn with_origin(mut response: Response, origin: Option<&str>) -> Response {
+    if let Some(origin) = origin {
+        response
+            .headers
+            .push(("Access-Control-Allow-Origin", origin.to_owned()));
+    }
+    response
+}
+
+/// Whether a path belongs to the window's workspace module.
+fn is_workspace_path(path: &str) -> bool {
+    [
+        crate::workspace::BOTS,
+        crate::workspace::BOT_PERMISSIONS,
+        crate::workspace::COMPUTER,
+        crate::workspace::APPEARANCE,
+        crate::workspace::BOT_WORKSPACE,
+        crate::workspace::BOT_NETWORK,
+        crate::workspace::SCHEDULES,
+        crate::workspace::MESSAGES,
+        crate::workspace::RECENT_MESSAGES,
+        crate::workspace::VAULT,
+        crate::workspace::TEAMS,
+        crate::workspace::NETWORK,
+        crate::profile::PATH,
+        crate::routine::PATH,
+        crate::board::PATH,
+        crate::squad::PATH,
+        crate::lab::PATH,
+        crate::shared_workspace::PATH,
+    ]
+    .contains(&path)
 }
 
 /// Returns the desktop session identifier when the request targets the desktop route.
@@ -2340,87 +2553,99 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
     if name.is_empty() || name.contains('/') {
         return error_response(ApiErrorCode::NotFound, "no such window surface");
     }
-    // The live run feed is process state rather than a store read: a hub with no store still has a
-    // trace, and a hub that keeps none says so. `since` is the last event the caller has seen.
     if name == "trace" {
-        let Some(trace) = state.trace() else {
-            return error_response(ApiErrorCode::NotFound, "this hub keeps no live trace");
-        };
-        let since = match query_value(path_query(target), "since") {
-            None => 0,
-            Some(value) => match value.parse::<u64>() {
-                Ok(id) => id,
-                Err(_) => {
-                    return error_response(
-                        ApiErrorCode::InvalidRequest,
-                        "since is not an event id",
-                    );
-                }
-            },
-        };
-        return json_response(200, &trace.since(since));
+        return window_trace(state, target);
     }
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no window surface");
     };
-    // Management is a switch, not a surface that exists for everyone. The usage read is the
-    // ledger the dashboard and the hub cost badge share; when the manager has not enabled the
-    // dashboard, it is as absent as a route this build never shipped.
     if name == "usage" || name == "overview" || name == "runs" {
-        let settings = match aerie_store::management::read(pool).await {
-            Ok(settings) => settings,
-            Err(error) => {
-                tracing::error!(%error, "the management settings failed");
-                return error_response(ApiErrorCode::Internal, "the read failed");
-            }
-        };
-        if !settings.dashboard_enabled {
-            return error_response(ApiErrorCode::NotFound, "the manager dashboard is off");
-        }
-        let (range, from, to) = match usage_range(path_query(target)) {
-            Ok(range) => range,
-            Err(message) => return error_response(ApiErrorCode::InvalidRequest, message),
-        };
-        if name == "usage" {
-            let group = query_value(path_query(target), "group").unwrap_or("agent");
-            if !["agent", "model", "provider", "user", "project", "hour"].contains(&group) {
-                return error_response(
-                    ApiErrorCode::InvalidRequest,
-                    "group is agent, model, provider, user, project, or hour",
-                );
-            }
-        }
-        return match usage_read(pool, name, path_query(target), &range, from, to).await {
-            Ok(body) => json_response(200, &body),
-            Err(error) => {
-                tracing::error!(%error, name, "the usage read failed");
-                error_response(ApiErrorCode::Internal, "the read failed")
-            }
-        };
+        return window_usage(pool, name, target).await;
     }
-    // The machine on this computer is the one surface that is not an admin read: the fleet list says
-    // which machines exist, and this says which of them this window can reach now, which needs the
-    // live sessions the admin surface does not have.
     if name == "machine" {
-        return match crate::admin_api::local_machine(pool, state.sessions()).await {
-            Ok(answer) => json_response(answer.status, &answer.body),
-            Err(error) => {
-                tracing::error!(%error, "the machine read failed");
-                error_response(ApiErrorCode::Internal, "the read failed")
-            }
-        };
+        return window_machine(pool, state).await;
     }
-    // The security checklist is a read of the store and the data directory, not an admin read: it
-    // names the key method, which is a fact about this process's directory rather than a row.
     if name == "checklist" {
-        return match crate::checklist::snapshot(pool, state.data_dir()).await {
-            Ok(body) => json_response(200, &body),
-            Err(error) => {
-                tracing::error!(%error, "the security checklist failed");
-                error_response(ApiErrorCode::Internal, "the read failed")
-            }
-        };
+        return window_checklist(pool, state).await;
     }
+    window_admin(pool, name, state).await
+}
+
+/// The live run-event feed, which is process state rather than a store read.
+fn window_trace<A: Api>(state: &A, target: &str) -> Response {
+    let Some(trace) = state.trace() else {
+        return error_response(ApiErrorCode::NotFound, "this hub keeps no live trace");
+    };
+    let since = match query_value(path_query(target), "since") {
+        None => 0,
+        Some(value) => match value.parse::<u64>() {
+            Ok(id) => id,
+            Err(_) => {
+                return error_response(ApiErrorCode::InvalidRequest, "since is not an event id");
+            }
+        },
+    };
+    json_response(200, &trace.since(since))
+}
+
+/// The manager's usage surfaces, which are absent while the dashboard is off.
+async fn window_usage(pool: &sqlx::AnyPool, name: &str, target: &str) -> Response {
+    let settings = match aerie_store::management::read(pool).await {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::error!(%error, "the management settings failed");
+            return error_response(ApiErrorCode::Internal, "the read failed");
+        }
+    };
+    if !settings.dashboard_enabled {
+        return error_response(ApiErrorCode::NotFound, "the manager dashboard is off");
+    }
+    let (range, from, to) = match usage_range(path_query(target)) {
+        Ok(range) => range,
+        Err(message) => return error_response(ApiErrorCode::InvalidRequest, message),
+    };
+    if name == "usage" {
+        let group = query_value(path_query(target), "group").unwrap_or("agent");
+        if !["agent", "model", "provider", "user", "project", "hour"].contains(&group) {
+            return error_response(
+                ApiErrorCode::InvalidRequest,
+                "group is agent, model, provider, user, project, or hour",
+            );
+        }
+    }
+    match usage_read(pool, name, path_query(target), &range, from, to).await {
+        Ok(body) => json_response(200, &body),
+        Err(error) => {
+            tracing::error!(%error, name, "the usage read failed");
+            error_response(ApiErrorCode::Internal, "the read failed")
+        }
+    }
+}
+
+/// This computer's machine with the live session counted.
+async fn window_machine<A: Api>(pool: &sqlx::AnyPool, state: &A) -> Response {
+    match crate::admin_api::local_machine(pool, state.sessions()).await {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => {
+            tracing::error!(%error, "the machine read failed");
+            error_response(ApiErrorCode::Internal, "the read failed")
+        }
+    }
+}
+
+/// The security checklist, which reads the store and the data directory.
+async fn window_checklist<A: Api>(pool: &sqlx::AnyPool, state: &A) -> Response {
+    match crate::checklist::snapshot(pool, state.data_dir()).await {
+        Ok(body) => json_response(200, &body),
+        Err(error) => {
+            tracing::error!(%error, "the security checklist failed");
+            error_response(ApiErrorCode::Internal, "the read failed")
+        }
+    }
+}
+
+/// One of the admin surface's read-only views.
+async fn window_admin<A: Api>(pool: &sqlx::AnyPool, name: &str, state: &A) -> Response {
     let path = format!("/admin/{name}");
     let running = state
         .running_provider()
@@ -2663,6 +2888,21 @@ async fn workspace_route<A: Api>(
         return method_not_allowed("use GET or POST");
     }
     let body = (method == "POST").then(|| raw.get(end..).unwrap_or_default());
+    if let Some(response) = workspace_bot_route(state, pool, path, target, body, options).await {
+        return response;
+    }
+    workspace_other_route(pool, method, path, target, body, options).await
+}
+
+/// The bot, message, team, and network paths.
+async fn workspace_bot_route<A: Api>(
+    state: &A,
+    pool: &sqlx::AnyPool,
+    path: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    options: &Options,
+) -> Option<Response> {
     let answer = if path == crate::workspace::BOTS {
         crate::workspace::bots(pool, options.data_dir.as_deref(), body).await
     } else if path == crate::workspace::BOT_PERMISSIONS {
@@ -2671,7 +2911,10 @@ async fn workspace_route<A: Api>(
         crate::workspace::bot_network(pool, body.unwrap_or_default()).await
     } else if path == crate::workspace::BOT_WORKSPACE {
         let Some(data_dir) = options.data_dir.as_deref() else {
-            return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
+            return Some(error_response(
+                ApiErrorCode::NotFound,
+                "this hub has no data directory",
+            ));
         };
         crate::workspace::bot_workspace(pool, data_dir, body.unwrap_or_default()).await
     } else if path == crate::workspace::APPEARANCE {
@@ -2686,7 +2929,36 @@ async fn workspace_route<A: Api>(
         .await
     } else if path == crate::workspace::SCHEDULES {
         crate::workspace::schedules(pool, body).await
-    } else if path == crate::profile::PATH {
+    } else if path == crate::workspace::MESSAGES {
+        crate::workspace::messages(pool, query_of(target), body).await
+    } else if path == crate::workspace::RECENT_MESSAGES {
+        crate::workspace::recent_messages(pool, query_of(target)).await
+    } else if path == crate::workspace::TEAMS {
+        crate::workspace::teams(pool, body).await
+    } else if path == crate::workspace::NETWORK {
+        let Some(data_dir) = options.data_dir.as_deref() else {
+            return Some(error_response(
+                ApiErrorCode::NotFound,
+                "this hub has no data directory",
+            ));
+        };
+        crate::workspace::network(pool, data_dir, body).await
+    } else {
+        return None;
+    };
+    Some(answer_response(answer))
+}
+
+/// The profile, board, routine, lab, and shared-workspace paths, and the vault fallback.
+async fn workspace_other_route(
+    pool: &sqlx::AnyPool,
+    method: &str,
+    path: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    options: &Options,
+) -> Response {
+    let answer = if path == crate::profile::PATH {
         crate::profile::answer(pool, body).await
     } else if path == crate::board::PATH {
         crate::board::answer(pool, target, body).await
@@ -2703,32 +2975,26 @@ async fn workspace_route<A: Api>(
         crate::shared_workspace::answer(pool, target).await
     } else if path == crate::routine::PATH {
         crate::routine::answer(pool, body).await
-    } else if path == crate::workspace::MESSAGES {
-        let query = target.split_once('?').map_or("", |(_, query)| query);
-        crate::workspace::messages(pool, query, body).await
-    } else if path == crate::workspace::RECENT_MESSAGES {
-        let query = target.split_once('?').map_or("", |(_, query)| query);
-        crate::workspace::recent_messages(pool, query).await
-    } else if path == crate::workspace::TEAMS {
-        // Teams need no data directory: a team is rows, and nothing about it is sealed.
-        crate::workspace::teams(pool, body).await
-    } else if path == crate::workspace::NETWORK {
-        // The network seals a credential and opens one, so it needs the data directory.
-        let Some(data_dir) = options.data_dir.as_deref() else {
-            return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
-        };
-        crate::workspace::network(pool, data_dir, body).await
     } else {
         let Some(data_dir) = options.data_dir.as_deref() else {
             return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
         };
-        let query = target.split_once('?').map_or("", |(_, query)| query);
-        crate::workspace::vault(pool, data_dir, query, body).await
+        crate::workspace::vault(pool, data_dir, query_of(target), body).await
     };
+    answer_response(answer)
+}
+
+/// Maps one module answer to a response.
+fn answer_response(answer: Result<crate::admin_api::Answer>) -> Response {
     match answer {
         Ok(answer) => json_response(answer.status, &answer.body),
         Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
     }
+}
+
+/// The query string of a target, or the empty string.
+fn query_of(target: &str) -> &str {
+    target.split_once('?').map_or("", |(_, query)| query)
 }
 
 /// Answers the pack route: what is installed, and the three acts that install, approve, and enable.

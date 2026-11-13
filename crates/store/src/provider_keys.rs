@@ -472,33 +472,47 @@ async fn choose(
         if exclude.iter().any(|id| id == &key.id) {
             continue;
         }
-        if key.quarantined_until.is_some_and(|until| until > now) {
-            continue;
+        if key_available(pool, &key, day, &month, now).await? {
+            return Ok(Some(key));
         }
-        if key.requests_per_minute > 0 {
-            let calls: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM provider_key_calls WHERE key_id = $1 AND called_at > $2",
-            )
-            .bind(&key.id)
-            .bind(now.saturating_sub(60))
-            .fetch_one(pool)
-            .await?;
-            if calls >= key.requests_per_minute {
-                continue;
-            }
-        }
-        if key.tokens_per_day > 0 && used(pool, &key.id, day).await?.tokens() >= key.tokens_per_day
-        {
-            continue;
-        }
-        if key.micros_per_month > 0
-            && spent_month(pool, &key.id, &month).await? >= key.micros_per_month
-        {
-            continue;
-        }
-        return Ok(Some(key));
     }
     Ok(None)
+}
+
+/// Whether one key is inside its quarantine and its rate, token, and cost limits.
+///
+/// The selection loop asks this for each key in least-recently-used order. Keeping it separate is
+/// what makes the loop's own shape a single skip decision rather than four nested ones.
+async fn key_available(
+    pool: &AnyPool,
+    key: &Key,
+    day: &str,
+    month: &str,
+    now: i64,
+) -> Result<bool> {
+    if key.quarantined_until.is_some_and(|until| until > now) {
+        return Ok(false);
+    }
+    if key.requests_per_minute > 0 {
+        let calls: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM provider_key_calls WHERE key_id = $1 AND called_at > $2",
+        )
+        .bind(&key.id)
+        .bind(now.saturating_sub(60))
+        .fetch_one(pool)
+        .await?;
+        if calls >= key.requests_per_minute {
+            return Ok(false);
+        }
+    }
+    if key.tokens_per_day > 0 && used(pool, &key.id, day).await?.tokens() >= key.tokens_per_day {
+        return Ok(false);
+    }
+    if key.micros_per_month > 0 && spent_month(pool, &key.id, month).await? >= key.micros_per_month
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Records what one call spent on one key, and marks the key used.
