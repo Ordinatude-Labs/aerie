@@ -28,9 +28,12 @@ process without restarting it. Discovery, the lineup, and the guide also return 
 broadcast is off. No viewer means no encoder: MPEG-TS stops after the last client and the configured
 linger, and HLS stops after the last playlist or segment request.
 
-The first slice uses one ffmpeg encoder for MPEG-TS and one for HLS when both are watched. It does
-not start an OpenGL context and does not link ffmpeg. Remaining for later: one shared encoder for
-both outputs, SSDP discovery, a native player page, and the viewer count in the Settings card.
+The first slice uses **one** ffmpeg encoder: it writes HLS segments, and the HDHomeRun
+`/auto/v1` route tails those same segments as one continuous MPEG-TS stream. It does not start an
+OpenGL context and does not link ffmpeg. Settings → Management carries the broadcast address and a
+**Check** action that reads `/health` and shows the bot count, TV viewers, HLS state, and ffmpeg
+version. Remaining for later: SSDP discovery, a native player page, persisting the address, and
+rotating the token without restarting the process.
 
 ## What a viewer should be able to do
 

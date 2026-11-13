@@ -4676,3 +4676,51 @@ fn join_code_in(parsed: &serde_json::Value) -> Option<JoinCode> {
             .to_owned(),
     })
 }
+
+/// What the separate broadcast process says about itself.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct BroadcastHealth {
+    /// True while the hub still accepts the process's token.
+    pub enabled: bool,
+    /// The ffmpeg version the process found, when it found one.
+    pub ffmpeg: Option<String>,
+    /// Bots in the last scene it polled.
+    pub bots: i64,
+    /// MPEG-TS viewers connected now.
+    pub ts_viewers: i64,
+    /// True while the HLS encoder is running.
+    pub hls_running: bool,
+}
+
+/// Reads `/health` from the separate broadcast process.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the address has no port, the process cannot be reached,
+/// or the answer is not a health document.
+pub async fn broadcast_health(url: &str) -> Result<BroadcastHealth> {
+    let address = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or(url.trim())
+        .trim_end_matches('/');
+    let mut target = aerie_hub::http::Target::parse(address)?;
+    // A broadcast on the LAN is plaintext HTTP by design; the transport parser otherwise chooses TLS
+    // for any non-loopback host.
+    if url.trim().starts_with("http://") {
+        target.tls = false;
+    }
+    let request = aerie_hub::http::get_request(&target, "/health", &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(format!(
+            "the broadcast answered {}",
+            answer.status
+        )));
+    }
+    serde_json::from_slice(&answer.body)
+        .map_err(|error| aerie_core::AerieError::Storage(format!("the broadcast health: {error}")))
+}
