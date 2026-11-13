@@ -273,6 +273,7 @@ async fn turn(
     // and only the model name and the provider row are read beside it.
     let model = routed.choice.model.clone();
     let provider_id = routed.provider.id.clone();
+    let key_id = routed.key_id.clone();
     let mut config = routed.config;
     config.tools = tools.clone();
     let metered = Metered {
@@ -300,6 +301,9 @@ async fn turn(
         consent: std::time::Duration::from_secs(crate::api::CARD_WAIT_SECS),
         timeout: std::time::Duration::from_secs(crate::api::TOOL_TIMEOUT_SECS),
         delegation: false,
+        // A routine is not attributed to a project: it has no project card to answer and no
+        // conversation to switch, so `propose_project_switch` refuses there.
+        project: None,
     };
     let executor = Guarded {
         admin: &admin,
@@ -315,6 +319,7 @@ async fn turn(
         // stop control to reach it.
         cancel: None,
         cancels: None,
+        key_id: key_id.as_deref(),
     };
     let facts = crate::ask::facts(pool).await;
     let system = format!(
@@ -762,6 +767,7 @@ mod tests {
             consent: std::time::Duration::from_secs(1),
             timeout: std::time::Duration::from_secs(1),
             delegation: false,
+            project: None,
         };
         let guarded = Guarded {
             admin: &admin,

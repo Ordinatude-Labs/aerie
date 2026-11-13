@@ -581,6 +581,12 @@ pub enum Command {
         #[command(subcommand)]
         action: SubtaskAction,
     },
+    /// Memory embeddings and a search by meaning.
+    Memory {
+        /// The memory action.
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
 
     /// Provider commands.
     Provider {
@@ -1028,6 +1034,49 @@ pub enum SubtaskAction {
     DelegationOn,
     /// Stop a conversation from delegating.
     DelegationOff,
+}
+
+/// Memory actions: the embedding backfill and a semantic search.
+#[derive(Clone, Debug, Subcommand)]
+pub enum MemoryAction {
+    /// Embed up to `--limit` live entries that have no embedding yet.
+    Embed {
+        /// The most entries to embed in one run.
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
+    },
+    /// Clear every vector and rewrite it with the model the route chooses now.
+    ///
+    /// Use it after changing which model embeds memory: a search compares only vectors from one
+    /// model, so the old ones would stop matching.
+    Reembed {
+        /// The most entries to embed per batch.
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
+    },
+    /// Search memory by meaning.
+    Search {
+        /// The question.
+        query: String,
+        /// The most entries to return.
+        #[arg(long, default_value_t = 10)]
+        limit: i64,
+        /// Only this kind.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Only this scope.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Only this scope key.
+        #[arg(long)]
+        scope_key: Option<String>,
+    },
+    /// Show whether a memory search may use embeddings.
+    Semantic,
+    /// Allow a memory search to embed the query.
+    SemanticOn,
+    /// Use the word search only.
+    SemanticOff,
 }
 
 /// Deferred work actions.
@@ -4367,6 +4416,7 @@ impl Cli {
             }
             Command::Deferred { action } => run_deferred(&data_dir, store.pool(), action).await,
             Command::Subtask { action } => run_subtask(&data_dir, store.pool(), action).await,
+            Command::Memory { action } => run_memory(&data_dir, store.pool(), action).await,
             Command::Provider { action } => {
                 let actor = local_actor().ok_or_else(|| {
                     AerieError::Config(
@@ -13408,6 +13458,64 @@ async fn run_subtask(
             if !task.error.is_empty() {
                 println!("error\t{}", task.error);
             }
+            Ok(())
+        }
+    }
+}
+
+/// Runs one memory action.
+async fn run_memory(
+    data_dir: &std::path::Path,
+    pool: &sqlx::AnyPool,
+    action: MemoryAction,
+) -> Result<()> {
+    match action {
+        MemoryAction::Embed { limit } => {
+            let written = crate::memory_index::embed_pending(pool, data_dir, limit).await?;
+            println!("embedded {written} entries");
+            Ok(())
+        }
+        MemoryAction::Reembed { limit } => {
+            let (cleared, written) = crate::memory_index::reembed(pool, data_dir, limit).await?;
+            println!("cleared {cleared} embeddings and rewrote {written}");
+            Ok(())
+        }
+        MemoryAction::Search {
+            query,
+            limit,
+            kind,
+            scope,
+            scope_key,
+        } => {
+            let filter = aerie_store::memory::Filter {
+                kind: kind.as_deref(),
+                scope: scope.as_deref(),
+                scope_key: scope_key.as_deref(),
+                limit,
+                ..aerie_store::memory::Filter::default()
+            };
+            let results = crate::memory_index::search(pool, data_dir, &query, &filter).await?;
+            if results.is_empty() {
+                println!("no memory entry is close to {query:?}");
+            }
+            for (entry, score) in results {
+                println!("{score:.3}\t{}\t{}\t{}", entry.kind, entry.id, entry.text);
+            }
+            Ok(())
+        }
+        MemoryAction::Semantic => {
+            let on = aerie_store::settings::memory_semantic(pool).await?;
+            println!("{}", if on { "on" } else { "off" });
+            Ok(())
+        }
+        MemoryAction::SemanticOn => {
+            aerie_store::settings::set_memory_semantic(pool, true).await?;
+            println!("semantic memory is on");
+            Ok(())
+        }
+        MemoryAction::SemanticOff => {
+            aerie_store::settings::set_memory_semantic(pool, false).await?;
+            println!("semantic memory is off");
             Ok(())
         }
     }

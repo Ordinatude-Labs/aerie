@@ -1,6 +1,6 @@
 # Key pool
 
-Status: partly built. The loopback route, the store cap/per-model reads, and a live Settings → Providers → Key pool card are in the window. The drawer presentation, cap editing controls, pause/reason UI, and per-model expansion remain.
+Status: built. The loopback route, the store cap/per-model/rate reads, automatic quarantine, per-key rate limits, key testing, a live Settings → Providers → Key pool summary, and a Manage keys drawer with expanded rows, cap editing, rate editing, pause-with-reason, and per-model usage are in the window.
 
 A provider has one credential by default. A **key pool** adds more credentials for the same
 endpoint, so a rate limit, a rotation, or one bad key does not stop the whole installation. The pool
@@ -11,8 +11,9 @@ The design is a **Manage keys** drawer opened from Settings → Providers, scope
 provider form stays where it is; the drawer is for the pool.
 
 Visual concept: [key-pool.html](../architecture/assets/key-pool.html), with a
-[still](../architecture/assets/key-pool.png) and the native card
-[here](../architecture/assets/key-pool-native.png).
+[still](../architecture/assets/key-pool.png), the native drawer
+[here](../architecture/assets/key-pool-native.png), and an
+[expanded row](../architecture/assets/key-pool-drawer-expanded.png).
 
 ## What a person needs to know at a glance
 
@@ -73,6 +74,9 @@ The panel must not use colour as the only signal: each state has a word and a sh
 
 ## Caps
 
+- **Requests per minute** is a rolling window over calls that left the hub within the last minute.
+  Zero means no limit. A slot is reserved before the request leaves, so a burst cannot all read the
+  same count and exceed the cap.
 - **Daily token cap** is input + output tokens per UTC day. Zero means no cap.
 - **Monthly cost cap** is the provider-priced cost per calendar month. Zero means no cap.
 - A cap is a **skip** rule: the next call chooses another healthy key. It is not a refusal until
@@ -116,8 +120,8 @@ The window needs a small read/write surface; the store functions already exist f
 GET  /providers/keys?provider=<name>
 POST /providers/keys
      { "action": "add", "provider": "...", "label": "...", "credential": "...",
-       "tokens_per_day": 0, "micros_per_month": 0 }
-     { "action": "enable|disable|clear|remove|pause|set_caps", "id": "...", ... }
+       "tokens_per_day": 0, "micros_per_month": 0, "requests_per_minute": 0 }
+     { "action": "enable|disable|clear|remove|pause|set_caps|set_rate|test", "id": "...", ... }
 ```
 
 The read returns:
@@ -204,12 +208,23 @@ secondary is **Clear quarantine** on a quarantined row.
 - The drawer and every action are reachable by keyboard, and the state is a word as well as a
   colour.
 
-## Open questions
+## Landed and open
 
-- Should the pool allow **editing caps** in the first slice, or is remove/re-add enough?
-- Should a key be **tested** from the panel (a provider call with its credential), or is that a
-  separate “Test” action on the provider?
-- Does the owner want a per-key **rate limit** as well as a daily token cap? The design names it,
-  but the store has no rate-limit column yet.
-- Is automatic 401/403 quarantine in scope? The current store supports a manual quarantine; the
-  panel should not imply an automatic one until it exists.
+Landed: automatic quarantine of the chosen key on 401/403 (one hour) or 429 (five minutes), a
+rolling per-key request rate reserved **before** the request leaves, per-model usage in the
+expanded row, cap editing, rate editing, pause-with-reason, key testing, the write-only add path,
+and the `Manage keys` drawer.
+
+A Test action asks `/models` first. When the endpoint has no model list (404/405), it makes one
+one-token completion with the provider's first model, so a server that serves chat but not the list
+route is not reported as a bad key. A 401/403 on either probe quarantines the key.
+
+A reservation is the call row itself: it is written when the key is chosen and completed when the
+reply arrives, so two calls that start together cannot both take the last slot in a rolling minute.
+A call that never reaches the provider still holds its slot for one minute, which is the
+conservative side of the same window. A turn that was already running checks its key before each
+model call; if another call quarantined it, the turn stops at that boundary instead of spending the
+bad credential again.
+
+Open: a distinct "quarantine cleared" history row. The automatic quarantine covers the routed chat,
+the pass-through tool loop, and key testing; a provider's own key has no pool row and is untouched.

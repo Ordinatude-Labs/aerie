@@ -69,59 +69,8 @@ pub async fn run(
     let owner_id = owner.user_id.to_string();
     let day = crate::cli::utc_day(now_unix());
     let limits = aerie_store::routing::limits_for(&task.input);
-    let routed = match crate::route::choose(
-        pool,
-        data_dir,
-        &owner_id,
-        aerie_store::grants::Purpose::CheapSubtask,
-        &day,
-        &limits,
-    )
-    .await
-    {
-        Ok(routed) => routed,
-        Err(error) => {
-            aerie_store::subtasks::fail(pool, &task.id, error.message()).await?;
-            return aerie_store::subtasks::get(pool, &task.id).await;
-        }
-    };
-    if task.budget_micros > 0
-        && routed
-            .choice
-            .estimate_micros
-            .is_some_and(|estimate| estimate > task.budget_micros)
-    {
-        aerie_store::subtasks::fail(
-            pool,
-            &task.id,
-            "the cheapest route's estimate exceeds the subtask's budget",
-        )
-        .await?;
-        return aerie_store::subtasks::get(pool, &task.id).await;
-    }
-    let provider_name = routed.provider.name.clone();
-    let provider_id = routed.provider.id.clone();
-    let model = routed.choice.model.clone();
-    let gate = routed
-        .provider
-        .owner_user_id
-        .as_deref()
-        .filter(|owner| *owner != owner_id)
-        .map(|_| crate::provider::Gate {
-            pool,
-            user_id: &owner_id,
-            provider_name: &provider_name,
-            purpose: aerie_store::grants::Purpose::CheapSubtask,
-            day: &day,
-        });
-    let broker = Broker::new();
-    let provider = crate::provider::Context {
-        broker: &broker,
-        key: InstanceKey::new("subtask", "worker"),
-        pace: Pace::default(),
-        gate: gate.as_ref(),
-        config: routed.config,
-    };
+    // A key the provider refuses is the pool's question: quarantine it, leave it out, and route
+    // again. Any other failure is the subtask's own and is stored with the provider's sentence.
     let messages = [
         Message::System {
             content: instruction(&task.kind).to_owned(),
@@ -130,66 +79,171 @@ pub async fn run(
             content: task.input.clone(),
         },
     ];
-    match crate::provider::call_with_usage(&provider, &messages).await {
-        Ok((reply, usage)) => {
-            // The answer has to be the shape the task promised. A mismatch fails the subtask with a
-            // sentence; escalating to the parent's model is a later step, and a failed subtask is one
-            // of the two answers the design allows.
-            if !task.output_schema.is_empty() {
-                let schema: serde_json::Value =
-                    serde_json::from_str(&task.output_schema).unwrap_or_default();
-                let matches = serde_json::from_str::<serde_json::Value>(&reply)
-                    .is_ok_and(|value| matches_schema(&value, &schema));
-                if !matches {
-                    aerie_store::subtasks::fail(
-                        pool,
-                        &task.id,
-                        "the answer did not match the output schema",
-                    )
-                    .await?;
-                    return aerie_store::subtasks::get(pool, &task.id).await;
-                }
+    let mut skip: Vec<String> = Vec::new();
+    let mut last_error: Option<aerie_core::AerieError> = None;
+    let mut answered: Option<(
+        String,
+        aerie_store::providers::Provider,
+        String,
+        Option<String>,
+        aerie_llm::TokenUsage,
+    )> = None;
+    for _ in 0..crate::route::MAX_KEY_ATTEMPTS {
+        let routed = match crate::route::choose_pinned(
+            pool,
+            data_dir,
+            &owner_id,
+            aerie_store::grants::Purpose::CheapSubtask,
+            &day,
+            &limits,
+            None,
+            &skip,
+        )
+        .await
+        {
+            Ok(routed) => routed,
+            Err(error) => {
+                aerie_store::subtasks::fail(pool, &task.id, error.message()).await?;
+                return aerie_store::subtasks::get(pool, &task.id).await;
             }
-            let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
-            let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
-            let cost = aerie_store::prices::cost_micros(pool, &provider_id, &model, input, output)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(0);
-            aerie_store::subtasks::finish(
+        };
+        if task.budget_micros > 0
+            && routed
+                .choice
+                .estimate_micros
+                .is_some_and(|estimate| estimate > task.budget_micros)
+        {
+            aerie_store::subtasks::fail(
                 pool,
                 &task.id,
-                &provider_name,
-                &model,
-                &reply,
-                input.saturating_add(output),
-                cost,
+                "the cheapest route's estimate exceeds the subtask's budget",
             )
             .await?;
-            if let Err(error) = aerie_store::append_audit(
+            return aerie_store::subtasks::get(pool, &task.id).await;
+        }
+        let provider_name = routed.provider.name.clone();
+        let model = routed.choice.model.clone();
+        let key_id = routed.key_id.clone();
+        let gate = routed
+            .provider
+            .owner_user_id
+            .as_deref()
+            .filter(|owner| *owner != owner_id)
+            .map(|_| crate::provider::Gate {
                 pool,
-                Some(&owner_id),
-                None,
-                "subtask.ran",
-                &serde_json::json!({
-                    "subtask": task.id,
-                    "kind": task.kind,
-                    "depth": task.depth,
-                    "provider": provider_name,
-                    "model": model,
-                    "tokens": input.saturating_add(output),
-                    "cost_micros": cost,
-                }),
-            )
-            .await
-            {
-                tracing::warn!(%error, "cannot write the subtask audit row");
+                user_id: &owner_id,
+                provider_name: &provider_name,
+                purpose: aerie_store::grants::Purpose::CheapSubtask,
+                day: &day,
+            });
+        let broker = Broker::new();
+        let provider = crate::provider::Context {
+            broker: &broker,
+            key: InstanceKey::new("subtask", "worker"),
+            pace: Pace::default(),
+            gate: gate.as_ref(),
+            config: routed.config,
+        };
+        match crate::provider::call_with_usage(&provider, &messages).await {
+            Ok((reply, usage)) => {
+                answered = Some((reply, routed.provider, model, key_id, usage));
+                break;
+            }
+            Err(error) => {
+                if crate::route::key_refused(&error)
+                    && let Some(key_id) = &key_id
+                {
+                    crate::route::retire_key(pool, key_id, error.message(), &mut skip).await;
+                    last_error = Some(error);
+                    continue;
+                }
+                aerie_store::subtasks::fail(pool, &task.id, error.message()).await?;
+                return aerie_store::subtasks::get(pool, &task.id).await;
             }
         }
-        Err(error) => {
-            aerie_store::subtasks::fail(pool, &task.id, error.message()).await?;
+    }
+    let Some((reply, provider_row, model, key_id, usage)) = answered else {
+        let reason = last_error.map_or_else(
+            || "the provider keys were all refused".to_owned(),
+            |error| error.message().to_owned(),
+        );
+        aerie_store::subtasks::fail(pool, &task.id, &reason).await?;
+        return aerie_store::subtasks::get(pool, &task.id).await;
+    };
+    let provider_name = provider_row.name.clone();
+    let provider_id = provider_row.id.clone();
+    // The answer has to be the shape the task promised. A mismatch fails the subtask with a
+    // sentence; escalating to the parent's model is a later step, and a failed subtask is one of
+    // the two answers the design allows.
+    if !task.output_schema.is_empty() {
+        let schema: serde_json::Value =
+            serde_json::from_str(&task.output_schema).unwrap_or_default();
+        let matches = serde_json::from_str::<serde_json::Value>(&reply)
+            .is_ok_and(|value| matches_schema(&value, &schema));
+        if !matches {
+            aerie_store::subtasks::fail(
+                pool,
+                &task.id,
+                "the answer did not match the output schema",
+            )
+            .await?;
+            return aerie_store::subtasks::get(pool, &task.id).await;
         }
+    }
+    let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+    let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+    let cost = aerie_store::prices::cost_micros(pool, &provider_id, &model, input, output)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    // What the pool key spent, so the cap the next selection reads counts this call too.
+    if let Some(key_id) = &key_id
+        && let Err(error) = aerie_store::provider_keys::record(
+            pool,
+            key_id,
+            None,
+            &aerie_store::provider_keys::Spend {
+                provider_id: &provider_id,
+                model: &model,
+                day: &day,
+                input_tokens: input,
+                output_tokens: output,
+                cost_micros: cost,
+            },
+        )
+        .await
+    {
+        tracing::warn!(%error, "cannot record a provider key's usage");
+    }
+    aerie_store::subtasks::finish(
+        pool,
+        &task.id,
+        &provider_name,
+        &model,
+        &reply,
+        input.saturating_add(output),
+        cost,
+    )
+    .await?;
+    if let Err(error) = aerie_store::append_audit(
+        pool,
+        Some(&owner_id),
+        None,
+        "subtask.ran",
+        &serde_json::json!({
+            "subtask": task.id,
+            "kind": task.kind,
+            "depth": task.depth,
+            "provider": provider_name,
+            "model": model,
+            "tokens": input.saturating_add(output),
+            "cost_micros": cost,
+        }),
+    )
+    .await
+    {
+        tracing::warn!(%error, "cannot write the subtask audit row");
     }
     aerie_store::subtasks::get(pool, &task.id).await
 }
@@ -301,6 +355,117 @@ mod tests {
             task.status == "failed" || task.status == "done",
             "the subtask is settled: {}",
             task.status
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_is_quarantined_and_the_subtask_tries_the_next_one() {
+        // Two pool keys, and a provider that refuses the first with 401 and answers the second. The
+        // subtask must settle `done` with the second key's answer, and the first key must be out of
+        // the pool for the next call as well.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let master = aerie_store::secret_store::MasterKey::from_bytes([71u8; 32]);
+        master.write_new(&dir.path().join("master.key")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = std::sync::Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = vec![0u8; 8192];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
+                if let Some(line) = head.lines().find(|line| line.starts_with("authorization:")) {
+                    recorded.lock().unwrap().push(line.to_owned());
+                }
+                let (status, body) = if attempt == 0 {
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":{"message":"bad key"}}"#.to_owned(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"role":"assistant","content":"summarised"}}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#
+                            .to_owned(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+        let provider = aerie_store::providers::add(
+            store.pool(),
+            None,
+            "laptop",
+            aerie_store::providers::Kind::Ollama,
+            &format!("http://{address}/v1"),
+            "",
+            &["small".to_owned()],
+        )
+        .await
+        .unwrap();
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        for (label, secret) in [("one", "first-pool-key"), ("two", "second-pool-key")] {
+            aerie_store::provider_keys::add(
+                store.pool(),
+                &provider,
+                label,
+                &sealer.seal(secret).unwrap(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        }
+        let task = run(
+            store.pool(),
+            dir.path(),
+            &aerie_store::subtasks::New {
+                kind: "summarize",
+                input: "summarise this",
+                parent_conversation: Some("conversation"),
+                parent_subtask: None,
+                budget_micros: 0,
+                output_schema: None,
+            },
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(task.status, "done", "{}", task.error);
+        assert_eq!(task.output, "summarised");
+        let headers = seen.lock().unwrap().clone();
+        assert_eq!(headers.len(), 2, "the first key was tried and refused");
+        assert!(
+            headers[1].contains("second-pool-key"),
+            "the answer came from the second key: {:?}",
+            headers[1]
+        );
+        let keys = aerie_store::provider_keys::list(store.pool(), &provider)
+            .await
+            .unwrap();
+        let first = keys.iter().find(|key| key.label == "one").unwrap();
+        assert!(
+            first
+                .quarantined_until
+                .is_some_and(|until| until > aerie_core::now_unix()),
+            "the refused key is quarantined"
         );
         store.close().await;
     }

@@ -782,6 +782,22 @@ fn decode_body(raw: &[u8], key: &str) -> Result<Vec<u8>> {
     Ok(body)
 }
 
+/// Returns the HTTP status a provider answered with, when the error is one this client produced for
+/// a non-2xx reply.
+///
+/// The status is already in the sentence (`the provider returned HTTP 429: …`), and a caller that has
+/// to decide whether to move to another key needs the number rather than the sentence. Parsing it
+/// here keeps the phrase in one place; the test above pins the shape.
+#[must_use]
+pub fn http_status(error: &AerieError) -> Option<u16> {
+    let text = error.to_string();
+    let rest = text.split("the provider returned HTTP ").nth(1)?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse::<u16>()
+        .ok()
+}
+
 /// Replaces the key in a provider text, because a provider may echo it.
 fn redact(text: &str, key: &str) -> String {
     if key.is_empty() {
@@ -859,6 +875,19 @@ mod tests {
             tools: Vec::new(),
             headers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_status_of_a_provider_refusal_is_read_from_the_sentence() {
+        let refused = AerieError::Config("the provider returned HTTP 429: slow down".to_owned());
+        assert_eq!(http_status(&refused), Some(429));
+        let unauthorized = AerieError::Config("the provider returned HTTP 401: no".to_owned());
+        assert_eq!(http_status(&unauthorized), Some(401));
+        // A failure that is not a provider reply has no status, and a caller must not read one.
+        assert_eq!(
+            http_status(&AerieError::Config("no master key".to_owned())),
+            None
+        );
     }
 
     #[test]

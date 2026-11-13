@@ -3507,6 +3507,8 @@ pub struct ProviderKey {
     pub tokens_per_day: i64,
     /// Monthly cost cap in millionths of a dollar; zero is no cap.
     pub micros_per_month: i64,
+    /// Requests per rolling minute; zero is no cap.
+    pub requests_per_minute: i64,
     /// The second quarantine ends, or none.
     pub quarantined_until: Option<i64>,
     /// The last refusal a person reads.
@@ -3551,6 +3553,10 @@ pub struct ProviderKeyModel {
     pub model: String,
     /// Calls made.
     pub calls: i64,
+    /// Input tokens.
+    pub input_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
     /// Millionths of a dollar.
     pub cost_micros: i64,
 }
@@ -3567,6 +3573,22 @@ pub struct ProviderKeys {
     pub next_key_id: Option<String>,
     /// The keys.
     pub keys: Vec<ProviderKey>,
+    /// The result of a test action, when that was the action.
+    pub test: Option<ProviderKeyTest>,
+}
+
+/// The result of testing one key against its provider.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProviderKeyTest {
+    /// True when the provider accepted the key and answered `/models`.
+    pub ok: bool,
+    /// The key's label.
+    pub label: String,
+    /// How many models the provider listed.
+    pub models: i64,
+    /// A sentence for the panel.
+    pub message: String,
 }
 
 async fn provider_key_body(address: &str, path: &str, body: Option<&[u8]>) -> Result<ProviderKeys> {
@@ -3609,6 +3631,9 @@ pub async fn provider_key_change(
     credential: &str,
     tokens_per_day: i64,
     micros_per_month: i64,
+    requests_per_minute: i64,
+    seconds: i64,
+    reason: &str,
 ) -> Result<ProviderKeys> {
     let body = serde_json::json!({
         "provider": provider,
@@ -3618,6 +3643,9 @@ pub async fn provider_key_change(
         "credential": credential,
         "tokens_per_day": tokens_per_day,
         "micros_per_month": micros_per_month,
+        "requests_per_minute": requests_per_minute,
+        "seconds": seconds,
+        "reason": reason,
     });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the key body: {e}")))?;

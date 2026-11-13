@@ -413,7 +413,7 @@ pub trait Api: Send + Sync {
         user_id: &str,
         prompt: &str,
     ) -> impl Future<Output = Result<crate::route::Routed>> + Send {
-        self.routed_forward_pinned(user_id, prompt, None)
+        self.routed_forward_pinned(user_id, prompt, None, &[])
     }
 
     /// Routes one call with a model the caller named for this call only.
@@ -429,6 +429,7 @@ pub trait Api: Send + Sync {
         _user_id: &str,
         _prompt: &str,
         _pin: Option<&str>,
+        _skip_keys: &[String],
     ) -> impl Future<Output = Result<crate::route::Routed>> + Send {
         async {
             Err(AerieError::Config(
@@ -498,127 +499,156 @@ impl Hub {
         };
         let day = crate::cli::utc_day(aerie_core::now_unix());
         let limits = aerie_store::routing::limits_for(prompt);
-        // `route::choose` applies the installation's policy and the caller's pin, so the chat path
-        // obeys the same rules the `provider route` command describes.
-        let routed = crate::route::choose(
-            &self.pool,
-            data_dir,
-            user_id,
-            aerie_store::grants::Purpose::General,
-            &day,
-            &limits,
-        )
-        .await?;
-        // The gate is the same rule the configured path uses: a credential that belongs to another
-        // account is charged to a grant. Here the chosen provider is usually somebody else's, which
-        // is exactly the case the gate exists for.
-        let gate = routed
-            .provider
-            .owner_user_id
-            .as_deref()
-            .filter(|owner| *owner != user_id)
-            .map(|_| crate::provider::Gate {
-                pool: &self.pool,
-                user_id,
-                provider_name: &routed.provider.name,
-                purpose: aerie_store::grants::Purpose::General,
-                day: &day,
-            });
-        let model = routed.choice.model.clone();
-        // The pool key and the provider are captured before the config is moved, because the usage
-        // row names both and the key may be `None` for a provider with no pool.
-        let key_id = routed.key_id.clone();
-        let provider_id = routed.provider.id.clone();
-        let provider_name = routed.provider.name.clone();
-        let provider = crate::provider::Context {
-            broker: &self.broker,
-            key: crate::broker::InstanceKey::new("api", "routed"),
-            pace: crate::broker::Pace::default(),
-            gate: gate.as_ref(),
-            config: routed.config,
-        };
-        let context = crate::ask::Context {
-            provider: &provider,
-            pool: &self.pool,
-            owner_user_id: user_id,
-        };
-        // The row exists while the call runs, so the dashboard and the hub badge show a live
-        // estimate; the provider's report replaces it in place when the call ends.
-        let call = UsageCall::begin(
-            &self.pool,
-            user_id,
-            None,
-            project,
-            Some(&provider_id),
-            &provider_name,
-            &model,
-            "chat",
-            &uuid::Uuid::new_v4().to_string(),
-            estimate_tokens(prompt),
-        )
-        .await;
-        let (reply, usage) = match crate::ask::ask(&context, None, prompt.to_owned()).await {
-            Ok(answer) => answer,
-            Err(error) => {
-                call.finish_without_report(&self.pool, failure_status(&error))
-                    .await;
-                return Err(error);
-            }
-        };
-        call.finish(&self.pool, usage, "done").await;
-        // What the pool key spent, for the cap the next selection reads and the bill a person can
-        // add up per key. A failed write is a warning: the reply is not lost because the ledger is
-        // busy, and the provider call has its own audit row.
-        if let Some(key_id) = &key_id {
-            let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
-            let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
-            let cost =
-                aerie_store::prices::cost_micros(&self.pool, &provider_id, &model, input, output)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0);
-            if let Err(error) = aerie_store::provider_keys::record(
+        let mut skip: Vec<String> = Vec::new();
+        let mut last_error: Option<AerieError> = None;
+        // A key that answers 401, 403, or 429 is quarantined and the call moves to the next key of the
+        // same provider. Three attempts is enough for a small pool and bounded for a broken one.
+        for _ in 0..crate::route::MAX_KEY_ATTEMPTS {
+            let routed = crate::route::choose_pinned(
                 &self.pool,
-                key_id,
-                &aerie_store::provider_keys::Spend {
-                    provider_id: &provider_id,
-                    model: &model,
+                data_dir,
+                user_id,
+                aerie_store::grants::Purpose::General,
+                &day,
+                &limits,
+                None,
+                &skip,
+            )
+            .await?;
+            // The gate is the same rule the configured path uses: a credential that belongs to
+            // another account is charged to a grant. Here the chosen provider is usually somebody
+            // else's, which is exactly the case the gate exists for.
+            let gate = routed
+                .provider
+                .owner_user_id
+                .as_deref()
+                .filter(|owner| *owner != user_id)
+                .map(|_| crate::provider::Gate {
+                    pool: &self.pool,
+                    user_id,
+                    provider_name: &routed.provider.name,
+                    purpose: aerie_store::grants::Purpose::General,
+
                     day: &day,
-                    input_tokens: input,
-                    output_tokens: output,
-                    cost_micros: cost,
-                },
+                });
+            let model = routed.choice.model.clone();
+            // The pool key and the provider are captured before the config is moved, because the
+            // usage row names both and the key may be `None` for a provider with no pool.
+            let key_id = routed.key_id.clone();
+            let call_id = routed.call_id.clone();
+            let provider_id = routed.provider.id.clone();
+            let provider_name = routed.provider.name.clone();
+            let provider = crate::provider::Context {
+                broker: &self.broker,
+                key: crate::broker::InstanceKey::new("api", "routed"),
+                pace: crate::broker::Pace::default(),
+                gate: gate.as_ref(),
+                config: routed.config,
+            };
+            let context = crate::ask::Context {
+                provider: &provider,
+                pool: &self.pool,
+                owner_user_id: user_id,
+            };
+            // The row exists while the call runs, so the dashboard and the hub badge show a live
+            // estimate; the provider's report replaces it in place when the call ends. A retry is
+            // another row, because it is another call.
+            let call = UsageCall::begin(
+                &self.pool,
+                user_id,
+                None,
+                project,
+                Some(&provider_id),
+                &provider_name,
+                &model,
+                "chat",
+                &uuid::Uuid::new_v4().to_string(),
+                estimate_tokens(prompt),
+            )
+            .await;
+            let result = crate::ask::ask(&context, None, prompt.to_owned()).await;
+            let (reply, usage) = match result {
+                Ok(answer) => answer,
+                Err(error) => {
+                    call.finish_without_report(&self.pool, failure_status(&error))
+                        .await;
+                    // A provider refusing the key is the pool's question, not the person's: quarantine
+                    // this key for a quarter of an hour and try another. Any other failure is the
+                    // caller's, and is returned with the sentence the provider gave.
+                    if crate::route::key_refused(&error)
+                        && let Some(key_id) = &key_id
+                    {
+                        crate::route::retire_key(&self.pool, key_id, error.message(), &mut skip)
+                            .await;
+                        last_error = Some(error);
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            call.finish(&self.pool, usage, "done").await;
+            // What the pool key spent, for the cap the next selection reads and the bill a person
+            // can add up per key. A failed write is a warning: the reply is not lost because the
+            // ledger is busy, and the provider call has its own audit row.
+            if let Some(key_id) = &key_id {
+                let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+                let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+                let cost = aerie_store::prices::cost_micros(
+                    &self.pool,
+                    &provider_id,
+                    &model,
+                    input,
+                    output,
+                )
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+                if let Err(error) = aerie_store::provider_keys::record(
+                    &self.pool,
+                    key_id,
+                    call_id.as_deref(),
+                    &aerie_store::provider_keys::Spend {
+                        provider_id: &provider_id,
+                        model: &model,
+                        day: &day,
+                        input_tokens: input,
+                        output_tokens: output,
+                        cost_micros: cost,
+                    },
+                )
+                .await
+                {
+                    tracing::warn!(%error, "cannot record a provider key's usage");
+                }
+            }
+            if let Err(error) = aerie_store::append_audit(
+                &self.pool,
+                Some(user_id),
+                None,
+                "routing.decided",
+                &json!({
+                    "purpose": aerie_store::grants::Purpose::General.as_str(),
+                    "provider": routed.choice.provider,
+                    "model": model,
+                    "estimate_micros": routed.choice.estimate_micros,
+                    "reason": routed.choice.reason.as_str(),
+                    "input_tokens": limits.input_tokens,
+                    "output_tokens": limits.output_tokens,
+                }),
             )
             .await
             {
-                tracing::warn!(%error, "cannot record a provider key's usage");
+                tracing::warn!(%error, "cannot write the routing audit row");
             }
+            return Ok(Answered {
+                reply,
+                usage,
+                model,
+            });
         }
-        if let Err(error) = aerie_store::append_audit(
-            &self.pool,
-            Some(user_id),
-            None,
-            "routing.decided",
-            &json!({
-                "purpose": aerie_store::grants::Purpose::General.as_str(),
-                "provider": routed.choice.provider,
-                "model": model,
-                "estimate_micros": routed.choice.estimate_micros,
-                "reason": routed.choice.reason.as_str(),
-                "input_tokens": limits.input_tokens,
-                "output_tokens": limits.output_tokens,
-            }),
-        )
-        .await
-        {
-            tracing::warn!(%error, "cannot write the routing audit row");
-        }
-        Ok(Answered {
-            reply,
-            usage,
-            model,
-        })
+        Err(last_error
+            .unwrap_or_else(|| AerieError::Busy("the provider keys were all tried".to_owned())))
     }
 
     /// Answers with the configured provider, attributing the call to `project` when it is known.
@@ -843,6 +873,7 @@ impl Api for Hub {
         user_id: &str,
         prompt: &str,
         pin: Option<&str>,
+        skip_keys: &[String],
     ) -> Result<crate::route::Routed> {
         let Some(data_dir) = self.data_dir.as_ref() else {
             return Err(AerieError::Config(
@@ -860,6 +891,7 @@ impl Api for Hub {
             &day,
             &aerie_store::routing::limits_for(prompt),
             pin,
+            skip_keys,
         )
         .await
     }
@@ -3434,9 +3466,9 @@ async fn hook<A: Api>(
 async fn tools_turn<A: Api>(
     state: &A,
     data_dir: Option<&std::path::Path>,
-    destination: &Destination,
     user_id: &str,
     project: Option<&str>,
+    destination: &Destination,
     bot_name: Option<&str>,
     body: &[u8],
 ) -> Option<Response> {
@@ -3532,6 +3564,7 @@ async fn tools_turn<A: Api>(
         consent: std::time::Duration::from_secs(CARD_WAIT_SECS),
         timeout: std::time::Duration::from_secs(TOOL_TIMEOUT_SECS),
         delegation,
+        project: project.map(str::to_owned),
     };
     let tool_loop = crate::tools::Loop {
         config: &config,
@@ -3547,10 +3580,49 @@ async fn tools_turn<A: Api>(
         // window's `/window/cancel` write reads. The loop publishes the token under its run id.
         cancel: state.cancels().map(|_| crate::cancel::Cancel::new()),
         cancels: state.cancels(),
+        key_id: destination.key_id.as_deref(),
     };
     match tool_loop.run(messages).await {
         Ok(turn) => {
             call.finish(pool, turn.usage, "done").await;
+            // The turn may have asked the model several times; the key's ledger gets the whole
+            // turn once, under the model it was routed to. This is what the daily and monthly caps
+            // read for bot turns, which used to leave the pool's usage at zero.
+            if let (Some(key_id), Some(provider_row)) =
+                (destination.key_id.as_deref(), provider_row.as_ref())
+            {
+                let day = crate::cli::utc_day(aerie_core::now_unix());
+                let input = i64::try_from(turn.usage.input_tokens).unwrap_or(i64::MAX);
+                let output = i64::try_from(turn.usage.output_tokens).unwrap_or(i64::MAX);
+                let cost = aerie_store::prices::cost_micros(
+                    pool,
+                    &provider_row.id,
+                    &config.model,
+                    input,
+                    output,
+                )
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+                if let Err(error) = aerie_store::provider_keys::record(
+                    pool,
+                    key_id,
+                    destination.call_id.as_deref(),
+                    &aerie_store::provider_keys::Spend {
+                        provider_id: &provider_row.id,
+                        model: &config.model,
+                        day: &day,
+                        input_tokens: input,
+                        output_tokens: output,
+                        cost_micros: cost,
+                    },
+                )
+                .await
+                {
+                    tracing::warn!(%error, "cannot record a provider key's usage");
+                }
+            }
             Some(Response {
                 status: 200,
                 content_type: "application/json",
@@ -3581,6 +3653,7 @@ async fn tools_turn<A: Api>(
             })
         }
         Err(error) => {
+            maybe_quarantine(pool, destination.key_id.as_deref(), &error).await;
             call.finish_without_report(pool, failure_status(&error))
                 .await;
             // A stop is not a refusal: the client has to be able to tell the two apart, or a
@@ -3602,6 +3675,39 @@ async fn tools_turn<A: Api>(
 /// live number. [`finish`](Self::finish) updates that same row rather than adding a second one; a
 /// start that could not be written falls back to one final row, so a busy ledger never loses the
 /// spend and never duplicates it either.
+/// Quarantines a pool key after a provider refusal, and records it.
+///
+/// 401 and 403 mean the credential is not accepted; a 429 is a pace problem. Only the chosen key is
+/// quarantined, never the pool. The provider's own key has no key id and is untouched.
+async fn maybe_quarantine(pool: &sqlx::AnyPool, key_id: Option<&str>, error: &AerieError) {
+    let Some(key_id) = key_id else {
+        return;
+    };
+    let text = error.message();
+    let (seconds, reason) = if text.contains("HTTP 401") {
+        (crate::route::quarantine_seconds("401"), "401")
+    } else if text.contains("HTTP 403") {
+        (crate::route::quarantine_seconds("403"), "403")
+    } else if text.contains("HTTP 429") {
+        (crate::route::quarantine_seconds("429"), "429")
+    } else {
+        return;
+    };
+    if let Err(error) = aerie_store::provider_keys::quarantine(pool, key_id, seconds, reason).await
+    {
+        tracing::warn!(%error, "cannot quarantine a provider key");
+        return;
+    }
+    let _ = aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "provider.key.auto_quarantine",
+        &serde_json::json!({"key_id": key_id, "reason": reason, "seconds": seconds}),
+    )
+    .await;
+}
+
 struct UsageCall {
     /// The running row's identifier, or `None` when the start write failed.
     id: Option<String>,
@@ -3997,31 +4103,72 @@ async fn chat<A: Api>(
         // pass-through — a conversation that can talk and cannot act — which is the honest fallback
         // this hub already documents; refusing would break a client that always sends the header.
         let bot = named_bot(headers, peer.ip().is_loopback());
-        match destination(state, &caller, body, peer.ip().is_loopback(), pin_header).await {
-            Ok(destination) => {
-                // A window that names a bot is asking for a bot that can act. When this hub has a
-                // machine to run on and a workspace for that bot, the turn goes through the tool
-                // loop — the model is offered the catalogue, and what it asks for runs in the bot's
-                // container. Anything missing falls back to the plain pass-through, which is a
-                // conversation that can talk and cannot do: the honest degradation, and the same
-                // answer this hub gave before tools existed.
-                match tools_turn(
-                    state,
-                    options.data_dir.as_deref(),
-                    &destination,
-                    &caller.user_id,
-                    project.as_deref(),
-                    bot.as_deref(),
-                    body,
-                )
-                .await
-                {
-                    Some(response) => response,
-                    None => forward(&destination, body).await,
+        // A routed destination may have a pool, and a key the provider refuses is the pool's
+        // question: quarantine it and ask the router for another key. A destination with no pool key
+        // (the configured provider's own credential) has nothing to try. A streamed refusal is safe
+        // to retry as well: the reply has not been returned, so nothing was written to the client, and
+        // dropping the reply closes its channel and stops the sender.
+        let mut skip: Vec<String> = Vec::new();
+        let mut answered: Option<Response> = None;
+        for attempt in 0..crate::route::MAX_KEY_ATTEMPTS {
+            let destination = match destination(
+                state,
+                &caller,
+                body,
+                peer.ip().is_loopback(),
+                pin_header.as_deref(),
+                &skip,
+            )
+            .await
+            {
+                Ok(destination) => destination,
+                Err(refusal) => {
+                    answered = Some(refusal);
+                    break;
+                }
+            };
+            // A window that names a bot is asking for a bot that can act. When this hub has a
+            // machine to run on and a workspace for that bot, the turn goes through the tool
+            // loop — the model is offered the catalogue, and what it asks for runs in the bot's
+            // container. Anything missing falls back to the plain pass-through, which is a
+            // conversation that can talk and cannot do: the honest degradation, and the same
+            // answer this hub gave before tools existed.
+            let forwarded = tools_turn(
+                state,
+                options.data_dir.as_deref(),
+                &caller.user_id,
+                project.as_deref(),
+                &destination,
+                bot.as_deref(),
+                body,
+            )
+            .await;
+            let (reply, was_forwarded) = match forwarded {
+                Some(response) => (response, false),
+                None => (forward(&destination, body).await, true),
+            };
+            if was_forwarded
+                && matches!(reply.status, 401 | 403 | 429)
+                && let (Some(pool), Some(key_id)) = (state.pool(), destination.key_id.as_deref())
+            {
+                let reason = format!(
+                    "the provider answered HTTP {} on a pass-through request",
+                    reply.status
+                );
+                crate::route::retire_key(pool, key_id, &reason, &mut skip).await;
+                if attempt + 1 < crate::route::MAX_KEY_ATTEMPTS {
+                    continue;
                 }
             }
-            Err(refusal) => refusal,
+            answered = Some(reply);
+            break;
         }
+        answered.unwrap_or_else(|| {
+            error_response(
+                ApiErrorCode::Internal,
+                "the provider keys were all refused on this pass-through request",
+            )
+        })
     } else {
         if let Err(response) = machine_scope(&caller, headers) {
             return response;
@@ -5354,6 +5501,10 @@ struct Destination {
     base_url: String,
     /// The key to send. It is the configured provider's or the routed row's, never the client's.
     key: String,
+    /// The pool key that supplied the credential, when one did.
+    key_id: Option<String>,
+    /// The reserved rolling-minute slot that this turn completes, when a pool key was used.
+    call_id: Option<String>,
     /// The model the provider is asked for, or `None` to send the client's own choice.
     ///
     /// It is `Some` only for `auto`, where the hub chose and the client's word is not a model name.
@@ -5374,7 +5525,8 @@ async fn destination<A: Api>(
     caller: &Caller,
     body: &[u8],
     local: bool,
-    pin_header: Option<String>,
+    pin_header: Option<&str>,
+    skip: &[String],
 ) -> std::result::Result<Destination, Response> {
     let requested = requested_model(body);
     // `auto` asks the hub to choose. A model named in the `x-aerie-model` header asks for that model
@@ -5383,18 +5535,20 @@ async fn destination<A: Api>(
     // and the budget still decide whether it may answer. A model in the body selects no destination
     // (ADR 0013), whatever machine it came from.
     let local_choice = local
-        .then_some(pin_header.as_deref())
+        .then_some(pin_header)
         .flatten()
         .filter(|model| !model.is_empty() && *model != crate::route::AUTO);
     if requested.as_deref() == Some(crate::route::AUTO) || local_choice.is_some() {
         let prompt = last_user_content(body).unwrap_or_default();
         return match state
-            .routed_forward_pinned(&caller.user_id, &prompt, local_choice)
+            .routed_forward_pinned(&caller.user_id, &prompt, local_choice, skip)
             .await
         {
             Ok(routed) => Ok(Destination {
                 base_url: routed.config.base_url.clone(),
                 key: routed.config.api_key.expose().to_owned(),
+                key_id: routed.key_id.clone(),
+                call_id: routed.call_id.clone(),
                 model: Some(routed.config.model.clone()),
             }),
             Err(AerieError::PolicyDenied(message)) => {
@@ -5407,6 +5561,8 @@ async fn destination<A: Api>(
         Some((base_url, key)) => Ok(Destination {
             base_url: base_url.to_owned(),
             key: key.to_owned(),
+            key_id: None,
+            call_id: None,
             model: None,
         }),
         None => Err(error_response(
@@ -9171,6 +9327,300 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pass_through_quarantines_a_refused_key_and_tries_the_next_one() {
+        // Two pool keys, and a provider that refuses the first with 401 and answers the second. The
+        // client must see the second answer, and the first key must be quarantined for later calls.
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let Ok((mut stream, _)) = provider.accept().await else {
+                    return;
+                };
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while let Ok(count) = stream.read(&mut chunk).await {
+                    if count == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = head_end(&buffer) {
+                        let length = content_length(&buffer[..end]).unwrap_or(0);
+                        if buffer.len() >= end + length {
+                            break;
+                        }
+                    }
+                }
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).to_ascii_lowercase());
+                let (status, body) = if attempt == 0 {
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":{"message":"bad key"}}"#.to_owned(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"id":"second-key","choices":[{"index":0,"message":{"role":"assistant","content":"from the second key"}}]}"#
+                            .to_owned(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let user = owner.user_id.to_string();
+        let master = aerie_store::secret_store::MasterKey::from_bytes([41u8; 32]);
+        master.write_new(&dir.path().join("master.key")).unwrap();
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        let provider_id = aerie_store::providers::add(
+            store.pool(),
+            Some(&user),
+            "laptop",
+            aerie_store::providers::Kind::OpenAICompatible,
+            &format!("http://{provider_address}"),
+            &sealer.seal("the-provider-key").unwrap(),
+            &["llama".to_owned()],
+        )
+        .await
+        .unwrap();
+        for (label, secret) in [("one", "first-pool-key"), ("two", "second-pool-key")] {
+            aerie_store::provider_keys::add(
+                store.pool(),
+                &provider_id,
+                label,
+                &sealer.seal(secret).unwrap(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        }
+        let issued = aerie_store::api_keys::issue_with(store.pool(), &user, "window", false)
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = std::sync::Arc::new(Hub::new(
+            store.pool().clone(),
+            None,
+            0,
+            Some(dir.path().to_path_buf()),
+        ));
+        tokio::spawn(serve_listener(
+            listener,
+            hub,
+            None,
+            Arc::new(Options {
+                pass_through: true,
+                ..Options::default()
+            }),
+        ));
+
+        let body =
+            br#"{"model":"auto","messages":[{"role":"user","content":"which model answers?"}]}"#;
+        let (status, answer) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(&issued.token), body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 200, "the second key's answer: {answer}");
+        assert_eq!(answer["id"], "second-key");
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "the first key was tried and refused");
+        assert!(
+            requests[0].contains("first-pool-key"),
+            "the first attempt used the first key"
+        );
+        assert!(
+            requests[1].contains("second-pool-key"),
+            "the retry used the second key"
+        );
+        let keys = aerie_store::provider_keys::list(store.pool(), &provider_id)
+            .await
+            .unwrap();
+        let first = keys.iter().find(|key| key.label == "one").unwrap();
+        assert!(
+            first
+                .quarantined_until
+                .is_some_and(|until| until > aerie_core::now_unix()),
+            "the refused key is quarantined"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_streamed_pass_through_quarantines_a_refused_key_and_tries_the_next_one() {
+        // A streamed request whose first key is refused must retry another key **before** anything
+        // reaches the client. The first reply is a 401 on a JSON body, the second a valid event
+        // stream; the client must see only the second.
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let Ok((mut stream, _)) = provider.accept().await else {
+                    return;
+                };
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while let Ok(count) = stream.read(&mut chunk).await {
+                    if count == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = head_end(&buffer) {
+                        let length = content_length(&buffer[..end]).unwrap_or(0);
+                        if buffer.len() >= end + length {
+                            break;
+                        }
+                    }
+                }
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).to_ascii_lowercase());
+                if attempt == 0 {
+                    let body = r#"{"error":{"message":"bad key"}}"#;
+                    let response = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                } else {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                                Transfer-Encoding: chunked\r\n\r\n";
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream
+                        .write_all(b"19\r\ndata: second-key-answer\n\n\r\n0\r\n\r\n")
+                        .await;
+                    let _ = stream.flush().await;
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let user = owner.user_id.to_string();
+        let master = aerie_store::secret_store::MasterKey::from_bytes([43u8; 32]);
+        master.write_new(&dir.path().join("master.key")).unwrap();
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        let provider_id = aerie_store::providers::add(
+            store.pool(),
+            Some(&user),
+            "laptop",
+            aerie_store::providers::Kind::OpenAICompatible,
+            &format!("http://{provider_address}"),
+            &sealer.seal("the-provider-key").unwrap(),
+            &["llama".to_owned()],
+        )
+        .await
+        .unwrap();
+        for (label, secret) in [("one", "first-pool-key"), ("two", "second-pool-key")] {
+            aerie_store::provider_keys::add(
+                store.pool(),
+                &provider_id,
+                label,
+                &sealer.seal(secret).unwrap(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        }
+        let issued = aerie_store::api_keys::issue_with(store.pool(), &user, "window", false)
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = std::sync::Arc::new(Hub::new(
+            store.pool().clone(),
+            None,
+            0,
+            Some(dir.path().to_path_buf()),
+        ));
+        tokio::spawn(serve_listener(
+            listener,
+            hub,
+            None,
+            Arc::new(Options {
+                pass_through: true,
+                ..Options::default()
+            }),
+        ));
+
+        let body = br#"{"model":"auto","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let mut request = head("POST", CHAT_PATH, Some(&issued.token), body.len()).into_bytes();
+        request.extend_from_slice(body);
+        client.write_all(&request).await.unwrap();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut seen = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = client.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "the stream closed before an event arrived");
+                seen.extend_from_slice(&buffer[..read]);
+                if seen
+                    .windows(b"second-key-answer".len())
+                    .any(|window| window == b"second-key-answer")
+                {
+                    break seen;
+                }
+            }
+        })
+        .await
+        .expect("the streamed answer arrived");
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "the first key was tried and refused");
+        assert!(
+            requests[1].contains("second-pool-key"),
+            "the retry used the second key: {}",
+            requests[1]
+        );
+        let keys = aerie_store::provider_keys::list(store.pool(), &provider_id)
+            .await
+            .unwrap();
+        let first = keys.iter().find(|key| key.label == "one").unwrap();
+        assert!(
+            first
+                .quarantined_until
+                .is_some_and(|until| until > aerie_core::now_unix()),
+            "the refused key is quarantined"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn a_streamed_pass_through_reaches_the_client_as_it_arrives() {
         // A provider that sends its first event, waits, then sends the last one. The
         // wait is the proof: a buffered hub cannot show the first event before it is
@@ -10918,6 +11368,7 @@ mod tests {
             created_at: 1,
             expires_at: None,
             pinned: false,
+            embedding_model: String::new(),
         };
         let conversation = vec![aerie_llm::ChatMessage::User {
             content: "what is the code word".to_owned(),
@@ -10962,5 +11413,43 @@ mod tests {
         assert_eq!(range, "1h");
         assert_eq!(to - from, 3_600);
         assert!(usage_range("range=30m").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_refused_pool_key_is_quarantined_not_the_pool() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            None,
+            "provider",
+            aerie_store::providers::Kind::OpenAICompatible,
+            "https://example.test/v1",
+            "sealed",
+            &["model".to_owned()],
+        )
+        .await
+        .unwrap();
+        let provider = aerie_store::providers::resolve(store.pool(), None, "provider")
+            .await
+            .unwrap();
+        let key =
+            aerie_store::provider_keys::add(store.pool(), &provider.id, "prod-1", "sealed", 0, 0)
+                .await
+                .unwrap();
+        maybe_quarantine(
+            store.pool(),
+            Some(&key.id),
+            &AerieError::Invalid("the provider returned HTTP 401: no".to_owned()),
+        )
+        .await;
+        let after = aerie_store::provider_keys::get(store.pool(), &key.id)
+            .await
+            .unwrap();
+        assert!(
+            after
+                .quarantined_until
+                .is_some_and(|until| until > aerie_core::now_unix())
+        );
+        assert_eq!(after.last_error.as_deref(), Some("401"));
     }
 }

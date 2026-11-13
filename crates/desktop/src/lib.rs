@@ -5895,12 +5895,7 @@ fn paint_keys(window: &AppWindow, keys: &hub::ProviderKeys) {
                 "monthly_cap" => "Monthly cap",
                 _ => "Healthy",
             };
-            let detail = key
-                .last_error
-                .as_deref()
-                .filter(|error| !error.is_empty())
-                .unwrap_or(if key.next { "next" } else { "" })
-                .to_owned();
+            let detail = key.last_error.clone().unwrap_or_default();
             let today = if key.tokens_per_day > 0 {
                 format!(
                     "{} / {} tokens",
@@ -5923,6 +5918,22 @@ fn paint_keys(window: &AppWindow, keys: &hub::ProviderKeys) {
                 .last_used_at
                 .map(|used| format!("{} ago", fmt_elapsed(now.saturating_sub(used))))
                 .unwrap_or_else(|| "never".to_owned());
+            let models: Vec<KeyModel> = key
+                .models
+                .iter()
+                .map(|model| KeyModel {
+                    model: model.model.clone().into(),
+                    calls: i32::try_from(model.calls).unwrap_or(i32::MAX),
+                    tokens: i32::try_from(model.input_tokens.saturating_add(model.output_tokens))
+                        .unwrap_or(i32::MAX),
+                    cost: if model.cost_micros > 0 {
+                        fmt_money(model.cost_micros)
+                    } else {
+                        "cost not reported".to_owned()
+                    }
+                    .into(),
+                })
+                .collect();
             KeyRow {
                 id: key.id.clone().into(),
                 label: key.label.clone().into(),
@@ -5931,15 +5942,82 @@ fn paint_keys(window: &AppWindow, keys: &hub::ProviderKeys) {
                 today: today.into(),
                 month: month.into(),
                 last: last.into(),
+                rate: if key.requests_per_minute > 0 {
+                    format!("{}/min", key.requests_per_minute)
+                } else {
+                    "no rate".to_owned()
+                }
+                .into(),
+                rate_value: i32::try_from(key.requests_per_minute).unwrap_or(i32::MAX),
+                tokens_cap: i32::try_from(key.tokens_per_day).unwrap_or(i32::MAX),
+                micros_cap: (key.micros_per_month as f32) / 1_000_000.0,
+                quarantine_ends: key
+                    .quarantined_until
+                    .filter(|until| *until > now)
+                    .map(|until| fmt_elapsed(until.saturating_sub(now)))
+                    .unwrap_or_default()
+                    .into(),
+                models: slint::ModelRc::new(slint::VecModel::from(models)),
                 next: key.next,
                 enabled: key.enabled,
                 quarantined: key.status == "quarantined",
             }
         })
         .collect();
+    // The summary is the one line a person reads without opening the drawer.
+    let total = keys.keys.len();
+    let healthy = keys
+        .keys
+        .iter()
+        .filter(|key| key.status == "healthy")
+        .count();
+    let quarantined = keys
+        .keys
+        .iter()
+        .filter(|key| key.status == "quarantined")
+        .count();
+    let disabled = keys
+        .keys
+        .iter()
+        .filter(|key| key.status == "disabled")
+        .count();
+    let at_cap = keys
+        .keys
+        .iter()
+        .filter(|key| key.status == "daily_cap" || key.status == "monthly_cap")
+        .count();
+    let next = keys
+        .keys
+        .iter()
+        .find(|key| key.next)
+        .map(|key| key.label.clone())
+        .unwrap_or_default();
+    let mut parts = vec![format!("{total} key{}", if total == 1 { "" } else { "s" })];
+    parts.push(format!("{healthy} healthy"));
+    if quarantined > 0 {
+        parts.push(format!("{quarantined} quarantined"));
+    }
+    if at_cap > 0 {
+        parts.push(format!("{at_cap} at cap"));
+    }
+    if disabled > 0 {
+        parts.push(format!("{disabled} disabled"));
+    }
+    if !next.is_empty() {
+        parts.push(format!("Next: {next}"));
+    }
     window.set_key_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_key_pool_provider_key_in_use(keys.provider_key_in_use);
     window.set_key_pool_provider(keys.provider.clone().into());
+    window.set_key_pool_provider_url(window.get_settings_base_url());
+    window.set_key_pool_summary(
+        if total == 0 {
+            String::new()
+        } else {
+            parts.join(" · ")
+        }
+        .into(),
+    );
     window.set_key_remove_pending(slint::SharedString::default());
     window.set_key_pool_message(slint::SharedString::default());
 }
@@ -6248,7 +6326,116 @@ fn wire_settings(
     window.on_key_pool_add({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        move |label, credential, tokens, micros| {
+        move |label, credential, tokens, micros, rate| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let provider = window.get_settings_name().to_string();
+            let address = slot.lock().expect("the address lock").address.clone();
+            let Some(tokens) = parse_tokens(tokens.as_str()) else {
+                window.set_key_pool_message("the token cap is a whole number".into());
+                return;
+            };
+            let Some(micros) = parse_micros(micros.as_str()) else {
+                window.set_key_pool_message("the cost cap is a dollar amount".into());
+                return;
+            };
+            let Some(rate) = parse_tokens(rate.as_str()) else {
+                window.set_key_pool_message("the rate is a whole number of requests".into());
+                return;
+            };
+            if address.is_empty() || provider.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::provider_key_change(
+                    &address,
+                    &provider,
+                    "add",
+                    "",
+                    label.as_str(),
+                    credential.as_str(),
+                    tokens,
+                    micros,
+                    rate,
+                    0,
+                    "",
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        match outcome {
+                            Ok(keys) => {
+                                paint_keys(&window, &keys);
+                                window.set_key_new_label("".into());
+                                window.set_key_new_credential("".into());
+                                window.set_key_new_tokens("".into());
+                                window.set_key_new_micros("".into());
+                                window.set_key_new_rate("".into());
+                                window.set_key_pool_message(
+                                    "Key stored. The value cannot be shown again.".into(),
+                                );
+                            }
+                            Err(error) => window.set_key_pool_message(error.message().into()),
+                        }
+                    }
+                });
+            });
+        }
+    });
+
+    window.on_key_pool_details({
+        let weak = window.as_weak();
+        move |id| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let id = id.to_string();
+            if window.get_key_expanded().as_str() == id.as_str() {
+                window.set_key_expanded("".into());
+                return;
+            }
+            let Some(row) = window
+                .get_key_rows()
+                .iter()
+                .find(|row| row.id.as_str() == id.as_str())
+            else {
+                return;
+            };
+            // The fields start from what the key holds, so a Save changes one thing rather than
+            // silently rewriting the two caps the person did not touch.
+            window.set_key_edit_tokens(
+                if row.tokens_cap > 0 {
+                    row.tokens_cap.to_string()
+                } else {
+                    String::new()
+                }
+                .into(),
+            );
+            window.set_key_edit_micros(
+                if row.micros_cap > 0.0 {
+                    format!("{:.2}", row.micros_cap)
+                } else {
+                    String::new()
+                }
+                .into(),
+            );
+            window.set_key_edit_rate(
+                if row.rate_value > 0 {
+                    row.rate_value.to_string()
+                } else {
+                    String::new()
+                }
+                .into(),
+            );
+            window.set_key_expanded(id.into());
+        }
+    });
+
+    window.on_key_pool_caps({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, tokens, micros| {
             let Some(window) = weak.upgrade() else {
                 return;
             };
@@ -6266,28 +6453,102 @@ fn wire_settings(
                 return;
             }
             let weak = weak.clone();
+            let id = id.to_string();
             std::thread::spawn(move || {
                 let outcome = block_on(hub::provider_key_change(
-                    &address,
-                    &provider,
-                    "add",
-                    "",
-                    label.as_str(),
-                    credential.as_str(),
-                    tokens,
-                    micros,
+                    &address, &provider, "set_caps", &id, "", "", tokens, micros, 0, 0, "",
                 ));
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(window) = weak.upgrade() {
                         match outcome {
                             Ok(keys) => {
                                 paint_keys(&window, &keys);
-                                window.set_key_new_label("".into());
-                                window.set_key_new_credential("".into());
-                                window.set_key_new_tokens("".into());
-                                window.set_key_new_micros("".into());
+                                window.set_key_pool_message("Caps saved.".into());
+                            }
+                            Err(error) => window.set_key_pool_message(error.message().into()),
+                        }
+                    }
+                });
+            });
+        }
+    });
+
+    window.on_key_pool_rate({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, rate| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let provider = window.get_settings_name().to_string();
+            let address = slot.lock().expect("the address lock").address.clone();
+            let Some(rate) = parse_tokens(rate.as_str()) else {
+                window.set_key_pool_message("the rate is a whole number of requests".into());
+                return;
+            };
+            if address.is_empty() || provider.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let id = id.to_string();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::provider_key_change(
+                    &address, &provider, "set_rate", &id, "", "", 0, 0, rate, 0, "",
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        match outcome {
+                            Ok(keys) => {
+                                paint_keys(&window, &keys);
+                                window.set_key_pool_message("Rate saved.".into());
+                            }
+                            Err(error) => window.set_key_pool_message(error.message().into()),
+                        }
+                    }
+                });
+            });
+        }
+    });
+
+    window.on_key_pool_pause({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, minutes, reason| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let provider = window.get_settings_name().to_string();
+            let address = slot.lock().expect("the address lock").address.clone();
+            let Some(minutes) = parse_tokens(minutes.as_str()) else {
+                window.set_key_pool_message("a pause is a whole number of minutes".into());
+                return;
+            };
+            if minutes <= 0 {
+                window.set_key_pool_message("a pause lasts at least one minute".into());
+                return;
+            }
+            if address.is_empty() || provider.is_empty() {
+                return;
+            }
+            let reason = match reason.trim() {
+                "" => "paused by you".to_owned(),
+                text => text.to_owned(),
+            };
+            let seconds = minutes.saturating_mul(60);
+            let weak = weak.clone();
+            let id = id.to_string();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::provider_key_change(
+                    &address, &provider, "pause", &id, "", "", 0, 0, 0, seconds, &reason,
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        match outcome {
+                            Ok(keys) => {
+                                paint_keys(&window, &keys);
+                                window.set_key_pause_reason("".into());
                                 window.set_key_pool_message(
-                                    "Key stored. The value cannot be shown again.".into(),
+                                    format!("Key paused for {minutes} minute(s).").into(),
                                 );
                             }
                             Err(error) => window.set_key_pool_message(error.message().into()),
@@ -6327,12 +6588,18 @@ fn wire_settings(
             let weak = weak.clone();
             std::thread::spawn(move || {
                 let outcome = block_on(hub::provider_key_change(
-                    &address, &provider, &action, &id, "", "", 0, 0,
+                    &address, &provider, &action, &id, "", "", 0, 0, 0, 0, "",
                 ));
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(window) = weak.upgrade() {
                         match outcome {
-                            Ok(keys) => paint_keys(&window, &keys),
+                            Ok(keys) => {
+                                let test = keys.test.clone();
+                                paint_keys(&window, &keys);
+                                if let Some(test) = test {
+                                    window.set_key_pool_message(test.message.into());
+                                }
+                            }
                             Err(error) => window.set_key_pool_message(error.message().into()),
                         }
                     }
