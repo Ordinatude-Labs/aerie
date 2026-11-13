@@ -1,8 +1,9 @@
 # Hub view
 
 Status: partly built. The native 2D map, software 3D orbit, and the cost/context overlay are in the
-window, and recent mailbox traffic is drawn as travelling dots from the window's loopback read. The
-full event-driven trace remains. The concept is in
+window, and recent mailbox traffic is drawn as travelling dots from the window's loopback read. An
+optional OpenGL orbit window is feature-gated and built separately. The full event-driven trace
+remains. The concept is in
 [hub-orbit.html](../architecture/assets/hub-orbit.html), with stills
 [2D](../architecture/assets/hub-orbit-2d.png) and [3D](../architecture/assets/hub-orbit-3d.png).
 
@@ -93,6 +94,21 @@ The hub view must not become the reason a laptop cannot run a local model.
 
   The concept is drawn with the software approach to prove the interaction and to keep the promise
   that Aerie does not tax the GPU by simply being open.
+
+  **The GL slice, as built:** `crates/orbit` is a separate `aerie-orbit` binary behind
+  `--features gl`. It opens one OpenGL window with the same `/window/scene` the broadcast reads,
+  uses glutin + glow, projects the same hub-and-bots scene, and supports drag-to-orbit,
+  wheel-to-zoom, and Escape to close. The desktop's 3D mode gains a **GL orbit** button that starts
+  the binary beside it when the build contains it; a build without the feature says so in the
+  status line. The software 3D view remains the default and is unaffected.
+
+  ```bash
+  cargo build -p aerie-orbit --features gl
+  ```
+
+  The first GL slice draws the constellation, not the labels and terminal cards; those stay in the
+  desktop's software view. A texture copied into the Slint surface is the next integration step.
+  The screenshot is [here](../architecture/assets/hub-orbit-gl.png).
 
 ## Interaction
 

@@ -11,6 +11,7 @@ members = [
   "crates/llm",
   "crates/mcp",
   "crates/openai-api",
+  "crates/orbit",
   "crates/orchestrator",
   "crates/policy",
   "crates/protocol",

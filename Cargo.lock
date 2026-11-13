@@ -238,6 +238,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aerie-orbit"
+version = "0.0.0"
+dependencies = [
+ "aerie-core",
+ "aerie-hub",
+ "clap",
+ "glow",
+ "glutin",
+ "glutin-winit",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "winit",
+]
+
+[[package]]
 name = "aerie-orchestrator"
 version = "0.0.0"
 dependencies = [
