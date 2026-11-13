@@ -8456,6 +8456,7 @@ fn paint_management(window: &AppWindow, state: &hub::ManagementState) {
     window.set_management_available(true);
     window.set_management_dashboard(state.dashboard_enabled);
     window.set_management_broadcast(state.broadcast_enabled);
+    window.set_management_broadcast_token(state.broadcast_token.clone().into());
     window.set_management_message(slint::SharedString::default());
     // Off is off: a Manage view that is already open closes rather than showing a refused read.
     if !state.dashboard_enabled && window.get_manage_open() {

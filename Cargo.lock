@@ -72,6 +72,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aerie-broadcast"
+version = "0.0.0"
+dependencies = [
+ "aerie-core",
+ "aerie-hub",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "aerie-core"
 version = "0.0.0"
 dependencies = [

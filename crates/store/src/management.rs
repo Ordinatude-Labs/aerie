@@ -15,6 +15,7 @@
 //! of who moved it would be the one thing this table must not allow.
 
 use aerie_core::{AerieError, Result, now_unix};
+use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row as _};
 
 /// The one row the switches live in.
@@ -337,6 +338,48 @@ pub async fn change(
     })
 }
 
+/// Whether a broadcast token is the one this installation currently accepts.
+///
+/// A token is accepted only while the broadcast is on and the stored hash is non-empty. The
+/// comparison is constant-time, so a caller cannot learn a prefix of the hash from timing.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read.
+pub async fn verify_token(pool: &AnyPool, token: &str) -> Result<bool> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Ok(false);
+    }
+    let row =
+        sqlx::query("SELECT broadcast_enabled, broadcast_token_hash FROM management WHERE id = $1")
+            .bind(ROW_ID)
+            .fetch_optional(pool)
+            .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let enabled = crate::pool::read_flag(&row, "broadcast_enabled")?;
+    let stored: String = row.try_get("broadcast_token_hash")?;
+    if !enabled || stored.is_empty() {
+        return Ok(false);
+    }
+    let computed = hex::encode(Sha256::digest(token.as_bytes()));
+    Ok(same_bytes(computed.as_bytes(), stored.as_bytes()))
+}
+
+/// Compares two byte strings without returning early on the first difference.
+fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,6 +644,27 @@ mod tests {
         assert!(!disabled.settings.broadcast_enabled);
         assert!(!read(store.pool()).await.unwrap().broadcast_token_present);
         crate::audit::verify_chain(store.pool()).await.unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_token_is_accepted_only_while_the_broadcast_is_on() {
+        let store = Store::open_memory().await.unwrap();
+        let owner = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let owner = owner.user_id.to_string();
+        assert!(!verify_token(store.pool(), "anything").await.unwrap());
+        let changed = change(store.pool(), Action::BroadcastOn, None, &owner)
+            .await
+            .unwrap();
+        let token = changed.broadcast_token.expect("a token");
+        assert!(verify_token(store.pool(), &token).await.unwrap());
+        assert!(!verify_token(store.pool(), "wrong").await.unwrap());
+        change(store.pool(), Action::BroadcastOff, None, &owner)
+            .await
+            .unwrap();
+        assert!(!verify_token(store.pool(), &token).await.unwrap());
         store.close().await;
     }
 }

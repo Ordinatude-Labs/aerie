@@ -22,6 +22,9 @@ use crate::admin_api::Answer as HttpAnswer;
 /// The path the settings card reads and writes.
 pub const PATH: &str = "/window/management";
 
+/// The loopback path a broadcast process asks to validate a TV token.
+pub const VERIFY_PATH: &str = "/window/broadcast/verify";
+
 /// Answers one read or one change.
 ///
 /// Every refusal is an [`HttpAnswer`], because the listener has already decided
@@ -100,6 +103,36 @@ async fn change(pool: &AnyPool, headers: &[&str], body: &[u8]) -> HttpAnswer {
     .await
     {
         Ok(changed) => snapshot(&changed.settings, changed.broadcast_token.as_deref()),
+        Err(error) => store_refusal(&error),
+    }
+}
+
+/// Answers one broadcast token check for the separate broadcast process.
+///
+/// The process runs beside the hub and reaches this route on loopback. The token is
+/// never echoed; the answer is only whether it is the one currently stored.
+pub async fn verify(pool: &AnyPool, peer: SocketAddr, body: &[u8]) -> HttpAnswer {
+    if !peer.ip().is_loopback() {
+        return refusal(
+            ApiErrorCode::PolicyDenied,
+            "a broadcast token is checked by the process on the machine the hub runs on",
+        );
+    }
+    #[derive(serde::Deserialize)]
+    struct Request {
+        token: String,
+    }
+    let Ok(request) = serde_json::from_slice::<Request>(body) else {
+        return refusal(
+            ApiErrorCode::InvalidRequest,
+            "the body is not a broadcast token check",
+        );
+    };
+    match aerie_store::management::verify_token(pool, &request.token).await {
+        Ok(valid) => HttpAnswer {
+            status: 200,
+            body: serde_json::json!({"valid": valid}),
+        },
         Err(error) => store_refusal(&error),
     }
 }
@@ -327,6 +360,26 @@ mod tests {
                 .broadcast_scope,
             aerie_store::management::Scope::Lan
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_process_checks_a_token_on_loopback_only() {
+        let store = store_with_owner().await;
+        let enabled = send(&store, "POST", r#"{"action":"broadcast-on"}"#, LOOPBACK).await;
+        let token = enabled.body["broadcast_token"]
+            .as_str()
+            .expect("a token")
+            .to_owned();
+        let body = serde_json::to_vec(&serde_json::json!({"token": token})).unwrap();
+        let answer = verify(store.pool(), peer(LOOPBACK), &body).await;
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body["valid"], true);
+        let wrong = serde_json::to_vec(&serde_json::json!({"token": "wrong"})).unwrap();
+        let answer = verify(store.pool(), peer(LOOPBACK), &wrong).await;
+        assert_eq!(answer.body["valid"], false);
+        let remote = verify(store.pool(), peer(REMOTE), &body).await;
+        assert_eq!(remote.status, 403);
         store.close().await;
     }
 }

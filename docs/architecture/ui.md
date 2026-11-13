@@ -173,7 +173,10 @@ Settings → Providers keeps the provider form and a **Key pool** card. The firs
 healthy, disabled, quarantined, at-cap, and rate-limited keys, today's tokens and month cost against
 each cap, and the key that will answer next. A **Manage keys** drawer holds the actions: enable,
 disable, clear, test, remove (two-step), edit caps, set a rolling rate, pause with a reason, and add.
-Expanding a row shows per-model usage today and the last refusal. The key
+Expanding a row shows per-model usage today and the last refusal.
+
+Settings → Management shows the live broadcast switch, the TV token once in a read-only field, and
+the sentence that turning it off revokes the token. The field is empty on every later read. The key
 value is write-only: the card never reads one back. The wider drawer concept adds cap editing, pause
 with a reason, and per-model expansion; it is the next slice.
 
