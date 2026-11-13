@@ -18,6 +18,8 @@ pub mod agent;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod attach;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod conversation;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod hub;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod hub_view;
@@ -178,10 +180,18 @@ struct Workspace {
     fit: Option<hub::ModelFit>,
     /// The suggestion the window is showing, kept so a click answers the one that was drawn.
     suggestion: Option<hub::Suggestion>,
-    /// One conversation per bot, keyed by the bot's name. A persona with a different instruction set
-    /// is a different conversation, and switching to look at another one must not send the first
-    /// one's turns to the second.
+    /// One conversation per bot and conversation, keyed by
+    /// [`conversation::key`]. A persona with a different instruction set is a
+    /// different conversation, and so is a second conversation with the same
+    /// persona: switching to look at another one must not send the first one's
+    /// turns to the second.
     histories: std::collections::BTreeMap<String, Vec<hub::ChatMessage>>,
+    /// The stored conversation the window is in, per bot name. Empty or absent
+    /// means the transcript has not been stored yet.
+    current: std::collections::BTreeMap<String, String>,
+    /// The stored title of each conversation, so the header can name it and a
+    /// first question that renames it can be shown without a second read.
+    titles: std::collections::BTreeMap<String, String>,
     /// Which folded groups of calls are open, and which single steps are shown whole. Both are the
     /// window's own state: the hub has no opinion about what a person has clicked.
     open_groups: std::collections::BTreeSet<usize>,
@@ -1069,6 +1079,217 @@ fn refresh(
     }
 }
 
+/// Returns the stored conversation to write this bot's next turn to, creating one when the
+/// transcript has none.
+///
+/// A hub that is not ready or refuses leaves the transcript in memory and says so once; the
+/// message is not thrown away. The unsaved transcript is moved onto the new stored conversation so
+/// the first question and its answer cannot be split across two keys.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn ensure_conversation(
+    address: &str,
+    bot: &str,
+    window: &AppWindow,
+    workspace: &Arc<Mutex<Workspace>>,
+) -> Option<String> {
+    {
+        let state = workspace.lock().expect("the workspace lock");
+        if let Some(id) = state.current.get(bot).filter(|id| !id.is_empty()) {
+            return Some(id.clone());
+        }
+    }
+    if address.is_empty() {
+        window.set_chat_message(
+            "the hub is not ready yet; this conversation is not stored until it is".into(),
+        );
+        return None;
+    }
+    match block_on(hub::new_conversation(address, bot, "")) {
+        Ok(row) => {
+            let mut state = workspace.lock().expect("the workspace lock");
+            state.current.insert(bot.to_owned(), row.id.clone());
+            state.titles.insert(row.id.clone(), row.title.clone());
+            let unsaved = conversation::key(bot, None);
+            if let Some(history) = state.histories.remove(&unsaved) {
+                state
+                    .histories
+                    .insert(conversation::key(bot, Some(&row.id)), history);
+            }
+            Some(row.id)
+        }
+        Err(error) => {
+            window.set_chat_message(
+                format!("this conversation is not stored: {}", error.message()).into(),
+            );
+            None
+        }
+    }
+}
+
+/// Draws the history rows the hub answered.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_history(window: &AppWindow, address: &str, bot: &str) {
+    if address.is_empty() {
+        return;
+    }
+    match block_on(hub::conversations(address, bot)) {
+        Ok(rows) => {
+            let now = aerie_core::now_unix();
+            let shown: Vec<ConversationRow> = rows
+                .iter()
+                .map(|row| ConversationRow {
+                    id: row.id.clone().into(),
+                    title: {
+                        let subject = conversation::subject(&row.title);
+                        if subject.is_empty() {
+                            "Untitled".to_owned()
+                        } else {
+                            subject.to_owned()
+                        }
+                    }
+                    .into(),
+                    detail: conversation::detail(row.message_count, row.updated_at, now).into(),
+                })
+                .collect();
+            window.set_chat_history_rows(slint::ModelRc::new(slint::VecModel::from(shown)));
+            window.set_chat_history_message(slint::SharedString::default());
+        }
+        Err(error) => window.set_chat_history_message(error.message().into()),
+    }
+}
+
+/// Restores the newest stored conversation for the selected bot when the window has none.
+///
+/// This is what makes yesterday's conversation reachable after a restart without a click. A
+/// transcript that already has turns is left alone: it may be newer than the stored row.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn restore_recent(window: &AppWindow, address: &str, workspace: &Arc<Mutex<Workspace>>) {
+    if address.is_empty() {
+        return;
+    }
+    let bot = {
+        let state = workspace.lock().expect("the workspace lock");
+        conversation_name(&state)
+    };
+    let (has_current, has_history) = {
+        let state = workspace.lock().expect("the workspace lock");
+        (
+            state.current.get(&bot).is_some_and(|id| !id.is_empty()),
+            current_history(&state, &bot).is_some_and(|history| !history.is_empty()),
+        )
+    };
+    if has_current || has_history {
+        return;
+    }
+    let Ok(rows) = block_on(hub::conversations(address, &bot)) else {
+        return;
+    };
+    let Some(row) = rows.first() else {
+        return;
+    };
+    let Ok(stored) = block_on(hub::conversation(address, &row.id)) else {
+        return;
+    };
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.current.insert(bot.clone(), row.id.clone());
+        state
+            .titles
+            .insert(row.id.clone(), stored.conversation.title.clone());
+        let messages = stored
+            .messages
+            .iter()
+            .filter_map(|message| {
+                let role = match message.role.as_str() {
+                    "user" => "user",
+                    "assistant" => "assistant",
+                    _ => return None,
+                };
+                Some(hub::ChatMessage {
+                    role,
+                    content: message.content.clone(),
+                })
+            })
+            .collect();
+        state
+            .histories
+            .insert(conversation::key(&bot, Some(&row.id)), messages);
+    }
+    paint_chat(window, workspace);
+    paint_context(window, workspace);
+}
+
+/// Reads the history list and, when there is nothing in the transcript, restores the newest
+/// conversation.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn refresh_conversations(window: &AppWindow, address: &str, workspace: &Arc<Mutex<Workspace>>) {
+    let bot = {
+        let state = workspace.lock().expect("the workspace lock");
+        conversation_name(&state)
+    };
+    paint_history(window, address, &bot);
+    restore_recent(window, address, workspace);
+}
+
+/// Opens one stored conversation: its turns replace the transcript of the bot it belongs to.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn open_conversation(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    bot: String,
+    id: String,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    let weak = window.as_weak();
+    let workspace = Arc::clone(workspace);
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::conversation(&address, &id));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(stored) => {
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        state.current.insert(bot.clone(), id.clone());
+                        state
+                            .titles
+                            .insert(id.clone(), stored.conversation.title.clone());
+                        let messages: Vec<hub::ChatMessage> = stored
+                            .messages
+                            .iter()
+                            .filter_map(|message| {
+                                let role = match message.role.as_str() {
+                                    "user" => "user",
+                                    "assistant" => "assistant",
+                                    _ => return None,
+                                };
+                                Some(hub::ChatMessage {
+                                    role,
+                                    content: message.content.clone(),
+                                })
+                            })
+                            .collect();
+                        state
+                            .histories
+                            .insert(conversation::key(&bot, Some(&id)), messages);
+                        state.open_groups.clear();
+                        state.open_steps.clear();
+                        state.shown.clear();
+                    }
+                    window.set_chat_history_open(false);
+                    window.set_chat_message(slint::SharedString::default());
+                    paint_chat(&window, &workspace);
+                    paint_context(&window, &workspace);
+                }
+                Err(error) => window.set_chat_history_message(error.message().into()),
+            }
+        });
+    });
+}
+
 /// Connects the chat surface to the hub this window started.
 ///
 /// The conversation is kept here, in memory, and the whole of it goes with each prompt so a
@@ -1101,11 +1322,15 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                 std::process::id(),
                 bot_name.replace(' ', "-")
             ));
+            // A stored conversation is created before the first turn, so the transcript the person
+            // is about to see has a row to be written to. A hub that is not ready leaves the
+            // transcript in memory and says so once; it does not throw the message away.
+            let address = slot.lock().expect("the address lock").address.clone();
+            let stored = ensure_conversation(&address, &bot_name, &window, &workspace);
             // A message sent while a reply is on its way waits in the hub's queue. Refusing it (what
             // this did) is how a person learns the second thing they thought of was thrown away.
             if window.get_chat_busy() {
                 window.set_chat_prompt(slint::SharedString::default());
-                let address = slot.lock().expect("the address lock").address.clone();
                 let conversation = Arc::clone(&conversation);
                 let weak = weak.clone();
                 std::thread::spawn(move || {
@@ -1158,16 +1383,17 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
             // The turn goes into the selected bot's conversation: two bots are two conversations,
             // and neither is sent to the other.
             let bot = bot_name;
+            let key = conversation::key(&bot, stored.as_deref());
             {
                 let mut state = workspace.lock().expect("the workspace lock");
                 state.files.clear();
                 state
                     .histories
-                    .entry(bot.clone())
+                    .entry(key.clone())
                     .or_default()
                     .push(hub::ChatMessage {
                         role: "user",
-                        content: shown,
+                        content: shown.clone(),
                     });
             }
             window.set_chat_prompt(slint::SharedString::default());
@@ -1182,7 +1408,6 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
             ))));
             window.set_chat_file_message(slint::SharedString::default());
 
-            let address = slot.lock().expect("the address lock").address.clone();
             // Establish the trace before the request leaves. The audit row identifier is monotonic,
             // so the highest row already present is the line between "before this turn" and "part
             // of it". A failed read leaves a baseline of zero; the trace is then only the prompt and
@@ -1214,12 +1439,15 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
             let weak = weak.clone();
             let workspace = Arc::clone(&workspace);
             let slot_for_queue = Arc::clone(&slot);
+            let key_for_thread = key.clone();
+            let stored_for_thread = stored.clone();
+            let shown_for_thread = shown.clone();
             std::thread::spawn(move || {
                 let mut messages = workspace
                     .lock()
                     .expect("the workspace lock")
                     .histories
-                    .get(&bot)
+                    .get(&key_for_thread)
                     .cloned()
                     .unwrap_or_default();
                 // A bot's instructions are the system message it answers under. They are sent and
@@ -1245,14 +1473,28 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                     model.as_deref(),
                     &bot,
                 ));
+                // A finished exchange is the stored turn, and only a finished one. A provider
+                // failure leaves nothing here to be read back as an answer the model never gave.
+                if let (Ok(reply), Some(id)) = (&outcome, stored_for_thread.as_deref()) {
+                    if let Err(error) =
+                        block_on(hub::append_turn(&address, id, "user", &shown_for_thread))
+                    {
+                        tracing::warn!(%error, "cannot store the question");
+                    } else if let Err(error) =
+                        block_on(hub::append_turn(&address, id, "assistant", &reply.content))
+                    {
+                        tracing::warn!(%error, "cannot store the reply");
+                    }
+                }
                 let conversation = conversation.clone();
+                let key = key_for_thread;
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = weak.upgrade() else {
                         return;
                     };
                     {
                         let mut state = workspace.lock().expect("the workspace lock");
-                        let history = state.histories.entry(bot.clone()).or_default();
+                        let history = state.histories.entry(key).or_default();
                         match &outcome {
                             // The reply is part of the conversation, so the next prompt sends what
                             // the provider just said as well as what the person did.
@@ -1318,9 +1560,129 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                     paint_context(&window, &workspace);
                     // The queue is drained one message at a time, in order, so a person who sent
                     // three things sees three answers rather than one that addressed all of them.
-                    drain_queue(&window, &slot_for_queue, &conversation, &workspace);
+                    drain_queue(
+                        &window,
+                        &slot_for_queue,
+                        &conversation,
+                        &workspace,
+                        stored.clone(),
+                        bot.clone(),
+                    );
                 });
             });
+        }
+    });
+
+    // A new conversation is a stored row with an empty transcript. The old transcript is kept
+    // under its own key in the map, so this action never destroys history: it starts a second one.
+    window.on_chat_new({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let (address, bot, unsaved) = {
+                let state = workspace.lock().expect("the workspace lock");
+                let bot = conversation_name(&state);
+                let unsaved = state
+                    .histories
+                    .get(&conversation::key(&bot, None))
+                    .is_some_and(|history| !history.is_empty());
+                (
+                    slot.lock().expect("the address lock").address.clone(),
+                    bot,
+                    unsaved,
+                )
+            };
+            if address.is_empty() {
+                window.set_chat_message("the hub is not ready yet".into());
+                return;
+            }
+            // A transcript the hub has not accepted yet is the one case where starting another
+            // conversation would hide work that is not stored. Say so instead of losing it.
+            if unsaved {
+                window.set_chat_message(
+                    "this conversation is not stored yet; send one more message or wait for the hub"
+                        .into(),
+                );
+                return;
+            }
+            let weak = weak.clone();
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::new_conversation(&address, &bot, ""));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(row) => {
+                            {
+                                let mut state = workspace.lock().expect("the workspace lock");
+                                state.current.insert(bot.clone(), row.id.clone());
+                                state.titles.insert(row.id.clone(), row.title.clone());
+                                state
+                                    .histories
+                                    .insert(conversation::key(&bot, Some(&row.id)), Vec::new());
+                                state.open_groups.clear();
+                                state.open_steps.clear();
+                                state.shown.clear();
+                            }
+                            window.set_chat_history_open(false);
+                            window.set_chat_message(slint::SharedString::default());
+                            paint_chat(&window, &workspace);
+                            paint_context(&window, &workspace);
+                            paint_history(&window, &address, &bot);
+                        }
+                        Err(error) => window.set_chat_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+
+    window.on_chat_history_toggle({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let open = !window.get_chat_history_open();
+            window.set_chat_history_open(open);
+            if open {
+                let (address, bot) = {
+                    let state = workspace.lock().expect("the workspace lock");
+                    (
+                        slot.lock().expect("the address lock").address.clone(),
+                        conversation_name(&state),
+                    )
+                };
+                paint_history(&window, &address, &bot);
+            }
+        }
+    });
+
+    window.on_chat_history_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |id| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let id = id.to_string();
+            if id.is_empty() {
+                return;
+            }
+            let bot = {
+                let state = workspace.lock().expect("the workspace lock");
+                conversation_name(&state)
+            };
+            open_conversation(&window, &slot, &workspace, bot, id);
         }
     });
 }
@@ -1334,14 +1696,10 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_context(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let state = workspace.lock().expect("the workspace lock");
-    let name = state
-        .bots
-        .get(state.selected)
-        .map(|bot| bot.name.as_str())
-        .unwrap_or_default();
+    let name = conversation_name(&state);
     let turns: Vec<aerie_store::context::Turn> = state
         .histories
-        .get(name)
+        .get(&history_key(&state, &name))
         .map(|history| {
             history
                 .iter()
@@ -1363,6 +1721,8 @@ fn drain_queue(
     slot: &Arc<Mutex<Embedded>>,
     conversation: &Arc<String>,
     workspace: &Arc<Mutex<Workspace>>,
+    stored: Option<String>,
+    bot: String,
 ) {
     let address = slot.lock().expect("the address lock").address.clone();
     let conversation = Arc::clone(conversation);
@@ -1386,18 +1746,11 @@ fn drain_queue(
         // The window does not claim the message itself: the hub's `next` marks it sent, so a window
         // that restarts mid-drain cannot read the same message twice.
         let _ = id;
-        let bot = {
-            let state = workspace.lock().expect("the workspace lock");
-            state
-                .bots
-                .get(state.selected)
-                .map(|bot| bot.name.clone())
-                .unwrap_or_default()
-        };
         let started = block_on(async {
             let messages = {
                 let mut state = workspace.lock().expect("the workspace lock");
-                let history = state.histories.entry(bot.clone()).or_default();
+                let key = conversation::key(&bot, stored.as_deref());
+                let history = state.histories.entry(key).or_default();
                 history.push(hub::ChatMessage {
                     role: "user",
                     content: body.clone(),
@@ -1410,13 +1763,24 @@ fn drain_queue(
                     // A refusal is not a turn: the question leaves the transcript so the next
                     // prompt does not carry a message the hub never answered.
                     let mut state = workspace.lock().expect("the workspace lock");
-                    if let Some(history) = state.histories.get_mut(&bot) {
+                    let key = conversation::key(&bot, stored.as_deref());
+                    if let Some(history) = state.histories.get_mut(&key) {
                         history.pop();
                     }
                     Err(error)
                 }
             }
         });
+        if let (Ok(reply), Some(id)) = (&started, stored.as_deref()) {
+            if let Err(error) = block_on(hub::append_turn(&address, id, "user", &body)) {
+                tracing::warn!(%error, "cannot store the queued question");
+            } else if let Err(error) =
+                block_on(hub::append_turn(&address, id, "assistant", &reply.content))
+            {
+                tracing::warn!(%error, "cannot store the queued reply");
+            }
+        }
+        let key = conversation::key(&bot, stored.as_deref());
         let _ = slint::invoke_from_event_loop(move || {
             let Some(window) = weak.upgrade() else {
                 return;
@@ -1426,7 +1790,7 @@ fn drain_queue(
                 Ok(reply) => {
                     {
                         let mut state = workspace.lock().expect("the workspace lock");
-                        let history = state.histories.entry(bot).or_default();
+                        let history = state.histories.entry(key).or_default();
                         for call in &reply.calls {
                             history.push(hub::ChatMessage {
                                 role: transcript::CALL_ROLE,
@@ -1448,6 +1812,29 @@ fn drain_queue(
             }
         });
     });
+}
+
+/// The transcript key for one bot's current conversation.
+///
+/// The key names the bot and the stored conversation, because one bot can hold
+/// more than one. A window that keyed only by bot would draw a reply from
+/// yesterday's conversation under today's.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn history_key(state: &Workspace, bot: &str) -> String {
+    conversation::key(
+        bot,
+        state
+            .current
+            .get(bot)
+            .map(String::as_str)
+            .filter(|id| !id.is_empty()),
+    )
+}
+
+/// The transcript of one bot's current conversation, when it has one.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn current_history<'a>(state: &'a Workspace, bot: &str) -> Option<&'a Vec<hub::ChatMessage>> {
+    state.histories.get(&history_key(state, bot))
 }
 
 /// The conversation the window is in: the selected bot's name, or the installation's when the list
@@ -1475,17 +1862,32 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let mut state = workspace.lock().expect("the workspace lock");
     // The same answer the send path uses, and it has to be: a reply filed under one key and drawn
     // from another is a reply that arrives and is never shown, which is what an empty bot list did.
-    let name = conversation_name(&state);
-    if state.shown != name {
+    let bot = conversation_name(&state);
+    let key = history_key(&state, &bot);
+    if state.shown != key {
         state.open_groups.clear();
         state.open_steps.clear();
-        state.shown = name.clone();
+        state.shown = key.clone();
     }
+    let title = state
+        .current
+        .get(&bot)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| state.titles.get(id))
+        .map(|title| conversation::subject(title).to_owned())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| {
+            if state.current.get(&bot).is_some_and(|id| !id.is_empty()) {
+                "Conversation".to_owned()
+            } else {
+                bot.clone()
+            }
+        });
     let rows: Vec<ChatRow> = state
         .histories
-        .get(&name)
+        .get(&key)
         .map(|history| {
-            transcript::rows_named(history, &name, &state.open_groups, &state.open_steps)
+            transcript::rows_named(history, &bot, &state.open_groups, &state.open_steps)
                 .into_iter()
                 .map(|row| ChatRow {
                     role: row.role.into(),
@@ -1500,6 +1902,7 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         })
         .unwrap_or_default();
     drop(state);
+    window.set_chat_title(title.into());
     window.set_chat_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     // A new transcript row is a new terminal line if the map is open.
     if window.get_hub_open() {
@@ -4147,7 +4550,18 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let address = window.get_hub_loopback().to_string();
     let machine_line = window.get_machine_line().to_string();
 
-    let (bots, selected_bot, mode, camera, motion, mut selected, histories, recent, dots_revision) = {
+    let (
+        bots,
+        selected_bot,
+        mode,
+        camera,
+        motion,
+        mut selected,
+        histories,
+        recent,
+        dots_revision,
+        current,
+    ) = {
         let state = workspace.lock().expect("the workspace lock");
         (
             state.bots.clone(),
@@ -4159,6 +4573,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             state.histories.clone(),
             state.hub.recent.clone(),
             state.hub.dots_revision,
+            state.current.clone(),
         )
     };
 
@@ -4203,7 +4618,14 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     };
     let now = aerie_core::now_unix();
     for (index, bot) in bots.iter().enumerate() {
-        let messages = histories.get(&bot.name).map(Vec::as_slice);
+        let key = conversation::key(
+            &bot.name,
+            current
+                .get(&bot.name)
+                .map(String::as_str)
+                .filter(|id| !id.is_empty()),
+        );
+        let messages = histories.get(&key).map(Vec::as_slice);
         let mut node = hub_view::bot_node(bot, index, messages);
         if let Some(usage) = &usage {
             let running: Vec<&hub::UsageActive> = usage
@@ -5061,8 +5483,11 @@ fn refresh_selected(
         }
         Err(error) => window.set_secrets_message(error.message().into()),
     }
-    // The Messages tab is about this bot, so switching bots reads its threads too.
+    // The Messages tab is about this bot, so switching bots reads its threads too. The history list
+    // follows the bot, and on a fresh window the newest conversation is restored into the
+    // transcript. Both are reads: nothing here changes the store.
     load_messages(window, slot, workspace);
+    refresh_conversations(window, &address, workspace);
 }
 
 /// Attaches the files a person chose, saying which one could not be read.

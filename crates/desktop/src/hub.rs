@@ -1030,7 +1030,150 @@ pub async fn queue_claim(address: &str, conversation: &str) -> Result<Option<(St
     }
 }
 
-/// The first-run answers, as the window collected them./// The first-run answers, as the window collected them./// The first-run answers, as the window collected them.
+/// One stored conversation, as the history panel draws it.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ConversationSummary {
+    /// The conversation identifier.
+    pub id: String,
+    /// The stored title, including the bot prefix.
+    pub title: String,
+    /// The title without the bot prefix.
+    pub subject: String,
+    /// The bot the conversation is held with.
+    pub bot: String,
+    /// When it was created, in Unix seconds.
+    pub created_at: i64,
+    /// When its newest message was stored, in Unix seconds.
+    pub updated_at: i64,
+    /// How many messages it holds.
+    pub message_count: i64,
+}
+
+/// One stored message.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct StoredMessage {
+    /// `user` or `assistant`.
+    pub role: String,
+    /// What was said.
+    pub content: String,
+}
+
+/// One conversation with its messages, as the history route answers.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct StoredConversation {
+    /// The conversation's own row.
+    pub conversation: ConversationSummary,
+    /// Its messages, oldest first.
+    pub messages: Vec<StoredMessage>,
+}
+
+/// Lists the owner's stored conversations for one bot, newest first.
+///
+/// The bot scopes the list: a conversation belongs to the persona it was held
+/// with, and the window shows the selected bot's last few.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn conversations(address: &str, bot: &str) -> Result<Vec<ConversationSummary>> {
+    setup_state(address).await?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!(
+        "{}?bot={}",
+        aerie_hub::conversations::PATH,
+        encode_query(bot)
+    );
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the conversation list: {e}")))?;
+    serde_json::from_value(parsed["conversations"].clone())
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the conversation list rows: {e}")))
+}
+
+/// Creates a stored conversation for one bot and returns it.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn new_conversation(
+    address: &str,
+    bot: &str,
+    title: &str,
+) -> Result<ConversationSummary> {
+    setup_state(address).await?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = serde_json::json!({ "bot": bot, "title": title });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the conversation: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::conversations::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the new conversation: {e}")))?;
+    serde_json::from_value(parsed["conversation"].clone())
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the new conversation row: {e}")))
+}
+
+/// Reads one stored conversation and its messages.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn conversation(address: &str, id: &str) -> Result<StoredConversation> {
+    setup_state(address).await?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("{}{id}", aerie_hub::conversations::ITEM_PREFIX);
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the conversation: {e}")))
+}
+
+/// Appends one turn to a stored conversation.
+///
+/// The role is `user` or `assistant`; a tool call is not a turn and is not
+/// stored here.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn append_turn(address: &str, id: &str, role: &str, content: &str) -> Result<()> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("{}{id}/messages", aerie_hub::conversations::ITEM_PREFIX);
+    let body = serde_json::json!({ "role": role, "content": content });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the turn: {e}")))?;
+    let request = aerie_hub::http::post_request(&target, &path, &[], "application/json", &bytes)?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    Ok(())
+}
+
+/// The first-run answers, as the window collected them.
 #[derive(Clone, Debug, Default)]
 pub struct SetupForm {
     /// What the installation calls itself.

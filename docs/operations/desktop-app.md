@@ -69,6 +69,25 @@ Attachments go with the message they were attached to and not the next one. Each
 that message between `<<<FILE name>>>` markers, and the transcript shows the prompt with a line naming
 the files rather than their contents.
 
+## Conversations and history
+
+A bot can hold more than one conversation. The chat header names the one that is open and has two
+actions: **History** lists the stored conversations with the selected bot (subject, message count,
+and how long ago it was updated), and **+ New** starts an empty one for the same bot. Choosing a row
+from the list loads its messages into the transcript. Neither action deletes a turn: the old
+conversation stays stored under its own identifier, and the window keeps its in-memory transcript
+under that identifier as well, so two conversations cannot share a reply.
+
+Every finished user/assistant exchange is appended to the stored conversation. A turn that the hub
+refused is not stored as an answer. Tool calls are drawn in the transcript but are not messages in
+the store; reopening a conversation shows what was said, and the tool rows from the live run are
+gone. A conversation belongs to one bot by its title prefix, so the history list is the selected
+bot's list and not every persona's mixed together.
+
+On a fresh window the newest stored conversation for the selected bot is loaded automatically, which
+is what makes yesterday's conversation reachable without a click. The store is SQLite in the
+installation's data directory; no conversation leaves the machine.
+
 ## The first run: a wizard
 
 A hub with no owner opens a **modal wizard** over the window, in seven screens (ADR 0040). It is a

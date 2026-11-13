@@ -192,7 +192,7 @@ whole review is closed.
 | Settings width and Back to chat | Done (drawer still Phase C) |
 | Empty state and elapsed run line | Done |
 | Audit-backed run trace | Done (tool calls only; the event stream is Phase D) |
-| New conversation, history, Stop/retry | Next |
+| New conversation, history, Stop/retry | New conversation and history landed; Stop/retry next |
 | Settings drawer, context tabs | Next |
 | Bot-to-bot thread, live trace, event stream | Phase D |
 
@@ -221,9 +221,11 @@ Landed:
   replaces the live node when the turn ends. Nothing is invented. This is a bridge to the event
   stream, not the final live trace: there are no model tokens and no `started` event.
 
-Not landed: persisted conversation history, New conversation, Stop/cancel, the full bot-to-bot
-thread, message dots in the hub map, run history in Manage, per-person/team roles, and the ffmpeg
-broadcast. The event feed is step-level and the usage ledger starts at its migration date.
+Not landed: Stop/cancel, the full bot-to-bot thread, message dots in the hub map, run history in
+Manage, per-person/team roles, and the ffmpeg broadcast. Persisted conversation history and New
+conversation landed in the `feat/conversations` pass; the history list draws the selected bot's
+stored conversations and restores the newest on open. The event feed is step-level and the usage
+ledger starts at its migration date.
 
 ## Wave 2
 

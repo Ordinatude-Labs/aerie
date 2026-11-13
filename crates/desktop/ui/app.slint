@@ -63,6 +63,13 @@ export struct ChatRow {
     index: int,
 }
 
+// One stored conversation in the history panel: what it is called, and how much it holds.
+export struct ConversationRow {
+    id: string,
+    title: string,
+    detail: string,
+}
+
 // One file the composer is carrying: the name a person knows it by, and what it is. The path is not
 // here, because the transcript never shows one.
 export struct AttachedFile {
@@ -1599,8 +1606,20 @@ export component AppWindow inherits Window {
     callback manage-tab-changed(tab: int);
     callback manage-cost-group-changed(group: int);
 
-    // The conversation. The window holds it in memory and sends the whole thing with each prompt.
+    // The conversation. The window holds it in memory, sends the whole thing with each prompt, and
+    // appends every finished turn to the stored conversation the hub keeps.
     in-out property <[ChatRow]> chat-rows: [];
+    // The stored conversation's subject, so the header names what is open and "+ New" starts
+    // another one under the same bot.
+    in-out property <string> chat-title: "";
+    // The history panel: recent stored conversations with this bot, newest first. Opening it is a
+    // read; choosing a row replaces the transcript and leaves the old one stored.
+    in-out property <bool> chat-history-open: false;
+    in-out property <[ConversationRow]> chat-history-rows: [];
+    in-out property <string> chat-history-message: "";
+    callback chat-new();
+    callback chat-history-toggle();
+    callback chat-history-chosen(id: string);
     in-out property <string> chat-prompt: "";
     // True while a reply is on its way, so the box cannot send twice.
     in-out property <bool> chat-busy: false;
@@ -3291,6 +3310,126 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 padding: compact ? 12px : 20px;
                 spacing: 10px;
+
+                // The header names the conversation and holds the two actions that make history a
+                // workspace: go back to a stored one, or start a clean one. Neither loses a turn:
+                // New keeps the old transcript stored under its own identifier.
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.chat-title;
+                        color: #e8eaed;
+                        font-size: 15px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Rectangle {
+                        height: 28px;
+                        border-radius: 6px;
+                        background: history-area.has-hover ? #2b313b : transparent;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: root.chat-history-open ? "Close history" : "History";
+                                color: #a3adbb;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        history-area := TouchArea {
+                            clicked => { root.chat-history-toggle(); }
+                            accessible-role: button;
+                            accessible-label: "Conversation history";
+                        }
+                    }
+                    Rectangle {
+                        height: 28px;
+                        border-radius: 6px;
+                        background: new-area.has-hover ? #2b313b : transparent;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: "+ New";
+                                color: #6ea8fe;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        new-area := TouchArea {
+                            clicked => { root.chat-new(); }
+                            accessible-role: button;
+                            accessible-label: "New conversation";
+                        }
+                    }
+                }
+
+                if root.chat-history-open : Rectangle {
+                    height: 190px;
+                    border-radius: 10px;
+                    background: #151b26;
+                    border-width: 1px;
+                    border-color: #2a3441;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        Text {
+                            text: "Recent conversations with this bot";
+                            color: #a3adbb;
+                            font-size: 12px;
+                            font-weight: 600;
+                        }
+                        if root.chat-history-rows.length == 0 : Text {
+                            text: "No stored conversations with this bot yet. A message starts one.";
+                            color: #9aa4b2;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        ScrollView {
+                            VerticalLayout {
+                                spacing: 2px;
+                                for row[i] in root.chat-history-rows : Rectangle {
+                                    height: 44px;
+                                    border-radius: 6px;
+                                    background: history-row.has-hover ? #232830 : transparent;
+                                    VerticalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        padding-top: 4px;
+                                        padding-bottom: 4px;
+                                        spacing: 1px;
+                                        Text {
+                                            text: row.title;
+                                            color: #e8eaed;
+                                            font-size: 13px;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: row.detail;
+                                            color: #9aa4b2;
+                                            font-size: 11px;
+                                        }
+                                    }
+                                    history-row := TouchArea {
+                                        clicked => { root.chat-history-chosen(row.id); }
+                                        accessible-role: button;
+                                        accessible-label: row.title;
+                                    }
+                                }
+                            }
+                        }
+                        if root.chat-history-message != "" : Text {
+                            text: root.chat-history-message;
+                            color: #e8b4b4;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
 
                 ScrollView {
                     // The transcript takes what is left of the column after the composer.

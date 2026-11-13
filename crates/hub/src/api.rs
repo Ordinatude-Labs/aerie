@@ -1208,6 +1208,23 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     {
         return workspace_route(state, method, path, target, raw, end, options, peer).await;
     }
+    // The window's stored conversations are the one place on this prefix that writes: the
+    // transcript needs a new conversation and its turns. It is the same loopback owner rule the
+    // reads follow, and it is checked inside the module before anything is read or written.
+    if path == crate::conversations::PATH || path.starts_with(crate::conversations::ITEM_PREFIX) {
+        let Some(pool) = state.pool() else {
+            return error_response(ApiErrorCode::NotFound, "this hub has no conversation store");
+        };
+        let answer = crate::conversations::answer(
+            pool,
+            method,
+            target,
+            raw.get(end..).unwrap_or_default(),
+            peer,
+        )
+        .await;
+        return json_response(answer.status, &answer.body);
+    }
     if let Some(name) = path.strip_prefix(WINDOW_PATH_PREFIX) {
         if method != "GET" {
             return method_not_allowed("the window's view is read only");
