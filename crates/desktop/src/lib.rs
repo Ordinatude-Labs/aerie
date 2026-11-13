@@ -8731,37 +8731,7 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
             );
         }
     });
-    window.on_management_broadcast_url_save({
-        let weak = window.as_weak();
-        let slot = Arc::clone(slot);
-        move |url| {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let url = url.to_string();
-            window.set_management_message("Saving…".into());
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::management_set_broadcast_url(&address, &url));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(state) => {
-                            paint_management(&window, &state);
-                            window.set_management_message("Broadcast address saved.".into());
-                        }
-                        Err(error) => window.set_management_message(error.message().into()),
-                    }
-                });
-            });
-        }
-    });
+    wire_management_url(window, slot);
 
     window.on_management_broadcast_check({
         let weak = window.as_weak();
@@ -8803,6 +8773,41 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                         Err(error) => {
                             window.set_management_broadcast_health(error.message().into());
                         }
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// Saves the broadcast process's address, so the next open starts with it.
+fn wire_management_url(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_management_broadcast_url_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |url| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let url = url.to_string();
+            window.set_management_message("Saving…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::management_set_broadcast_url(&address, &url));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(state) => {
+                            paint_management(&window, &state);
+                            window.set_management_message("Broadcast address saved.".into());
+                        }
+                        Err(error) => window.set_management_message(error.message().into()),
                     }
                 });
             });
