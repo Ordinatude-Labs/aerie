@@ -18,7 +18,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// The installation's default body colour: Aerie blue.
+/// The installation's default body colour: Aerie blue. Keep this equal to `aerie-blue` in
+/// `ui/theme.slint`, where the primary action's fill is defined, so the mark and the buttons stay
+/// one colour.
 pub const DEFAULT: &str = "#3b6ea5";
 
 /// The colours offered as chips when a bot's icon is clicked.

@@ -1796,7 +1796,7 @@ enum TurnEnd {
 fn turn_end(outcome: &std::result::Result<hub::Reply, aerie_core::AerieError>) -> TurnEnd {
     match outcome {
         Ok(_) => TurnEnd::Replied,
-        Err(error) if matches!(error, aerie_core::AerieError::Cancelled(_)) => TurnEnd::Stopped,
+        Err(aerie_core::AerieError::Cancelled(_)) => TurnEnd::Stopped,
         Err(_) => TurnEnd::Failed,
     }
 }

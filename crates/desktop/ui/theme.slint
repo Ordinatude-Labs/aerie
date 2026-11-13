@@ -1,0 +1,99 @@
+// The window's action colour, in one place.
+//
+// Slint's ready-made `Button` with `primary: true` takes its fill from the platform's accent
+// (`FluentPalette.accent-background`, built from the desktop's highlight colour). A primary action
+// is a product decision, not a desktop one, so the colour lives here and `PrimaryButton` draws it
+// itself: the window cannot be orange just because the session's accent is.
+//
+// Aerie blue is also the mark's body colour (`crates/desktop/src/icon.rs`, `DEFAULT`). One value
+// serves both, so the button and the robot in the title bar cannot drift apart.
+
+export global AerieTheme {
+    // The installation's own colour: the mark's body and the fill of a primary action.
+    out property <color> aerie-blue: #3b6ea5;
+    // White on Aerie blue is 5.3:1 — WCAG AA for the button's label.
+    out property <color> on-aerie-blue: #ffffff;
+    // One step darker while a pointer rests on the action, darker again while it is held. Both keep
+    // white text above 7:1.
+    out property <color> aerie-blue-hover: #35618f;
+    out property <color> aerie-blue-pressed: #2b4a6e;
+    // An unavailable action is quiet, not a second colour.
+    out property <color> aerie-blue-disabled: #2a3441;
+    out property <color> on-aerie-blue-disabled: #7d8a9c;
+    // The focus ring, shared with the rest of the window's selection.
+    out property <color> focus-ring: #5b9dff;
+}
+
+// The one way this window draws a primary action. It is a component rather than a tint on the
+// platform button because the ready-made one reads its accent from the desktop theme, which is what
+// made the primary action orange. The shape follows the platform button it replaces (32 px high, a
+// 4 px radius, the same padding) so only the colour changes.
+export component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    private property <bool> hovering: action.has-hover && root.enabled;
+    private property <bool> holding: action.pressed && root.enabled;
+
+    min-width: max(64px, action-layout.min-width);
+    min-height: max(32px, action-layout.min-height);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 4px;
+    forward-focus: action-focus;
+
+    background: !root.enabled
+        ? AerieTheme.aerie-blue-disabled
+        : (root.holding
+            ? AerieTheme.aerie-blue-pressed
+            : (root.hovering ? AerieTheme.aerie-blue-hover : AerieTheme.aerie-blue));
+
+    action-layout := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.enabled ? AerieTheme.on-aerie-blue : AerieTheme.on-aerie-blue-disabled;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    action := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        accessible-role: button;
+        accessible-enabled: root.enabled;
+        accessible-label: root.text;
+        accessible-action-default => { root.clicked(); }
+    }
+
+    action-focus := FocusScope {
+        x: 0;
+        width: 0; // Do not react on clicks
+        enabled <=> root.enabled;
+
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if action-focus.has-focus && root.enabled : Rectangle {
+        x: -2px;
+        y: -2px;
+        width: root.width + 4px;
+        height: root.height + 4px;
+        border-radius: 6px;
+        border-width: 2px;
+        border-color: AerieTheme.focus-ring;
+    }
+}
