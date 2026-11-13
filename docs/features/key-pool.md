@@ -74,6 +74,9 @@ The panel must not use colour as the only signal: each state has a word and a sh
 
 ## Caps
 
+- **Requests per minute** is a rolling window over calls that left the hub within the last minute.
+  Zero means no limit. A slot is reserved before the request leaves, so a burst cannot all read the
+  same count and exceed the cap.
 - **Daily token cap** is input + output tokens per UTC day. Zero means no cap.
 - **Monthly cost cap** is the provider-priced cost per calendar month. Zero means no cap.
 - A cap is a **skip** rule: the next call chooses another healthy key. It is not a refusal until
