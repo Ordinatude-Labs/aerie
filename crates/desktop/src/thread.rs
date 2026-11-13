@@ -173,25 +173,36 @@ pub fn groups(messages: &[MessageInfo]) -> Vec<Thread> {
         thread.messages.push(message.clone());
     }
     for thread in &mut grouped {
-        thread.messages.sort_by(|left, right| {
-            (left.created_at, &left.message_id).cmp(&(right.created_at, &right.message_id))
-        });
+        sort_messages(&mut thread.messages);
         // The participants are named in the order the conversation first mentions them, not the
         // order the mailbox happened to return (which is newest first).
-        thread.participants.clear();
-        for message in &thread.messages {
-            for name in [&message.from, &message.to] {
-                if !name.is_empty() && !thread.participants.iter().any(|seen| seen == name) {
-                    thread.participants.push(name.clone());
-                }
-            }
-        }
+        thread.participants = participants(&thread.messages);
         if let Some(last) = thread.messages.last() {
             thread.latest = last.created_at.max(thread.latest);
         }
     }
     grouped.sort_by(|left, right| (right.latest, &right.id).cmp(&(left.latest, &left.id)));
     grouped
+}
+
+/// Orders one thread's messages oldest first, breaking a shared second by message identifier.
+fn sort_messages(messages: &mut [MessageInfo]) {
+    messages.sort_by(|left, right| {
+        (left.created_at, &left.message_id).cmp(&(right.created_at, &right.message_id))
+    });
+}
+
+/// Names the people in a thread once each, in the order the conversation first mentions them.
+fn participants(messages: &[MessageInfo]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for message in messages {
+        for name in [&message.from, &message.to] {
+            if !name.is_empty() && !names.iter().any(|seen| seen == name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
 }
 
 #[cfg(test)]

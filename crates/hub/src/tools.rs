@@ -3498,67 +3498,17 @@ impl<E: Executor> Loop<'_, E> {
     ) -> Result<Turn> {
         let mut turn = Turn::default();
         loop {
-            if turn.turns >= MAX_TURNS {
-                return Err(AerieError::PolicyDenied(format!(
-                    "the assistant asked for a tool {MAX_TURNS} times without answering; the turn \
-                     stopped there, and nothing further was run"
-                )));
-            }
-            if self.stopped() {
-                return Err(AerieError::Cancelled(if turn.turns == 0 {
-                    "the turn was stopped before the model was asked; no tool call was started"
-                        .to_owned()
-                } else {
-                    format!(
-                        "the turn was stopped before the model was asked again; {} tool call(s) \
-                         had run and no further call was started",
-                        turn.calls.len()
-                    )
-                }));
-            }
-            // A key is chosen once for the turn. If another turn quarantined it while this one was
-            // running tools, asking again would spend the bad credential and could start more work.
-            // Stop at this boundary instead; the next turn routes to a healthy key.
-            if let (Some(pool), Some(key_id)) = (self.pool, self.key_id) {
-                match aerie_store::provider_keys::usable(pool, key_id, aerie_core::now_unix()).await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Err(AerieError::PolicyDenied(format!(
-                            "the pool key this turn was using was quarantined or disabled; the \
-                             turn stopped before its next model call, and {} tool call(s) had run",
-                            turn.calls.len()
-                        )));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            self.check_turn_limits(&turn).await?;
             turn.turns += 1;
             if let (Some(trace), Some(run)) = (self.trace, run) {
                 trace.model_asked(run);
             }
-            // A stop must be able to interrupt the wait on the provider, not only the moments
-            // between calls. Dropping the provider future closes the request; if the provider has
-            // already sent its answer, that answer is discarded and no tool runs from it.
-            let (assistant, usage) = match self.cancel.as_ref() {
-                Some(cancel) => tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        return Err(AerieError::Cancelled(format!(
-                            "the turn was stopped while the model was answering; {} tool call(s) \
-                             had already run and no further call was started",
-                            turn.calls.len()
-                        )));
-                    }
-                    answer = asker.ask(self.config, &messages) => answer?,
-                },
-                None => asker.ask(self.config, &messages).await?,
-            };
+            let (assistant, usage) = self.ask_model(asker, &messages, turn.calls.len()).await?;
             turn.usage.input_tokens = turn.usage.input_tokens.saturating_add(usage.input_tokens);
             turn.usage.output_tokens = turn.usage.output_tokens.saturating_add(usage.output_tokens);
-            // The assistant's own message is appended before its results: a provider that re-reads the
-            // conversation needs the request and the answer in the order they happened, and a tool
-            // message with no request before it is a message no provider will accept.
+            // The assistant's own message is appended before its results: a provider that re-reads
+            // the conversation needs the request and the answer in the order they happened, and a
+            // tool message with no request before it is a message no provider will accept.
             messages.push(ChatMessage::Assistant {
                 content: assistant.content.clone(),
                 tool_calls: assistant.tool_calls.clone(),
@@ -3576,6 +3526,63 @@ impl<E: Executor> Loop<'_, E> {
             if let Some(stopped) = stopped {
                 return Err(AerieError::Cancelled(stopped));
             }
+        }
+    }
+
+    /// Refuses a turn that has used its asks, been stopped, or lost its pool key.
+    async fn check_turn_limits(&self, turn: &Turn) -> Result<()> {
+        if turn.turns >= MAX_TURNS {
+            return Err(AerieError::PolicyDenied(format!(
+                "the assistant asked for a tool {MAX_TURNS} times without answering; the turn \
+                 stopped there, and nothing further was run"
+            )));
+        }
+        if self.stopped() {
+            return Err(AerieError::Cancelled(if turn.turns == 0 {
+                "the turn was stopped before the model was asked; no tool call was started"
+                    .to_owned()
+            } else {
+                format!(
+                    "the turn was stopped before the model was asked again; {} tool call(s) had \
+                     run and no further call was started",
+                    turn.calls.len()
+                )
+            }));
+        }
+        // A key is chosen once for the turn. If another turn quarantined it while this one was
+        // running tools, asking again would spend the bad credential and could start more work.
+        // Stop at this boundary instead; the next turn routes to a healthy key.
+        let (Some(pool), Some(key_id)) = (self.pool, self.key_id) else {
+            return Ok(());
+        };
+        match aerie_store::provider_keys::usable(pool, key_id, aerie_core::now_unix()).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(AerieError::PolicyDenied(format!(
+                "the pool key this turn was using was quarantined or disabled; the turn stopped \
+                 before its next model call, and {} tool call(s) had run",
+                turn.calls.len()
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Asks the model once, letting a stop interrupt the wait as well as the gap before it.
+    async fn ask_model<A: Asker>(
+        &self,
+        asker: &A,
+        messages: &[ChatMessage],
+        calls: usize,
+    ) -> Result<(Assistant, aerie_llm::TokenUsage)> {
+        let Some(cancel) = self.cancel.as_ref() else {
+            return asker.ask(self.config, messages).await;
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(AerieError::Cancelled(format!(
+                "the turn was stopped while the model was answering; {calls} tool call(s) had \
+                 already run and no further call was started"
+            ))),
+            answer = asker.ask(self.config, messages) => answer,
         }
     }
 
@@ -3599,51 +3606,14 @@ impl<E: Executor> Loop<'_, E> {
         let mut calls = Vec::with_capacity(all.len());
         let mut start = 0;
         while start < all.len() {
-            // Check before the chunk's first call, and again before each call that would join it.
-            // The calls in a chunk start together, so this is the boundary at which a stop can
-            // honestly promise that the calls after it did not run.
-            let mut end = start;
-            let limit = (start + MAX_PARALLEL).min(all.len());
-            while end < limit && !self.stopped() {
-                end += 1;
-            }
+            let end = self.chunk_end(all, start);
             if end == start {
                 let ran = calls.len();
                 return (messages, calls, Some(not_run(all, start, ran)));
             }
-            let chunk = &all[start..end];
-            // Every call in the chunk is announced before any of them runs, because they do run
-            // together. A trace that said otherwise would be inventing a sequence.
-            if let (Some(trace), Some(run)) = (self.trace, run) {
-                for call in chunk {
-                    trace.tool_started(run, &call.name, &action_of(&call.arguments));
-                }
-            }
-            let outcomes: Vec<Outcome> =
-                futures_util::future::join_all(chunk.iter().map(|call| self.executor.run(call)))
-                    .await;
-            for (call, outcome) in chunk.iter().zip(outcomes) {
-                self.audit(call, &outcome).await;
-                let action = action_of(&call.arguments);
-                if let (Some(trace), Some(run)) = (self.trace, run) {
-                    trace.tool_finished(
-                        run,
-                        &call.name,
-                        &action,
-                        outcome.decision.as_str(),
-                        &outcome.risk,
-                    );
-                }
-                calls.push(Call {
-                    tool: call.name.clone(),
-                    action,
-                    decision: outcome.decision.as_str().to_owned(),
-                });
-                messages.push(ChatMessage::Tool {
-                    tool_call_id: call.id.clone(),
-                    content: outcome.content,
-                });
-            }
+            let (chunk_calls, chunk_messages) = self.run_chunk(&all[start..end], run).await;
+            calls.extend(chunk_calls);
+            messages.extend(chunk_messages);
             start = end;
             // A stop that arrived while this chunk ran is reported before the next one starts.
             if start < all.len() && self.stopped() {
@@ -3652,6 +3622,61 @@ impl<E: Executor> Loop<'_, E> {
             }
         }
         (messages, calls, None)
+    }
+
+    /// The end of the next chunk: at most [`MAX_PARALLEL`] calls, and no call after a stop.
+    ///
+    /// The calls in a chunk start together, so this is the boundary at which a stop can honestly
+    /// promise that the calls after it did not run.
+    fn chunk_end(&self, all: &[ToolCall], start: usize) -> usize {
+        let limit = (start + MAX_PARALLEL).min(all.len());
+        let mut end = start;
+        while end < limit && !self.stopped() {
+            end += 1;
+        }
+        end
+    }
+
+    /// Runs one chunk together and returns the transcript and calls it produced.
+    async fn run_chunk(
+        &self,
+        chunk: &[ToolCall],
+        run: Option<&str>,
+    ) -> (Vec<Call>, Vec<ChatMessage>) {
+        // Every call in the chunk is announced before any of them runs, because they do run
+        // together. A trace that said otherwise would be inventing a sequence.
+        if let (Some(trace), Some(run)) = (self.trace, run) {
+            for call in chunk {
+                trace.tool_started(run, &call.name, &action_of(&call.arguments));
+            }
+        }
+        let outcomes: Vec<Outcome> =
+            futures_util::future::join_all(chunk.iter().map(|call| self.executor.run(call))).await;
+        let mut calls = Vec::with_capacity(chunk.len());
+        let mut messages = Vec::with_capacity(chunk.len());
+        for (call, outcome) in chunk.iter().zip(outcomes) {
+            self.audit(call, &outcome).await;
+            let action = action_of(&call.arguments);
+            if let (Some(trace), Some(run)) = (self.trace, run) {
+                trace.tool_finished(
+                    run,
+                    &call.name,
+                    &action,
+                    outcome.decision.as_str(),
+                    &outcome.risk,
+                );
+            }
+            calls.push(Call {
+                tool: call.name.clone(),
+                action,
+                decision: outcome.decision.as_str().to_owned(),
+            });
+            messages.push(ChatMessage::Tool {
+                tool_call_id: call.id.clone(),
+                content: outcome.content,
+            });
+        }
+        (calls, messages)
     }
 
     /// Writes the one audit row a call is owed.

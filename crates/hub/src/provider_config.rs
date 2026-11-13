@@ -301,196 +301,33 @@ pub async fn keys(
         ));
     }
     let provider = aerie_store::providers::resolve(pool, None, name).await?;
+    let answer = apply_key_action(pool, data_dir, &provider, action, &request).await?;
+    if let Some(answer) = answer {
+        return Ok(answer);
+    }
+    read_keys(pool, name).await
+}
+
+/// Applies one key action. The test action returns the refreshed pool with its result attached.
+async fn apply_key_action(
+    pool: &sqlx::AnyPool,
+    data_dir: &std::path::Path,
+    provider: &aerie_store::providers::Provider,
+    action: &str,
+    request: &serde_json::Value,
+) -> Result<Option<Answer>> {
     let id = request["id"].as_str().unwrap_or_default();
     match action {
-        "add" => {
-            let credential = request["credential"].as_str().unwrap_or_default();
-            if credential.is_empty() {
-                return Err(AerieError::Invalid("a key needs a credential".to_owned()));
-            }
-            let sealed = crate::secrets::sealer_for(pool, data_dir)
-                .await?
-                .seal(credential)?;
-            let key = aerie_store::provider_keys::add(
-                pool,
-                &provider.id,
-                request["label"].as_str().unwrap_or_default(),
-                &sealed,
-                request["tokens_per_day"].as_i64().unwrap_or(0),
-                request["micros_per_month"].as_i64().unwrap_or(0),
-            )
-            .await?;
-            let rate = request["requests_per_minute"].as_i64().unwrap_or(0);
-            if rate > 0 {
-                aerie_store::provider_keys::set_rate_limit(pool, &key.id, rate).await?;
-            }
-            audit_key(
-                pool,
-                "provider.key.add",
-                serde_json::json!({"provider": provider.name, "label": key.label, "id": key.id}),
-            )
-            .await;
-        }
+        "add" => add_key(pool, data_dir, provider, request).await?,
         "enable" | "disable" => {
-            aerie_store::provider_keys::set_enabled(pool, id, action == "enable").await?;
-            audit_key(
-                pool,
-                &format!("provider.key.{action}"),
-                serde_json::json!({"provider": provider.name, "id": id}),
-            )
-            .await;
+            set_key_enabled(pool, provider, id, action == "enable").await?;
         }
-        "clear" => {
-            aerie_store::provider_keys::clear_quarantine(pool, id).await?;
-            audit_key(
-                pool,
-                "provider.key.clear",
-                serde_json::json!({"provider": provider.name, "id": id}),
-            )
-            .await;
-        }
-        "pause" => {
-            let seconds = request["seconds"].as_i64().unwrap_or(900).max(1);
-            let reason = request["reason"].as_str().unwrap_or("paused by you");
-            aerie_store::provider_keys::quarantine(pool, id, seconds, reason).await?;
-            audit_key(
-                pool,
-                "provider.key.pause",
-                serde_json::json!({"provider": provider.name, "id": id, "seconds": seconds}),
-            )
-            .await;
-        }
-        "remove" => {
-            aerie_store::provider_keys::remove(pool, id).await?;
-            audit_key(
-                pool,
-                "provider.key.remove",
-                serde_json::json!({"provider": provider.name, "id": id}),
-            )
-            .await;
-        }
-        "set_rate" => {
-            aerie_store::provider_keys::set_rate_limit(
-                pool,
-                id,
-                request["requests_per_minute"].as_i64().unwrap_or(0),
-            )
-            .await?;
-            audit_key(
-                pool,
-                "provider.key.rate",
-                serde_json::json!({"provider": provider.name, "id": id}),
-            )
-            .await;
-        }
-        "test" => {
-            let key = aerie_store::provider_keys::get(pool, id).await?;
-            if key.provider_id != provider.id {
-                return Err(AerieError::Invalid(
-                    "the key does not belong to that provider".to_owned(),
-                ));
-            }
-            let sealed = aerie_store::provider_keys::sealed_credential(pool, id).await?;
-            let credential = crate::secrets::sealer_for(pool, data_dir)
-                .await?
-                .open(&sealed)?
-                .expose()
-                .to_owned();
-            let models_at = crate::provider::models_at(&provider.base_url, &credential).await;
-            let (ok, message, models) = match models_at {
-                Ok(models) => (
-                    true,
-                    format!(
-                        "{} answered and lists {} models",
-                        provider.name,
-                        models.len()
-                    ),
-                    models.len() as i64,
-                ),
-                Err(error) => {
-                    let text = error.message().to_owned();
-                    // Some servers serve chat and not `/models`. A 404/405 there says the list
-                    // route is absent, not that the key is bad, so check the credential with one
-                    // minimal completion before failing it.
-                    if text.contains("answered 404") || text.contains("answered 405") {
-                        match provider.models.first() {
-                            Some(model) => {
-                                match crate::provider::probe_at(
-                                    &provider.base_url,
-                                    &credential,
-                                    model,
-                                )
-                                .await
-                                {
-                                    Ok(()) => (
-                                        true,
-                                        format!(
-                                            "{} does not list models, but answered a one-token \
-                                             completion with {model}",
-                                            provider.name
-                                        ),
-                                        0,
-                                    ),
-                                    Err(probe) => {
-                                        let probe = probe.message().to_owned();
-                                        quarantine_refusal(pool, id, &probe).await;
-                                        (
-                                            false,
-                                            format!(
-                                                "{} does not list models; the completion test said: \
-                                                 {probe}",
-                                                provider.name
-                                            ),
-                                            0,
-                                        )
-                                    }
-                                }
-                            }
-                            None => (
-                                false,
-                                format!(
-                                    "{} does not list models and has no model configured to test",
-                                    provider.name
-                                ),
-                                0,
-                            ),
-                        }
-                    } else {
-                        quarantine_refusal(pool, id, &text).await;
-                        (false, text, 0)
-                    }
-                }
-            };
-            audit_key(
-                pool,
-                "provider.key.test",
-                serde_json::json!({"provider": provider.name, "id": id, "ok": ok}),
-            )
-            .await;
-            let mut answer = read_keys(pool, name).await?;
-            if let Some(object) = answer.body.as_object_mut() {
-                object.insert(
-                    "test".to_owned(),
-                    serde_json::json!({"ok": ok, "label": key.label, "models": models, "message": message}),
-                );
-            }
-            return Ok(answer);
-        }
-        "set_caps" => {
-            aerie_store::provider_keys::set_caps(
-                pool,
-                id,
-                request["tokens_per_day"].as_i64().unwrap_or(0),
-                request["micros_per_month"].as_i64().unwrap_or(0),
-            )
-            .await?;
-            audit_key(
-                pool,
-                "provider.key.caps",
-                serde_json::json!({"provider": provider.name, "id": id}),
-            )
-            .await;
-        }
+        "clear" => clear_key(pool, provider, id).await?,
+        "pause" => pause_key(pool, provider, id, request).await?,
+        "remove" => remove_key(pool, provider, id).await?,
+        "set_rate" => set_key_rate(pool, provider, id, request).await?,
+        "set_caps" => set_key_caps(pool, provider, id, request).await?,
+        "test" => return Ok(Some(test_key(pool, data_dir, provider, id, request).await?)),
         other => {
             return Err(AerieError::Invalid(format!(
                 "the key action {other:?} is not add, enable, disable, clear, pause, remove, \
@@ -498,7 +335,265 @@ pub async fn keys(
             )));
         }
     }
-    read_keys(pool, name).await
+    Ok(None)
+}
+
+/// Seals a new credential, writes it, and applies its optional rate.
+async fn add_key(
+    pool: &sqlx::AnyPool,
+    data_dir: &std::path::Path,
+    provider: &aerie_store::providers::Provider,
+    request: &serde_json::Value,
+) -> Result<()> {
+    let credential = request["credential"].as_str().unwrap_or_default();
+    if credential.is_empty() {
+        return Err(AerieError::Invalid("a key needs a credential".to_owned()));
+    }
+    let sealed = crate::secrets::sealer_for(pool, data_dir)
+        .await?
+        .seal(credential)?;
+    let key = aerie_store::provider_keys::add(
+        pool,
+        &provider.id,
+        request["label"].as_str().unwrap_or_default(),
+        &sealed,
+        request["tokens_per_day"].as_i64().unwrap_or(0),
+        request["micros_per_month"].as_i64().unwrap_or(0),
+    )
+    .await?;
+    let rate = request["requests_per_minute"].as_i64().unwrap_or(0);
+    if rate > 0 {
+        aerie_store::provider_keys::set_rate_limit(pool, &key.id, rate).await?;
+    }
+    audit_key(
+        pool,
+        "provider.key.add",
+        serde_json::json!({"provider": provider.name, "label": key.label, "id": key.id}),
+    )
+    .await;
+    Ok(())
+}
+
+/// Turns one key on or off.
+async fn set_key_enabled(
+    pool: &sqlx::AnyPool,
+    provider: &aerie_store::providers::Provider,
+    id: &str,
+    enabled: bool,
+) -> Result<()> {
+    aerie_store::provider_keys::set_enabled(pool, id, enabled).await?;
+    let action = if enabled { "enable" } else { "disable" };
+    audit_key(
+        pool,
+        &format!("provider.key.{action}"),
+        serde_json::json!({"provider": provider.name, "id": id}),
+    )
+    .await;
+    Ok(())
+}
+
+/// Lifts one key's quarantine.
+async fn clear_key(
+    pool: &sqlx::AnyPool,
+    provider: &aerie_store::providers::Provider,
+    id: &str,
+) -> Result<()> {
+    aerie_store::provider_keys::clear_quarantine(pool, id).await?;
+    audit_key(
+        pool,
+        "provider.key.clear",
+        serde_json::json!({"provider": provider.name, "id": id}),
+    )
+    .await;
+    Ok(())
+}
+
+/// Takes one key out of the pool for a stated time and reason.
+async fn pause_key(
+    pool: &sqlx::AnyPool,
+    provider: &aerie_store::providers::Provider,
+    id: &str,
+    request: &serde_json::Value,
+) -> Result<()> {
+    let seconds = request["seconds"].as_i64().unwrap_or(900).max(1);
+    let reason = request["reason"].as_str().unwrap_or("paused by you");
+    aerie_store::provider_keys::quarantine(pool, id, seconds, reason).await?;
+    audit_key(
+        pool,
+        "provider.key.pause",
+        serde_json::json!({"provider": provider.name, "id": id, "seconds": seconds}),
+    )
+    .await;
+    Ok(())
+}
+
+/// Deletes one key row, keeping its usage history.
+async fn remove_key(
+    pool: &sqlx::AnyPool,
+    provider: &aerie_store::providers::Provider,
+    id: &str,
+) -> Result<()> {
+    aerie_store::provider_keys::remove(pool, id).await?;
+    audit_key(
+        pool,
+        "provider.key.remove",
+        serde_json::json!({"provider": provider.name, "id": id}),
+    )
+    .await;
+    Ok(())
+}
+
+/// Changes one key's rolling request rate.
+async fn set_key_rate(
+    pool: &sqlx::AnyPool,
+    provider: &aerie_store::providers::Provider,
+    id: &str,
+    request: &serde_json::Value,
+) -> Result<()> {
+    aerie_store::provider_keys::set_rate_limit(
+        pool,
+        id,
+        request["requests_per_minute"].as_i64().unwrap_or(0),
+    )
+    .await?;
+    audit_key(
+        pool,
+        "provider.key.rate",
+        serde_json::json!({"provider": provider.name, "id": id}),
+    )
+    .await;
+    Ok(())
+}
+
+/// Changes one key's daily and monthly caps.
+async fn set_key_caps(
+    pool: &sqlx::AnyPool,
+    provider: &aerie_store::providers::Provider,
+    id: &str,
+    request: &serde_json::Value,
+) -> Result<()> {
+    aerie_store::provider_keys::set_caps(
+        pool,
+        id,
+        request["tokens_per_day"].as_i64().unwrap_or(0),
+        request["micros_per_month"].as_i64().unwrap_or(0),
+    )
+    .await?;
+    audit_key(
+        pool,
+        "provider.key.caps",
+        serde_json::json!({"provider": provider.name, "id": id}),
+    )
+    .await;
+    Ok(())
+}
+
+/// Tests one key against its provider, falling back to a one-token completion.
+async fn test_key(
+    pool: &sqlx::AnyPool,
+    data_dir: &std::path::Path,
+    provider: &aerie_store::providers::Provider,
+    id: &str,
+    request: &serde_json::Value,
+) -> Result<Answer> {
+    let key = aerie_store::provider_keys::get(pool, id).await?;
+    if key.provider_id != provider.id {
+        return Err(AerieError::Invalid(
+            "the key does not belong to that provider".to_owned(),
+        ));
+    }
+    let sealed = aerie_store::provider_keys::sealed_credential(pool, id).await?;
+    let credential = crate::secrets::sealer_for(pool, data_dir)
+        .await?
+        .open(&sealed)?
+        .expose()
+        .to_owned();
+    let (ok, message, models) = probe_key(pool, provider, id, &credential).await;
+    audit_key(
+        pool,
+        "provider.key.test",
+        serde_json::json!({"provider": provider.name, "id": id, "ok": ok}),
+    )
+    .await;
+    let name = request["provider"].as_str().unwrap_or_default();
+    let mut answer = read_keys(pool, name).await?;
+    if let Some(object) = answer.body.as_object_mut() {
+        object.insert(
+            "test".to_owned(),
+            serde_json::json!({"ok": ok, "label": key.label, "models": models, "message": message}),
+        );
+    }
+    Ok(answer)
+}
+
+/// Asks the provider's model list, or one minimal completion when the list route is absent.
+async fn probe_key(
+    pool: &sqlx::AnyPool,
+    provider: &aerie_store::providers::Provider,
+    id: &str,
+    credential: &str,
+) -> (bool, String, i64) {
+    match crate::provider::models_at(&provider.base_url, credential).await {
+        Ok(models) => (
+            true,
+            format!(
+                "{} answered and lists {} models",
+                provider.name,
+                models.len()
+            ),
+            models.len() as i64,
+        ),
+        Err(error) => {
+            let text = error.message().to_owned();
+            if !text.contains("answered 404") && !text.contains("answered 405") {
+                quarantine_refusal(pool, id, &text).await;
+                return (false, text, 0);
+            }
+            let _ = &text;
+            probe_completion(pool, provider, id, credential).await
+        }
+    }
+}
+
+/// One one-token completion, for a server that serves chat but not `/models`.
+async fn probe_completion(
+    pool: &sqlx::AnyPool,
+    provider: &aerie_store::providers::Provider,
+    id: &str,
+    credential: &str,
+) -> (bool, String, i64) {
+    let Some(model) = provider.models.first() else {
+        return (
+            false,
+            format!(
+                "{} does not list models and has no model configured to test",
+                provider.name
+            ),
+            0,
+        );
+    };
+    match crate::provider::probe_at(&provider.base_url, credential, model).await {
+        Ok(()) => (
+            true,
+            format!(
+                "{} does not list models, but answered a one-token completion with {model}",
+                provider.name
+            ),
+            0,
+        ),
+        Err(probe) => {
+            let probe = probe.message().to_owned();
+            quarantine_refusal(pool, id, &probe).await;
+            (
+                false,
+                format!(
+                    "{} does not list models; the completion test said: {probe}",
+                    provider.name
+                ),
+                0,
+            )
+        }
+    }
 }
 
 /// Writes one model role, or clears it.
