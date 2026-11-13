@@ -73,9 +73,27 @@ pub fn decode(content: &str) -> Step {
 }
 
 /// Draws the history, with `open_groups` unfolded and `open_steps` shown whole.
+///
+/// This keeps the original single-assistant name for callers that predate bot identity. A window
+/// that knows which bot is speaking calls [`rows_named`] instead.
 #[must_use]
 pub fn rows(
     messages: &[ChatMessage],
+    open_groups: &BTreeSet<usize>,
+    open_steps: &BTreeSet<usize>,
+) -> Vec<Row> {
+    rows_named(messages, "Aerie", open_groups, open_steps)
+}
+
+/// Draws the history with `assistant` as the label on every message the bot said.
+///
+/// A conversation is held with one bot, so the caller supplies its name. The moment a second bot
+/// can speak in the same transcript, the name belongs on the message instead; this signature is the
+/// smallest step that stops the window from calling every bot “Aerie”.
+#[must_use]
+pub fn rows_named(
+    messages: &[ChatMessage],
+    assistant: &str,
     open_groups: &BTreeSet<usize>,
     open_steps: &BTreeSet<usize>,
 ) -> Vec<Row> {
@@ -87,7 +105,7 @@ pub fn rows(
         if message.role != CALL_ROLE {
             let mine = message.role == "user";
             rows.push(Row {
-                role: if mine { "You" } else { "Aerie" }.to_owned(),
+                role: if mine { "You" } else { assistant }.to_owned(),
                 text: message.content.clone(),
                 mine,
                 step: false,
@@ -407,5 +425,12 @@ mod tests {
         assert_eq!(clipped.chars().count(), CLIP + 1);
         assert!(clipped.ends_with('\u{2026}'));
         assert_eq!(clip("short"), "short");
+    }
+
+    #[test]
+    fn a_second_bot_is_named_in_the_transcript() {
+        let history = [said("assistant", "the artefact is clean")];
+        let drawn = rows_named(&history, "Reviewer", &none(), &none());
+        assert_eq!(drawn[0].role, "Reviewer");
     }
 }

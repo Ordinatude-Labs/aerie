@@ -1,0 +1,586 @@
+//! The window's conversations: the stored history behind the transcript.
+//!
+//! The chat route is OpenAI's shape and knows nothing about a title, a list, or
+//! a bot. The window needs those, so this module serves them on the `/window/`
+//! prefix: a bounded list for one owner and one bot, one conversation's
+//! messages, a new conversation, and the two turns of a finished exchange.
+//!
+//! It is the window's owner path, not a tool. Every request must come from
+//! loopback, the same rule the other window reads follow (ADR 0032), and no
+//! route here authenticates an API key: a bot cannot call it, and a remote
+//! caller cannot read another installation's transcript.
+//!
+//! A conversation belongs to one bot, and the schema has no bot column. The bot
+//! therefore lives in the title as `"<bot> · <subject>"`, which the list scopes
+//! with a prefix. The title is a label a person reads; it grants nothing.
+
+use std::net::SocketAddr;
+
+use aerie_core::{AerieError, Result};
+use sqlx::AnyPool;
+
+use crate::admin_api::Answer;
+
+/// The list and create path.
+pub const PATH: &str = "/window/conversations";
+
+/// The prefix of one conversation and its messages.
+pub const ITEM_PREFIX: &str = "/window/conversations/";
+
+/// The title a conversation starts with before its first question names it.
+pub const DEFAULT_SUBJECT: &str = "New conversation";
+
+/// The most characters a subject keeps.
+const SUBJECT_LIMIT: usize = 120;
+
+/// The most conversations a list returns.
+const LIST_LIMIT: i64 = 50;
+
+/// The most messages one history read returns.
+const HISTORY_LIMIT: i64 = 200;
+
+/// The separator between the bot and the subject in a title.
+const SEPARATOR: &str = " · ";
+
+/// Answers one conversation request.
+///
+/// The shape is `/window/conversations` for a list (`GET`) or a new
+/// conversation (`POST`), `/window/conversations/<id>` for a history (`GET`) or
+/// a title update (`POST`), and `/window/conversations/<id>/messages` for an
+/// appended turn (`POST`). `target` carries the query string; `body` is the
+/// request body.
+///
+/// # Errors
+///
+/// This returns refusals as [`Answer`] values rather than Rust errors: the
+/// caller writes one HTTP response either way. A store failure is `500` with a
+/// sentence that carries no row and no secret.
+pub async fn answer(
+    pool: &AnyPool,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    peer: SocketAddr,
+) -> Answer {
+    if !peer.ip().is_loopback() {
+        return refusal(
+            403,
+            "the window reads its conversations on the machine the hub runs on",
+        );
+    }
+    let (path, query) = target.split_once('?').map_or((target, ""), |pair| pair);
+    let rest = path.strip_prefix(ITEM_PREFIX);
+    let (id, messages) = match rest {
+        None => ("", false),
+        Some("") => ("", false),
+        Some(tail) => match tail.split_once('/') {
+            None => (tail, false),
+            Some((id, "messages")) if !id.is_empty() => (id, true),
+            Some(_) => return refusal(404, "no such conversation path"),
+        },
+    };
+    let owner = match aerie_store::bootstrap::current_owner(pool).await {
+        Ok(owner) => owner.user_id.to_string(),
+        Err(error) => {
+            tracing::warn!(%error, "the conversation route has no owner");
+            return refusal(404, "this hub has no owner yet");
+        }
+    };
+    let outcome = match (method, id, messages) {
+        ("GET", "", false) => list(pool, &owner, query).await,
+        ("POST", "", false) => create(pool, &owner, body).await,
+        ("GET", id, false) => history(pool, &owner, id, query).await,
+        ("POST", id, false) => rename(pool, &owner, id, body).await,
+        ("POST", id, true) => append(pool, &owner, id, body).await,
+        _ => return refusal(405, "use GET to read and POST to write a conversation"),
+    };
+    match outcome {
+        Ok(answer) => answer,
+        Err(error) => {
+            tracing::warn!(%error, "a conversation request failed");
+            match error {
+                AerieError::Invalid(message) => refusal(400, &message),
+                AerieError::NotFound(what) => refusal(404, &format!("no such {what}")),
+                AerieError::PolicyDenied(message) => refusal(403, &message),
+                _ => refusal(500, "the conversation store failed"),
+            }
+        }
+    }
+}
+
+/// Lists the owner's conversations, newest first, scoped to one bot.
+async fn list(pool: &AnyPool, owner: &str, query: &str) -> Result<Answer> {
+    let bot = query_value(query, "bot").unwrap_or_default().trim();
+    let limit = query_value(query, "limit")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(LIST_LIMIT)
+        .clamp(1, LIST_LIMIT);
+    let prefix = if bot.is_empty() {
+        None
+    } else {
+        Some(like_prefix(&format!("{bot}{SEPARATOR}")))
+    };
+    let rows =
+        aerie_store::conversations::list_titled(pool, owner, prefix.as_deref(), limit).await?;
+    let conversations: Vec<serde_json::Value> = rows.iter().map(summary_json).collect();
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "bot": bot,
+            "conversations": conversations,
+        }),
+    })
+}
+
+/// Creates a conversation for one bot and returns it.
+async fn create(pool: &AnyPool, owner: &str, body: &[u8]) -> Result<Answer> {
+    let request = request(body)?;
+    let bot = request.bot.trim();
+    if bot.is_empty() {
+        return Err(AerieError::Invalid(
+            "a conversation names the bot it is held with".to_owned(),
+        ));
+    }
+    let subject = request.subject();
+    let title = titled(bot, &subject);
+    let id = aerie_store::conversations::create(pool, owner, &title).await?;
+    let row = aerie_store::conversations::get(pool, owner, &id)
+        .await?
+        .ok_or_else(|| AerieError::Storage("the conversation was not stored".to_owned()))?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({ "conversation": summary_json(&row) }),
+    })
+}
+
+/// Returns one conversation and its messages.
+async fn history(pool: &AnyPool, owner: &str, id: &str, query: &str) -> Result<Answer> {
+    let Some(row) = aerie_store::conversations::get(pool, owner, id).await? else {
+        return Err(AerieError::NotFound(format!("conversation {id}")));
+    };
+    let limit = query_value(query, "limit")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(HISTORY_LIMIT)
+        .clamp(0, HISTORY_LIMIT);
+    let messages = aerie_store::conversations::messages(pool, owner, id, limit)
+        .await?
+        .unwrap_or_default();
+    let messages: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|message| {
+            serde_json::json!({
+                "role": message.role,
+                "content": message.content,
+                "created_at": message.created_at,
+            })
+        })
+        .collect();
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "conversation": summary_json(&row),
+            "messages": messages,
+        }),
+    })
+}
+
+/// Appends one turn to a conversation the owner holds.
+///
+/// A first question renames a conversation from [`DEFAULT_SUBJECT`] to the
+/// question, so the history list says what the conversation was about without
+/// a second write from the window.
+async fn append(pool: &AnyPool, owner: &str, id: &str, body: &[u8]) -> Result<Answer> {
+    let request = request(body)?;
+    let role = request.role.trim();
+    if role != "user" && role != "assistant" {
+        return Err(AerieError::Invalid(
+            "a message role is user or assistant".to_owned(),
+        ));
+    }
+    if request.content.trim().is_empty() {
+        return Err(AerieError::Invalid("the message is empty".to_owned()));
+    }
+    let Some(row) = aerie_store::conversations::get(pool, owner, id).await? else {
+        return Err(AerieError::NotFound(format!("conversation {id}")));
+    };
+    // The first question is the title, unless the window already supplied one. The check is on
+    // the stored subject and on there being no earlier message, so a second question cannot rename
+    // the conversation under the person reading it.
+    if role == "user"
+        && row.message_count == 0
+        && split_title(&row.title).1 == DEFAULT_SUBJECT
+        && let Ok(Some(messages)) = aerie_store::conversations::messages(pool, owner, id, 1).await
+        && messages.is_empty()
+    {
+        let (bot, _) = split_title(&row.title);
+        if !bot.is_empty() {
+            let title = titled(bot, &subject_for(&request.content));
+            aerie_store::conversations::rename(pool, owner, id, &title).await?;
+        }
+    }
+    aerie_store::conversations::append(
+        pool,
+        id,
+        role,
+        request.content.trim(),
+        request.tokens.unwrap_or(0),
+    )
+    .await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({ "ok": true }),
+    })
+}
+
+/// Replaces a conversation's subject and keeps its bot.
+async fn rename(pool: &AnyPool, owner: &str, id: &str, body: &[u8]) -> Result<Answer> {
+    let request = request(body)?;
+    let subject = request.subject();
+    if subject.is_empty() {
+        return Err(AerieError::Invalid(
+            "a conversation title is empty".to_owned(),
+        ));
+    }
+    let Some(row) = aerie_store::conversations::get(pool, owner, id).await? else {
+        return Err(AerieError::NotFound(format!("conversation {id}")));
+    };
+    let (bot, _) = split_title(&row.title);
+    let title = titled(bot, &subject);
+    if !aerie_store::conversations::rename(pool, owner, id, &title).await? {
+        return Err(AerieError::NotFound(format!("conversation {id}")));
+    }
+    let row = aerie_store::conversations::get(pool, owner, id)
+        .await?
+        .ok_or_else(|| AerieError::Storage("the conversation was not stored".to_owned()))?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({ "conversation": summary_json(&row) }),
+    })
+}
+
+/// One request body, as the window sends it.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct Request {
+    /// The bot the conversation is held with.
+    bot: String,
+    /// The subject a new conversation starts with, or the new title.
+    title: String,
+    /// The subject under its older name, so an older window still speaks.
+    subject: String,
+    /// `user` or `assistant`.
+    role: String,
+    /// What was said.
+    content: String,
+    /// The provider's output tokens, when it reported them.
+    tokens: Option<i64>,
+}
+
+impl Request {
+    /// The subject the message named, or the default.
+    fn subject(&self) -> String {
+        let named = if self.title.trim().is_empty() {
+            self.subject.trim()
+        } else {
+            self.title.trim()
+        };
+        if named.is_empty() {
+            DEFAULT_SUBJECT.to_owned()
+        } else {
+            subject_for(named)
+        }
+    }
+}
+
+fn request(body: &[u8]) -> Result<Request> {
+    serde_json::from_slice(body)
+        .map_err(|_| AerieError::Invalid("the conversation request is not valid JSON".to_owned()))
+}
+
+/// The title one conversation is stored under.
+fn titled(bot: &str, subject: &str) -> String {
+    let bot = bot.trim();
+    let subject = subject_for(subject);
+    if bot.is_empty() {
+        subject
+    } else {
+        format!("{bot}{SEPARATOR}{subject}")
+    }
+}
+
+/// Splits a stored title into its bot and subject.
+fn split_title(title: &str) -> (&str, &str) {
+    match title.split_once(SEPARATOR) {
+        Some((bot, subject)) => (bot.trim(), subject.trim()),
+        None => ("", title.trim()),
+    }
+}
+
+/// Cuts a subject to the length a title keeps, on a character boundary.
+fn subject_for(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let kept: String = flat.chars().take(SUBJECT_LIMIT).collect();
+    if kept.is_empty() {
+        DEFAULT_SUBJECT.to_owned()
+    } else {
+        kept
+    }
+}
+
+/// Builds the `LIKE` pattern that scopes a list to one bot's title prefix.
+fn like_prefix(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 2);
+    for character in prefix.chars() {
+        if matches!(character, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern.push('%');
+    pattern
+}
+
+/// Renders one conversation in the shape both the list and a history use.
+fn summary_json(row: &aerie_store::conversations::Summary) -> serde_json::Value {
+    let (bot, subject) = split_title(&row.title);
+    serde_json::json!({
+        "id": row.id,
+        "title": row.title,
+        "subject": subject,
+        "bot": bot,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+        "message_count": row.message_count,
+    })
+}
+
+/// Returns one query parameter's value.
+fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then_some(value)
+    })
+}
+
+/// Builds a JSON refusal.
+fn refusal(status: u16, message: &str) -> Answer {
+    Answer {
+        status,
+        body: serde_json::json!({
+            "error": {
+                "message": message,
+                "type": "aerie_error",
+                "code": match status {
+                    400 => "invalid_request",
+                    403 => "policy_denied",
+                    404 => "not_found",
+                    405 => "method_not_allowed",
+                    _ => "internal",
+                },
+            }
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aerie_store::Store;
+
+    fn loopback() -> SocketAddr {
+        "127.0.0.1:41234".parse().unwrap()
+    }
+
+    async fn store_with_owner() -> (Store, String) {
+        let store = Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        (store, owner.user_id.to_string())
+    }
+
+    async fn ask(pool: &AnyPool, method: &str, target: &str, body: &[u8]) -> Answer {
+        answer(pool, method, target, body, loopback()).await
+    }
+
+    #[tokio::test]
+    async fn a_conversation_is_created_listed_and_read_back() {
+        let (store, _owner) = store_with_owner().await;
+        let created = ask(
+            store.pool(),
+            "POST",
+            PATH,
+            br#"{"bot":"Reviewer","title":"Release notes"}"#,
+        )
+        .await;
+        assert_eq!(created.status, 200, "{}", created.body);
+        let id = created.body["conversation"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(created.body["conversation"]["bot"], "Reviewer");
+        assert_eq!(created.body["conversation"]["subject"], "Release notes");
+
+        let listed = ask(
+            store.pool(),
+            "GET",
+            "/window/conversations?bot=Reviewer",
+            b"",
+        )
+        .await;
+        assert_eq!(listed.status, 200, "{}", listed.body);
+        assert_eq!(listed.body["conversations"][0]["id"], id);
+        assert_eq!(listed.body["conversations"][0]["message_count"], 0);
+
+        // Another bot's list does not include it.
+        let other = ask(
+            store.pool(),
+            "GET",
+            "/window/conversations?bot=Implementer",
+            b"",
+        )
+        .await;
+        assert_eq!(other.body["conversations"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn turns_are_appended_and_the_first_question_titles_the_conversation() {
+        let (store, _owner) = store_with_owner().await;
+        let created = ask(store.pool(), "POST", PATH, br#"{"bot":"Aerie"}"#).await;
+        let id = created.body["conversation"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(created.body["conversation"]["subject"], DEFAULT_SUBJECT);
+
+        let target = format!("{ITEM_PREFIX}{id}/messages");
+        let user = ask(
+            store.pool(),
+            "POST",
+            &target,
+            br#"{"role":"user","content":"What is failing in the build?"}"#,
+        )
+        .await;
+        assert_eq!(user.status, 200, "{}", user.body);
+        let assistant = ask(
+            store.pool(),
+            "POST",
+            &target,
+            br#"{"role":"assistant","content":"Two tests, both about time."}"#,
+        )
+        .await;
+        assert_eq!(assistant.status, 200, "{}", assistant.body);
+
+        let history = ask(store.pool(), "GET", &format!("{ITEM_PREFIX}{id}"), b"").await;
+        assert_eq!(history.status, 200, "{}", history.body);
+        assert_eq!(
+            history.body["messages"][0]["content"],
+            "What is failing in the build?"
+        );
+        assert_eq!(history.body["messages"][0]["role"], "user");
+        assert_eq!(history.body["messages"][1]["role"], "assistant");
+        // The first question became the title and the bot prefix stayed.
+        assert_eq!(
+            history.body["conversation"]["title"],
+            "Aerie · What is failing in the build?"
+        );
+        assert_eq!(history.body["conversation"]["message_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_bad_turn_is_refused_without_writing() {
+        let (store, _owner) = store_with_owner().await;
+        let created = ask(store.pool(), "POST", PATH, br#"{"bot":"Aerie"}"#).await;
+        let id = created.body["conversation"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let target = format!("{ITEM_PREFIX}{id}/messages");
+        let bad_role = ask(
+            store.pool(),
+            "POST",
+            &target,
+            br#"{"role":"tool","content":"rm -rf /"}"#,
+        )
+        .await;
+        assert_eq!(bad_role.status, 400);
+        let empty = ask(
+            store.pool(),
+            "POST",
+            &target,
+            br#"{"role":"user","content":"   "}"#,
+        )
+        .await;
+        assert_eq!(empty.status, 400);
+        let history = ask(store.pool(), "GET", &format!("{ITEM_PREFIX}{id}"), b"").await;
+        assert_eq!(history.body["conversation"]["message_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_conversation_held_by_another_owner_is_not_found() {
+        let (store, owner) = store_with_owner().await;
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role, created_at) \
+             VALUES ('owner-2', 'other', 'x', 'owner', 9999999999)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let theirs =
+            aerie_store::conversations::create(store.pool(), "owner-2", "Reviewer · secret")
+                .await
+                .unwrap();
+        let read = ask(store.pool(), "GET", &format!("{ITEM_PREFIX}{theirs}"), b"").await;
+        assert_eq!(read.status, 404, "{}", read.body);
+        assert!(read.body["messages"].is_null());
+        let append = ask(
+            store.pool(),
+            "POST",
+            &format!("{ITEM_PREFIX}{theirs}/messages"),
+            br#"{"role":"user","content":"hello"}"#,
+        )
+        .await;
+        assert_eq!(append.status, 404, "{}", append.body);
+        // The owner's own list still does not name it.
+        let listed = ask(store.pool(), "GET", PATH, b"").await;
+        assert_eq!(listed.body["conversations"].as_array().unwrap().len(), 0);
+        // And the owner's read path is alive.
+        let mine = aerie_store::conversations::create(store.pool(), &owner, "Aerie · mine")
+            .await
+            .unwrap();
+        let read = ask(store.pool(), "GET", &format!("{ITEM_PREFIX}{mine}"), b"").await;
+        assert_eq!(read.status, 200, "{}", read.body);
+    }
+
+    #[tokio::test]
+    async fn a_caller_off_loopback_is_refused() {
+        let (store, _owner) = store_with_owner().await;
+        let peer: SocketAddr = "192.0.2.5:5555".parse().unwrap();
+        for (method, target) in [
+            ("GET", PATH),
+            ("POST", PATH),
+            ("GET", "/window/conversations/anything"),
+        ] {
+            let answer = answer(store.pool(), method, target, b"{}", peer).await;
+            assert_eq!(answer.status, 403, "{method} {target}: {}", answer.body);
+        }
+    }
+
+    #[test]
+    fn a_title_is_split_at_the_first_separator() {
+        assert_eq!(split_title("Reviewer · a · b"), ("Reviewer", "a · b"));
+        assert_eq!(split_title("no prefix"), ("", "no prefix"));
+        assert_eq!(
+            titled("Reviewer", "  hello   there "),
+            "Reviewer · hello there"
+        );
+        assert_eq!(titled("", "hello"), "hello");
+        assert_eq!(titled("Reviewer", ""), "Reviewer · New conversation");
+    }
+
+    #[test]
+    fn a_prefix_escapes_the_wildcards() {
+        assert_eq!(like_prefix("A%_\\b · "), "A\\%\\_\\\\b · %");
+    }
+}

@@ -273,6 +273,7 @@ async fn turn(
     // and only the model name and the provider row are read beside it.
     let model = routed.choice.model.clone();
     let provider_id = routed.provider.id.clone();
+    let key_id = routed.key_id.clone();
     let mut config = routed.config;
     config.tools = tools.clone();
     let metered = Metered {
@@ -313,6 +314,12 @@ async fn turn(
         tools,
         executor,
         pool: Some(pool),
+        trace: None,
+        // A routine is not a window's turn: nobody is watching it in the composer, so there is no
+        // stop control to reach it.
+        cancel: None,
+        cancels: None,
+        key_id: key_id.as_deref(),
     };
     let facts = crate::ask::facts(pool).await;
     let system = format!(

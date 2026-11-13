@@ -26,8 +26,21 @@ pub const AUTO: &str = "auto";
 /// How many keys one routed call may try before it reports the last provider failure.
 pub const MAX_KEY_ATTEMPTS: usize = 3;
 
-/// How long a key that answered 401, 403, or 429 stays out of the pool.
+/// How long a key that answered 401, 403, or 429 stays out of the pool when the status is unknown.
 pub const KEY_QUARANTINE_SECS: i64 = 900;
+
+/// The quarantine a refusal earns: an hour for a credential the provider refuses, five minutes for a
+/// pace problem, and the default when the sentence names no status.
+#[must_use]
+pub fn quarantine_seconds(reason: &str) -> i64 {
+    if reason.contains("429") {
+        300
+    } else if reason.contains("401") || reason.contains("403") {
+        3_600
+    } else {
+        KEY_QUARANTINE_SECS
+    }
+}
 
 /// Returns true when a provider refused the **key** rather than the request.
 ///
@@ -50,11 +63,21 @@ pub fn key_refused(error: &AerieError) -> bool {
 /// `reason` is one sentence about the refusal; a caller with the provider's error passes its message
 /// and a caller with only an HTTP status names the status.
 pub async fn retire_key(pool: &AnyPool, key_id: &str, reason: &str, skip: &mut Vec<String>) {
+    let seconds = quarantine_seconds(reason);
     let reason = format!("quarantined after {reason}");
     if let Err(store_error) =
-        aerie_store::provider_keys::quarantine(pool, key_id, KEY_QUARANTINE_SECS, &reason).await
+        aerie_store::provider_keys::quarantine(pool, key_id, seconds, &reason).await
     {
         tracing::warn!(%store_error, "cannot quarantine a provider key");
+    } else {
+        let _ = aerie_store::append_audit(
+            pool,
+            None,
+            None,
+            "provider.key.auto_quarantine",
+            &serde_json::json!({"key_id": key_id, "seconds": seconds}),
+        )
+        .await;
     }
     skip.push(key_id.to_owned());
 }
@@ -70,6 +93,8 @@ pub struct Routed {
     /// The pool key that made the call, when the provider has a pool. `None` means the provider's
     /// own credential was used.
     pub key_id: Option<String>,
+    /// The reserved rolling-minute slot that this call will complete, when a pool key was used.
+    pub call_id: Option<String>,
 }
 
 impl std::fmt::Debug for Routed {
@@ -191,7 +216,7 @@ pub async fn choose_pinned(
     // under the name they chose is not a saving, it is a different call.
     let mut provider_skip: Vec<String> = Vec::new();
     let mut exhausted: Vec<String> = Vec::new();
-    let (choice, provider, sealed, key_id) = loop {
+    let (choice, provider, sealed, key_id, call_id) = loop {
         let mut disabled = admitted.disabled.clone();
         disabled.extend(provider_skip.iter().cloned());
         let remaining = admitted
@@ -220,7 +245,7 @@ pub async fn choose_pinned(
         let provider = aerie_store::providers::by_id(pool, &choice.provider_id).await?;
         // A provider with no key rows uses its own credential, which is what every installation had
         // before a pool existed. A provider with rows uses a healthy one; when every key is skipped,
-        // quarantined, or over its cap, the next provider is asked.
+        // quarantined, at its rate, or over its cap, the next provider is asked.
         let keys = aerie_store::provider_keys::list(pool, &provider.id).await?;
         if keys.is_empty() {
             break (
@@ -228,9 +253,10 @@ pub async fn choose_pinned(
                 provider.clone(),
                 aerie_store::providers::sealed_credential_of(pool, &provider.id).await?,
                 None,
+                None,
             );
         }
-        match aerie_store::provider_keys::next_excluding(
+        match aerie_store::provider_keys::reserve(
             pool,
             &provider.id,
             day,
@@ -239,17 +265,22 @@ pub async fn choose_pinned(
         )
         .await?
         {
-            Some(key) => {
+            Some(reserved) => {
                 break (
                     choice,
                     provider.clone(),
-                    Some(aerie_store::provider_keys::sealed_credential(pool, &key.id).await?),
-                    Some(key.id),
+                    Some(
+                        aerie_store::provider_keys::sealed_credential(pool, &reserved.key.id)
+                            .await?,
+                    ),
+                    Some(reserved.key.id),
+                    Some(reserved.call_id),
                 );
             }
             None if limits.pin.is_some() => {
                 return Err(AerieError::PolicyDenied(format!(
-                    "every key on {} is quarantined or over its cap; lift a quarantine or add a key",
+                    "every key on {} is quarantined, at its rate, or over its cap; lift a \
+                     quarantine or add a key",
                     provider.name
                 )));
             }
@@ -286,6 +317,7 @@ pub async fn choose_pinned(
         choice,
         provider,
         key_id,
+        call_id,
     })
 }
 

@@ -202,6 +202,7 @@ pub async fn run(
         && let Err(error) = aerie_store::provider_keys::record(
             pool,
             key_id,
+            None,
             &aerie_store::provider_keys::Spend {
                 provider_id: &provider_id,
                 model: &model,

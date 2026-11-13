@@ -1,0 +1,891 @@
+// The hub view: the installation drawn as a place.
+//
+// This is a view over data the window already has. It adds no read path, no write path, and no
+// graphics context: the nodes, edges, and camera are computed in `hub_view.rs` and drawn here with
+// Slint primitives. The 2D map is the default; the 3D orbit is the same scene through a camera.
+//
+// Two rules shape the drawing:
+//   * a bot's terminal shows a command the transcript recorded, never one synthesised from a role;
+//   * every node is a focusable, labelled element, and its state is a word as well as a colour.
+
+import { Button } from "std-widgets.slint";
+
+/// One node in the map. The position is already projected and normalised: `nx` and `ny` are in
+/// scene units, and the view multiplies them by its shorter half-size.
+export struct HubNode {
+    id: string,
+    name: string,
+    role: string,
+    state: string,
+    // hub, bot, machine, or client.
+    kind: string,
+    accent: color,
+    nx: float,
+    ny: float,
+    // Radius in scene units, already scaled for depth.
+    radius: float,
+    opacity: float,
+    selected: bool,
+    // The index in the window's bot list, or -1 when the node is not a bot.
+    bot-index: int,
+    command: string,
+    command-detail: string,
+    previous: string,
+    previous-detail: string,
+    has-command: bool,
+    detail: string,
+    model: string,
+    calls: int,
+    icon: image,
+    // The compact cost/context line under a bot, and whether it is an estimate.
+    metric: string,
+    metric-note: string,
+}
+
+/// One edge from the hub to a node. The Rust projection turns the two scene points into an SVG
+/// command string in a fixed 2000-unit view box, and this file only strokes it.
+export struct HubEdge {
+    commands: string,
+    accent: color,
+    opacity: float,
+    selected: bool,
+}
+
+/// One message travelling between two nodes. The points are projected scene units, and the view
+/// moves a dot between them while the message is recent.
+export struct HubDot {
+    from-x: float,
+    from-y: float,
+    to-x: float,
+    to-y: float,
+    accent: color,
+    label: string,
+}
+
+/// A small toggle in the hub's own top bar. A rectangle rather than the stock Button so the two
+/// modes read as one segmented control, but it keeps a role, a label, a focus, and a 44-pixel target.
+component HubToggle inherits FocusScope {
+    in property <string> label;
+    in property <bool> on;
+    in property <length> target: 44px;
+    callback toggled();
+
+    min-width: 72px;
+    height: target;
+    accessible-role: button;
+    accessible-label: label + (on ? ", on" : ", off");
+
+    key-pressed(event) => {
+        if (event.text == "\n" || event.text == " ") {
+            root.toggled();
+            EventResult.accept
+        }
+        EventResult.reject
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 8px;
+        background: root.on ? #22344e : #121a26;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #8fb7e8 : (root.on ? #5b9dff : #26303d);
+
+        Text {
+            text: root.label;
+            width: parent.width;
+            height: parent.height;
+            color: root.on ? #eef3fb : #a3adbb;
+            font-size: 12px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        TouchArea {
+            clicked => { root.toggled(); }
+        }
+    }
+}
+
+/// The hub view.
+export component HubView inherits Rectangle {
+    in property <[HubNode]> nodes;
+    in property <[HubEdge]> edges;
+    in property <[HubDot]> dots;
+    in property <string> address;
+    in property <string> mode: "2d";
+    in property <bool> motion: true;
+    in property <bool> live: false;
+    in property <bool> compact: false;
+    // The dot animation runs only while recent traffic is on screen and motion is on. `dots-hold` is
+    // how long the newest message stays recent; the view stops itself after that so a map nobody is
+    // touching cannot become a permanent frame loop.
+    in-out property <bool> dots-live: false;
+    in property <float> dots-hold: 0;
+    in property <int> dots-revision: 0;
+    in property <string> dots-summary: "";
+
+    // The selected node, flattened so the inspector does not have to search a model in Slint.
+    in property <string> selected-name;
+    in property <string> selected-role;
+    in property <string> selected-state;
+    in property <string> selected-kind;
+    in property <string> selected-detail;
+    in property <string> selected-model;
+    in property <string> selected-metric;
+    in property <string> selected-metric-note;
+    in property <string> hour-summary;
+    in property <string> selected-command;
+    in property <string> selected-command-detail;
+    in property <string> selected-previous;
+    in property <string> selected-previous-detail;
+    in property <bool> selected-has-command;
+    in property <int> selected-bot: -1;
+    in property <int> selected-calls;
+
+    in property <int> bot-count;
+    in property <int> client-count;
+
+    callback close();
+    callback pick(index: int);
+    callback open-conversation();
+    callback mode-changed(mode: string);
+    callback motion-toggle();
+    callback orbit(dx: length, dy: length);
+    callback zoom(delta: length);
+
+    background: #070a0f;
+
+    // One scene unit is the shorter half of the view, less a margin for labels and the inspector.
+    // Everything projected through that unit keeps its aspect on a wide window.
+    property <length> unit: Math.min(self.width, self.height) / 2 * 0.88;
+    property <length> centre-x: self.width / 2;
+    property <length> centre-y: self.height / 2 + 8px;
+    property <float> pulse: 0;
+    property <float> dot-phase: 0;
+    property <float> dot-elapsed: 0;
+    property <bool> dragging: false;
+    property <length> last-x: 0px;
+    property <length> last-y: 0px;
+
+    // New traffic is a new revision: start the dot from the sender again instead of wherever the
+    // previous message's dot had travelled to.
+    changed dots-revision => {
+        root.dot-phase = 0;
+        root.dot-elapsed = 0;
+    }
+
+    // The pulse only runs while a turn is live and motion is on. A closed or idle hub holds no timer
+    // and draws no frame; the view is a still map until something changes.
+    Timer {
+        interval: 33ms;
+        running: root.live && root.motion;
+        triggered => {
+            root.pulse = root.pulse >= 1 ? 0 : root.pulse + 0.04;
+        }
+    }
+
+    // Message dots are the only other motion on the map. The timer runs while a recent message is
+    // on screen, and stops when the newest one ages out or motion is switched off.
+    Timer {
+        interval: 33ms;
+        running: root.dots-live && root.motion;
+        triggered => {
+            root.dot-elapsed += 0.033;
+            root.dot-phase += 0.025;
+            if (root.dot-phase > 1) {
+                root.dot-phase = 0;
+            }
+            if (root.dot-elapsed >= root.dots-hold) {
+                root.dots-live = false;
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // The hub's own bar: the way back is named, then the mode, the motion switch, and the facts.
+        Rectangle {
+            height: root.compact ? 52px : 56px;
+            background: #0d131c;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 16px;
+                spacing: 10px;
+                alignment: start;
+
+                back-focus := FocusScope {
+                    width: 150px;
+                    height: 36px;
+                    accessible-role: button;
+                    accessible-label: "Back to conversation";
+                    key-pressed(event) => {
+                        if (event.text == "\n" || event.text == " ") {
+                            root.close();
+                            EventResult.accept
+                        }
+                        EventResult.reject
+                    }
+                    Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        border-radius: 8px;
+                        background: back-area.has-hover ? #1b2532 : transparent;
+                        border-width: back-focus.has-focus ? 2px : 1px;
+                        border-color: back-focus.has-focus ? #8fb7e8 : #26303d;
+                        Text {
+                            text: "‹  Back to chat";
+                            width: parent.width;
+                            height: parent.height;
+                            color: #cfd9e6;
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        back-area := TouchArea {
+                            clicked => { root.close(); }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Hub";
+                    color: #eef3fb;
+                    font-size: 17px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.mode == "3d" ? "3D orbit" : "2D map";
+                    color: #7d8a9c;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                if !root.compact : Text {
+                    text: "live · " + root.bot-count + " bots · " + root.client-count + " clients";
+                    color: root.live ? #a7f3d0 : #a3adbb;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                HubToggle {
+                    label: "2D";
+                    on: root.mode != "3d";
+                    width: 56px;
+                    toggled => { root.mode-changed("2d"); }
+                }
+                HubToggle {
+                    label: "3D";
+                    on: root.mode == "3d";
+                    width: 56px;
+                    toggled => { root.mode-changed("3d"); }
+                }
+                if !root.compact : HubToggle {
+                    label: root.motion ? "Motion on" : "Motion off";
+                    on: root.motion;
+                    width: 96px;
+                    toggled => { root.motion-toggle(); }
+                }
+            }
+        }
+
+        // The map.
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            background: #070a0f;
+
+            // A cool pool of light behind the hub, drawn as two translucent circles rather than a
+            // gradient so the software renderer has nothing new to do.
+            Rectangle {
+                x: root.centre-x - root.unit * 1.5;
+                y: root.centre-y - root.unit * 1.5;
+                width: root.unit * 3;
+                height: root.unit * 3;
+                border-radius: root.unit * 1.5;
+                background: #0d1a2a;
+                opacity: 0.45;
+            }
+            Rectangle {
+                x: root.centre-x - root.unit * 0.95;
+                y: root.centre-y - root.unit * 0.95;
+                width: root.unit * 1.9;
+                height: root.unit * 1.9;
+                border-radius: root.unit * 0.95;
+                background: #102238;
+                opacity: 0.5;
+            }
+
+            // The drag surface is the whole map. Node touch areas are drawn later and win the hit.
+            drag-area := TouchArea {
+                width: parent.width;
+                height: parent.height;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        root.dragging = true;
+                        root.last-x = self.mouse-x;
+                        root.last-y = self.mouse-y;
+                    }
+                    if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                        root.dragging = false;
+                    }
+                    EventResult.accept
+                }
+                moved => {
+                    if (root.dragging && root.mode == "3d") {
+                        root.orbit(self.mouse-x - root.last-x, self.mouse-y - root.last-y);
+                        root.last-x = self.mouse-x;
+                        root.last-y = self.mouse-y;
+                    }
+                }
+                scroll-event(event) => {
+                    root.zoom(-event.delta_y);
+                    EventResult.accept
+                }
+            }
+
+            // Edges first, so every node sits on top of its own line.
+            for edge in root.edges : Path {
+                x: root.centre-x - root.unit;
+                y: root.centre-y - root.unit;
+                width: root.unit * 2;
+                height: root.unit * 2;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 2000;
+                viewbox-height: 2000;
+                commands: edge.commands;
+                fill: transparent;
+                stroke: edge.accent;
+                stroke-width: edge.selected ? 6px : 3px;
+                opacity: edge.opacity;
+            }
+
+            // A message dot, travelling from the sender's node towards the recipient's. It is drawn
+            // under the nodes so a dot landing on a bot does not cover its name. The map stays
+            // still when `dots-live` is false, which is what keeps the idle rule.
+            for dot in root.dots : Rectangle {
+                visible: root.dots-live;
+                x: root.centre-x + (dot.from-x + (dot.to-x - dot.from-x) * root.dot-phase) * root.unit - 3px;
+                y: root.centre-y + (dot.from-y + (dot.to-y - dot.from-y) * root.dot-phase) * root.unit - 3px;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: dot.accent;
+                opacity: 0.95;
+            }
+
+            // The nodes. The Rust side sorts them far to near, so a nearer card draws over a farther
+            // one and the depth order is the model's order.
+            for node[index] in root.nodes : FocusScope {
+                x: root.centre-x + node.nx * root.unit - 80px;
+                y: root.centre-y + node.ny * root.unit - 52px;
+                width: 160px;
+                height: 136px;
+                accessible-role: button;
+                accessible-label: node.name + ", " + node.kind + ", " + node.state;
+                key-pressed(event) => {
+                    if (event.text == "\n" || event.text == " ") {
+                        root.pick(index);
+                        EventResult.accept
+                    }
+                    EventResult.reject
+                }
+
+                // The focus ring is a wordless cue; the node's own label is the accessible name.
+                if self.has-focus : Rectangle {
+                    x: 8px;
+                    y: 4px;
+                    width: parent.width - 16px;
+                    height: 88px;
+                    border-radius: 44px;
+                    border-width: 2px;
+                    border-color: #5b9dff;
+                }
+
+                if node.kind == "hub" : Rectangle {
+                    // The hub: a core, three orbit rings, its address, and what it is connected to.
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 104px;
+                    opacity: node.opacity;
+
+                    Rectangle {
+                        x: 80px - node.radius * root.unit * 1.9;
+                        y: 42px - node.radius * root.unit * 1.9;
+                        width: node.radius * root.unit * 3.8;
+                        height: node.radius * root.unit * 3.8;
+                        border-radius: node.radius * root.unit * 1.9;
+                        background: node.accent;
+                        opacity: 0.08 + (root.live && root.motion ? 0.06 * Math.sin(root.pulse * 6.283 * 1rad) : 0);
+                    }
+                    Rectangle {
+                        x: 80px - node.radius * root.unit * 1.55;
+                        y: 42px - node.radius * root.unit * 1.55;
+                        width: node.radius * root.unit * 3.1;
+                        height: node.radius * root.unit * 3.1;
+                        border-radius: node.radius * root.unit * 1.55;
+                        border-width: 1px;
+                        border-color: node.accent;
+                        opacity: 0.35;
+                    }
+                    Rectangle {
+                        x: 80px - node.radius * root.unit;
+                        y: 42px - node.radius * root.unit;
+                        width: node.radius * root.unit * 2;
+                        height: node.radius * root.unit * 2;
+                        border-radius: node.radius * root.unit;
+                        background: #274d78;
+                        border-width: 1px;
+                        border-color: #8fb7e8;
+                    }
+                    Rectangle {
+                        x: 80px - node.radius * root.unit * 0.46;
+                        y: 42px - node.radius * root.unit * 0.46;
+                        width: node.radius * root.unit * 0.92;
+                        height: node.radius * root.unit * 0.92;
+                        border-radius: node.radius * root.unit * 0.46;
+                        background: #e6f2ff;
+                    }
+                    Text {
+                        // In orbit the orb is the hub; a label here lands on the bot in front of it.
+                        visible: root.mode != "3d";
+                        text: "HUB";
+                        x: 0px;
+                        y: 4px;
+                        width: parent.width;
+                        color: #cfe2ff;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        visible: root.mode != "3d";
+                        text: node.state;
+                        x: 0px;
+                        y: 88px;
+                        width: parent.width;
+                        color: #8fb7e8;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                if node.kind == "bot" : Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 124px;
+                    opacity: node.opacity;
+
+                    // A selected or hovered bot lifts, which is the only motion on the map.
+                    Rectangle {
+                        visible: node.selected;
+                        x: 80px - node.radius * root.unit * 1.7;
+                        y: 42px - node.radius * root.unit * 1.7;
+                        width: node.radius * root.unit * 3.4;
+                        height: node.radius * root.unit * 3.4;
+                        border-radius: node.radius * root.unit * 1.7;
+                        background: node.accent;
+                        opacity: 0.16 + (root.live && root.motion && node.selected ? 0.08 * Math.sin(root.pulse * 6.283 * 1rad) : 0);
+                    }
+                    Rectangle {
+                        x: 80px - node.radius * root.unit * 1.25;
+                        y: 42px - node.radius * root.unit * 1.25;
+                        width: node.radius * root.unit * 2.5;
+                        height: node.radius * root.unit * 2.5;
+                        border-radius: node.radius * root.unit * 1.25;
+                        border-width: node.selected ? 2px : 1px;
+                        border-color: node.accent;
+                    }
+                    Image {
+                        source: node.icon;
+                        x: 80px - node.radius * root.unit * 0.8;
+                        y: 42px - node.radius * root.unit * 1.2;
+                        width: node.radius * root.unit * 1.6;
+                        height: node.radius * root.unit * 2.4;
+                        image-fit: contain;
+                    }
+                    Text {
+                        text: node.name;
+                        x: 0px;
+                        y: 42px + node.radius * root.unit * 1.35;
+                        width: parent.width;
+                        color: node.selected ? #ffffff : #e7f0fc;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: node.role + " · " + node.state;
+                        x: 0px;
+                        y: 42px + node.radius * root.unit * 1.35 + 14px;
+                        width: parent.width;
+                        color: node.selected ? #cfd9e6 : #8c9eb4;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                    if node.metric != "" : Text {
+                        text: node.metric + (node.metric-note != "" ? " · " + node.metric-note : "");
+                        x: 0px;
+                        y: 42px + node.radius * root.unit * 1.35 + 28px;
+                        width: parent.width;
+                        color: node.selected ? #a9d1ff : #7fa8d7;
+                        font-size: 9px;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                if node.kind == "machine" || node.kind == "client" : Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 104px;
+                    opacity: node.opacity;
+
+                    Path {
+                        x: 80px - node.radius * root.unit;
+                        y: 42px - node.radius * root.unit;
+                        width: node.radius * root.unit * 2;
+                        height: node.radius * root.unit * 2;
+                        viewbox-width: 100;
+                        viewbox-height: 100;
+                        commands: "M 50 0 L 100 50 L 50 100 L 0 50 Z";
+                        fill: #121e2e;
+                        stroke: node.accent;
+                        stroke-width: 1px;
+                    }
+                    Text {
+                        text: node.name;
+                        x: 0px;
+                        y: 42px + node.radius * root.unit * 1.5;
+                        width: parent.width;
+                        color: #bed3e8;
+                        font-size: 11px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: node.role + " · " + node.state;
+                        x: 0px;
+                        y: 42px + node.radius * root.unit * 1.5 + 13px;
+                        width: parent.width;
+                        color: #7d8a9c;
+                        font-size: 10px;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                TouchArea {
+                    width: parent.width;
+                    height: 104px;
+                    clicked => { root.pick(index); }
+                }
+            }
+
+            // Terminals: the selected bot gets the full card, every other bot a one-line chip. The
+            // words are the transcript's; a bot with no recorded call gets no chip at all.
+            for node in root.nodes : Rectangle {
+                visible: node.kind == "bot" && node.has-command;
+                x: root.centre-x + node.nx * root.unit - (node.selected ? 88px : 74px);
+                y: root.centre-y + node.ny * root.unit + node.radius * root.unit + 26px;
+                width: node.selected ? 176px : 148px;
+                height: node.selected ? 76px : 22px;
+                border-radius: 6px;
+                background: #080d14;
+                border-width: 1px;
+                border-color: node.selected ? node.accent : #1f2936;
+                opacity: node.opacity;
+                clip: true;
+
+                if node.selected : VerticalLayout {
+                    padding: 6px;
+                    spacing: 2px;
+                    Text {
+                        text: "bash · " + node.name;
+                        color: #96a9be;
+                        font-size: 10px;
+                        font-family: "monospace";
+                    }
+                    Text {
+                        text: node.command;
+                        color: node.accent;
+                        font-size: 10px;
+                        font-family: "monospace";
+                        overflow: elide;
+                    }
+                    Text {
+                        text: node.command-detail;
+                        color: #b4c8dc;
+                        font-size: 10px;
+                        font-family: "monospace";
+                        overflow: elide;
+                    }
+                    Rectangle { height: 1px; background: #1b2532; }
+                    Text {
+                        text: node.previous != "" ? node.previous : "no earlier command recorded";
+                        color: #7d8a9c;
+                        font-size: 10px;
+                        font-family: "monospace";
+                        overflow: elide;
+                    }
+                }
+                if !node.selected : HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 4px;
+                    alignment: start;
+                    Text {
+                        text: "›";
+                        color: node.accent;
+                        font-size: 10px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: node.command;
+                        color: #a9bbcf;
+                        font-size: 10px;
+                        font-family: "monospace";
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+
+            // The inspector. It is a card rather than a third column: the map keeps the width.
+            if !root.compact : Rectangle {
+                x: parent.width - 264px;
+                y: 12px;
+                width: 248px;
+                height: 330px;
+                border-radius: 10px;
+                background: #0d131c;
+                border-width: 1px;
+                border-color: #26303d;
+                opacity: 0.98;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 5px;
+
+                    Text {
+                        text: "SELECTED NODE";
+                        color: #7d8a9c;
+                        font-size: 10px;
+                        font-weight: 700;
+                        letter-spacing: 1.5px;
+                    }
+                    Text {
+                        text: root.selected-name;
+                        color: #eef3fb;
+                        font-size: 16px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.selected-role + " · " + root.selected-state;
+                        color: #a3adbb;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.selected-kind == "bot" ? "model · " + root.selected-model : root.selected-model;
+                        color: #7d8a9c;
+                        font-size: 10px;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.selected-kind == "bot" ? root.selected-calls + " recorded calls" : root.selected-detail;
+                        color: #7d8a9c;
+                        font-size: 10px;
+                        overflow: elide;
+                    }
+                    if root.selected-metric != "" : Text {
+                        text: root.selected-metric + (root.selected-metric-note != "" ? " · " + root.selected-metric-note : "");
+                        color: #8fb7e8;
+                        font-size: 10px;
+                        overflow: elide;
+                    }
+                    Rectangle { height: 1px; background: #1f2936; }
+
+                    Text {
+                        text: "CURRENT TASK";
+                        color: #7d8a9c;
+                        font-size: 9px;
+                        font-weight: 700;
+                        letter-spacing: 1px;
+                    }
+                    Text {
+                        text: root.selected-kind == "bot" ? (root.selected-detail != "" ? root.selected-detail : "no prompt recorded") : root.selected-detail;
+                        color: #d5e1ef;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: "LAST COMMAND";
+                        color: #7d8a9c;
+                        font-size: 9px;
+                        font-weight: 700;
+                        letter-spacing: 1px;
+                    }
+                    Rectangle {
+                        height: 52px;
+                        border-radius: 6px;
+                        background: #080d14;
+                        border-width: 1px;
+                        border-color: #1f2936;
+                        VerticalLayout {
+                            padding: 5px;
+                            spacing: 1px;
+                            Text {
+                                text: root.selected-has-command ? root.selected-command : "nothing recorded yet";
+                                color: root.selected-has-command ? #cfe2ff : #7d8a9c;
+                                font-size: 10px;
+                                font-family: "monospace";
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.selected-has-command ? root.selected-command-detail : "the transcript has no tool call for this bot";
+                                color: #7d8a9c;
+                                font-size: 9px;
+                                font-family: "monospace";
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 7px;
+                        background: root.selected-bot >= 0 && open-area.has-hover ? #1d3a63 : #14243b;
+                        border-width: 1px;
+                        border-color: #2f5d99;
+                        accessible-role: button;
+                        accessible-label: "Open the selected bot's conversation";
+                        Text {
+                            text: root.selected-bot >= 0 ? "Open conversation  →" : "Select a bot to open its conversation";
+                            width: parent.width;
+                            height: parent.height;
+                            color: root.selected-bot >= 0 ? #d6e6ff : #7d8a9c;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        open-area := TouchArea {
+                            enabled: root.selected-bot >= 0;
+                            clicked => { root.open-conversation(); }
+                        }
+                    }
+                }
+            }
+
+            // On a narrow window the inspector becomes one strip at the bottom, so the map keeps its
+            // width and the way back to the conversation is never hidden.
+            if root.compact : Rectangle {
+                x: 8px;
+                y: parent.height - 72px;
+                width: parent.width - 16px;
+                height: 64px;
+                border-radius: 8px;
+                background: #0d131c;
+                border-width: 1px;
+                border-color: #26303d;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    Text {
+                        text: root.selected-name + " · " + root.selected-role;
+                        color: #eef3fb;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        width: 132px;
+                        height: 40px;
+                        border-radius: 7px;
+                        background: root.selected-bot >= 0 ? #14243b : #121a26;
+                        border-width: 1px;
+                        border-color: #2f5d99;
+                        accessible-role: button;
+                        accessible-label: "Open conversation";
+                        Text {
+                            text: root.selected-bot >= 0 ? "Open conversation" : "Select a bot";
+                            width: parent.width;
+                            height: parent.height;
+                            color: root.selected-bot >= 0 ? #d6e6ff : #7d8a9c;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            enabled: root.selected-bot >= 0;
+                            clicked => { root.open-conversation(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // The status line: what the map is, and how to move it. It names the gesture rather than
+        // leaving a person to discover it.
+        Rectangle {
+            height: 30px;
+            background: #0d131c;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                Text {
+                    text: root.mode == "3d" ? "drag to orbit · wheel to zoom · click a bot to select" : "click a bot to select · edges are hub connections";
+                    color: #7d8a9c;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if root.dots-summary != "" : Text {
+                    text: root.dots-summary;
+                    color: #8fb7e8;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.hour-summary != "" : Text {
+                    text: root.hour-summary;
+                    color: #8fb7e8;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.live ? "turn in flight · 30 fps while live" : "static when idle · no GL context";
+                    color: #7d8a9c;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}

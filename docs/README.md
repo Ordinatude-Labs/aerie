@@ -73,6 +73,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [unknown-failures.md](quality/unknown-failures.md) | Freeze, snapshot, triage, promote. |
 | [guardrails.md](quality/guardrails.md) | Registry, fixtures, retirement. |
 | [watch-system.md](quality/watch-system.md) | Detectors, severities, alerts, drills. |
+| [desktop-usability-review.md](quality/desktop-usability-review.md) | The desktop review, its findings, and the phased remediation plan. |
 
 ## Features
 
@@ -84,6 +85,10 @@ This folder is the design source of record. A code change that alters behaviour 
 | [signed-transfers.md](features/signed-transfers.md) | Signed file transfer between machines. |
 | [updates.md](features/updates.md) | Signed releases, canary, rollback. |
 | [desktop-containers.md](features/desktop-containers.md) | Headless Linux desktop and user takeover. |
+| [hub-view.md](features/hub-view.md) | The 2D hub map and optional 3D orbit, with the GPU budget. Design; the 2D view ships first. |
+| [hub-broadcast.md](features/hub-broadcast.md) | The read-only TV/Plex stream: HLS, HDHomeRun-compatible MPEG-TS, WebRTC, encoding cost, and access. Design. |
+| [management-dashboard.md](features/management-dashboard.md) | The manager dashboard, the usage ledger, cost/context badges, and team/agent/cost breakdowns. Design. |
+| [key-pool.md](features/key-pool.md) | Provider key pool: selection, caps, quarantine, the Manage keys drawer, and its API. Design. |
 | [resource-broker.md](features/resource-broker.md) | Cross-machine resource discovery and grants. |
 | [mobile.md](features/mobile.md) | Why the mobile track is dropped, and what a phone user gets instead. |
 | [assistant-actions.md](features/assistant-actions.md) | Email, calendar, scheduling, reservations. |

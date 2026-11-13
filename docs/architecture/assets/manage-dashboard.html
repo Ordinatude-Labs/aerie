@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aerie Manage — operations dashboard</title>
+<style>
+  :root{
+    --ink:#070a0f; --panel:#0d131c; --raise:#121a26; --line:rgba(255,255,255,.075);
+    --text:#eef3fb; --muted:#9aa9bd; --faint:#718096;
+    --blue:#5b9dff; --violet:#a78bfa; --green:#34d399; --amber:#f5b74e; --rose:#fb7185; --cyan:#67e8f9;
+    --font:"Lato","Inter",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+    --mono:"DejaVu Sans Mono","SFMono-Regular",ui-monospace,monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:transparent}
+  body{font-family:var(--font);color:var(--text);font-size:12px;line-height:1.45;-webkit-font-smoothing:antialiased}
+  button{font-family:inherit;color:inherit}
+  .toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 8px;flex-wrap:wrap;padding-right:3px}
+  .seg{display:inline-flex;background:#101722;border:1px solid var(--line);border-radius:9px;padding:3px}
+  .seg button{border:0;background:transparent;color:var(--faint);font:700 10px var(--font);padding:4px 9px;border-radius:6px;cursor:pointer}
+  .seg button[aria-pressed="true"]{background:#22344e;color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.08)}
+  .hint{font-size:10px;color:var(--faint)}
+  .app{display:grid;grid-template-columns:164px minmax(0,1fr);height:820px;border:1px solid rgba(255,255,255,.1);border-radius:17px;overflow:hidden;background:radial-gradient(110% 70% at 72% -10%,rgba(91,157,255,.07),transparent 55%),linear-gradient(180deg,#0d131c,#090d13);box-shadow:0 28px 76px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.05)}
+  .side{border-right:1px solid var(--line);background:rgba(8,12,18,.45);padding:12px 9px;display:flex;flex-direction:column;gap:3px}
+  .brand{display:flex;align-items:center;gap:7px;padding:2px 6px 12px}
+  .mark{width:20px;height:20px;border-radius:6px;background:linear-gradient(145deg,#4b8ee8,#2b5a95);box-shadow:0 0 18px rgba(91,157,255,.28),inset 0 1px 0 rgba(255,255,255,.3);display:grid;place-items:center;font-size:10px;font-weight:800;color:#07111f}
+  .brand b{font-size:13px;letter-spacing:-.01em}
+  .brand span{font-size:9.5px;color:var(--faint);padding-left:6px;border-left:1px solid var(--line);margin-left:2px}
+  .over{font-size:8px;letter-spacing:.15em;color:var(--faint);font-weight:700;margin:8px 8px 3px}
+  .nav{display:flex;flex-direction:column;gap:2px}
+  .nav a{display:flex;align-items:center;gap:8px;height:30px;padding:0 9px;border-radius:8px;color:#93a3b8;text-decoration:none;font-size:11px;font-weight:600}
+  .nav a.on{background:rgba(91,157,255,.1);color:#eaf3ff;border:1px solid rgba(91,157,255,.14)}
+  .nav a:hover{background:rgba(255,255,255,.035);color:#fff}
+  .nav .ico{width:15px;height:15px;border-radius:4px;border:1px solid currentColor;opacity:.7;display:inline-block}
+  .side .grow{flex:1}
+  .owner{display:flex;align-items:center;gap:7px;border-top:1px solid var(--line);padding:10px 7px 2px;margin-top:8px}
+  .avatar{width:25px;height:25px;border-radius:8px;display:grid;place-items:center;background:linear-gradient(145deg,#33425b,#202b3d);border:1px solid rgba(255,255,255,.1);font-size:8.5px;font-weight:800;color:#dbe7f8}
+  .owner b{font-size:10.5px;display:block}
+  .owner span{font-size:8.5px;color:var(--faint)}
+  .main{padding:14px 16px;overflow:hidden;display:flex;flex-direction:column;gap:10px;min-width:0}
+  .head{display:flex;align-items:flex-start;gap:10px}
+  .head h1{margin:0;font-size:18px;letter-spacing:-.02em}
+  .head p{margin:2px 0 0;font-size:10px;color:var(--faint)}
+  .head .right{margin-left:auto;display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:flex-end}
+  .live{display:inline-flex;align-items:center;gap:5px;height:21px;padding:0 7px;border-radius:99px;background:rgba(52,211,153,.07);border:1px solid rgba(52,211,153,.2);color:#a7f3d0;font-size:8.5px;font-weight:700}
+  .live i{width:4px;height:4px;border-radius:50%;background:var(--green);box-shadow:0 0 0 3px rgba(52,211,153,.12);animation:breathe 2.6s ease-in-out infinite}
+  .btn{height:23px;padding:0 8px;border-radius:6px;border:1px solid var(--line);background:rgba(255,255,255,.025);color:#b9c6d8;font-size:9.5px;font-weight:700;cursor:pointer}
+  .btn:hover{background:rgba(255,255,255,.05);color:#fff}
+  .kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+  .kpi{border:1px solid var(--line);border-radius:10px;background:linear-gradient(180deg,rgba(255,255,255,.028),rgba(255,255,255,.012));padding:9px 10px}
+  .kpi .label{font-size:8.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--faint);font-weight:700}
+  .kpi .value{font-size:20px;letter-spacing:-.02em;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+  .kpi .value small{font-size:10px;color:var(--muted);font-weight:600;letter-spacing:0}
+  .kpi .delta{font-size:8.5px;color:var(--faint);margin-top:1px}
+  .kpi .delta b{color:var(--green);font-weight:700}
+  .kpi .delta b.warn{color:var(--amber)}
+  .grid{display:grid;grid-template-columns:minmax(0,1fr) 286px;gap:10px;min-height:0;flex:1}
+  .col{display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0}
+  .card{border:1px solid var(--line);border-radius:11px;background:rgba(16,23,34,.7);box-shadow:inset 0 1px 0 rgba(255,255,255,.035);min-width:0}
+  .card .ch{display:flex;align-items:center;gap:8px;padding:9px 10px 0}
+  .card .ch h2{margin:0;font-size:11.5px;font-weight:700;letter-spacing:-.01em}
+  .card .ch .sub{font-size:8.5px;color:var(--faint);margin-left:auto;white-space:nowrap}
+  .chart{padding:10px;padding-top:6px}
+  .chart .plot{position:relative;height:138px;display:flex;align-items:flex-end;gap:5px;border-bottom:1px solid rgba(255,255,255,.08);padding-bottom:1px}
+  .chart .plot::before,.chart .plot::after{content:"";position:absolute;left:0;right:0;border-top:1px dashed rgba(255,255,255,.055);pointer-events:none}
+  .chart .plot::before{top:33%}.chart .plot::after{top:66%}
+  .bar{position:relative;flex:1;display:flex;flex-direction:column;justify-content:flex-end;gap:1px;min-width:0;z-index:1}
+  .bar i{display:block;width:100%;border-radius:2px 2px 0 0;opacity:.9}
+  .bar:hover i{opacity:1}
+  .labels{display:flex;gap:5px;margin-top:4px}
+  .labels span{flex:1;text-align:center;font-size:7.5px;color:var(--faint);white-space:nowrap;overflow:hidden}
+  .legend{display:flex;gap:9px;padding:0 10px 9px;font-size:8px;color:var(--faint);flex-wrap:wrap}
+  .legend span{display:inline-flex;align-items:center;gap:4px}
+  .dot{width:5px;height:5px;border-radius:50%}
+  .agents{padding:2px 10px 8px;overflow:hidden}
+  .agent{display:grid;grid-template-columns:26px minmax(96px,1.1fr) minmax(130px,1.8fr) 52px 64px 54px;gap:7px;align-items:center;padding:6px 0;border-top:1px solid rgba(255,255,255,.045);font-size:9.5px}
+  .agent:first-of-type{border-top:0}
+  .agent .pic{width:24px;height:26px;border-radius:7px;display:grid;place-items:center;background:color-mix(in srgb,var(--c) 11%,#101721);border:1px solid color-mix(in srgb,var(--c) 35%,transparent);font-size:8px;font-weight:800;color:var(--c)}
+  .agent .name{font-weight:700;color:#e2ebf7;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .agent .role{font-size:8px;color:var(--faint)}
+  .task{color:#b9c7d9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .task em{font-style:normal;color:var(--faint)}
+  .ringwrap{display:flex;align-items:center;gap:3px;font-size:8px;color:var(--faint);font-variant-numeric:tabular-nums}
+  .ring{width:11px;height:11px;border-radius:50%;background:conic-gradient(var(--c) var(--p),rgba(255,255,255,.09) 0)}
+  .cost{font-size:9px;color:#d5e2f1;font-variant-numeric:tabular-nums;text-align:right}
+  .cost small{color:var(--faint);font-size:7.5px}
+  .state{font-size:8px;font-weight:700;padding:2px 5px;border-radius:4px;text-align:center;border:1px solid var(--line);color:var(--muted)}
+  .state.run{color:#a7f3d0;border-color:rgba(52,211,153,.2);background:rgba(52,211,153,.06)}
+  .state.wait{color:#ffe2a8;border-color:rgba(245,183,78,.22);background:rgba(245,183,78,.06)}
+  .state.idle{color:#9aa9bd}
+  .right .card{padding-bottom:8px}
+  .team{padding:3px 10px 8px}
+  .person{display:flex;align-items:center;gap:7px;padding:5px 0;border-top:1px solid rgba(255,255,255,.045)}
+  .person:first-child{border-top:0}
+  .person .avatar{width:22px;height:22px;border-radius:7px;font-size:8px}
+  .person b{font-size:9.5px;display:block}
+  .person span{font-size:8px;color:var(--faint)}
+  .person .tag{margin-left:auto;font-size:8px;color:var(--faint);border:1px solid var(--line);border-radius:4px;padding:1px 4px}
+  .money{padding:3px 10px 9px}
+  .mrow{display:grid;grid-template-columns:74px 1fr 43px;gap:6px;align-items:center;font-size:8.5px;color:var(--muted);padding:3px 0}
+  .mbar{height:4px;border-radius:2px;background:rgba(255,255,255,.07);overflow:hidden}
+  .mbar i{display:block;height:100%;border-radius:2px;background:linear-gradient(90deg,var(--blue),var(--violet))}
+  .mrow b{font-size:8.5px;font-weight:600;color:#cdd9e8;text-align:right;font-variant-numeric:tabular-nums}
+  .attention{padding:3px 10px 9px;display:flex;flex-direction:column;gap:5px}
+  .alert{display:flex;align-items:flex-start;gap:6px;border:1px solid rgba(245,183,78,.2);background:rgba(245,183,78,.05);border-radius:7px;padding:5px 7px;font-size:8.5px;color:#c9bda6;line-height:1.35}
+  .alert b{color:#ffe2a8;display:block;font-size:9px}
+  .alert .glyph{width:12px;height:12px;border-radius:50%;border:1px solid rgba(245,183,78,.5);flex:0 0 12px;margin-top:1px;display:grid;place-items:center;font-size:8px;color:#ffe2a8}
+  .runs{padding:2px 10px 8px}
+  .run{display:grid;grid-template-columns:minmax(100px,1.4fr) 77px 53px 49px 58px;gap:7px;align-items:center;padding:5px 0;border-top:1px solid rgba(255,255,255,.045);font-size:9px;color:#b9c7d9}
+  .run:first-child{border-top:0}
+  .run .id{font-family:var(--mono);font-size:8px;color:var(--faint);overflow:hidden;text-overflow:ellipsis}
+  .run .ok{color:#a7f3d0}.run .warn{color:#ffe2a8}.run .bad{color:#f3a2ae}
+  .foot{font-size:8px;color:var(--faint);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:0 1px}
+  @keyframes breathe{0%,100%{opacity:.55;box-shadow:0 0 0 3px rgba(52,211,153,.12)}50%{opacity:1;box-shadow:0 0 0 4px rgba(52,211,153,.2)}}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+  @media (max-width:900px){
+    .app{grid-template-columns:1fr;height:auto}
+    .side{display:none}
+    .main{padding:11px}
+    .kpis{grid-template-columns:1fr 1fr}
+    .grid{grid-template-columns:1fr}
+    .agent{grid-template-columns:24px minmax(90px,1.2fr) minmax(110px,1.7fr) 45px 55px;font-size:9px}
+    .agent .state{display:none}
+    .runs{overflow-x:auto}
+    .foot{padding-bottom:4px}
+  }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <div class="seg" role="group" aria-label="Range">
+    <button type="button" data-range="1h" aria-pressed="true">1 hour</button>
+    <button type="button" data-range="24h" aria-pressed="false">24 hours</button>
+    <button type="button" data-range="7d" aria-pressed="false">7 days</button>
+  </div>
+  <div class="hint">Aerie Manage · read-only · estimates marked</div>
+</div>
+
+<div class="app">
+  <aside class="side">
+    <div class="brand"><span class="mark">A</span><b>Aerie</b><span>Manage</span></div>
+    <div class="over">MONITOR</div>
+    <nav class="nav">
+      <a class="on" href="#"><span class="ico"></span>Overview</a>
+      <a href="#"><span class="ico"></span>Team</a>
+      <a href="#"><span class="ico"></span>Agents</a>
+      <a href="#"><span class="ico"></span>Costs</a>
+      <a href="#"><span class="ico"></span>Runs</a>
+      <a href="#"><span class="ico"></span>Alerts</a>
+    </nav>
+    <div class="over">CONFIGURE</div>
+    <nav class="nav">
+      <a href="#"><span class="ico"></span>Budgets</a>
+      <a href="#"><span class="ico"></span>Broadcast</a>
+    </nav>
+    <div class="grow"></div>
+    <div class="owner"><span class="avatar">RM</span><div><b>Ryan Marrs</b><span>Owner · this installation</span></div></div>
+  </aside>
+
+  <main class="main">
+    <div class="head">
+      <div><h1>Operations overview</h1><p>Release squad · 5 agents · 4 clients · <span style="color:#a7f3d0">live</span></p></div>
+      <div class="right"><span class="live"><i></i>live</span><button class="btn">Export CSV</button><button class="btn">Settings</button></div>
+    </div>
+
+    <section class="kpis">
+      <div class="kpi"><div class="label">Spend this hour</div><div class="value">$0.42 <small>USD</small></div><div class="delta"><b>+12%</b> vs previous hour · $20/day budget</div></div>
+      <div class="kpi"><div class="label">Tokens</div><div class="value">203k</div><div class="delta">142k in · 61k out · 18 calls</div></div>
+      <div class="kpi"><div class="label">Active agents</div><div class="value">3 <small>/ 5</small></div><div class="delta">1 waiting · 1 paused · 1 approval</div></div>
+      <div class="kpi"><div class="label">Queue</div><div class="value">2</div><div class="delta"><b class="warn">1 blocked</b> task · 1 running</div></div>
+    </section>
+
+    <div class="grid">
+      <div class="col">
+        <section class="card">
+          <div class="ch"><h2>Spend by agent</h2><span class="sub">Last hour · reported + estimated</span></div>
+          <div class="chart">
+            <div class="plot" id="plot" aria-label="Hourly spend by agent for the last hour"></div>
+            <div class="labels" id="labels"></div>
+          </div>
+          <div class="legend">
+            <span><i class="dot" style="background:var(--blue)"></i>Planner</span>
+            <span><i class="dot" style="background:var(--violet)"></i>Implementer</span>
+            <span><i class="dot" style="background:var(--green)"></i>Verifier</span>
+            <span><i class="dot" style="background:var(--amber)"></i>Support</span>
+            <span><i class="dot" style="background:var(--rose)"></i>Security</span>
+            <span style="margin-left:auto">peak 5m · $0.08</span>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="ch"><h2>Agents</h2><span class="sub">Context is against the model window · cost is reported</span></div>
+          <div class="agents">
+            <div class="agent" style="--c:var(--blue)"><span class="pic">P</span><div><div class="name">Planner</div><div class="role">coordinator</div></div><div class="task">Splitting release audit <em>· 3 tasks</em></div><div class="ringwrap"><span class="ring" style="--c:var(--blue);--p:42%"></span>42%</div><div class="cost">$0.11<small>/h</small></div><span class="state run">running</span></div>
+            <div class="agent" style="--c:var(--violet)"><span class="pic">I</span><div><div class="name">Implementer</div><div class="role">worker</div></div><div class="task">Patching package.sh <em>· 6 files</em></div><div class="ringwrap"><span class="ring" style="--c:var(--violet);--p:61%"></span>61%</div><div class="cost">$0.18<small>/h</small></div><span class="state run">running</span></div>
+            <div class="agent" style="--c:var(--green)"><span class="pic">V</span><div><div class="name">Verifier</div><div class="role">reviewer</div></div><div class="task">Checking signatures <em>· 6/6</em></div><div class="ringwrap"><span class="ring" style="--c:var(--green);--p:28%"></span>28%</div><div class="cost">$0.07<small>/h</small></div><span class="state run">running</span></div>
+            <div class="agent" style="--c:var(--amber)"><span class="pic">S</span><div><div class="name">Support</div><div class="role">support</div></div><div class="task">Watching the queue <em>· 1 waiting</em></div><div class="ringwrap"><span class="ring" style="--c:var(--amber);--p:15%"></span>15%</div><div class="cost">$0.03<small>/h</small></div><span class="state wait">waiting</span></div>
+            <div class="agent" style="--c:var(--rose)"><span class="pic">S</span><div><div class="name">Security</div><div class="role">security</div></div><div class="task">Audit chain head <em>· intact</em></div><div class="ringwrap"><span class="ring" style="--c:var(--rose);--p:9%"></span>9%</div><div class="cost">$0.03<small>/h</small></div><span class="state idle">idle</span></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="ch"><h2>Recent runs</h2><span class="sub">Open a run to replay its trace</span></div>
+          <div class="runs">
+            <div class="run"><span>Release checklist audit</span><span class="id">run 4C2</span><span class="ok">running</span><span>42s</span><span>$0.31</span></div>
+            <div class="run"><span>Patch package.sh</span><span class="id">run 4C1</span><span class="ok">done</span><span>1m 18s</span><span>$0.22</span></div>
+            <div class="run"><span>Verify build 2.4.1</span><span class="id">run 4C0</span><span class="ok">done</span><span>36s</span><span>$0.09</span></div>
+            <div class="run"><span>Queue: customer report</span><span class="id">run 4BZ</span><span class="warn">waiting</span><span>—</span><span>$0.00</span></div>
+          </div>
+        </section>
+      </div>
+
+      <div class="col right">
+        <section class="card">
+          <div class="ch"><h2>Team</h2><span class="sub">v2 roles</span></div>
+          <div class="team">
+            <div class="person"><span class="avatar">RM</span><div><b>Ryan Marrs</b><span>owner · all agents</span></div><span class="tag">owner</span></div>
+            <div class="person"><span class="avatar" style="--c:var(--blue)">P</span><div><b>Planner</b><span>coordinator · shared</span></div><span class="tag">agent</span></div>
+            <div class="person"><span class="avatar" style="--c:var(--violet)">I</span><div><b>Implementer</b><span>worker · shared</span></div><span class="tag">agent</span></div>
+            <div class="person"><span class="avatar" style="--c:var(--green)">V</span><div><b>Verifier</b><span>reviewer · shared</span></div><span class="tag">agent</span></div>
+            <div class="person"><span class="avatar" style="--c:var(--amber)">S</span><div><b>Support</b><span>support · shared</span></div><span class="tag">agent</span></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="ch"><h2>Cost breakdown</h2><span class="sub">Last hour</span></div>
+          <div class="money">
+            <div class="mrow"><span>Planner</span><span class="mbar"><i style="width:54%"></i></span><b>$0.11</b></div>
+            <div class="mrow"><span>Implementer</span><span class="mbar"><i style="width:86%"></i></span><b>$0.18</b></div>
+            <div class="mrow"><span>Verifier</span><span class="mbar"><i style="width:33%"></i></span><b>$0.07</b></div>
+            <div class="mrow"><span>Support</span><span class="mbar"><i style="width:14%"></i></span><b>$0.03</b></div>
+            <div class="mrow"><span>Security</span><span class="mbar"><i style="width:14%"></i></span><b>$0.03</b></div>
+            <div class="mrow" style="border-top:1px solid var(--line);margin-top:4px;padding-top:5px"><span>Budget</span><span class="mbar"><i style="width:2.1%;background:var(--green)"></i></span><b>$20.00</b></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="ch"><h2>Needs attention</h2><span class="sub">1 approval</span></div>
+          <div class="attention">
+            <div class="alert"><span class="glyph">!</span><div><b>Publish 2.4.1 to staging</b>Waiting for your approval · R2 · $0.00 so far</div></div>
+            <div class="alert" style="border-color:rgba(251,113,133,.2);background:rgba(251,113,133,.045);color:#c9a6ad"><span class="glyph" style="border-color:rgba(251,113,133,.5);color:#f3a2ae">×</span><div><b style="color:#f3a2ae">Queue blocked</b>Customer report has no machine that can take work.</div></div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <div class="foot"><span><b style="color:#9aa9bd">Estimates</b> are marked; reported provider usage wins. No prompts, outputs, or secrets are shown here.</span><span>Updated 12:06:18 · 1h range · <span style="color:#a7f3d0">live</span></span></div>
+  </main>
+</div>
+
+<script>
+  const data = {
+    '1h': { bars:[[7,2,1,0,0],[9,4,2,1,0],[6,8,3,1,1],[11,12,4,1,1],[8,14,5,2,1],[12,18,6,2,1],[9,12,4,1,1],[7,10,3,1,0],[10,15,5,2,1],[13,19,6,2,1],[9,11,4,1,1],[8,12,4,1,1]], labels:['12:00','12:05','12:10','12:15','12:20','12:25','12:30','12:35','12:40','12:45','12:50','12:55'] },
+    '24h': { bars:[[22,12,3,2,1],[18,14,4,2,1],[15,10,3,1,1],[12,8,2,1,1],[10,7,2,1,0],[14,9,3,1,1],[20,15,5,2,1],[26,20,7,3,2],[31,24,8,3,2],[28,22,7,2,1],[24,18,6,2,1],[19,14,4,2,1]], labels:['1am','3am','5am','7am','9am','11am','1pm','3pm','5pm','7pm','9pm','11pm'] },
+    '7d': { bars:[[80,60,20,10,5],[95,72,24,12,6],[70,55,18,8,4],[110,84,28,14,7],[120,96,32,16,8],[105,82,26,12,6],[90,70,22,10,5]], labels:['Mon','Tue','Wed','Thu','Fri','Sat','Sun'] }
+  };
+  const colors=['var(--blue)','var(--violet)','var(--green)','var(--amber)','var(--rose)'];
+  const plot=document.getElementById('plot'), labels=document.getElementById('labels');
+  function render(range){
+    const d=data[range] || data['1h'];
+    const max=Math.max(...d.bars.map(b=>b.reduce((a,c)=>a+c,0))) || 1;
+    plot.innerHTML=''; labels.innerHTML='';
+    d.bars.forEach((segments,i)=>{
+      const col=document.createElement('div'); col.className='bar'; col.title='$'+((segments.reduce((a,c)=>a+c,0))*0.002).toFixed(2);
+      segments.forEach((v,j)=>{ if(!v) return; const s=document.createElement('i'); s.style.height=Math.max(2,(v/max*116))+'px'; s.style.background=colors[j]; col.appendChild(s); });
+      plot.appendChild(col);
+      const l=document.createElement('span'); l.textContent=d.labels[i]; labels.appendChild(l);
+    });
+    document.querySelectorAll('[data-range]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.range===range)));
+  }
+  document.querySelectorAll('[data-range]').forEach(b=>b.addEventListener('click',()=>render(b.dataset.range)));
+  render('1h');
+</script>
+</body>
+</html>

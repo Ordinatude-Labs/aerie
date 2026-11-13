@@ -5,9 +5,40 @@
 //!
 //! A history query reads the newest rows first and then reverses them, so a
 //! caller that wants the last few turns pays for those rows only.
+//!
+//! The window needs a little more than the chat path: a bounded list of the
+//! owner's conversations, one conversation by identifier, its messages, and a
+//! title update. Every read that names a conversation takes the owner as well,
+//! so a route cannot reach another owner's row by guessing an identifier.
 
 use aerie_core::{AerieError, ConversationId, Result, now_unix};
 use sqlx::{AnyPool, Row};
+
+/// One conversation as a list draws it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Summary {
+    /// The conversation identifier.
+    pub id: String,
+    /// The stored title, including whatever prefix the caller put there.
+    pub title: String,
+    /// When the conversation was created, in Unix seconds.
+    pub created_at: i64,
+    /// The newest message's time, or the creation time when there is none.
+    pub updated_at: i64,
+    /// How many messages the conversation holds.
+    pub message_count: i64,
+}
+
+/// One stored message.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Message {
+    /// `user` or `assistant`.
+    pub role: String,
+    /// What was said.
+    pub content: String,
+    /// When it was stored, in Unix seconds.
+    pub created_at: i64,
+}
 
 /// Creates a conversation for an owner and returns its identifier.
 ///
@@ -104,6 +135,192 @@ pub async fn history(
     Ok(history)
 }
 
+/// Returns the owner's conversations, newest first, bounded by `limit`.
+///
+/// Newest means the newest message, so a conversation replied to today is
+/// above one created today and left alone. A limit of zero returns no rows.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn list(pool: &AnyPool, owner_user_id: &str, limit: i64) -> Result<Vec<Summary>> {
+    list_titled(pool, owner_user_id, None, limit).await
+}
+
+/// Returns the owner's conversations whose titles start with `prefix`.
+///
+/// The prefix is a SQL `LIKE` pattern built by the caller, which is how the
+/// hub scopes a list to one bot without adding a column to the schema. A
+/// `None` prefix lists every conversation the owner has. Newest first and
+/// bounded exactly like [`list`].
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn list_titled(
+    pool: &AnyPool,
+    owner_user_id: &str,
+    prefix: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Summary>> {
+    let limit = limit.max(0);
+    // The two statements are literals so sqlx can keep its compile-time shape.
+    let rows = match prefix {
+        Some(prefix) => {
+            sqlx::query(
+                "SELECT c.id, c.title, c.created_at, \
+                        COALESCE((SELECT MAX(m.created_at) FROM messages m \
+                                  WHERE m.conversation_id = c.id), c.created_at) AS updated_at, \
+                        (SELECT COUNT(*) FROM messages m \
+                         WHERE m.conversation_id = c.id) AS message_count \
+                 FROM conversations c \
+                 WHERE c.owner_user_id = $1 AND c.title LIKE $2 ESCAPE '\\' \
+                 ORDER BY updated_at DESC, c.created_at DESC, c.id DESC LIMIT $3",
+            )
+            .bind(owner_user_id)
+            .bind(prefix)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            sqlx::query(
+                "SELECT c.id, c.title, c.created_at, \
+                        COALESCE((SELECT MAX(m.created_at) FROM messages m \
+                                  WHERE m.conversation_id = c.id), c.created_at) AS updated_at, \
+                        (SELECT COUNT(*) FROM messages m \
+                         WHERE m.conversation_id = c.id) AS message_count \
+                 FROM conversations c \
+                 WHERE c.owner_user_id = $1 \
+                 ORDER BY updated_at DESC, c.created_at DESC, c.id DESC LIMIT $2",
+            )
+            .bind(owner_user_id)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+    let mut conversations = Vec::with_capacity(rows.len());
+    for row in rows {
+        conversations.push(Summary {
+            id: row.try_get("id")?,
+            title: row.try_get("title")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+            message_count: row.try_get("message_count")?,
+        });
+    }
+    Ok(conversations)
+}
+
+/// Returns one conversation when it belongs to the owner.
+///
+/// A conversation that exists under another owner is `None`, so a caller
+/// cannot tell "not found" from "not yours".
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn get(
+    pool: &AnyPool,
+    owner_user_id: &str,
+    conversation_id: &str,
+) -> Result<Option<Summary>> {
+    let row = sqlx::query(
+        "SELECT c.id, c.title, c.created_at, \
+                COALESCE((SELECT MAX(m.created_at) FROM messages m \
+                          WHERE m.conversation_id = c.id), c.created_at) AS updated_at, \
+                (SELECT COUNT(*) FROM messages m \
+                 WHERE m.conversation_id = c.id) AS message_count \
+         FROM conversations c \
+         WHERE c.id = $1 AND c.owner_user_id = $2",
+    )
+    .bind(conversation_id)
+    .bind(owner_user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(Summary {
+        id: row.try_get("id")?,
+        title: row.try_get("title")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        message_count: row.try_get("message_count")?,
+    }))
+}
+
+/// Returns the last `limit` messages of a conversation the owner holds.
+///
+/// `None` means the conversation does not exist or belongs to another owner.
+/// The messages are oldest first, the same order [`history`] uses.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn messages(
+    pool: &AnyPool,
+    owner_user_id: &str,
+    conversation_id: &str,
+    limit: i64,
+) -> Result<Option<Vec<Message>>> {
+    if get(pool, owner_user_id, conversation_id).await?.is_none() {
+        return Ok(None);
+    }
+    let limit = limit.max(0);
+    let rows = sqlx::query(
+        "SELECT role, content, created_at FROM ( \
+             SELECT id, role, content, created_at FROM messages \
+             WHERE conversation_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 \
+         ) ORDER BY created_at ASC, id ASC",
+    )
+    .bind(conversation_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let mut messages = Vec::with_capacity(rows.len());
+    for row in rows {
+        messages.push(Message {
+            role: row.try_get("role")?,
+            content: row.try_get("content")?,
+            created_at: row.try_get("created_at")?,
+        });
+    }
+    Ok(Some(messages))
+}
+
+/// Replaces a conversation's title, when the owner holds it.
+///
+/// Returns false when the conversation is not the owner's. Nothing else about
+/// the conversation changes: this is the title a person reads, not a message.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the title is empty and
+/// [`AerieError::Storage`] when the update fails.
+pub async fn rename(
+    pool: &AnyPool,
+    owner_user_id: &str,
+    conversation_id: &str,
+    title: &str,
+) -> Result<bool> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(AerieError::Invalid(
+            "the conversation title is empty".to_owned(),
+        ));
+    }
+    let updated =
+        sqlx::query("UPDATE conversations SET title = $1 WHERE id = $2 AND owner_user_id = $3")
+            .bind(title)
+            .bind(conversation_id)
+            .bind(owner_user_id)
+            .execute(pool)
+            .await?;
+    Ok(updated.rows_affected() > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +403,96 @@ mod tests {
         let (store, owner) = store_with_owner().await;
         let id = create(store.pool(), &owner, "Chat").await.unwrap();
         assert!(append(store.pool(), &id, "system", "x", 0).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_list_is_newest_first_and_bounded() {
+        let (store, owner) = store_with_owner().await;
+        let older = create(store.pool(), &owner, "Older").await.unwrap();
+        let newer = create(store.pool(), &owner, "Newer").await.unwrap();
+        // The creation time is the same second in a fast test, so the timestamps are stated.
+        sqlx::query("UPDATE conversations SET created_at = 10 WHERE id = $1")
+            .bind(&older)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE conversations SET created_at = 20 WHERE id = $1")
+            .bind(&newer)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        append(store.pool(), &older, "user", "hello", 0)
+            .await
+            .unwrap();
+        let listed = list(store.pool(), &owner, 10).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        // The reply makes `older` the newest conversation even though it was created first.
+        assert_eq!(listed[0].id, older);
+        assert_eq!(listed[0].message_count, 1);
+        assert!(listed[0].updated_at >= 10);
+        assert_eq!(listed[1].id, newer);
+        assert_eq!(list(store.pool(), &owner, 1).await.unwrap().len(), 1);
+        assert!(list(store.pool(), &owner, 0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_title_prefix_scopes_a_list_to_one_bot() {
+        let (store, owner) = store_with_owner().await;
+        let reviewer = create(store.pool(), &owner, "Reviewer · first")
+            .await
+            .unwrap();
+        create(store.pool(), &owner, "Implementer · second")
+            .await
+            .unwrap();
+        let listed = list_titled(store.pool(), &owner, Some("Reviewer · %"), 10)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, reviewer);
+    }
+
+    #[tokio::test]
+    async fn one_owners_history_is_not_another_owners() {
+        let (store, owner) = store_with_owner().await;
+        // The store's own rows are what the scoping has to hold for: the test makes a second owner
+        // and a conversation that belongs to them.
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role, created_at) \
+             VALUES ('owner-2', 'other', 'x', 'owner', 0)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let mine = create(store.pool(), &owner, "Mine").await.unwrap();
+        let theirs = create(store.pool(), "owner-2", "Theirs").await.unwrap();
+        append(store.pool(), &theirs, "user", "secret", 0)
+            .await
+            .unwrap();
+        assert!(get(store.pool(), &owner, &theirs).await.unwrap().is_none());
+        assert!(
+            messages(store.pool(), &owner, &theirs, 10)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !rename(store.pool(), &owner, &theirs, "Stolen")
+                .await
+                .unwrap()
+        );
+        assert!(
+            rename(store.pool(), &owner, &mine, "Renamed")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            get(store.pool(), &owner, &mine)
+                .await
+                .unwrap()
+                .unwrap()
+                .title,
+            "Renamed"
+        );
+        assert!(rename(store.pool(), &owner, &mine, " ").await.is_err());
     }
 }

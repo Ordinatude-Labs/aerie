@@ -293,6 +293,23 @@ pub async fn find_unconsumed(
     ))
 }
 
+/// Returns how many approvals are usable now.
+///
+/// This is the dashboard's "approvals waiting on a person": a grant that is unused and has not
+/// expired. A consumed grant and an expired one are history, not attention.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn pending_count(pool: &AnyPool) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM approvals WHERE consumed_at IS NULL AND expires_at > $1",
+    )
+    .bind(now_unix())
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Deletes every expired approval and returns how many rows it removed.
 ///
 /// # Errors
@@ -587,6 +604,40 @@ mod tests {
         .unwrap();
         assert!(consume(&pool, &id).await.unwrap());
         assert!(!consume(&pool, &id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn pending_count_is_what_is_usable_now() {
+        let pool = pool().await;
+        let owner = crate::current_owner(&pool).await.unwrap();
+        let owner_id = owner.user_id.to_string();
+        assert_eq!(pending_count(&pool).await.unwrap(), 0);
+        let pending = issue(&pool, &master(), "m-1", "abc", &owner_id, 300)
+            .await
+            .unwrap();
+        let expired = issue(&pool, &master(), "m-1", "def", &owner_id, 300)
+            .await
+            .unwrap();
+        let consumed = issue(&pool, &master(), "m-2", "ghi", &owner_id, 300)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE approvals SET expires_at = 1 WHERE id = $1")
+            .bind(&expired)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(consume(&pool, &consumed).await.unwrap());
+        assert_eq!(pending_count(&pool).await.unwrap(), 1);
+        assert_eq!(
+            list(&pool, None)
+                .await
+                .unwrap()
+                .iter()
+                .find(|row| row.id == pending)
+                .unwrap()
+                .state,
+            ApprovalState::Pending
+        );
     }
 
     #[tokio::test]

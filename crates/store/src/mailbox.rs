@@ -532,6 +532,29 @@ pub async fn read(pool: &AnyPool, recipient: &str, limit: i64) -> Result<Vec<Mes
     rows.into_iter().map(|row| from_row(&row)).collect()
 }
 
+/// Reads the messages received since `since`, newest first, across every mailbox.
+///
+/// This is the window's map and thread read: it answers "what traffic is recent" without naming a
+/// recipient, so a message between two bots and a message to the person are both visible. It is a
+/// read and never a delivery: an expired row is skipped, and no read marks anything as seen.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn recent(pool: &AnyPool, since: i64, limit: i64) -> Result<Vec<Message>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM mailbox_messages \
+         WHERE created_at >= $1 AND (expires_at IS NULL OR expires_at > $2) \
+         ORDER BY created_at DESC, message_id DESC LIMIT $3"
+    )))
+    .bind(since)
+    .bind(now_unix())
+    .bind(limit.max(1))
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(|row| from_row(&row)).collect()
+}
+
 /// Returns the thread one message belongs to, when it exists.
 ///
 /// A reply keeps its parent's thread, and the tool uses this so a conversation is one thread even
@@ -722,6 +745,32 @@ mod tests {
         // And the prune is a write, separate from the read.
         assert_eq!(expire(store.pool(), now_unix()).await.unwrap(), 1);
         assert_eq!(thread(store.pool(), "thread-1").await.unwrap().len(), 2);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn recent_reads_across_mailboxes_and_skips_expired_rows() {
+        let store = crate::Store::open_memory().await.unwrap();
+        send(store.pool(), &message("m-1", "Builder", "build"))
+            .await
+            .unwrap();
+        send(store.pool(), &message("m-2", "human", "done"))
+            .await
+            .unwrap();
+        let mut expired = message("m-3", "Reviewer", "gone");
+        expired.ttl = Some(-1);
+        send(store.pool(), &expired).await.unwrap();
+
+        let rows = recent(store.pool(), 0, 10).await.unwrap();
+        assert_eq!(rows.len(), 2, "one recipient's mailbox is not the boundary");
+        assert_eq!(rows[0].message_id, "m-2", "newest first");
+        assert_eq!(rows[1].message_id, "m-1");
+        assert!(
+            recent(store.pool(), now_unix() + 1, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         store.close().await;
     }
 

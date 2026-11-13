@@ -311,6 +311,22 @@ pub trait Api: Send + Sync {
         model: Option<&str>,
     ) -> impl Future<Output = Result<Answered>> + Send;
 
+    /// Asks one question with the project the caller attributed the request to.
+    ///
+    /// The project is a ledger fact, not a routing input: the router already applies the project's
+    /// budget on its own path, and the configured provider answers whether or not one is named. A
+    /// fake or a caller that knows no project keeps the default, so this exists without changing
+    /// every implementation.
+    fn ask_with_project(
+        &self,
+        user_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+        _project: Option<&str>,
+    ) -> impl Future<Output = Result<Answered>> + Send {
+        self.ask(user_id, prompt, model)
+    }
+
     /// Returns one embedding vector per input.
     fn embed(
         &self,
@@ -330,12 +346,27 @@ pub trait Api: Send + Sync {
         true
     }
 
-    /// Returns the store pool for the audit rows, or `None` when the caller
-    /// keeps no audit log.
+    /// Returns the store pool for the audit rows, or `None` when the caller keeps no audit log.
     ///
     /// The default keeps a test free of a store. The listener writes a row only
     /// when the pool is present.
     fn pool(&self) -> Option<&AnyPool> {
+        None
+    }
+
+    /// Returns the live run-event feed, when this hub keeps one.
+    ///
+    /// The trace is an in-memory read the window polls; a fake or a hub with no run has none, and
+    /// the route then says so instead of inventing events.
+    fn trace(&self) -> Option<&crate::trace::TraceLog> {
+        None
+    }
+
+    /// Returns the cancellation registry for the turns this hub is running.
+    ///
+    /// A fake or a hub that runs no tool loop has none, and the stop route then says there is
+    /// nothing to stop rather than pretending a signal reached something.
+    fn cancels(&self) -> Option<&crate::cancel::Cancels> {
         None
     }
 
@@ -423,6 +454,10 @@ struct Hub {
     limiter: Limiter,
     /// The agent sessions, when an agent listener in this process owns them.
     sessions: Option<crate::session::SessionRegistry>,
+    /// The live run events a window polls while a turn is in flight.
+    trace: crate::trace::TraceLog,
+    /// The stop signals for the turns this hub is running, keyed by the run id the trace names.
+    cancels: crate::cancel::Cancels,
 }
 
 impl Hub {
@@ -439,6 +474,8 @@ impl Hub {
             data_dir,
             limiter: Limiter::new(requests_per_minute),
             sessions: None,
+            trace: crate::trace::TraceLog::new(),
+            cancels: crate::cancel::Cancels::new(),
         }
     }
 
@@ -447,7 +484,12 @@ impl Hub {
     /// The choice is recorded before the reply is returned, so a route that spends money is in the
     /// chain whether or not the provider answers. A failed audit write is a warning: the reply is
     /// not lost because the log is busy, and the provider call has its own row.
-    async fn ask_routed(&self, user_id: &str, prompt: &str) -> Result<Answered> {
+    async fn ask_routed(
+        &self,
+        user_id: &str,
+        prompt: &str,
+        project: Option<&str>,
+    ) -> Result<Answered> {
         let Some(data_dir) = self.data_dir.as_ref() else {
             return Err(AerieError::Config(
                 "a routed call needs the hub data directory, because the credential of the chosen \
@@ -486,13 +528,16 @@ impl Hub {
                     user_id,
                     provider_name: &routed.provider.name,
                     purpose: aerie_store::grants::Purpose::General,
+
                     day: &day,
                 });
             let model = routed.choice.model.clone();
             // The pool key and the provider are captured before the config is moved, because the
             // usage row names both and the key may be `None` for a provider with no pool.
             let key_id = routed.key_id.clone();
+            let call_id = routed.call_id.clone();
             let provider_id = routed.provider.id.clone();
+            let provider_name = routed.provider.name.clone();
             let provider = crate::provider::Context {
                 broker: &self.broker,
                 key: crate::broker::InstanceKey::new("api", "routed"),
@@ -505,10 +550,28 @@ impl Hub {
                 pool: &self.pool,
                 owner_user_id: user_id,
             };
+            // The row exists while the call runs, so the dashboard and the hub badge show a live
+            // estimate; the provider's report replaces it in place when the call ends. A retry is
+            // another row, because it is another call.
+            let call = UsageCall::begin(
+                &self.pool,
+                user_id,
+                None,
+                project,
+                Some(&provider_id),
+                &provider_name,
+                &model,
+                "chat",
+                &uuid::Uuid::new_v4().to_string(),
+                estimate_tokens(prompt),
+            )
+            .await;
             let result = crate::ask::ask(&context, None, prompt.to_owned()).await;
             let (reply, usage) = match result {
                 Ok(answer) => answer,
                 Err(error) => {
+                    call.finish_without_report(&self.pool, failure_status(&error))
+                        .await;
                     // A provider refusing the key is the pool's question, not the person's: quarantine
                     // this key for a quarter of an hour and try another. Any other failure is the
                     // caller's, and is returned with the sentence the provider gave.
@@ -523,6 +586,7 @@ impl Hub {
                     return Err(error);
                 }
             };
+            call.finish(&self.pool, usage, "done").await;
             // What the pool key spent, for the cap the next selection reads and the bill a person
             // can add up per key. A failed write is a warning: the reply is not lost because the
             // ledger is busy, and the provider call has its own audit row.
@@ -543,6 +607,7 @@ impl Hub {
                 if let Err(error) = aerie_store::provider_keys::record(
                     &self.pool,
                     key_id,
+                    call_id.as_deref(),
                     &aerie_store::provider_keys::Spend {
                         provider_id: &provider_id,
                         model: &model,
@@ -585,51 +650,17 @@ impl Hub {
         Err(last_error
             .unwrap_or_else(|| AerieError::Busy("the provider keys were all tried".to_owned())))
     }
-}
 
-impl Api for Hub {
-    async fn caller_for_token(&self, token: &str) -> Result<Option<Caller>> {
-        let Some(verified) = aerie_store::api_keys::verify(&self.pool, token).await? else {
-            return Ok(None);
-        };
-        let project = aerie_store::projects::project_of_key(&self.pool, &verified.key_id).await?;
-        Ok(Some(Caller {
-            key_id: verified.key_id,
-            user_id: verified.user_id,
-            models: verified.models,
-            machines: verified.machines,
-            project,
-            admin: verified.admin,
-        }))
-    }
-
-    fn allow_request(&self, key_id: &str) -> bool {
-        self.limiter.allow(key_id)
-    }
-
-    async fn caller_for_loopback(&self) -> Result<Option<Caller>> {
-        // The owner is the account the window acts as. A hub with no owner has nobody to attribute
-        // a local request to, so the answer is `None` and the route refuses (ADR 0032).
-        let Ok(owner) = aerie_store::bootstrap::current_owner(&self.pool).await else {
-            return Ok(None);
-        };
-        Ok(Some(Caller {
-            // No key row exists, so the limiter is given a bucket of its own. It is not a key and
-            // is not stored anywhere; the user id is what makes two accounts distinct.
-            key_id: format!("{LOOPBACK_KEY_ID}:{}", owner.user_id),
-            user_id: owner.user_id.to_string(),
-            // A local window is the owner at a terminal: no model list, no machine list, and no
-            // project budget narrow it.
-            models: Vec::new(),
-            machines: Vec::new(),
-            project: None,
-            admin: false,
-        }))
-    }
-
-    async fn ask(&self, user_id: &str, prompt: &str, model: Option<&str>) -> Result<Answered> {
+    /// Answers with the configured provider, attributing the call to `project` when it is known.
+    async fn ask_configured(
+        &self,
+        user_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Answered> {
         if model == Some(crate::route::AUTO) {
-            return self.ask_routed(user_id, prompt).await;
+            return self.ask_routed(user_id, prompt, project).await;
         }
         let Some(configured) = self.config.as_ref() else {
             return Err(AerieError::Config(
@@ -682,12 +713,96 @@ impl Api for Hub {
             pool: &self.pool,
             owner_user_id: user_id,
         };
-        let (reply, usage) = crate::ask::ask(&context, None, prompt.to_owned()).await?;
+        let call = UsageCall::begin(
+            &self.pool,
+            user_id,
+            None,
+            project,
+            provider_row.as_ref().map(|row| row.id.as_str()),
+            provider_row.as_ref().map_or("", |row| row.name.as_str()),
+            &config_model,
+            "chat",
+            &uuid::Uuid::new_v4().to_string(),
+            estimate_tokens(prompt),
+        )
+        .await;
+        let (reply, usage) = match crate::ask::ask(&context, None, prompt.to_owned()).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                call.finish_without_report(&self.pool, failure_status(&error))
+                    .await;
+                return Err(error);
+            }
+        };
+        call.finish(&self.pool, usage, "done").await;
         Ok(Answered {
             reply,
             usage,
             model: config_model,
         })
+    }
+}
+
+impl Api for Hub {
+    async fn caller_for_token(&self, token: &str) -> Result<Option<Caller>> {
+        let Some(verified) = aerie_store::api_keys::verify(&self.pool, token).await? else {
+            return Ok(None);
+        };
+        let project = aerie_store::projects::project_of_key(&self.pool, &verified.key_id).await?;
+        Ok(Some(Caller {
+            key_id: verified.key_id,
+            user_id: verified.user_id,
+            models: verified.models,
+            machines: verified.machines,
+            project,
+            admin: verified.admin,
+        }))
+    }
+
+    fn allow_request(&self, key_id: &str) -> bool {
+        self.limiter.allow(key_id)
+    }
+
+    fn trace(&self) -> Option<&crate::trace::TraceLog> {
+        Some(&self.trace)
+    }
+
+    fn cancels(&self) -> Option<&crate::cancel::Cancels> {
+        Some(&self.cancels)
+    }
+
+    async fn caller_for_loopback(&self) -> Result<Option<Caller>> {
+        // The owner is the account the window acts as. A hub with no owner has nobody to attribute
+        // a local request to, so the answer is `None` and the route refuses (ADR 0032).
+        let Ok(owner) = aerie_store::bootstrap::current_owner(&self.pool).await else {
+            return Ok(None);
+        };
+        Ok(Some(Caller {
+            // No key row exists, so the limiter is given a bucket of its own. It is not a key and
+            // is not stored anywhere; the user id is what makes two accounts distinct.
+            key_id: format!("{LOOPBACK_KEY_ID}:{}", owner.user_id),
+            user_id: owner.user_id.to_string(),
+            // A local window is the owner at a terminal: no model list, no machine list, and no
+            // project budget narrow it.
+            models: Vec::new(),
+            machines: Vec::new(),
+            project: None,
+            admin: false,
+        }))
+    }
+
+    async fn ask(&self, user_id: &str, prompt: &str, model: Option<&str>) -> Result<Answered> {
+        self.ask_configured(user_id, prompt, model, None).await
+    }
+
+    async fn ask_with_project(
+        &self,
+        user_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Answered> {
+        self.ask_configured(user_id, prompt, model, project).await
     }
 
     fn model(&self) -> &str {
@@ -1064,182 +1179,26 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     };
     let path = target.split('?').next().unwrap_or(target);
     let headers: Vec<&str> = lines.collect();
-    let origin = allowed_origin(header_value(&headers, "origin"), &options.allow_origins);
-
-    if path == FEDERATION_PATH {
-        if method != "POST" {
-            return method_not_allowed("use POST for a peer message");
-        }
-        return federation_message(state.pool(), raw, end).await;
-    }
-    if path == crate::setup::PATH {
-        return setup(state, method, &headers, raw, end, options).await;
-    }
-    if path == RENAME_PATH {
-        if method != "POST" {
-            return method_not_allowed("use POST to rename the installation");
-        }
-        return rename(state, raw, end, peer).await;
-    }
-    if path == crate::provider_config::PATH {
-        return providers_route(state, method, raw, end, options, peer).await;
-    }
-    if path == crate::provider_config::MODELS_PATH {
-        return provider_models_route(state, method, raw, end, options, peer).await;
-    }
-    if path == crate::provider_config::ROLES_PATH {
-        return provider_roles_route(state, method, raw, end, peer).await;
-    }
-    if path == crate::model_choice::PATH {
-        return model_choice_route(state, method, target, raw, end, peer).await;
-    }
-    if path == PROJECT_FIT_PATH {
-        return project_fit_route(state, method, raw, end, peer).await;
-    }
-    if path == crate::privileges::PATH || path == crate::privileges::REVOKE_PATH {
-        return privileges_route(state, method, path, raw, end, peer).await;
-    }
-    if path == crate::packs::PATH {
-        return packs_route(state, method, raw, end, peer).await;
-    }
-    if path == crate::workspace::BOTS
-        || path == crate::workspace::BOT_PERMISSIONS
-        || path == crate::workspace::COMPUTER
-        || path == crate::workspace::APPEARANCE
-        || path == crate::workspace::BOT_WORKSPACE
-        || path == crate::workspace::BOT_NETWORK
-        || path == crate::workspace::SCHEDULES
-        || path == crate::workspace::MESSAGES
-        || path == crate::workspace::VAULT
-        || path == crate::workspace::TEAMS
-        || path == crate::workspace::NETWORK
-        || path == crate::profile::PATH
-        || path == crate::routine::PATH
-        || path == crate::board::PATH
-        || path == crate::squad::PATH
-        || path == crate::lab::PATH
-        || path == crate::shared_workspace::PATH
-    {
-        return workspace_route(state, method, path, target, raw, end, options, peer).await;
-    }
-    if let Some(name) = path.strip_prefix(WINDOW_PATH_PREFIX) {
-        if method != "GET" {
-            return method_not_allowed("the window's view is read only");
-        }
-        return window_view(state, name, peer).await;
-    }
-    if path.starts_with("/admin/") {
-        // One write, and it is not the surface changing its mind: adding a provider needs a setup
-        // token issued at the hub's own terminal, so the browser is still not trusted with the
-        // decision on its own (ADR 0021).
-        let write = path == crate::admin_api::PROVIDERS && method == "POST";
-        if !write && method != "GET" {
-            return method_not_allowed("the admin surface is read only; use the command line");
-        }
-        return admin(state, method, path, &headers, raw, end, options, peer).await;
-    }
-    if let Some(name) = path.strip_prefix(crate::hooks::PING_PREFIX) {
-        if method != "POST" {
-            return method_not_allowed("use POST for a ping");
-        }
-        return ping(state, name, &headers, raw, end, options, peer).await;
-    }
-    if let Some(name) = path.strip_prefix(crate::hooks::PATH_PREFIX) {
-        if method != "POST" {
-            return method_not_allowed("use POST for a hook");
-        }
-        return hook(state, name, &headers, raw, end, options).await;
-    }
-    if path == HEALTH_PATH {
-        if method != "GET" {
-            return method_not_allowed("use GET for the health check");
-        }
-        return json_response(200, &json!({"status": "ok"}));
-    }
-    if path == QUEUE_PATH || path.starts_with(QUEUE_ITEM_PREFIX) {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        // The whole target, because the conversation of a read travels in its query string and
-        // `path` has already had it removed.
-        let mut response = queue(state, method, target, &headers, raw, end, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
+    let origin =
+        allowed_origin(header_value(&headers, "origin"), &options.allow_origins).map(str::to_owned);
+    let request = Incoming {
+        method,
+        path,
+        target,
+        headers: &headers,
+        raw,
+        end,
+        options,
+        peer,
+        origin,
+    };
+    if let Some(response) = setup_route(state, &request).await {
         return response;
     }
-    if path == CHAT_PATH {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = chat(state, method, &headers, raw, end, peer, options).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
+    if let Some(response) = window_route(state, &request).await {
         return response;
     }
-    if path == EMBEDDINGS_PATH {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = embeddings(state, method, &headers, raw, end, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
-        return response;
-    }
-    if path == SECRET_REQUEST_PATH {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = secret_request(state, &headers, raw, end, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
-        return response;
-    }
-    if let Some(id) = path.strip_prefix(SECRET_LEASE_PATH_PREFIX) {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = secret_state(state, id, &headers, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
-        return response;
-    }
-    if let Some(id) = path.strip_prefix(APPROVAL_PATH_PREFIX) {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = approval(state, id, &headers, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
-        return response;
-    }
-    if path == MODELS_PATH || path.starts_with(MODEL_PATH_PREFIX) {
-        if method == "OPTIONS" {
-            return preflight(origin);
-        }
-        let mut response = models(state, method, path, &headers, peer).await;
-        if let Some(origin) = origin {
-            response
-                .headers
-                .push(("Access-Control-Allow-Origin", origin.to_owned()));
-        }
+    if let Some(response) = openai_route(state, &request).await {
         return response;
     }
     if path.starts_with("/v1/") {
@@ -1249,6 +1208,439 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         return method_not_allowed("use GET for the user interface");
     }
     serve_static(path, options).await
+}
+
+/// One parsed request, so the route groups take one argument instead of nine.
+struct Incoming<'a> {
+    method: &'a str,
+    path: &'a str,
+    target: &'a str,
+    headers: &'a [&'a str],
+    raw: &'a [u8],
+    end: usize,
+    options: &'a Options,
+    peer: SocketAddr,
+    origin: Option<String>,
+}
+
+/// The setup, provider, pack, and policy routes.
+async fn setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path == FEDERATION_PATH {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST for a peer message"));
+        }
+        return Some(federation_message(state.pool(), request.raw, request.end).await);
+    }
+    if request.path == crate::setup::PATH {
+        return Some(
+            setup(
+                state,
+                request.method,
+                request.headers,
+                request.raw,
+                request.end,
+                request.options,
+            )
+            .await,
+        );
+    }
+    if request.path == RENAME_PATH {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST to rename the installation"));
+        }
+        return Some(rename(state, request.raw, request.end, request.peer).await);
+    }
+    if request.path == crate::management::PATH {
+        return Some(management_route(state, request).await);
+    }
+    provider_setup_route(state, request).await
+}
+
+/// The provider, model, pack, and policy routes.
+async fn provider_setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path == crate::provider_config::PATH {
+        return Some(
+            providers_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.options,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::provider_config::MODELS_PATH {
+        return Some(
+            provider_models_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.options,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::provider_config::ROLES_PATH {
+        return Some(
+            provider_roles_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::provider_config::KEYS_PATH {
+        return Some(
+            provider_keys_route(
+                state,
+                request.method,
+                request.target,
+                request.raw,
+                request.end,
+                request.options,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::model_choice::PATH {
+        return Some(
+            model_choice_route(
+                state,
+                request.method,
+                request.target,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == PROJECT_FIT_PATH {
+        return Some(
+            project_fit_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::privileges::PATH || request.path == crate::privileges::REVOKE_PATH {
+        return Some(
+            privileges_route(
+                state,
+                request.method,
+                request.path,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::packs::PATH {
+        return Some(
+            packs_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    None
+}
+
+/// The manager switches, which need a store before they can answer.
+async fn management_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(
+            ApiErrorCode::NotFound,
+            "this hub has no management switches",
+        );
+    };
+    let answer = crate::management::answer(
+        pool,
+        request.method,
+        request.headers,
+        request.raw.get(request.end..).unwrap_or_default(),
+        request.peer,
+    )
+    .await;
+    json_response(answer.status, &answer.body)
+}
+
+/// The window, workspace, conversation, admin, and hook routes.
+async fn window_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if is_workspace_path(request.path) {
+        return Some(
+            workspace_route(
+                state,
+                request.method,
+                request.path,
+                request.target,
+                request.raw,
+                request.end,
+                request.options,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if request.path == crate::conversations::PATH
+        || request.path.starts_with(crate::conversations::ITEM_PREFIX)
+    {
+        return Some(conversations_route(state, request).await);
+    }
+    window_control_route(state, request).await
+}
+
+/// The window control, admin, hook, and health routes.
+async fn window_control_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path == CANCEL_PATH {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST to stop a turn"));
+        }
+        return Some(cancel_turn(state, request.raw, request.end, request.peer).await);
+    }
+    if let Some(name) = request.path.strip_prefix(WINDOW_PATH_PREFIX) {
+        if request.method != "GET" {
+            return Some(method_not_allowed("the window's view is read only"));
+        }
+        return Some(window_view(state, name, request.target, request.peer).await);
+    }
+    if request.path.starts_with("/admin/") {
+        return Some(admin_route(state, request).await);
+    }
+    hook_route(state, request).await
+}
+
+/// The hook and health routes.
+async fn hook_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if let Some(name) = request.path.strip_prefix(crate::hooks::PING_PREFIX) {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST for a ping"));
+        }
+        return Some(
+            ping(
+                state,
+                name,
+                request.headers,
+                request.raw,
+                request.end,
+                request.options,
+                request.peer,
+            )
+            .await,
+        );
+    }
+    if let Some(name) = request.path.strip_prefix(crate::hooks::PATH_PREFIX) {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST for a hook"));
+        }
+        return Some(
+            hook(
+                state,
+                name,
+                request.headers,
+                request.raw,
+                request.end,
+                request.options,
+            )
+            .await,
+        );
+    }
+    if request.path == HEALTH_PATH {
+        if request.method != "GET" {
+            return Some(method_not_allowed("use GET for the health check"));
+        }
+        return Some(json_response(200, &json!({"status": "ok"})));
+    }
+    None
+}
+
+/// The admin surface, whose only write is adding a provider with a setup token.
+async fn admin_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+    // One write, and it is not the surface changing its mind: adding a provider needs a setup
+    // token issued at the hub's own terminal, so the browser is still not trusted with the
+    // decision on its own (ADR 0021).
+    let write = request.path == crate::admin_api::PROVIDERS && request.method == "POST";
+    if !write && request.method != "GET" {
+        return method_not_allowed("the admin surface is read only; use the command line");
+    }
+    admin(
+        state,
+        request.method,
+        request.path,
+        request.headers,
+        request.raw,
+        request.end,
+        request.options,
+        request.peer,
+    )
+    .await
+}
+
+/// The stored conversations, which are the one write on the window prefix.
+async fn conversations_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no conversation store");
+    };
+    let answer = crate::conversations::answer(
+        pool,
+        request.method,
+        request.target,
+        request.raw.get(request.end..).unwrap_or_default(),
+        request.peer,
+    )
+    .await;
+    json_response(answer.status, &answer.body)
+}
+
+/// The OpenAI-compatible and secret routes, each carrying the caller's CORS origin.
+async fn openai_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path == QUEUE_PATH || request.path.starts_with(QUEUE_ITEM_PREFIX) {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = queue(
+            state,
+            request.method,
+            request.target,
+            request.headers,
+            request.raw,
+            request.end,
+            request.peer,
+        )
+        .await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    if request.path == CHAT_PATH {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = chat(
+            state,
+            request.method,
+            request.headers,
+            request.raw,
+            request.end,
+            request.peer,
+            request.options,
+        )
+        .await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    if request.path == EMBEDDINGS_PATH {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = embeddings(
+            state,
+            request.method,
+            request.headers,
+            request.raw,
+            request.end,
+            request.peer,
+        )
+        .await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    secret_route(state, request).await
+}
+
+/// The secret, approval, and model routes.
+async fn secret_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path == SECRET_REQUEST_PATH {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = secret_request(
+            state,
+            request.headers,
+            request.raw,
+            request.end,
+            request.peer,
+        )
+        .await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    if let Some(id) = request.path.strip_prefix(SECRET_LEASE_PATH_PREFIX) {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = secret_state(state, id, request.headers, request.peer).await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    if let Some(id) = request.path.strip_prefix(APPROVAL_PATH_PREFIX) {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = approval(state, id, request.headers, request.peer).await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    if request.path == MODELS_PATH || request.path.starts_with(MODEL_PATH_PREFIX) {
+        if request.method == "OPTIONS" {
+            return Some(preflight(request.origin.as_deref()));
+        }
+        let response = models(
+            state,
+            request.method,
+            request.path,
+            request.headers,
+            request.peer,
+        )
+        .await;
+        return Some(with_origin(response, request.origin.as_deref()));
+    }
+    None
+}
+
+/// Adds the caller's origin to a response that a browser is allowed to read.
+fn with_origin(mut response: Response, origin: Option<&str>) -> Response {
+    if let Some(origin) = origin {
+        response
+            .headers
+            .push(("Access-Control-Allow-Origin", origin.to_owned()));
+    }
+    response
+}
+
+/// Whether a path belongs to the window's workspace module.
+fn is_workspace_path(path: &str) -> bool {
+    [
+        crate::workspace::BOTS,
+        crate::workspace::BOT_PERMISSIONS,
+        crate::workspace::COMPUTER,
+        crate::workspace::APPEARANCE,
+        crate::workspace::BOT_WORKSPACE,
+        crate::workspace::BOT_NETWORK,
+        crate::workspace::SCHEDULES,
+        crate::workspace::MESSAGES,
+        crate::workspace::RECENT_MESSAGES,
+        crate::workspace::VAULT,
+        crate::workspace::TEAMS,
+        crate::workspace::NETWORK,
+        crate::profile::PATH,
+        crate::routine::PATH,
+        crate::board::PATH,
+        crate::squad::PATH,
+        crate::lab::PATH,
+        crate::shared_workspace::PATH,
+    ]
+    .contains(&path)
 }
 
 /// Returns the desktop session identifier when the request targets the desktop route.
@@ -2076,6 +2468,14 @@ async fn open_desktop(
 /// where the authority is a person's.
 pub const WINDOW_PATH_PREFIX: &str = "/window/";
 
+/// The one window write: the stop control while a turn is in flight.
+///
+/// It grants nothing and reaches no decision. It names a run, or the current one, and sets that
+/// turn's cooperative stop signal. The peer must be loopback and the hub must have an owner, so a
+/// machine with no owner yet cannot be told to stop work by a stranger. It is deliberately under
+/// the `/window/` prefix but matched before the read-only view, whose `GET` rule it does not obey.
+pub const CANCEL_PATH: &str = "/window/cancel";
+
 /// The route that changes what the installation calls itself.
 ///
 /// The name is drawn in a title and a navigation bar and nothing else: it grants no permission and
@@ -2084,15 +2484,84 @@ pub const WINDOW_PATH_PREFIX: &str = "/window/";
 /// machine. The peer must be loopback, which is where the window that runs this hub already is.
 pub const RENAME_PATH: &str = "/rename";
 
+async fn cancel_turn<A: Api>(state: &A, raw: &[u8], end: usize, peer: SocketAddr) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "only the window on this machine can stop a turn",
+        );
+    }
+    // The owner is the authority here, not a key and not a bot token. A hub with no owner has no
+    // person the stop could be attributed to, and its answer is the same refusal the window's reads
+    // give. This route is not reachable as a tool: it is not in the catalogue and needs no key.
+    match state.caller_for_loopback().await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                ApiErrorCode::PolicyDenied,
+                "only the owner at this machine can stop a turn",
+            );
+        }
+        Err(error) => {
+            tracing::error!(%error, "cannot read the owner for a stop request");
+            return error_response(
+                ApiErrorCode::PolicyDenied,
+                "the owner could not be read, so the turn was not stopped",
+            );
+        }
+    }
+    let run_id = match stop_target(raw.get(end..).unwrap_or_default()) {
+        Ok(run_id) => run_id,
+        Err(message) => return error_response(ApiErrorCode::InvalidRequest, message),
+    };
+    let Some(cancels) = state.cancels() else {
+        return error_response(
+            ApiErrorCode::NotFound,
+            "this hub is not running a turn it can stop",
+        );
+    };
+    match cancels.cancel(run_id.as_deref()) {
+        Some(stopped) => json_response(200, &json!({ "cancelled": true, "run_id": stopped })),
+        None => error_response(
+            ApiErrorCode::NotFound,
+            match run_id {
+                Some(id) => format!("{id} is not a turn that is running"),
+                None => "no turn is running".to_owned(),
+            },
+        ),
+    }
+}
+
+/// Reads the optional run id from a stop request.
+///
+/// An empty body, or an empty `run_id`, means "the current turn": the window's normal call. A body
+/// that is not a JSON object with a string `run_id` is a mistake worth naming rather than a stop
+/// that silently lands on the wrong run.
+fn stop_target(body: &[u8]) -> std::result::Result<Option<String>, &'static str> {
+    if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "the stop request is not JSON")?;
+    match value.get("run_id") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(id)) if id.trim().is_empty() => Ok(None),
+        Some(serde_json::Value::String(id)) => Ok(Some(id.trim().to_owned())),
+        Some(_) => Err("run_id has to be a string"),
+    }
+}
+
 /// Answers the window's read-only view of one surface.
 ///
 /// The name is one of the admin reads — `status`, `teams`, `secrets`, `machines`, `desktops`,
 /// `jobs`, `audit`, `captures` — and the answer is the one the admin surface builds, so the two
 /// cannot disagree. `machine` is the exception: it is this computer's machine with the live session
-/// counted, which the admin surface cannot answer because it has no sessions. Nothing here writes:
-/// the admin surface's one write is not reachable through this prefix, and a `GET` is the only
-/// method the caller accepts.
-async fn window_view<A: Api>(state: &A, name: &str, peer: SocketAddr) -> Response {
+/// counted, which the admin surface cannot answer because it has no sessions. `trace` is the live
+/// run-event feed, which is process state rather than a store read; `?since=<id>` asks for the
+/// events after the last one the window drew. Nothing here writes: the admin surface's one write is
+/// not reachable through this prefix, and a `GET` is the only method the caller accepts. The one
+/// write under `/window/` is [`CANCEL_PATH`], and it is matched before this read-only prefix.
+async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAddr) -> Response {
     if !peer.ip().is_loopback() {
         return error_response(
             ApiErrorCode::PolicyDenied,
@@ -2104,32 +2573,99 @@ async fn window_view<A: Api>(state: &A, name: &str, peer: SocketAddr) -> Respons
     if name.is_empty() || name.contains('/') {
         return error_response(ApiErrorCode::NotFound, "no such window surface");
     }
+    if name == "trace" {
+        return window_trace(state, target);
+    }
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no window surface");
     };
-    // The machine on this computer is the one surface that is not an admin read: the fleet list says
-    // which machines exist, and this says which of them this window can reach now, which needs the
-    // live sessions the admin surface does not have.
+    if name == "usage" || name == "overview" || name == "runs" {
+        return window_usage(pool, name, target).await;
+    }
     if name == "machine" {
-        return match crate::admin_api::local_machine(pool, state.sessions()).await {
-            Ok(answer) => json_response(answer.status, &answer.body),
-            Err(error) => {
-                tracing::error!(%error, "the machine read failed");
-                error_response(ApiErrorCode::Internal, "the read failed")
-            }
-        };
+        return window_machine(pool, state).await;
     }
-    // The security checklist is a read of the store and the data directory, not an admin read: it
-    // names the key method, which is a fact about this process's directory rather than a row.
     if name == "checklist" {
-        return match crate::checklist::snapshot(pool, state.data_dir()).await {
-            Ok(body) => json_response(200, &body),
-            Err(error) => {
-                tracing::error!(%error, "the security checklist failed");
-                error_response(ApiErrorCode::Internal, "the read failed")
-            }
-        };
+        return window_checklist(pool, state).await;
     }
+    window_admin(pool, name, state).await
+}
+
+/// The live run-event feed, which is process state rather than a store read.
+fn window_trace<A: Api>(state: &A, target: &str) -> Response {
+    let Some(trace) = state.trace() else {
+        return error_response(ApiErrorCode::NotFound, "this hub keeps no live trace");
+    };
+    let since = match query_value(path_query(target), "since") {
+        None => 0,
+        Some(value) => match value.parse::<u64>() {
+            Ok(id) => id,
+            Err(_) => {
+                return error_response(ApiErrorCode::InvalidRequest, "since is not an event id");
+            }
+        },
+    };
+    json_response(200, &trace.since(since))
+}
+
+/// The manager's usage surfaces, which are absent while the dashboard is off.
+async fn window_usage(pool: &sqlx::AnyPool, name: &str, target: &str) -> Response {
+    let settings = match aerie_store::management::read(pool).await {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::error!(%error, "the management settings failed");
+            return error_response(ApiErrorCode::Internal, "the read failed");
+        }
+    };
+    if !settings.dashboard_enabled {
+        return error_response(ApiErrorCode::NotFound, "the manager dashboard is off");
+    }
+    let (range, from, to) = match usage_range(path_query(target)) {
+        Ok(range) => range,
+        Err(message) => return error_response(ApiErrorCode::InvalidRequest, message),
+    };
+    if name == "usage" {
+        let group = query_value(path_query(target), "group").unwrap_or("agent");
+        if !["agent", "model", "provider", "user", "project", "hour"].contains(&group) {
+            return error_response(
+                ApiErrorCode::InvalidRequest,
+                "group is agent, model, provider, user, project, or hour",
+            );
+        }
+    }
+    match usage_read(pool, name, path_query(target), &range, from, to).await {
+        Ok(body) => json_response(200, &body),
+        Err(error) => {
+            tracing::error!(%error, name, "the usage read failed");
+            error_response(ApiErrorCode::Internal, "the read failed")
+        }
+    }
+}
+
+/// This computer's machine with the live session counted.
+async fn window_machine<A: Api>(pool: &sqlx::AnyPool, state: &A) -> Response {
+    match crate::admin_api::local_machine(pool, state.sessions()).await {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => {
+            tracing::error!(%error, "the machine read failed");
+            error_response(ApiErrorCode::Internal, "the read failed")
+        }
+    }
+}
+
+/// The security checklist, which reads the store and the data directory.
+async fn window_checklist<A: Api>(pool: &sqlx::AnyPool, state: &A) -> Response {
+    match crate::checklist::snapshot(pool, state.data_dir()).await {
+        Ok(body) => json_response(200, &body),
+        Err(error) => {
+            tracing::error!(%error, "the security checklist failed");
+            error_response(ApiErrorCode::Internal, "the read failed")
+        }
+    }
+}
+
+/// One of the admin surface's read-only views.
+async fn window_admin<A: Api>(pool: &sqlx::AnyPool, name: &str, state: &A) -> Response {
     let path = format!("/admin/{name}");
     let running = state
         .running_provider()
@@ -2142,6 +2678,181 @@ async fn window_view<A: Api>(state: &A, name: &str, peer: SocketAddr) -> Respons
             error_response(ApiErrorCode::Internal, "the read failed")
         }
     }
+}
+
+/// Resolves the dashboard range query to a half-open Unix interval.
+fn usage_range(query: &str) -> std::result::Result<(String, i64, i64), &'static str> {
+    let range = query_value(query, "range").unwrap_or("1h");
+    let seconds = match range {
+        "1h" => 3_600,
+        "24h" => 86_400,
+        "7d" => 604_800,
+        _ => return Err("range is 1h, 24h, or 7d"),
+    };
+    let to = aerie_core::now_unix();
+    Ok((range.to_owned(), to.saturating_sub(seconds), to))
+}
+
+/// Renders one totals row in the shape every consumer uses.
+fn usage_totals_json(totals: &aerie_store::usage_events::Totals) -> serde_json::Value {
+    serde_json::json!({
+        "calls": totals.calls,
+        "input_tokens": totals.input_tokens,
+        "output_tokens": totals.output_tokens,
+        "tokens": totals.tokens(),
+        "cost_micros": totals.cost_micros,
+        "unpriced_calls": totals.unpriced_calls,
+    })
+}
+
+/// Renders one grouped row.
+fn usage_groups_json(groups: &[aerie_store::usage_events::GroupBucket]) -> serde_json::Value {
+    serde_json::Value::Array(
+        groups
+            .iter()
+            .map(|group| {
+                serde_json::json!({
+                    "key": group.key,
+                    "totals": usage_totals_json(&group.totals),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Reads the ledger for the dashboard's Overview and Costs surfaces.
+async fn usage_read(
+    pool: &sqlx::AnyPool,
+    name: &str,
+    query: &str,
+    range: &str,
+    from: i64,
+    to: i64,
+) -> aerie_core::Result<serde_json::Value> {
+    let totals = aerie_store::usage_events::totals(pool, from, to).await?;
+    if name == "runs" {
+        let runs = aerie_store::usage_events::by_run(pool, from, to, 100).await?;
+        let rows = runs
+            .iter()
+            .map(|run| {
+                serde_json::json!({
+                    "run_id": run.run_id,
+                    "synthetic": run.synthetic,
+                    "bot_id": run.bot_id,
+                    "model": run.model,
+                    "provider": run.provider,
+                    "calls": run.calls,
+                    "input_tokens": run.input_tokens,
+                    "output_tokens": run.output_tokens,
+                    "tokens": run.input_tokens.saturating_add(run.output_tokens),
+                    "cost_micros": run.cost_micros,
+                    "unpriced_calls": run.unpriced_calls,
+                    "unpriced": run.unpriced,
+                    "started_at": run.started_at,
+                    "finished_at": run.finished_at,
+                    "status": run.status,
+                })
+            })
+            .collect::<Vec<_>>();
+        return Ok(serde_json::json!({
+            "range": range,
+            "from": from,
+            "to": to,
+            "runs": serde_json::Value::Array(rows),
+        }));
+    }
+    if name == "usage" {
+        let group = query_value(query, "group").unwrap_or("agent");
+        let groups = match group {
+            "agent" => aerie_store::usage_events::by_agent(pool, from, to).await?,
+            "model" => aerie_store::usage_events::by_model(pool, from, to).await?,
+            "provider" => aerie_store::usage_events::by_provider(pool, from, to).await?,
+            "user" => aerie_store::usage_events::by_user(pool, from, to).await?,
+            "project" => aerie_store::usage_events::by_project(pool, from, to).await?,
+            "hour" => {
+                let hours = aerie_store::usage_events::by_hour(pool, from, to).await?;
+                let buckets = hours
+                    .iter()
+                    .map(|hour| {
+                        serde_json::json!({
+                            "hour": hour.hour,
+                            "totals": usage_totals_json(&hour.totals),
+                        })
+                    })
+                    .collect();
+                return Ok(serde_json::json!({
+                    "range": range,
+                    "from": from,
+                    "to": to,
+                    "group": group,
+                    "totals": usage_totals_json(&totals),
+                    "buckets": serde_json::Value::Array(buckets),
+                }));
+            }
+            _ => {
+                return Err(aerie_core::AerieError::Invalid(
+                    "group is agent, model, provider, user, project, or hour".to_owned(),
+                ));
+            }
+        };
+        return Ok(serde_json::json!({
+            "range": range,
+            "from": from,
+            "to": to,
+            "group": group,
+            "totals": usage_totals_json(&totals),
+            "groups": usage_groups_json(&groups),
+        }));
+    }
+    let hours = aerie_store::usage_events::by_hour(pool, from, to).await?;
+    let agents = aerie_store::usage_events::by_agent(pool, from, to).await?;
+    let active = aerie_store::usage_events::active(pool).await?;
+    // The queue and the approvals are the two counts the overview's attention area promises. Both
+    // are reads of tables the hub already keeps; a failed read is zero here rather than a failed
+    // dashboard, and the caller can tell an empty queue from an unreadable one by the read's error.
+    let queue_depth = match aerie_store::bootstrap::current_owner(pool).await {
+        Ok(owner) => {
+            let owner_id = owner.user_id.to_string();
+            aerie_store::message_queue::waiting_for(pool, &owner_id)
+                .await
+                .unwrap_or(0)
+        }
+        Err(_) => 0,
+    };
+    let approvals_pending = aerie_store::approvals::pending_count(pool)
+        .await
+        .unwrap_or(0);
+    let active_json = active
+        .iter()
+        .map(|event| {
+            serde_json::json!({
+                "id": event.id,
+                "run_id": event.run_id,
+                "bot_id": event.bot_id,
+                "model": event.model,
+                "input_tokens": event.input_tokens,
+                "output_tokens": event.output_tokens,
+                "cost_micros": event.cost_micros,
+                "estimated": event.estimated,
+                "started_at": event.started_at,
+                "status": event.status,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "range": range,
+        "from": from,
+        "to": to,
+        "totals": usage_totals_json(&totals),
+        "hours": hours.iter().map(|hour| serde_json::json!({
+            "hour": hour.hour,
+            "totals": usage_totals_json(&hour.totals),
+        })).collect::<Vec<_>>(),
+        "agents": usage_groups_json(&agents),
+        "active": serde_json::Value::Array(active_json),
+        "queue_depth": queue_depth,
+        "approvals_pending": approvals_pending,
+    }))
 }
 
 /// Answers a rename.
@@ -2197,6 +2908,21 @@ async fn workspace_route<A: Api>(
         return method_not_allowed("use GET or POST");
     }
     let body = (method == "POST").then(|| raw.get(end..).unwrap_or_default());
+    if let Some(response) = workspace_bot_route(state, pool, path, target, body, options).await {
+        return response;
+    }
+    workspace_other_route(pool, method, path, target, body, options).await
+}
+
+/// The bot, message, team, and network paths.
+async fn workspace_bot_route<A: Api>(
+    state: &A,
+    pool: &sqlx::AnyPool,
+    path: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    options: &Options,
+) -> Option<Response> {
     let answer = if path == crate::workspace::BOTS {
         crate::workspace::bots(pool, options.data_dir.as_deref(), body).await
     } else if path == crate::workspace::BOT_PERMISSIONS {
@@ -2205,7 +2931,10 @@ async fn workspace_route<A: Api>(
         crate::workspace::bot_network(pool, body.unwrap_or_default()).await
     } else if path == crate::workspace::BOT_WORKSPACE {
         let Some(data_dir) = options.data_dir.as_deref() else {
-            return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
+            return Some(error_response(
+                ApiErrorCode::NotFound,
+                "this hub has no data directory",
+            ));
         };
         crate::workspace::bot_workspace(pool, data_dir, body.unwrap_or_default()).await
     } else if path == crate::workspace::APPEARANCE {
@@ -2220,7 +2949,36 @@ async fn workspace_route<A: Api>(
         .await
     } else if path == crate::workspace::SCHEDULES {
         crate::workspace::schedules(pool, body).await
-    } else if path == crate::profile::PATH {
+    } else if path == crate::workspace::MESSAGES {
+        crate::workspace::messages(pool, query_of(target), body).await
+    } else if path == crate::workspace::RECENT_MESSAGES {
+        crate::workspace::recent_messages(pool, query_of(target)).await
+    } else if path == crate::workspace::TEAMS {
+        crate::workspace::teams(pool, body).await
+    } else if path == crate::workspace::NETWORK {
+        let Some(data_dir) = options.data_dir.as_deref() else {
+            return Some(error_response(
+                ApiErrorCode::NotFound,
+                "this hub has no data directory",
+            ));
+        };
+        crate::workspace::network(pool, data_dir, body).await
+    } else {
+        return None;
+    };
+    Some(answer_response(answer))
+}
+
+/// The profile, board, routine, lab, and shared-workspace paths, and the vault fallback.
+async fn workspace_other_route(
+    pool: &sqlx::AnyPool,
+    method: &str,
+    path: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    options: &Options,
+) -> Response {
+    let answer = if path == crate::profile::PATH {
         crate::profile::answer(pool, body).await
     } else if path == crate::board::PATH {
         crate::board::answer(pool, target, body).await
@@ -2237,29 +2995,26 @@ async fn workspace_route<A: Api>(
         crate::shared_workspace::answer(pool, target).await
     } else if path == crate::routine::PATH {
         crate::routine::answer(pool, body).await
-    } else if path == crate::workspace::MESSAGES {
-        let query = target.split_once('?').map_or("", |(_, query)| query);
-        crate::workspace::messages(pool, query, body).await
-    } else if path == crate::workspace::TEAMS {
-        // Teams need no data directory: a team is rows, and nothing about it is sealed.
-        crate::workspace::teams(pool, body).await
-    } else if path == crate::workspace::NETWORK {
-        // The network seals a credential and opens one, so it needs the data directory.
-        let Some(data_dir) = options.data_dir.as_deref() else {
-            return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
-        };
-        crate::workspace::network(pool, data_dir, body).await
     } else {
         let Some(data_dir) = options.data_dir.as_deref() else {
             return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
         };
-        let query = target.split_once('?').map_or("", |(_, query)| query);
-        crate::workspace::vault(pool, data_dir, query, body).await
+        crate::workspace::vault(pool, data_dir, query_of(target), body).await
     };
+    answer_response(answer)
+}
+
+/// Maps one module answer to a response.
+fn answer_response(answer: Result<crate::admin_api::Answer>) -> Response {
     match answer {
         Ok(answer) => json_response(answer.status, &answer.body),
         Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
     }
+}
+
+/// The query string of a target, or the empty string.
+fn query_of(target: &str) -> &str {
+    target.split_once('?').map_or("", |(_, query)| query)
 }
 
 /// Answers the pack route: what is installed, and the three acts that install, approve, and enable.
@@ -2345,6 +3100,48 @@ async fn providers_route<A: Api>(
         return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
     };
     match crate::provider_config::update(pool, data_dir, raw.get(end..).unwrap_or_default()).await {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
+/// Answers the provider key-pool route.
+///
+/// The key value is write-only: a read returns labels, states, caps, and usage; a write accepts a
+/// credential and seals it before the row exists. Loopback only, like the provider route it extends.
+async fn provider_keys_route<A: Api>(
+    state: &A,
+    method: &str,
+    target: &str,
+    raw: &[u8],
+    end: usize,
+    options: &Options,
+    peer: SocketAddr,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "provider keys are managed from the machine the hub runs on",
+        );
+    }
+    if method != "GET" && method != "POST" {
+        return method_not_allowed("use GET or POST for provider keys");
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no providers");
+    };
+    let Some(data_dir) = options.data_dir.as_deref() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
+    };
+    match crate::provider_config::keys(
+        pool,
+        data_dir,
+        method,
+        target,
+        raw.get(end..).unwrap_or_default(),
+    )
+    .await
+    {
         Ok(answer) => json_response(answer.status, &answer.body),
         Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
     }
@@ -2955,6 +3752,7 @@ async fn hook<A: Api>(
 async fn tools_turn<A: Api>(
     state: &A,
     data_dir: Option<&std::path::Path>,
+    user_id: &str,
     project: Option<&str>,
     destination: &Destination,
     bot_name: Option<&str>,
@@ -3013,6 +3811,25 @@ async fn tools_turn<A: Api>(
     if config.validate().is_err() {
         return None;
     }
+    let provider_row = aerie_store::providers::by_base_url(pool, &destination.base_url)
+        .await
+        .ok()
+        .flatten();
+    // One running row for the whole turn: the loop may ask the model several times, and the person
+    // watching sees one task. Its final numbers are the aggregated report the loop returns.
+    let call = UsageCall::begin(
+        pool,
+        user_id,
+        Some(&bot.id),
+        project,
+        provider_row.as_ref().map(|row| row.id.as_str()),
+        provider_row.as_ref().map_or("", |row| row.name.as_str()),
+        &config.model,
+        "chat",
+        &uuid::Uuid::new_v4().to_string(),
+        messages_input_estimate(&messages),
+    )
+    .await;
     let delegation = aerie_store::settings::subtask_delegation(pool)
         .await
         .unwrap_or(true);
@@ -3040,37 +3857,329 @@ async fn tools_turn<A: Api>(
         tools: crate::tools::catalogue(),
         executor,
         pool: Some(pool),
+        // The live feed the window reads while this turn runs. The actor is the bot that owns the
+        // turn, so every event can be attributed without the window guessing from a colour.
+        trace: state
+            .trace()
+            .map(|log| crate::trace::TraceSink::new(log, &bot.name)),
+        // The stop control: a token this turn can be interrupted through, and the registry the
+        // window's `/window/cancel` write reads. The loop publishes the token under its run id.
+        cancel: state.cancels().map(|_| crate::cancel::Cancel::new()),
+        cancels: state.cancels(),
+        key_id: destination.key_id.as_deref(),
     };
     match tool_loop.run(messages).await {
-        Ok(turn) => Some(Response {
-            status: 200,
-            content_type: "application/json",
-            // The shape the OpenAI route returns, because the window parses this as one: a completion
-            // with one choice and no usage of its own, since the loop does not add up what the
-            // provider reported.
-            body: serde_json::to_vec(&serde_json::json!({
-                "model": config.model,
-                "choices": [{
-                    "index": 0,
-                    "message": { "role": "assistant", "content": turn.content },
-                    "finish_reason": "stop",
-                }],
-                // What the assistant did on the way, under our own key so an OpenAI client ignores it:
-                // a reply that says "done" without saying what was done is one nobody can check.
-                "aerie": {
-                    "calls": turn.calls.iter().map(|call| serde_json::json!({
-                        "tool": call.tool,
-                        "action": call.action,
-                        "decision": call.decision,
-                    })).collect::<Vec<_>>(),
-                },
-            }))
-            .unwrap_or_default(),
-            headers: Vec::new(),
-            events: None,
-            stream: None,
-        }),
-        Err(error) => Some(error_response(ApiErrorCode::PolicyDenied, error.message())),
+        Ok(turn) => {
+            call.finish(pool, turn.usage, "done").await;
+            // The turn may have asked the model several times; the key's ledger gets the whole
+            // turn once, under the model it was routed to. This is what the daily and monthly caps
+            // read for bot turns, which used to leave the pool's usage at zero.
+            if let (Some(key_id), Some(provider_row)) =
+                (destination.key_id.as_deref(), provider_row.as_ref())
+            {
+                let day = crate::cli::utc_day(aerie_core::now_unix());
+                let input = i64::try_from(turn.usage.input_tokens).unwrap_or(i64::MAX);
+                let output = i64::try_from(turn.usage.output_tokens).unwrap_or(i64::MAX);
+                let cost = aerie_store::prices::cost_micros(
+                    pool,
+                    &provider_row.id,
+                    &config.model,
+                    input,
+                    output,
+                )
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+                if let Err(error) = aerie_store::provider_keys::record(
+                    pool,
+                    key_id,
+                    destination.call_id.as_deref(),
+                    &aerie_store::provider_keys::Spend {
+                        provider_id: &provider_row.id,
+                        model: &config.model,
+                        day: &day,
+                        input_tokens: input,
+                        output_tokens: output,
+                        cost_micros: cost,
+                    },
+                )
+                .await
+                {
+                    tracing::warn!(%error, "cannot record a provider key's usage");
+                }
+            }
+            Some(Response {
+                status: 200,
+                content_type: "application/json",
+                // The shape the OpenAI route returns, because the window parses this as one: a completion
+                // with one choice and no usage of its own, since the loop does not add up what the
+                // provider reported.
+                body: serde_json::to_vec(&serde_json::json!({
+                    "model": config.model,
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": turn.content },
+                        "finish_reason": "stop",
+                    }],
+                    // What the assistant did on the way, under our own key so an OpenAI client ignores it:
+                    // a reply that says "done" without saying what was done is one nobody can check.
+                    "aerie": {
+                        "calls": turn.calls.iter().map(|call| serde_json::json!({
+                            "tool": call.tool,
+                            "action": call.action,
+                            "decision": call.decision,
+                        })).collect::<Vec<_>>(),
+                    },
+                }))
+                .unwrap_or_default(),
+                headers: Vec::new(),
+                events: None,
+                stream: None,
+            })
+        }
+        Err(error) => {
+            maybe_quarantine(pool, destination.key_id.as_deref(), &error).await;
+            call.finish_without_report(pool, failure_status(&error))
+                .await;
+            // A stop is not a refusal: the client has to be able to tell the two apart, or a
+            // person who pressed Stop would be shown a policy message and a prompt removed from
+            // their conversation.
+            let code = if crate::cancel::is_cancelled(&error) {
+                ApiErrorCode::Cancelled
+            } else {
+                ApiErrorCode::PolicyDenied
+            };
+            Some(error_response(code, error.message()))
+        }
+    }
+}
+
+/// One model call in the usage ledger, from its running estimate to its reported finish.
+///
+/// The row is written when the call starts, so the dashboard's active list and the hub badge show a
+/// live number. [`finish`](Self::finish) updates that same row rather than adding a second one; a
+/// start that could not be written falls back to one final row, so a busy ledger never loses the
+/// spend and never duplicates it either.
+/// Quarantines a pool key after a provider refusal, and records it.
+///
+/// 401 and 403 mean the credential is not accepted; a 429 is a pace problem. Only the chosen key is
+/// quarantined, never the pool. The provider's own key has no key id and is untouched.
+async fn maybe_quarantine(pool: &sqlx::AnyPool, key_id: Option<&str>, error: &AerieError) {
+    let Some(key_id) = key_id else {
+        return;
+    };
+    let text = error.message();
+    let (seconds, reason) = if text.contains("HTTP 401") {
+        (crate::route::quarantine_seconds("401"), "401")
+    } else if text.contains("HTTP 403") {
+        (crate::route::quarantine_seconds("403"), "403")
+    } else if text.contains("HTTP 429") {
+        (crate::route::quarantine_seconds("429"), "429")
+    } else {
+        return;
+    };
+    if let Err(error) = aerie_store::provider_keys::quarantine(pool, key_id, seconds, reason).await
+    {
+        tracing::warn!(%error, "cannot quarantine a provider key");
+        return;
+    }
+    let _ = aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "provider.key.auto_quarantine",
+        &serde_json::json!({"key_id": key_id, "reason": reason, "seconds": seconds}),
+    )
+    .await;
+}
+
+struct UsageCall {
+    /// The running row's identifier, or `None` when the start write failed.
+    id: Option<String>,
+    run_id: String,
+    user_id: String,
+    bot_id: Option<String>,
+    project_id: Option<String>,
+    provider_id: Option<String>,
+    provider: String,
+    model: String,
+    kind: String,
+    started_at: i64,
+    estimated_input: i64,
+}
+
+/// The token estimate the ledger stores before a provider reports.
+///
+/// The same rule the router and the context meter use: four bytes to a token, rounded up. It is
+/// marked `estimated` on the row, so a reader never mistakes it for a provider's count.
+fn estimate_tokens(text: &str) -> i64 {
+    aerie_store::routing::limits_for(text).input_tokens
+}
+
+/// The input estimate for a tool turn, summed over the conversation it sends.
+fn messages_input_estimate(messages: &[aerie_llm::ChatMessage]) -> i64 {
+    messages
+        .iter()
+        .map(|message| {
+            let content = match message {
+                aerie_llm::ChatMessage::System { content }
+                | aerie_llm::ChatMessage::User { content }
+                | aerie_llm::ChatMessage::Assistant { content, .. }
+                | aerie_llm::ChatMessage::Tool { content, .. } => content,
+            };
+            estimate_tokens(content)
+        })
+        .fold(0_i64, i64::saturating_add)
+}
+
+/// The state a failed call takes: a policy refusal is `refused`, anything else is `failed`.
+fn failure_status(error: &AerieError) -> &'static str {
+    match error {
+        AerieError::PolicyDenied(_) => "refused",
+        _ => "failed",
+    }
+}
+
+impl UsageCall {
+    /// Writes the running row and returns the handle that finishes it.
+    #[allow(clippy::too_many_arguments)]
+    async fn begin(
+        pool: &sqlx::AnyPool,
+        user_id: &str,
+        bot_id: Option<&str>,
+        project_id: Option<&str>,
+        provider_id: Option<&str>,
+        provider: &str,
+        model: &str,
+        kind: &str,
+        run_id: &str,
+        estimated_input: i64,
+    ) -> Self {
+        let started_at = aerie_core::now_unix();
+        let new = aerie_store::usage_events::New {
+            run_id: Some(run_id),
+            task_id: None,
+            conversation_id: None,
+            bot_id,
+            user_id: Some(user_id),
+            project_id,
+            provider_id,
+            provider,
+            model,
+            kind,
+            input_tokens: estimated_input,
+            output_tokens: 0,
+            cost_micros: 0,
+            estimated: true,
+            started_at,
+            finished_at: None,
+            status: "running",
+        };
+        let id = match aerie_store::usage_events::record(pool, &new).await {
+            Ok(row) => Some(row.id),
+            Err(error) => {
+                tracing::warn!(%error, "cannot record a running model call in the usage ledger");
+                None
+            }
+        };
+        Self {
+            id,
+            run_id: run_id.to_owned(),
+            user_id: user_id.to_owned(),
+            bot_id: bot_id.map(str::to_owned),
+            project_id: project_id.map(str::to_owned),
+            provider_id: provider_id.map(str::to_owned),
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            kind: kind.to_owned(),
+            started_at,
+            estimated_input,
+        }
+    }
+
+    /// Replaces the estimate with the provider's report, in the same row.
+    async fn finish(&self, pool: &sqlx::AnyPool, usage: aerie_llm::TokenUsage, status: &str) {
+        let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+        let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+        let cost = match self.provider_id.as_deref() {
+            Some(provider_id) => {
+                aerie_store::prices::cost_micros(pool, provider_id, &self.model, input, output)
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
+        self.write(
+            pool,
+            input,
+            output,
+            cost.unwrap_or(0),
+            cost.is_none(),
+            status,
+        )
+        .await;
+    }
+
+    /// Ends a call that failed before reporting usage, keeping its running row.
+    ///
+    /// The input estimate stays, the output is zero, and the cost is unknown rather than invented.
+    async fn finish_without_report(&self, pool: &sqlx::AnyPool, status: &str) {
+        self.write(pool, self.estimated_input, 0, 0, true, status)
+            .await;
+    }
+
+    /// Updates the running row, or writes one final row when the start could not be written.
+    async fn write(
+        &self,
+        pool: &sqlx::AnyPool,
+        input: i64,
+        output: i64,
+        cost_micros: i64,
+        estimated: bool,
+        status: &str,
+    ) {
+        let finished_at = Some(aerie_core::now_unix());
+        if let Some(id) = &self.id {
+            let finish = aerie_store::usage_events::Finish {
+                input_tokens: input,
+                output_tokens: output,
+                cost_micros,
+                estimated,
+                status,
+                finished_at,
+            };
+            match aerie_store::usage_events::finish(pool, id, &finish).await {
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot finish a model call in the usage ledger");
+                    return;
+                }
+            }
+        }
+        let new = aerie_store::usage_events::New {
+            run_id: Some(&self.run_id),
+            task_id: None,
+            conversation_id: None,
+            bot_id: self.bot_id.as_deref(),
+            user_id: Some(&self.user_id),
+            project_id: self.project_id.as_deref(),
+            provider_id: self.provider_id.as_deref(),
+            provider: &self.provider,
+            model: &self.model,
+            kind: &self.kind,
+            input_tokens: input,
+            output_tokens: output,
+            cost_micros,
+            estimated,
+            started_at: self.started_at,
+            finished_at,
+            status,
+        };
+        if let Err(error) = aerie_store::usage_events::record(pool, &new).await {
+            tracing::warn!(%error, "cannot record a model call in the usage ledger");
+        }
     }
 }
 
@@ -3313,6 +4422,7 @@ async fn chat<A: Api>(
             let forwarded = tools_turn(
                 state,
                 options.data_dir.as_deref(),
+                &caller.user_id,
                 project.as_deref(),
                 &destination,
                 bot.as_deref(),
@@ -3349,7 +4459,7 @@ async fn chat<A: Api>(
         if let Err(response) = machine_scope(&caller, headers) {
             return response;
         }
-        turn(state, &caller.user_id, body).await
+        turn(state, &caller.user_id, project.as_deref(), body).await
     };
     let user_id = caller.user_id.as_str();
     if let Some(row) = row {
@@ -4363,7 +5473,7 @@ async fn models<A: Api>(
 }
 
 /// Runs the work for one authenticated chat request.
-async fn turn<A: Api>(state: &A, user_id: &str, body: &[u8]) -> Response {
+async fn turn<A: Api>(state: &A, user_id: &str, project: Option<&str>, body: &[u8]) -> Response {
     if body.len() > MAX_BODY_BYTES {
         return too_large_response();
     }
@@ -4385,7 +5495,7 @@ async fn turn<A: Api>(state: &A, user_id: &str, body: &[u8]) -> Response {
     // A routed turn does not know which model will answer until it has answered, so the reply
     // names the model that did rather than the one the hub is configured with.
     match state
-        .ask(user_id, &prompt, requested_model(body).as_deref())
+        .ask_with_project(user_id, &prompt, requested_model(body).as_deref(), project)
         .await
     {
         Ok(answered) => {
@@ -4677,6 +5787,10 @@ struct Destination {
     base_url: String,
     /// The key to send. It is the configured provider's or the routed row's, never the client's.
     key: String,
+    /// The pool key that supplied the credential, when one did.
+    key_id: Option<String>,
+    /// The reserved rolling-minute slot that this turn completes, when a pool key was used.
+    call_id: Option<String>,
     /// The model the provider is asked for, or `None` to send the client's own choice.
     ///
     /// It is `Some` only for `auto`, where the hub chose and the client's word is not a model name.
@@ -4684,9 +5798,6 @@ struct Destination {
     /// exist, and a hub that rewrote one would answer with a different model under a name the client
     /// did not ask for.
     model: Option<String>,
-    /// The pool key that will make the call, when the destination is a routed one. `None` means the
-    /// configured provider's own credential, which has no second key to try.
-    key_id: Option<String>,
 }
 
 /// Returns the destination a pass-through request goes to, or the refusal.
@@ -4722,8 +5833,9 @@ async fn destination<A: Api>(
             Ok(routed) => Ok(Destination {
                 base_url: routed.config.base_url.clone(),
                 key: routed.config.api_key.expose().to_owned(),
+                key_id: routed.key_id.clone(),
+                call_id: routed.call_id.clone(),
                 model: Some(routed.config.model.clone()),
-                key_id: routed.key_id,
             }),
             Err(AerieError::PolicyDenied(message)) => {
                 Err(error_response(ApiErrorCode::PolicyDenied, message))
@@ -4735,8 +5847,9 @@ async fn destination<A: Api>(
         Some((base_url, key)) => Ok(Destination {
             base_url: base_url.to_owned(),
             key: key.to_owned(),
-            model: None,
             key_id: None,
+            call_id: None,
+            model: None,
         }),
         None => Err(error_response(
             ApiErrorCode::Internal,
@@ -5401,6 +6514,10 @@ mod tests {
         project: Option<String>,
         /// True when this fake trusts a loopback peer as the owner (ADR 0032).
         loopback: bool,
+        /// The live feed, when a test reads the window's trace route.
+        trace: Option<crate::trace::TraceLog>,
+        /// The stop registry, when a test calls the window's cancel route.
+        cancels: Option<crate::cancel::Cancels>,
     }
 
     /// A provider endpoint on loopback that [`crate::provider::call`] can reach.
@@ -5421,6 +6538,8 @@ mod tests {
                 usage: aerie_llm::TokenUsage::default(),
                 project: None,
                 loopback: false,
+                trace: None,
+                cancels: None,
             }
         }
     }
@@ -5518,6 +6637,10 @@ mod tests {
             })
         }
 
+        fn cancels(&self) -> Option<&crate::cancel::Cancels> {
+            self.cancels.as_ref()
+        }
+
         fn model(&self) -> &str {
             "test-model"
         }
@@ -5532,6 +6655,10 @@ mod tests {
 
         fn pool(&self) -> Option<&AnyPool> {
             self.pool.as_ref()
+        }
+
+        fn trace(&self) -> Option<&crate::trace::TraceLog> {
+            self.trace.as_ref()
         }
     }
 
@@ -7249,6 +8376,8 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         let options = Arc::new(canonical_options(Options::default()).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
@@ -7442,6 +8571,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_window_reads_the_trace_after_an_id_and_refuses_a_bad_one() {
+        // The route is a read of process state, not a store read, and `since` is the last event the
+        // window drew. A malformed id is refused rather than silently treated as zero.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let trace = crate::trace::TraceLog::with_capacity(16);
+        let run = trace.start_run("bot-1");
+        trace.model_asked(&run, "bot-1");
+        trace.tool_started(&run, "bot-1", "read_file", "notes.txt");
+        trace.tool_finished(&run, "bot-1", "read_file", "notes.txt", "allowed", "R0");
+        trace.finish_run(&run, "bot-1");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = Fake::with_reply("unused");
+        state.pool = Some(store.pool().clone());
+        state.trace = Some(trace);
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
+
+        let (status, body) = send(address, &head("GET", "/window/trace", None, 0), b"").await;
+        assert_eq!(status, 200, "{body}");
+        let events = body["events"].as_array().unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["kind"], "run.started");
+        assert_eq!(events[2]["action"], "notes.txt");
+        assert_eq!(body["truncated"], false);
+        assert!(body["run_id"].is_null(), "the run finished: {body}");
+
+        // Only what came after the id, in order.
+        let (status, body) =
+            send(address, &head("GET", "/window/trace?since=3", None, 0), b"").await;
+        assert_eq!(status, 200, "{body}");
+        let events = body["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["id"], 4);
+        assert_eq!(events[1]["id"], 5);
+        assert_eq!(events[1]["kind"], "run.finished");
+
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/trace?since=not-a-number", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn the_window_view_refuses_a_write_and_an_unknown_surface() {
         let (store, address) = window_listener().await;
         let (status, body) = send(address, &head("POST", "/window/teams", None, 0), b"").await;
@@ -7456,17 +8637,314 @@ mod tests {
         store.close().await;
     }
 
+    #[tokio::test]
+    async fn the_window_runs_route_is_gated_and_groups_by_run() {
+        let (store, address) = window_listener().await;
+        let owner = aerie_store::bootstrap::current_owner(store.pool())
+            .await
+            .unwrap();
+        let owner_id = owner.user_id.to_string();
+        let now = aerie_core::now_unix();
+        // One run with two calls, one call with no run, and one call still running.
+        for (run_id, started_at, status, input, cost) in [
+            (Some("run-1"), now - 20, "done", 100_i64, 10_i64),
+            (Some("run-1"), now - 19, "done", 200, 20),
+            (None, now - 18, "done", 30, 0),
+        ] {
+            let event = aerie_store::usage_events::New {
+                run_id,
+                task_id: None,
+                conversation_id: None,
+                bot_id: Some("bot-1"),
+                user_id: Some(&owner_id),
+                project_id: Some("acme"),
+                provider_id: Some("provider-1"),
+                provider: "main",
+                model: "qwen",
+                kind: "chat",
+                input_tokens: input,
+                output_tokens: 1,
+                cost_micros: cost,
+                estimated: cost == 0,
+                started_at,
+                finished_at: Some(started_at + 1),
+                status,
+            };
+            aerie_store::usage_events::record(store.pool(), &event)
+                .await
+                .unwrap();
+        }
+        let running = aerie_store::usage_events::New {
+            run_id: Some("run-2"),
+            task_id: None,
+            conversation_id: None,
+            bot_id: Some("bot-1"),
+            user_id: Some(&owner_id),
+            project_id: None,
+            provider_id: None,
+            provider: "main",
+            model: "qwen",
+            kind: "chat",
+            input_tokens: 1_000,
+            output_tokens: 0,
+            cost_micros: 0,
+            estimated: true,
+            started_at: now - 2,
+            finished_at: None,
+            status: "running",
+        };
+        aerie_store::usage_events::record(store.pool(), &running)
+            .await
+            .unwrap();
+
+        // The route does not exist until the manager enables the dashboard, like the overview.
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/runs?range=24h", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 404, "{body}");
+
+        aerie_store::management::change(
+            store.pool(),
+            aerie_store::management::Action::DashboardOn,
+            None,
+            &owner_id,
+        )
+        .await
+        .unwrap();
+
+        // The two attention counts come from the queue and the approvals tables.
+        aerie_store::message_queue::enqueue(store.pool(), "conv-1", &owner_id, "waiting")
+            .await
+            .unwrap();
+        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        aerie_store::approvals::issue(
+            store.pool(),
+            &aerie_store::MasterKey::from_bytes([7u8; 32]),
+            "m-1",
+            "abc",
+            &owner_id,
+            300,
+        )
+        .await
+        .unwrap();
+
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/overview?range=24h", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["queue_depth"], 1, "{body}");
+        assert_eq!(body["approvals_pending"], 1, "{body}");
+        assert_eq!(body["active"].as_array().unwrap().len(), 1);
+        assert_eq!(body["active"][0]["run_id"], "run-2");
+
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/runs?range=24h", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let runs = body["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 3, "{body}");
+        let run = runs.iter().find(|run| run["run_id"] == "run-1").unwrap();
+        assert_eq!(run["calls"], 2);
+        assert_eq!(run["input_tokens"], 300);
+        assert_eq!(run["status"], "done");
+        assert_eq!(run["synthetic"], false);
+        let single = runs.iter().find(|run| run["synthetic"] == true).unwrap();
+        assert_eq!(single["calls"], 1);
+        assert_eq!(single["unpriced"], true);
+        let running = runs.iter().find(|run| run["run_id"] == "run-2").unwrap();
+        assert_eq!(running["status"], "running");
+        assert!(running["finished_at"].is_null());
+
+        // A range that is not one the dashboard serves is refused, not guessed.
+        let (status, _) = send(
+            address,
+            &head("GET", "/window/runs?range=30m", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 400);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_usage_call_moves_one_row_from_running_to_done_or_failed() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let call = UsageCall::begin(
+            store.pool(),
+            "owner",
+            Some("bot-1"),
+            Some("acme"),
+            None,
+            "main",
+            "qwen",
+            "chat",
+            "run-done",
+            100,
+        )
+        .await;
+        let active = aerie_store::usage_events::active(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].run_id.as_deref(), Some("run-done"));
+        assert_eq!(active[0].input_tokens, 100);
+        assert!(active[0].estimated);
+        assert_eq!(active[0].project_id.as_deref(), Some("acme"));
+
+        call.finish(
+            store.pool(),
+            aerie_llm::TokenUsage {
+                input_tokens: 120,
+                output_tokens: 30,
+            },
+            "done",
+        )
+        .await;
+        assert!(
+            aerie_store::usage_events::active(store.pool())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let rows = aerie_store::usage_events::for_run(store.pool(), "run-done")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the estimate is replaced, not added to");
+        assert_eq!(rows[0].status, "done");
+        assert_eq!(rows[0].input_tokens, 120);
+        assert_eq!(rows[0].output_tokens, 30);
+        assert_eq!(rows[0].bot_id.as_deref(), Some("bot-1"));
+
+        let failed = UsageCall::begin(
+            store.pool(),
+            "owner",
+            Some("bot-1"),
+            None,
+            None,
+            "main",
+            "qwen",
+            "chat",
+            "run-failed",
+            50,
+        )
+        .await;
+        failed.finish_without_report(store.pool(), "failed").await;
+        let rows = aerie_store::usage_events::for_run(store.pool(), "run-failed")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "a failed call keeps its row");
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(rows[0].input_tokens, 50, "the estimate stays");
+        assert!(rows[0].estimated);
+        store.close().await;
+    }
+
     #[test]
     fn the_window_view_is_loopback_only() {
         // The refusal is the peer address, and it happens before the store is touched, so a remote
-        // caller cannot read the fleet through the window's prefix.
+        // caller cannot read the fleet or the live trace through the window's prefix.
         let remote: SocketAddr = "192.0.2.10:40000".parse().unwrap();
         let fake = Fake::with_reply("unused");
-        let response = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
-            .unwrap()
-            .block_on(window_view(&fake, "status", remote));
+            .unwrap();
+        let response = runtime.block_on(window_view(&fake, "status", "", remote));
         assert_eq!(response.status, 403);
+        let response = runtime.block_on(window_view(&fake, "trace", "", remote));
+        assert_eq!(response.status, 403);
+    }
+
+    #[tokio::test]
+    async fn the_window_stops_the_current_turn_and_a_named_one() {
+        // The stop is a loopback write with no key and no tool: it reads the owner the window
+        // already is, and sets the token the loop published for the turn.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let cancels = crate::cancel::Cancels::new();
+        let token = crate::cancel::Cancel::new();
+        cancels.register("run-7", token.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = Fake::with_reply("unused");
+        state.pool = Some(store.pool().clone());
+        state.loopback = true;
+        state.cancels = Some(cancels);
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
+
+        // An empty body means the current turn.
+        let (status, body) = send(address, &head("POST", CANCEL_PATH, None, 0), b"").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["cancelled"], true);
+        assert_eq!(body["run_id"], "run-7");
+        assert!(token.is_cancelled());
+
+        // Naming the run that already ran is not a stop of the next one.
+        let unknown = br#"{"run_id":"nope"}"#;
+        let (status, body) = send(
+            address,
+            &head("POST", CANCEL_PATH, None, unknown.len()),
+            unknown,
+        )
+        .await;
+        assert_eq!(status, 404, "{body}");
+
+        // A read is not a stop.
+        let (status, body) = send(address, &head("GET", CANCEL_PATH, None, 0), b"").await;
+        assert_eq!(status, 405, "{body}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_window_stop_is_loopback_and_owner_only() {
+        // A remote peer is refused before the registry is read, and a hub with no owner has nobody
+        // whose stop could be attributed, so it is refused too.
+        let remote: SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let mut fake = Fake::with_reply("unused");
+        fake.cancels = Some(crate::cancel::Cancels::new());
+        let response = cancel_turn(&fake, b"", 0, remote).await;
+        assert_eq!(response.status, 403);
+
+        let response = cancel_turn(&fake, b"", 0, peer()).await;
+        assert_eq!(
+            response.status, 403,
+            "a hub with no owner cannot be stopped by a loopback peer"
+        );
+
+        // With an owner but no turn, the answer is that nothing is running.
+        let mut owned = Fake::with_reply("unused");
+        owned.loopback = true;
+        let response = cancel_turn(&owned, b"", 0, peer()).await;
+        assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn a_stop_target_is_the_current_turn_unless_a_run_is_named() {
+        assert_eq!(stop_target(b"").unwrap(), None);
+        assert_eq!(stop_target(b"  \r\n").unwrap(), None);
+        assert_eq!(stop_target(b"{}").unwrap(), None);
+        assert_eq!(
+            stop_target(br#"{"run_id":"run-3"}"#).unwrap(),
+            Some("run-3".to_owned())
+        );
+        assert_eq!(
+            stop_target(br#"{"run_id":"  "}"#).unwrap(),
+            None,
+            "an empty name means the current turn"
+        );
+        assert!(stop_target(b"not json").is_err());
+        assert!(stop_target(br#"{"run_id":3}"#).is_err());
     }
 
     #[tokio::test]
@@ -7715,6 +9193,8 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8479,6 +9959,8 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8596,6 +10078,8 @@ mod tests {
             usage,
             project: Some(project.to_owned()),
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8657,6 +10141,8 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: Some("acme".to_owned()),
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8851,6 +10337,8 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8918,6 +10406,8 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9145,6 +10635,8 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9229,6 +10721,8 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9279,6 +10773,8 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9323,6 +10819,8 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9574,6 +11072,8 @@ mod tests {
             usage: aerie_llm::TokenUsage::default(),
             project: None,
             loopback: false,
+            trace: None,
+            cancels: None,
         });
         let options = Options {
             ui_dir: None,
@@ -10191,5 +11691,51 @@ mod tests {
         ));
         assert!(!memory_enabled(br#"{"aerie":{"memory":false}}"#));
         assert!(memory_enabled(br#"{"aerie":{"memory":true}}"#));
+    }
+
+    #[test]
+    fn a_usage_range_is_a_half_open_window() {
+        let (range, from, to) = usage_range("range=1h").expect("a known range");
+        assert_eq!(range, "1h");
+        assert_eq!(to - from, 3_600);
+        assert!(usage_range("range=30m").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_refused_pool_key_is_quarantined_not_the_pool() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            None,
+            "provider",
+            aerie_store::providers::Kind::OpenAICompatible,
+            "https://example.test/v1",
+            "sealed",
+            &["model".to_owned()],
+        )
+        .await
+        .unwrap();
+        let provider = aerie_store::providers::resolve(store.pool(), None, "provider")
+            .await
+            .unwrap();
+        let key =
+            aerie_store::provider_keys::add(store.pool(), &provider.id, "prod-1", "sealed", 0, 0)
+                .await
+                .unwrap();
+        maybe_quarantine(
+            store.pool(),
+            Some(&key.id),
+            &AerieError::Invalid("the provider returned HTTP 401: no".to_owned()),
+        )
+        .await;
+        let after = aerie_store::provider_keys::get(store.pool(), &key.id)
+            .await
+            .unwrap();
+        assert!(
+            after
+                .quarantined_until
+                .is_some_and(|until| until > aerie_core::now_unix())
+        );
+        assert_eq!(after.last_error.as_deref(), Some("401"));
     }
 }

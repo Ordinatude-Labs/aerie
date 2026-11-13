@@ -666,6 +666,11 @@ pub async fn chat_with(
     )?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status == 409 {
+        // The hub's one 409 is a stopped turn. Keeping it a `Cancelled` preserves the difference
+        // from a refusal: the window keeps the prompt in the transcript and says "Stopped".
+        return Err(aerie_core::AerieError::Cancelled(reason(&answer.body)));
+    }
     if answer.status != 200 {
         return Err(aerie_core::AerieError::Invalid(refusal(
             answer.status,
@@ -939,6 +944,38 @@ pub async fn window_view(address: &str, surface: &str) -> Result<serde_json::Val
         .map_err(|e| aerie_core::AerieError::Storage(format!("the {surface} answer: {e}")))
 }
 
+/// Asks the hub to stop the current turn.
+///
+/// This is the window's one write on a running turn. It names no run: the hub's current turn is the
+/// one the window started. `false` means the turn had already ended when the request arrived — a
+/// race the window retries briefly, because the person pressed Stop while the turn was visibly
+/// running.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses the request for a reason other than
+/// "nothing is running", or cannot be reached.
+pub async fn cancel(address: &str) -> Result<bool> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::api::CANCEL_PATH,
+        &[],
+        "application/json",
+        b"{}",
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    match answer.status {
+        200 => Ok(true),
+        404 => Ok(false),
+        _ => Err(aerie_core::AerieError::Invalid(refusal(
+            answer.status,
+            &answer.body,
+        ))),
+    }
+}
+
 /// Queues one message for a conversation, returning its identifier and how many now wait.
 ///
 /// The window sends this instead of a second chat request while a reply is on its way: two turns
@@ -1030,7 +1067,150 @@ pub async fn queue_claim(address: &str, conversation: &str) -> Result<Option<(St
     }
 }
 
-/// The first-run answers, as the window collected them./// The first-run answers, as the window collected them./// The first-run answers, as the window collected them.
+/// One stored conversation, as the history panel draws it.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ConversationSummary {
+    /// The conversation identifier.
+    pub id: String,
+    /// The stored title, including the bot prefix.
+    pub title: String,
+    /// The title without the bot prefix.
+    pub subject: String,
+    /// The bot the conversation is held with.
+    pub bot: String,
+    /// When it was created, in Unix seconds.
+    pub created_at: i64,
+    /// When its newest message was stored, in Unix seconds.
+    pub updated_at: i64,
+    /// How many messages it holds.
+    pub message_count: i64,
+}
+
+/// One stored message.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct StoredMessage {
+    /// `user` or `assistant`.
+    pub role: String,
+    /// What was said.
+    pub content: String,
+}
+
+/// One conversation with its messages, as the history route answers.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct StoredConversation {
+    /// The conversation's own row.
+    pub conversation: ConversationSummary,
+    /// Its messages, oldest first.
+    pub messages: Vec<StoredMessage>,
+}
+
+/// Lists the owner's stored conversations for one bot, newest first.
+///
+/// The bot scopes the list: a conversation belongs to the persona it was held
+/// with, and the window shows the selected bot's last few.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn conversations(address: &str, bot: &str) -> Result<Vec<ConversationSummary>> {
+    setup_state(address).await?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!(
+        "{}?bot={}",
+        aerie_hub::conversations::PATH,
+        encode_query(bot)
+    );
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the conversation list: {e}")))?;
+    serde_json::from_value(parsed["conversations"].clone())
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the conversation list rows: {e}")))
+}
+
+/// Creates a stored conversation for one bot and returns it.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn new_conversation(
+    address: &str,
+    bot: &str,
+    title: &str,
+) -> Result<ConversationSummary> {
+    setup_state(address).await?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = serde_json::json!({ "bot": bot, "title": title });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the conversation: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::conversations::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the new conversation: {e}")))?;
+    serde_json::from_value(parsed["conversation"].clone())
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the new conversation row: {e}")))
+}
+
+/// Reads one stored conversation and its messages.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn conversation(address: &str, id: &str) -> Result<StoredConversation> {
+    setup_state(address).await?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("{}{id}", aerie_hub::conversations::ITEM_PREFIX);
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the conversation: {e}")))
+}
+
+/// Appends one turn to a stored conversation.
+///
+/// The role is `user` or `assistant`; a tool call is not a turn and is not
+/// stored here.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn append_turn(address: &str, id: &str, role: &str, content: &str) -> Result<()> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("{}{id}/messages", aerie_hub::conversations::ITEM_PREFIX);
+    let body = serde_json::json!({ "role": role, "content": content });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the turn: {e}")))?;
+    let request = aerie_hub::http::post_request(&target, &path, &[], "application/json", &bytes)?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    Ok(())
+}
+
+/// The first-run answers, as the window collected them.
 #[derive(Clone, Debug, Default)]
 pub struct SetupForm {
     /// What the installation calls itself.
@@ -2729,6 +2909,23 @@ pub async fn routine_action(
     routines(address).await
 }
 
+/// One recent audit row, as the run trace reads it.
+///
+/// The detail is the row's own JSON and is never a secret by the time it is stored. The trace keeps
+/// only the fields it draws: the event, the tool, the decision, and the risk the gate recorded.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuditEvent {
+    /// The monitor's row identifier, which is monotonic. A trace uses it to ignore rows older than
+    /// the turn it is watching.
+    pub id: i64,
+    /// When the hub recorded it, in seconds since the Unix epoch.
+    pub ts: i64,
+    /// The action, such as `tool.call`.
+    pub action: String,
+    /// The row's detail, which carries `tool`, `decision`, and `risk` for a call.
+    pub detail: serde_json::Value,
+}
+
 /// One message, as the window's right column draws it.
 ///
 /// The badge a person relies on is `origin`: the hub's stamp, never the sender's claim. `to` is kept
@@ -2797,7 +2994,40 @@ pub async fn messages(address: &str, bot: &str) -> Result<Vec<MessageInfo>> {
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the mailbox: {e}")))?;
-    Ok(parsed["messages"]
+    Ok(message_rows(&parsed))
+}
+
+/// Reads recent traffic across every mailbox from the hub, for the thread view and the map's dots.
+///
+/// The window names a time window and a limit; it never names a recipient, so a message between two
+/// bots and a message to the person are both visible. This is the same loopback read as the mailbox:
+/// no key, no write, and no model.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn recent(address: &str, since: i64, limit: i64) -> Result<Vec<MessageInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!(
+        "{}?since={}&limit={}",
+        aerie_hub::workspace::RECENT_MESSAGES,
+        since.max(0),
+        limit.clamp(1, 200)
+    );
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("recent messages: {e}")))?;
+    Ok(message_rows(&parsed))
+}
+
+/// Builds the message rows from a `messages` array.
+fn message_rows(parsed: &serde_json::Value) -> Vec<MessageInfo> {
+    parsed["messages"]
         .as_array()
         .map(|rows| {
             rows.iter()
@@ -2814,7 +3044,611 @@ pub async fn messages(address: &str, bot: &str) -> Result<Vec<MessageInfo>> {
                 })
                 .collect()
         })
+        .unwrap_or_default()
+}
+
+/// Reads the hub's recent audit rows for the run trace.
+///
+/// This is the window's existing loopback read: `/window/audit` is the admin read, and a loopback
+/// peer is the owner (ADR 0032). The trace does not invent an event stream: it draws the rows the
+/// hub already writes as a tool call finishes.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn audit(address: &str) -> Result<Vec<AuditEvent>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, "/window/audit", &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the audit rows: {e}")))?;
+    Ok(parsed["events"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| AuditEvent {
+                    id: row["id"].as_i64().unwrap_or(0),
+                    ts: row["ts"].as_i64().unwrap_or(0),
+                    action: row["action"].as_str().unwrap_or_default().to_owned(),
+                    detail: row["detail"].clone(),
+                })
+                .collect()
+        })
         .unwrap_or_default())
+}
+
+/// One totals row from the usage ledger.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UsageTotals {
+    /// Calls made.
+    pub calls: i64,
+    /// Input tokens.
+    pub input_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
+    /// Millionths of a dollar.
+    pub cost_micros: i64,
+    /// Calls whose model has no price.
+    pub unpriced_calls: i64,
+}
+
+impl UsageTotals {
+    /// Input and output together.
+    #[must_use]
+    pub fn tokens(&self) -> i64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// One grouped usage row: an agent, model, provider, user, or project.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UsageGroup {
+    /// The identifier, or empty when the call named none.
+    pub key: String,
+    /// The group's totals.
+    pub totals: UsageTotals,
+}
+
+/// One hour's totals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UsageHour {
+    /// The first second of the hour.
+    pub hour: i64,
+    /// The hour's totals.
+    pub totals: UsageTotals,
+}
+
+/// One model call that has not finished.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageActive {
+    /// The run it belongs to.
+    pub run_id: String,
+    /// The bot that made the call.
+    pub bot_id: String,
+    /// The model.
+    pub model: String,
+    /// Input tokens so far.
+    pub input_tokens: i64,
+    /// Output tokens so far.
+    pub output_tokens: i64,
+    /// Cost so far.
+    pub cost_micros: i64,
+    /// True when the numbers are an estimate.
+    pub estimated: bool,
+    /// When it started.
+    pub started_at: i64,
+    /// `running`.
+    pub status: String,
+}
+
+/// The dashboard's Overview read.
+#[derive(Clone, Debug, Default)]
+pub struct UsageOverview {
+    /// The range the hub resolved.
+    pub range: String,
+    /// Start, inclusive.
+    pub from: i64,
+    /// End, exclusive.
+    pub to: i64,
+    /// The range's totals.
+    pub totals: UsageTotals,
+    /// One bucket per hour that had a call.
+    pub hours: Vec<UsageHour>,
+    /// Per-agent totals.
+    pub agents: Vec<UsageGroup>,
+    /// Calls still running.
+    pub active: Vec<UsageActive>,
+    /// Messages waiting behind a turn for the installation's owner.
+    pub queue_depth: i64,
+    /// Approvals usable now, waiting on a person.
+    pub approvals_pending: i64,
+}
+
+/// One run in the dashboard's run history.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageRun {
+    /// The run identifier, or the call's own identifier when the row named no run.
+    pub run_id: String,
+    /// True when the identifier is synthetic because the call had no run.
+    pub synthetic: bool,
+    /// The bot that made the calls.
+    pub bot_id: String,
+    /// The model the calls used.
+    pub model: String,
+    /// The provider the calls went to.
+    pub provider: String,
+    /// The calls in the run.
+    pub calls: i64,
+    /// Input tokens.
+    pub input_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
+    /// Millionths of a dollar.
+    pub cost_micros: i64,
+    /// Calls with no price.
+    pub unpriced_calls: i64,
+    /// True when any call has no price.
+    pub unpriced: bool,
+    /// When the first call started.
+    pub started_at: i64,
+    /// When the last call finished, or zero while the run is running.
+    pub finished_at: i64,
+    /// `running`, `failed`, `refused`, or `done`.
+    pub status: String,
+}
+
+impl UsageRun {
+    /// Input and output together.
+    #[must_use]
+    pub fn tokens(&self) -> i64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// The dashboard's Runs read.
+#[derive(Clone, Debug, Default)]
+pub struct UsageRuns {
+    /// The range the hub resolved.
+    pub range: String,
+    /// Start, inclusive.
+    pub from: i64,
+    /// End, exclusive.
+    pub to: i64,
+    /// Newest first.
+    pub runs: Vec<UsageRun>,
+}
+
+/// The grouped Costs read.
+#[derive(Clone, Debug, Default)]
+pub struct UsageGrouped {
+    /// The range the hub resolved.
+    pub range: String,
+    /// Start, inclusive.
+    pub from: i64,
+    /// End, exclusive.
+    pub to: i64,
+    /// The group's name: agent, model, provider, user, project, or hour.
+    pub group: String,
+    /// The range's totals.
+    pub totals: UsageTotals,
+    /// The grouped totals.
+    pub groups: Vec<UsageGroup>,
+}
+
+fn usage_totals_of(value: &serde_json::Value) -> UsageTotals {
+    UsageTotals {
+        calls: value["calls"].as_i64().unwrap_or(0),
+        input_tokens: value["input_tokens"].as_i64().unwrap_or(0),
+        output_tokens: value["output_tokens"].as_i64().unwrap_or(0),
+        cost_micros: value["cost_micros"].as_i64().unwrap_or(0),
+        unpriced_calls: value["unpriced_calls"].as_i64().unwrap_or(0),
+    }
+}
+
+fn usage_groups_of(value: &serde_json::Value) -> Vec<UsageGroup> {
+    value
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| UsageGroup {
+                    key: row["key"].as_str().unwrap_or_default().to_owned(),
+                    totals: usage_totals_of(&row["totals"]),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The manager switches, as the hub holds them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ManagementState {
+    /// Whether the Manage surface and the cost overlay are on.
+    pub dashboard_enabled: bool,
+    /// Whether the broadcast may run.
+    pub broadcast_enabled: bool,
+    /// `lan` or `public`.
+    pub broadcast_scope: String,
+    /// Whether a broadcast token exists; its value is never returned by a read.
+    pub broadcast_token_present: bool,
+    /// The sentence naming who may change the switches.
+    pub change_rule: String,
+    /// When it last changed.
+    pub updated_at: i64,
+    /// Who last changed it.
+    pub updated_by: String,
+    /// The plaintext token, returned only by the enable call that minted it.
+    pub broadcast_token: String,
+}
+
+fn management_of(parsed: &serde_json::Value) -> ManagementState {
+    ManagementState {
+        dashboard_enabled: parsed["dashboard_enabled"].as_bool().unwrap_or(false),
+        broadcast_enabled: parsed["broadcast_enabled"].as_bool().unwrap_or(false),
+        broadcast_scope: parsed["broadcast_scope"]
+            .as_str()
+            .unwrap_or("lan")
+            .to_owned(),
+        broadcast_token_present: parsed["broadcast_token_present"].as_bool().unwrap_or(false),
+        change_rule: parsed["change_rule"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        updated_at: parsed["updated_at"].as_i64().unwrap_or(0),
+        updated_by: parsed["updated_by"].as_str().unwrap_or_default().to_owned(),
+        broadcast_token: parsed["broadcast_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    }
+}
+
+/// Reads the manager switches.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn management(address: &str) -> Result<ManagementState> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, "/window/management", &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the management state: {e}")))?;
+    Ok(management_of(&parsed))
+}
+
+/// Changes one manager switch.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn management_change(
+    address: &str,
+    action: &str,
+    scope: Option<&str>,
+) -> Result<ManagementState> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = match scope {
+        Some(scope) => serde_json::json!({ "action": action, "scope": scope }),
+        None => serde_json::json!({ "action": action }),
+    };
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the management body: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        "/window/management",
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the management answer: {e}")))?;
+    Ok(management_of(&parsed))
+}
+
+/// Reads the manager dashboard's Overview.
+/// Reads the manager dashboard's Overview.
+///
+/// The route is behind the dashboard switch; a hub whose manager has not enabled it answers
+/// not-found and this returns that sentence, rather than drawing zeroes as if the ledger were empty.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn usage_overview(address: &str, range: &str) -> Result<UsageOverview> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/overview?range={}", range.replace(' ', "%20"));
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the overview: {e}")))?;
+    Ok(UsageOverview {
+        range: parsed["range"].as_str().unwrap_or(range).to_owned(),
+        from: parsed["from"].as_i64().unwrap_or(0),
+        to: parsed["to"].as_i64().unwrap_or(0),
+        totals: usage_totals_of(&parsed["totals"]),
+        hours: parsed["hours"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| UsageHour {
+                        hour: row["hour"].as_i64().unwrap_or(0),
+                        totals: usage_totals_of(&row["totals"]),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        agents: usage_groups_of(&parsed["agents"]),
+        active: parsed["active"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| UsageActive {
+                        run_id: row["run_id"].as_str().unwrap_or_default().to_owned(),
+                        bot_id: row["bot_id"].as_str().unwrap_or_default().to_owned(),
+                        model: row["model"].as_str().unwrap_or_default().to_owned(),
+                        input_tokens: row["input_tokens"].as_i64().unwrap_or(0),
+                        output_tokens: row["output_tokens"].as_i64().unwrap_or(0),
+                        cost_micros: row["cost_micros"].as_i64().unwrap_or(0),
+                        estimated: row["estimated"].as_bool().unwrap_or(true),
+                        started_at: row["started_at"].as_i64().unwrap_or(0),
+                        status: row["status"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        queue_depth: parsed["queue_depth"].as_i64().unwrap_or(0),
+        approvals_pending: parsed["approvals_pending"].as_i64().unwrap_or(0),
+    })
+}
+
+/// Reads the manager dashboard's run history.
+///
+/// The route is behind the dashboard switch, like the overview, so a hub whose manager has not
+/// enabled it answers not-found and this returns that sentence rather than an empty table.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn usage_runs(address: &str, range: &str) -> Result<UsageRuns> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/runs?range={range}");
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the runs: {e}")))?;
+    Ok(UsageRuns {
+        range: parsed["range"].as_str().unwrap_or(range).to_owned(),
+        from: parsed["from"].as_i64().unwrap_or(0),
+        to: parsed["to"].as_i64().unwrap_or(0),
+        runs: parsed["runs"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| UsageRun {
+                        run_id: row["run_id"].as_str().unwrap_or_default().to_owned(),
+                        synthetic: row["synthetic"].as_bool().unwrap_or(false),
+                        bot_id: row["bot_id"].as_str().unwrap_or_default().to_owned(),
+                        model: row["model"].as_str().unwrap_or_default().to_owned(),
+                        provider: row["provider"].as_str().unwrap_or_default().to_owned(),
+                        calls: row["calls"].as_i64().unwrap_or(0),
+                        input_tokens: row["input_tokens"].as_i64().unwrap_or(0),
+                        output_tokens: row["output_tokens"].as_i64().unwrap_or(0),
+                        cost_micros: row["cost_micros"].as_i64().unwrap_or(0),
+                        unpriced_calls: row["unpriced_calls"].as_i64().unwrap_or(0),
+                        unpriced: row["unpriced"].as_bool().unwrap_or(false),
+                        started_at: row["started_at"].as_i64().unwrap_or(0),
+                        finished_at: row["finished_at"].as_i64().unwrap_or(0),
+                        status: row["status"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+/// Reads one grouped Costs view.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn usage_grouped(address: &str, range: &str, group: &str) -> Result<UsageGrouped> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/usage?range={range}&group={group}");
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the usage: {e}")))?;
+    Ok(UsageGrouped {
+        range: parsed["range"].as_str().unwrap_or(range).to_owned(),
+        from: parsed["from"].as_i64().unwrap_or(0),
+        to: parsed["to"].as_i64().unwrap_or(0),
+        group: parsed["group"].as_str().unwrap_or(group).to_owned(),
+        totals: usage_totals_of(&parsed["totals"]),
+        groups: usage_groups_of(&parsed["groups"]),
+    })
+}
+
+/// One key in a provider's pool, as the window reads it.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProviderKey {
+    /// The key identifier.
+    pub id: String,
+    /// The label a person chose.
+    pub label: String,
+    /// False when a person turned it off.
+    pub enabled: bool,
+    /// Daily token cap; zero is no cap.
+    pub tokens_per_day: i64,
+    /// Monthly cost cap in millionths of a dollar; zero is no cap.
+    pub micros_per_month: i64,
+    /// Requests per rolling minute; zero is no cap.
+    pub requests_per_minute: i64,
+    /// The second quarantine ends, or none.
+    pub quarantined_until: Option<i64>,
+    /// The last refusal a person reads.
+    pub last_error: Option<String>,
+    /// When the router last chose it.
+    pub last_used_at: Option<i64>,
+    /// What it spent today.
+    pub today: ProviderKeyToday,
+    /// What it spent this month, in millionths.
+    pub month_cost_micros: i64,
+    /// Per-model usage today.
+    pub models: Vec<ProviderKeyModel>,
+    /// `healthy`, `disabled`, `quarantined`, `daily_cap`, or `monthly_cap`.
+    pub status: String,
+    /// True for the key the router would choose next.
+    pub next: bool,
+}
+
+/// One key's usage today.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProviderKeyToday {
+    /// Calls made.
+    pub calls: i64,
+    /// Input tokens.
+    pub input_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
+    /// Input and output together.
+    pub tokens: i64,
+    /// Millionths of a dollar.
+    pub cost_micros: i64,
+    /// True when a call's model has no price.
+    pub unpriced: bool,
+}
+
+/// One model's usage on one key today.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProviderKeyModel {
+    /// The model name.
+    pub model: String,
+    /// Calls made.
+    pub calls: i64,
+    /// Input tokens.
+    pub input_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
+    /// Millionths of a dollar.
+    pub cost_micros: i64,
+}
+
+/// The key-pool read for one provider.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProviderKeys {
+    /// The provider name.
+    pub provider: String,
+    /// True when the pool is empty and the provider's own credential is used.
+    pub provider_key_in_use: bool,
+    /// The key the router would choose now.
+    pub next_key_id: Option<String>,
+    /// The keys.
+    pub keys: Vec<ProviderKey>,
+    /// The result of a test action, when that was the action.
+    pub test: Option<ProviderKeyTest>,
+}
+
+/// The result of testing one key against its provider.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProviderKeyTest {
+    /// True when the provider accepted the key and answered `/models`.
+    pub ok: bool,
+    /// The key's label.
+    pub label: String,
+    /// How many models the provider listed.
+    pub models: i64,
+    /// A sentence for the panel.
+    pub message: String,
+}
+
+async fn provider_key_body(address: &str, path: &str, body: Option<&[u8]>) -> Result<ProviderKeys> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = match body {
+        Some(body) => aerie_hub::http::post_request(&target, path, &[], "application/json", body)?,
+        None => aerie_hub::http::get_request(&target, path, &[])?,
+    };
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the key pool: {e}")))
+}
+
+/// Reads one provider's key pool.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn provider_keys(address: &str, provider: &str) -> Result<ProviderKeys> {
+    let path = format!("/providers/keys?provider={}", provider.replace(' ', "%20"));
+    provider_key_body(address, &path, None).await
+}
+
+/// Changes one key and returns the pool as the hub now holds it.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn provider_key_change(
+    address: &str,
+    provider: &str,
+    action: &str,
+    id: &str,
+    label: &str,
+    credential: &str,
+    tokens_per_day: i64,
+    micros_per_month: i64,
+    requests_per_minute: i64,
+    seconds: i64,
+    reason: &str,
+) -> Result<ProviderKeys> {
+    let body = serde_json::json!({
+        "provider": provider,
+        "action": action,
+        "id": id,
+        "label": label,
+        "credential": credential,
+        "tokens_per_day": tokens_per_day,
+        "micros_per_month": micros_per_month,
+        "requests_per_minute": requests_per_minute,
+        "seconds": seconds,
+        "reason": reason,
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the key body: {e}")))?;
+    provider_key_body(address, "/providers/keys", Some(&bytes)).await
 }
 
 /// Reads the bots, creating the installation's own on a hub that has none.

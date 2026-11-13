@@ -4,7 +4,8 @@ Status: implemented.
 
 The product is a native Rust window that starts its own hub on loopback (ADR 0030). There is no
 service to install and no second command. This page is what a person does with it, and what the
-window can and cannot change.
+window can and cannot change. The visual review and the open usability work are in the
+[desktop usability review](../quality/desktop-usability-review.md).
 
 ## Starting it
 
@@ -29,12 +30,21 @@ Three columns around a conversation, and nothing to navigate to:
 |---|---|
 | Left, **Bots** | The personas. A conversation is held with one, so this is the navigation; the box at the foot of the column adds one |
 | Middle, the **conversation** | Always there. Chat is not a page: it is the thing the window is for. A message sent while a reply is running waits in the hub's queue, and the line under the composer says how many and what the conversation costs in context tokens, red at 90 % of the model's window |
-| Right, **Files** and **Secrets** | The selected bot's. Files is the data directory and what is in it, with sizes, read from this machine. Secrets is every secret that bot may reach, each labelled with the vault it lives in |
-| Top left, **☰** | Settings: the provider and its key, the installation's name and address, the master key's method, **Security**, and **Teams** |
+| Right, **Context** | The selected bot's context in four tabs: **Overview** (its computer and run, plus any squad, board, workspace, or routine surfaces), **Files**, **Secrets**, and **Messages**. Each tab carries a count when it has one. Files is the data directory and what is in it, with sizes, read from this machine. Secrets is every secret that bot may reach, each labelled with the vault it lives in |
+| Top left, **☰** | Settings, with a left navigation: **Providers**, **Models**, **Work**, **Network**, **Teams**, **Security**, **Management**, and **Advanced** |
 | Footer | Status, as a line: the hub's address, whether it has an owner, where the key lives, and where the data directory is |
 
 The right column and the bot column fold away below 720 logical pixels; the bot list becomes a picker
 in the top bar, and the panels are on the settings page (ADR 0031).
+
+Settings is the whole body while it is open: a left navigation chooses one section, only that section
+is drawn, and the content column is capped at 780 logical pixels with the section name above the
+scroll and **Back to chat** always available. On a phone the navigation becomes a picker above the
+same content. **Management** holds two independent options, both off by default: the **Manager
+dashboard**, with the cost overlay that follows it, and the **Live broadcast**. The manager is the
+installation's owner in v1, turning either on is audited, and turning the broadcast off revokes the TV
+token. They are drawn from the hub's state and are shown disabled, with one line saying why, until the
+management route is wired.
 
 ## The composer
 
@@ -49,6 +59,9 @@ One box, because a message is often more than one line and often has a document 
 - **The picker chooses the model.** Index 0 is *Auto*, which asks the router for the cheapest capable
   model. A name asks for that model on this message only; the grants, the residency requirement, and
   the budget still decide, so a name is a request and not a way around a rule.
+- **The permission control says “Ask before tools” or “Allow all tools”**, and it stays in the
+  composer so a mode that removes the question never removes the evidence. Attach, permission, and
+  send are at least 44 logical pixels on touch and carry accessible labels.
 - A session with no desktop portal cannot open a dialog, so the `+` is disabled and a path can be
   typed instead.
 
@@ -56,19 +69,43 @@ Attachments go with the message they were attached to and not the next one. Each
 that message between `<<<FILE name>>>` markers, and the transcript shows the prompt with a line naming
 the files rather than their contents.
 
+## Conversations and history
+
+A bot can hold more than one conversation. The chat header names the one that is open and has two
+actions: **History** lists the stored conversations with the selected bot (subject, message count,
+and how long ago it was updated), and **+ New** starts an empty one for the same bot. Choosing a row
+from the list loads its messages into the transcript. Neither action deletes a turn: the old
+conversation stays stored under its own identifier, and the window keeps its in-memory transcript
+under that identifier as well, so two conversations cannot share a reply.
+
+Every finished user/assistant exchange is appended to the stored conversation. A turn that the hub
+refused is not stored as an answer. Tool calls are drawn in the transcript but are not messages in
+the store; reopening a conversation shows what was said, and the tool rows from the live run are
+gone. A conversation belongs to one bot by its title prefix, so the history list is the selected
+bot's list and not every persona's mixed together.
+
+On a fresh window the newest stored conversation for the selected bot is loaded automatically, which
+is what makes yesterday's conversation reachable without a click. The store is SQLite in the
+installation's data directory; no conversation leaves the machine.
+
 ## The first run: a wizard
 
-A hub with no owner opens a **modal wizard** over the window, in six steps (ADR 0040). It is a modal
-and not a page because there is nothing behind it yet: no owner, no provider, no conversation.
+A hub with no owner opens a **modal wizard** over the window, in seven screens (ADR 0040). It is a
+modal and not a page because there is nothing behind it yet: no owner, no provider, no conversation.
 
 | Step | What it asks | Skippable |
 |---|---|---|
 | 1 | The installation's name | No |
 | 2 | The owner account and its password (ten characters or more) | No |
-| 3 | Where models come from — base URL, key, models, with `Fetch models` — **or** no provider at all | **Yes** |
-| 4 | The network: a Tailscale credential, a join code, or neither | **Yes** |
-| 5 | A team: create one, join with an invite code, or neither | **Yes** |
-| 6 | A summary of every answer, including what was skipped | No |
+| 3 | How you work — Solo, Small team, Release squad, or Custom | **Yes** |
+| 4 | Where models come from — base URL, key, models, with `Fetch models` — **or** no provider at all | **Yes** |
+| 5 | The network: a Tailscale credential, a join code, or neither | **Yes** |
+| 6 | A team: create one, join with an invite code, or neither | **Yes** |
+| 7 | A summary of every answer, including what was skipped | No |
+
+A choice is a radio, not a shade of grey: the selected card carries a check and a blue ring. The
+models step names what is missing when the provider is incomplete, and offers **Continue without a
+model** beside the fields; skipping is never the only way forward.
 
 **Nothing needs the internet.** Every network step can be skipped, and a skipped step is recorded as
 "not now" rather than left blank, so Settings says what is missing and how to do it later.

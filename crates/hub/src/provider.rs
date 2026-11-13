@@ -366,6 +366,51 @@ pub async fn models_at(base_url: &str, api_key: &str) -> Result<Vec<String>> {
     Ok(models)
 }
 
+/// Asks an endpoint for a one-token completion, to check a credential that cannot list models.
+///
+/// Some OpenAI-compatible servers serve chat but not `/models` (a proxy with a fixed model, a small
+/// local build). A key that answers here is usable; the test spends one token rather than declaring
+/// a working key broken. It is only called when [`models_at`] said the list route is absent.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Invalid`] when the endpoint refuses, naming the status.
+pub async fn probe_at(base_url: &str, api_key: &str, model: &str) -> Result<()> {
+    let (target, models_path) = models_target(base_url)?;
+    let path = models_path
+        .strip_suffix("/models")
+        .map(|base| format!("{base}/chat/completions"))
+        .unwrap_or_else(|| "/chat/completions".to_owned());
+    let key = api_key.trim();
+    let authorization = format!("Bearer {key}");
+    let headers: Vec<(&str, &str)> = if key.is_empty() {
+        Vec::new()
+    } else {
+        vec![("authorization", authorization.as_str())]
+    };
+    let body = serde_json::json!({
+        "model": model,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "ping"}],
+    })
+    .to_string();
+    let request = crate::http::post_request(
+        &target,
+        &path,
+        &headers,
+        "application/json",
+        body.as_bytes(),
+    )?;
+    let answer = crate::http::exchange(&target, &crate::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(format!(
+            "{} answered {} for {path}",
+            target.host, answer.status
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod discovery_tests {
     use super::*;

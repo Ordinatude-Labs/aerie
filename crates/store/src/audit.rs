@@ -236,9 +236,66 @@ async fn append_audit_with_term(
             tx
         }
     };
+    let row_hash =
+        append_audit_within(&mut tx, actor_user_id, machine_id, action, detail, term).await?;
+    tx.commit().await?;
+    Ok(row_hash)
+}
+
+/// Appends one audit row inside a transaction the caller already owns.
+///
+/// The caller has taken the write lock and read the row it is changing, and the
+/// audit row commits with that change or not at all. It is the shape a switch
+/// needs: a settings change with no record of who made it would be worse than no
+/// change.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty action or a detail that cannot be
+/// JSON, and [`AerieError::Storage`] when the row cannot be written.
+pub(crate) async fn append_audit_in_transaction(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    actor_user_id: Option<&str>,
+    machine_id: Option<&str>,
+    action: &str,
+    detail: &Value,
+) -> Result<String> {
+    // The caller's transaction may not have taken the chain lock yet. On
+    // PostgreSQL the advisory lock is reentrant for one transaction, so taking it
+    // here serialises this append with every other writer.
+    if crate::pool::dialect() == crate::pool::Dialect::Postgres {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(APPEND_LOCK)
+            .execute(&mut **tx)
+            .await?;
+    }
+    let current = term::current();
+    append_audit_within(
+        tx,
+        actor_user_id,
+        machine_id,
+        action,
+        detail,
+        current.as_ref(),
+    )
+    .await
+}
+
+/// Appends one row to the chain using a transaction the caller owns.
+async fn append_audit_within(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    actor_user_id: Option<&str>,
+    machine_id: Option<&str>,
+    action: &str,
+    detail: &Value,
+    term: Option<&term::Term>,
+) -> Result<String> {
+    if action.is_empty() {
+        return Err(AerieError::Invalid("empty audit action".to_owned()));
+    }
     let head: Option<(i64, String)> =
         sqlx::query_as("SELECT id, hash FROM audit_events ORDER BY id DESC LIMIT 1")
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
     let (next_id, prev_hash) = match head {
         Some((id, head_hash)) => (id + 1, head_hash),
@@ -283,9 +340,8 @@ async fn append_audit_with_term(
     .bind(hub_id)
     .bind(epoch)
     .bind(format)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(row_hash)
 }
 
