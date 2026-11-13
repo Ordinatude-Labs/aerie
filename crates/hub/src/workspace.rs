@@ -1727,61 +1727,8 @@ async fn change_team(pool: &AnyPool, body: &[u8]) -> Result<Issued> {
         "revoke" => {
             aerie_store::teams::revoke(pool, &request.invitation, &actor).await?;
         }
-        "grant-role" => {
-            let team = aerie_store::teams::resolve(pool, &request.team).await?;
-            let Some(user) = aerie_store::users::get(pool, request.username.trim()).await? else {
-                return Err(AerieError::NotFound(format!(
-                    "no account called {:?}",
-                    request.username.trim()
-                )));
-            };
-            let Some(member) = aerie_store::teams::members(pool, &team)
-                .await?
-                .into_iter()
-                .find(|member| member.user_id == user.id)
-            else {
-                return Err(AerieError::NotFound(format!(
-                    "{} is not a member of this team",
-                    user.username
-                )));
-            };
-            let role = if request.role.trim().is_empty() {
-                "contributor"
-            } else {
-                request.role.trim()
-            };
-            let scope = if request.scope.trim().is_empty() {
-                "team"
-            } else {
-                request.scope.trim()
-            };
-            let scope_id = if request.scope_id.trim().is_empty() {
-                team.as_str()
-            } else {
-                request.scope_id.trim()
-            };
-            aerie_store::teams::bind(pool, &team, &member.id, role, scope, scope_id, &actor)
-                .await?;
-            audit_team(
-                pool,
-                &actor,
-                "team.role.granted",
-                &team,
-                &user.username,
-                role,
-                scope,
-            )
-            .await;
-        }
-        "revoke-role" => {
-            if request.binding.trim().is_empty() {
-                return Err(AerieError::Invalid(
-                    "a role revoke names the binding".to_owned(),
-                ));
-            }
-            aerie_store::teams::unbind(pool, request.binding.trim()).await?;
-            audit_team(pool, &actor, "team.role.revoked", &request.team, "", "", "").await;
-        }
+        "grant-role" => grant_team_role(pool, &request, &actor).await?,
+        "revoke-role" => revoke_team_role(pool, &request, &actor).await?,
         other => {
             return Err(AerieError::Invalid(format!(
                 "{other:?} is not a team action; use create, add-member, remove-member, invite, \
@@ -1815,6 +1762,66 @@ async fn audit_team(
         }),
     )
     .await;
+}
+
+/// Grants one role on the team scope and audits the change.
+async fn grant_team_role(pool: &AnyPool, request: &TeamRequest, actor: &str) -> Result<()> {
+    let team = aerie_store::teams::resolve(pool, &request.team).await?;
+    let Some(user) = aerie_store::users::get(pool, request.username.trim()).await? else {
+        return Err(AerieError::NotFound(format!(
+            "no account called {:?}",
+            request.username.trim()
+        )));
+    };
+    let Some(member) = aerie_store::teams::members(pool, &team)
+        .await?
+        .into_iter()
+        .find(|member| member.user_id == user.id)
+    else {
+        return Err(AerieError::NotFound(format!(
+            "{} is not a member of this team",
+            user.username
+        )));
+    };
+    let role = if request.role.trim().is_empty() {
+        "contributor"
+    } else {
+        request.role.trim()
+    };
+    let scope = if request.scope.trim().is_empty() {
+        "team"
+    } else {
+        request.scope.trim()
+    };
+    let scope_id = if request.scope_id.trim().is_empty() {
+        team.as_str()
+    } else {
+        request.scope_id.trim()
+    };
+    aerie_store::teams::bind(pool, &team, &member.id, role, scope, scope_id, actor).await?;
+    audit_team(
+        pool,
+        actor,
+        "team.role.granted",
+        &team,
+        &user.username,
+        role,
+        scope,
+    )
+    .await;
+    Ok(())
+}
+
+/// Revokes one binding and audits the change.
+async fn revoke_team_role(pool: &AnyPool, request: &TeamRequest, actor: &str) -> Result<()> {
+    if request.binding.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a role revoke names the binding".to_owned(),
+        ));
+    }
+    aerie_store::teams::unbind(pool, request.binding.trim()).await?;
+    audit_team(pool, actor, "team.role.revoked", &request.team, "", "", "").await;
+    Ok(())
 }
 
 /// The slug a team's name implies: lowercase, digits, and single dashes.
