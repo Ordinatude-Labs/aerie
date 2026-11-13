@@ -1298,6 +1298,19 @@ fn open_conversation(
 /// answers a loopback peer as the owner (ADR 0032).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+    wire_chat_chat_send(window, slot, workspace);
+    wire_chat_chat_new(window, slot, workspace);
+    wire_chat_chat_history_toggle(window, slot, workspace);
+    wire_chat_chat_history_chosen(window, slot, workspace);
+    wire_chat_chat_stop(window, slot, workspace);
+}
+
+#[allow(unused_variables)]
+fn wire_chat_chat_send(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
     window.on_chat_send({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -1311,9 +1324,14 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
             )
         }
     });
+}
 
-    // A new conversation is a stored row with an empty transcript. The old transcript is kept
-    // under its own key in the map, so this action never destroys history: it starts a second one.
+#[allow(unused_variables)]
+fn wire_chat_chat_new(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
     window.on_chat_new({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -1381,7 +1399,14 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_chat_chat_history_toggle(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
     window.on_chat_history_toggle({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -1404,7 +1429,14 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
             }
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_chat_chat_history_chosen(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
     window.on_chat_history_chosen({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -1424,10 +1456,14 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
             open_conversation(&window, &slot, &workspace, bot, id);
         }
     });
+}
 
-    // Stop is the same composer slot as Send while the turn is in flight (UX-04). It is a real
-    // loopback write, not a local flag: the hub checks the signal before the next ask and before
-    // each tool call, and reports the turn as cancelled rather than as a refusal.
+#[allow(unused_variables)]
+fn wire_chat_chat_stop(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
     window.on_chat_stop({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -1482,24 +1518,6 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
     });
 }
 
-/// How a finished chat call should leave the conversation.
-///
-/// The distinction is the difference between a failure and a stop: a refused or failed turn is not
-/// part of the conversation, so its question leaves the transcript; a stopped turn was asked, so
-/// the prompt stays visible and no assistant reply is invented. Kept as a pure value so the rule is
-/// provable without a window, a hub, or a thread.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TurnEnd {
-    /// The model answered.
-    Replied,
-    /// The person stopped the turn.
-    Stopped,
-    /// The hub refused it or the request failed.
-    Failed,
-}
-
-/// One outgoing message: queued behind a reply, or started as the next turn.
 fn send_chat(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -1850,6 +1868,17 @@ fn apply_chat_turn(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// The end of the turn, as the composer and the trace draw it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TurnEnd {
+    /// The model answered.
+    Replied,
+    /// The person stopped the turn.
+    Stopped,
+    /// The hub refused it or the request failed.
+    Failed,
+}
+
 fn turn_end(outcome: &std::result::Result<hub::Reply, aerie_core::AerieError>) -> TurnEnd {
     match outcome {
         Ok(_) => TurnEnd::Replied,
@@ -2495,144 +2524,196 @@ fn wire_workspace_settings_toggle(
     window.on_settings_toggle({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        let teams_cache = Arc::clone(&teams_cache);
+        let teams_cache = Arc::clone(teams_cache);
         let providers_cache = Arc::clone(providers);
         move || {
+            toggle_settings(
+                weak.clone(),
+                Arc::clone(&slot),
+                Arc::clone(&providers_cache),
+                Arc::clone(&teams_cache),
+            );
+        }
+    });
+}
+
+/// Opens or closes Settings, refreshing its reads when it opens.
+fn toggle_settings(
+    weak: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Embedded>>,
+    providers_cache: Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let open = !window.get_settings_open();
+    window.set_settings_open(open);
+    if !open {
+        // A switch changed while Settings was open is reflected as soon as the page closes, so the
+        // Manage entry appears without a restart.
+        load_management(&window, &slot);
+        return;
+    }
+    window.set_manage_open(false);
+    // Both are reads on the hub, and both are slow enough to be worth a thread. They are refreshed
+    // on every open because a person opens settings to see the current state.
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let key_provider = window.get_settings_name().to_string();
+    let network_slot = Arc::clone(&slot);
+    std::thread::spawn(move || {
+        let reads = read_settings(&address, key_provider);
+        let _ = slint::invoke_from_event_loop(move || {
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            let open = !window.get_settings_open();
-            window.set_settings_open(open);
-            if open {
-                window.set_manage_open(false);
-                // Both are reads on the hub, and both are slow enough to be worth a thread. They are
-                // refreshed on every open because a person opens settings to see the current state.
-                let address = slot.lock().expect("the address lock").address.clone();
-                if address.is_empty() {
-                    return;
-                }
-                let key_provider = window.get_settings_name().to_string();
-                let weak = weak.clone();
-                let teams_cache = Arc::clone(&teams_cache);
-                let providers_cache = Arc::clone(&providers_cache);
-                let network_slot = Arc::clone(&slot);
-                std::thread::spawn(move || {
-                    // The provider list is read here as well as on Reload: opening Settings is the
-                    // moment a person expects to see what is configured, and a list that only
-                    // appeared after pressing a button said "No provider yet" about a hub that had
-                    // two.
-                    let listed = block_on(hub::providers(&address));
-                    let security = block_on(async {
-                        let status = hub::window_view(&address, "status").await?;
-                        let approvals = hub::window_view(&address, "approvals").await?;
-                        let persist = hub::window_view(&address, "persist").await?;
-                        Ok::<_, aerie_core::AerieError>(surfaces::security(
-                            &status, &approvals, &persist,
-                        ))
-                    });
-                    let teams = block_on(hub::teams(&address));
-                    // The checklist is its own read because it names the key method and the chain,
-                    // and one failing check must not blank the fleet facts beside it.
-                    let checklist = block_on(hub::window_view(&address, "checklist"));
-                    // The standing grants: a permission a person can take back has to be visible
-                    // somewhere, and Settings is where a person looks for what is in force.
-                    let grants = block_on(hub::grants(&address));
-                    // The presets and the model roles come from the same provider page.
-                    let meta = block_on(hub::provider_meta(&address));
-                    let packs = block_on(hub::packs(&address));
-                    let management = block_on(hub::management(&address));
-                    // A window that has only just opened has not filled the provider form yet. Use
-                    // the active provider from the list this thread already read, so the pool is
-                    // not asked for an empty name and then left showing "no pool yet".
-                    let key_provider = if key_provider.is_empty() {
-                        listed
-                            .as_ref()
-                            .ok()
-                            .and_then(|list| {
-                                list.iter()
-                                    .find(|provider| provider.active)
-                                    .or_else(|| list.first())
-                            })
-                            .map(|provider| provider.name.clone())
-                            .unwrap_or_default()
-                    } else {
-                        key_provider
-                    };
-                    let keys = block_on(hub::provider_keys(&address, &key_provider));
-                    let _ = slint::invoke_from_event_loop(move || {
-                        let Some(window) = weak.upgrade() else {
-                            return;
-                        };
-                        match security {
-                            Ok(rows) => {
-                                window.set_security_rows(slint::ModelRc::new(
-                                    slint::VecModel::from(rows),
-                                ));
-                                window.set_security_message(slint::SharedString::default());
-                            }
-                            Err(error) => window.set_security_message(error.message().into()),
-                        }
-                        match checklist {
-                            Ok(answer) => {
-                                let rows = surfaces::checklist(&answer);
-                                window.set_checklist_rows(slint::ModelRc::new(
-                                    slint::VecModel::from(rows),
-                                ));
-                                window.set_checklist_message(slint::SharedString::default());
-                            }
-                            Err(error) => window.set_checklist_message(error.message().into()),
-                        }
-                        match listed {
-                            Ok(list) => paint_providers(&window, &providers_cache, list),
-                            Err(error) => window.set_settings_message(error.message().into()),
-                        }
-                        if let Ok((_, roles)) = &meta {
-                            paint_roles(&window, roles);
-                        }
-                        match packs {
-                            Ok(packs) => {
-                                paint_packs(&window, &packs);
-                                window.set_packs_message(slint::SharedString::default());
-                            }
-                            Err(error) => window.set_packs_message(error.message().into()),
-                        }
-                        paint_network(&window, &network_slot);
-                        match grants {
-                            Ok(rows) => {
-                                paint_grants(&window, &rows);
-                                window.set_grants_message(slint::SharedString::default());
-                            }
-                            Err(error) => window.set_grants_message(error.message().into()),
-                        }
-                        match teams {
-                            Ok(list) => {
-                                // The list is kept, so choosing a team is a redraw and not a
-                                // second read of the same rows.
-                                *teams_cache.lock().expect("the team cache") = list.clone();
-                                paint_teams(&window, &list, 0);
-                            }
-                            Err(error) => window.set_teams_message(error.message().into()),
-                        }
-                        match management {
-                            Ok(state) => paint_management(&window, &state),
-                            Err(error) => {
-                                window.set_management_available(false);
-                                window.set_management_message(error.message().into());
-                            }
-                        }
-                        match keys {
-                            Ok(keys) => paint_keys(&window, &keys),
-                            Err(error) => window.set_key_pool_message(error.message().into()),
-                        }
-                    });
-                });
-            } else {
-                // A switch changed while Settings was open is reflected as soon as the page closes,
-                // so the Manage entry appears without a restart.
-                load_management(&window, &slot);
-            }
-        }
+            apply_settings_reads(
+                &window,
+                reads,
+                &providers_cache,
+                &teams_cache,
+                &network_slot,
+            );
+        });
     });
+}
+
+/// Everything Settings reads on one open.
+struct SettingsReads {
+    listed: std::result::Result<Vec<hub::ProviderInfo>, aerie_core::AerieError>,
+    security: std::result::Result<Vec<PanelRow>, aerie_core::AerieError>,
+    checklist: std::result::Result<serde_json::Value, aerie_core::AerieError>,
+    teams: std::result::Result<Vec<hub::TeamInfo>, aerie_core::AerieError>,
+    grants: std::result::Result<Vec<hub::GrantInfo>, aerie_core::AerieError>,
+    meta:
+        std::result::Result<(Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>), aerie_core::AerieError>,
+    packs: std::result::Result<hub::Packs, aerie_core::AerieError>,
+    management: std::result::Result<hub::ManagementState, aerie_core::AerieError>,
+    keys: std::result::Result<hub::ProviderKeys, aerie_core::AerieError>,
+}
+
+/// Reads the Settings surfaces on a worker thread.
+fn read_settings(address: &str, key_provider: String) -> SettingsReads {
+    // The provider list is read here as well as on Reload: opening Settings is the moment a person
+    // expects to see what is configured, and a list that only appeared after pressing a button said
+    // "No provider yet" about a hub that had two.
+    let listed = block_on(hub::providers(address));
+    let security = block_on(async {
+        let status = hub::window_view(address, "status").await?;
+        let approvals = hub::window_view(address, "approvals").await?;
+        let persist = hub::window_view(address, "persist").await?;
+        Ok::<_, aerie_core::AerieError>(surfaces::security(&status, &approvals, &persist))
+    });
+    let teams = block_on(hub::teams(address));
+    // The checklist is its own read because it names the key method and the chain, and one failing
+    // check must not blank the fleet facts beside it.
+    let checklist = block_on(hub::window_view(address, "checklist"));
+    // The standing grants: a permission a person can take back has to be visible somewhere, and
+    // Settings is where a person looks for what is in force.
+    let grants = block_on(hub::grants(address));
+    // The presets and the model roles come from the same provider page.
+    let meta = block_on(hub::provider_meta(address));
+    let packs = block_on(hub::packs(address));
+    let management = block_on(hub::management(address));
+    // A window that has only just opened has not filled the provider form yet. Use the active
+    // provider from the list this thread already read, so the pool is not asked for an empty name
+    // and then left showing "no pool yet".
+    let key_provider = if key_provider.is_empty() {
+        listed
+            .as_ref()
+            .ok()
+            .and_then(|list| {
+                list.iter()
+                    .find(|provider| provider.active)
+                    .or_else(|| list.first())
+            })
+            .map(|provider| provider.name.clone())
+            .unwrap_or_default()
+    } else {
+        key_provider
+    };
+    let keys = block_on(hub::provider_keys(address, &key_provider));
+    SettingsReads {
+        listed,
+        security,
+        checklist,
+        teams,
+        grants,
+        meta,
+        packs,
+        management,
+        keys,
+    }
+}
+
+/// Puts the Settings reads on the window, keeping the page usable when one read failed.
+fn apply_settings_reads(
+    window: &AppWindow,
+    reads: SettingsReads,
+    providers_cache: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+    network_slot: &Arc<Mutex<Embedded>>,
+) {
+    match reads.security {
+        Ok(rows) => {
+            window.set_security_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+            window.set_security_message(slint::SharedString::default());
+        }
+        Err(error) => window.set_security_message(error.message().into()),
+    }
+    match reads.checklist {
+        Ok(answer) => {
+            let rows = surfaces::checklist(&answer);
+            window.set_checklist_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+            window.set_checklist_message(slint::SharedString::default());
+        }
+        Err(error) => window.set_checklist_message(error.message().into()),
+    }
+    match reads.listed {
+        Ok(list) => paint_providers(window, providers_cache, list),
+        Err(error) => window.set_settings_message(error.message().into()),
+    }
+    if let Ok((_, roles)) = &reads.meta {
+        paint_roles(window, roles);
+    }
+    match reads.packs {
+        Ok(packs) => {
+            paint_packs(window, &packs);
+            window.set_packs_message(slint::SharedString::default());
+        }
+        Err(error) => window.set_packs_message(error.message().into()),
+    }
+    paint_network(window, network_slot);
+    match reads.grants {
+        Ok(rows) => {
+            paint_grants(window, &rows);
+            window.set_grants_message(slint::SharedString::default());
+        }
+        Err(error) => window.set_grants_message(error.message().into()),
+    }
+    match reads.teams {
+        Ok(list) => {
+            // The list is kept, so choosing a team is a redraw and not a second read of the same
+            // rows.
+            *teams_cache.lock().expect("the team cache") = list.clone();
+            paint_teams(window, &list, 0);
+        }
+        Err(error) => window.set_teams_message(error.message().into()),
+    }
+    match reads.management {
+        Ok(state) => paint_management(window, &state),
+        Err(error) => {
+            window.set_management_available(false);
+            window.set_management_message(error.message().into());
+        }
+    }
+    match reads.keys {
+        Ok(keys) => paint_keys(window, &keys),
+        Err(error) => window.set_key_pool_message(error.message().into()),
+    }
 }
 
 #[allow(unused_variables)]
@@ -3733,84 +3814,84 @@ fn wire_workspace_network_discover(
     window.on_network_discover({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        move || {
+        move || discover_network(weak.clone(), Arc::clone(&slot))
+    });
+}
+
+/// Asks Tailscale which machines are on the network, then draws them.
+fn discover_network(weak: slint::Weak<AppWindow>, slot: Arc<Mutex<Embedded>>) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    window.set_network_busy(true);
+    window.set_network_message("Asking Tailscale for this network's machines…".into());
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::save_network(
+            &address,
+            "discover",
+            &hub::NetworkFields::default(),
+        ));
+        let _ = slint::invoke_from_event_loop(move || {
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
+            window.set_network_busy(false);
+            match outcome {
+                Ok(changed) => apply_network_discovery(&window, changed),
+                Err(error) => {
+                    window.set_network_message(error.message().into());
+                    window.set_machines_message(slint::SharedString::default());
+                }
             }
-            window.set_network_busy(true);
-            window.set_network_message("Asking Tailscale for this network's machines…".into());
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::save_network(
-                    &address,
-                    "discover",
-                    &hub::NetworkFields::default(),
-                ));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    window.set_network_busy(false);
-                    match outcome {
-                        Ok(changed) => {
-                            let rows: Vec<MachineRow> = changed
-                                .machines
-                                .iter()
-                                .map(|machine| MachineRow {
-                                    name: if machine.hostname.is_empty() {
-                                        machine.fqdn.clone().into()
-                                    } else {
-                                        machine.hostname.clone().into()
-                                    },
-                                    detail: format!("{} · {}", machine.os, machine.fqdn).into(),
-                                    node: machine.node_id.clone().into(),
-                                    fqdn: machine.fqdn.clone().into(),
-                                })
-                                .collect();
-                            let count = rows.len();
-                            window.set_machines(slint::ModelRc::new(slint::VecModel::from(rows)));
-                            // The suffix is derived from the names, so an empty field can be filled
-                            // in rather than typed; a field somebody filled in is left alone.
-                            if window.get_network_dns().is_empty() && !changed.suffix.is_empty() {
-                                window.set_network_dns(changed.suffix.clone().into());
-                            }
-                            window.set_machines_message(
-                                if count == 0 {
-                                    "This network has no machines on it yet. Join one and look again."
-                                        .to_owned()
-                                } else if count == 1 {
-                                    "1 machine. Choose it in a team to make that team reachable."
-                                        .to_owned()
-                                } else {
-                                    format!(
-                                        "{count} machines. Choose one in a team to make that team \
-                                         reachable."
-                                    )
-                                }
-                                .into(),
-                            );
-                            window.set_network_message(
-                                if changed.suffix.is_empty() {
-                                    "The machines were listed.".to_owned()
-                                } else {
-                                    format!("Machines found on {}.", changed.suffix)
-                                }
-                                .into(),
-                            );
-                        }
-                        Err(error) => {
-                            window.set_network_message(error.message().into());
-                            window.set_machines_message(slint::SharedString::default());
-                        }
-                    }
-                });
-            });
-        }
+        });
     });
+}
+
+/// Draws the machines a discovery found and the sentence that explains the result.
+fn apply_network_discovery(window: &AppWindow, changed: hub::NetworkChange) {
+    let rows: Vec<MachineRow> = changed
+        .machines
+        .iter()
+        .map(|machine| MachineRow {
+            name: if machine.hostname.is_empty() {
+                machine.fqdn.clone().into()
+            } else {
+                machine.hostname.clone().into()
+            },
+            detail: format!("{} · {}", machine.os, machine.fqdn).into(),
+            node: machine.node_id.clone().into(),
+            fqdn: machine.fqdn.clone().into(),
+        })
+        .collect();
+    let count = rows.len();
+    window.set_machines(slint::ModelRc::new(slint::VecModel::from(rows)));
+    // The suffix is derived from the names, so an empty field can be filled in rather than typed; a
+    // field somebody filled in is left alone.
+    if window.get_network_dns().is_empty() && !changed.suffix.is_empty() {
+        window.set_network_dns(changed.suffix.clone().into());
+    }
+    window.set_machines_message(
+        if count == 0 {
+            "This network has no machines on it yet. Join one and look again.".to_owned()
+        } else if count == 1 {
+            "1 machine. Choose it in a team to make that team reachable.".to_owned()
+        } else {
+            format!("{count} machines. Choose one in a team to make that team reachable.")
+        }
+        .into(),
+    );
+    window.set_network_message(
+        if changed.suffix.is_empty() {
+            "The machines were listed.".to_owned()
+        } else {
+            format!("Machines found on {}.", changed.suffix)
+        }
+        .into(),
+    );
 }
 
 #[allow(unused_variables)]
@@ -6763,46 +6844,61 @@ fn wire_settings_roles_save(
             if address.is_empty() {
                 return;
             }
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let entries = [
-                    ("planner", planner.to_string()),
-                    ("worker", worker.to_string()),
-                    ("utility", utility.to_string()),
-                ];
-                let mut failure: Option<String> = None;
-                for (role, value) in entries {
-                    let value = value.trim();
-                    // Empty is the router's choice, which is a clear; a value without the separator
-                    // is a typo, not a request to clear.
-                    let (provider, model) = if value.is_empty() {
-                        ("", "")
-                    } else if let Some((provider, model)) = value.split_once('/') {
-                        (provider.trim(), model.trim())
-                    } else {
-                        failure = Some(format!(
-                            "{role} is written provider/model, for example local/small"
-                        ));
-                        break;
-                    };
-                    if let Err(error) = block_on(hub::set_role(&address, role, provider, model)) {
-                        failure = Some(error.message().to_owned());
-                        break;
-                    }
-                }
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match failure {
-                        Some(message) => window.set_roles_message(message.into()),
-                        None => window.set_roles_message(
-                            "Saved. Empty means the router decides that role.".into(),
-                        ),
-                    }
-                });
-            });
+            save_roles(
+                weak.clone(),
+                address,
+                planner.to_string(),
+                worker.to_string(),
+                utility.to_string(),
+            );
         }
+    });
+}
+
+/// Writes the three model roles, or reports the first one that is not `provider/model`.
+fn save_roles(
+    weak: slint::Weak<AppWindow>,
+    address: String,
+    planner: String,
+    worker: String,
+    utility: String,
+) {
+    std::thread::spawn(move || {
+        let entries = [
+            ("planner", planner),
+            ("worker", worker),
+            ("utility", utility),
+        ];
+        let mut failure: Option<String> = None;
+        for (role, value) in entries {
+            let value = value.trim();
+            // Empty is the router's choice, which is a clear; a value without the separator is a
+            // typo, not a request to clear.
+            let (provider, model) = if value.is_empty() {
+                ("", "")
+            } else if let Some((provider, model)) = value.split_once('/') {
+                (provider.trim(), model.trim())
+            } else {
+                failure = Some(format!(
+                    "{role} is written provider/model, for example local/small"
+                ));
+                break;
+            };
+            if let Err(error) = block_on(hub::set_role(&address, role, provider, model)) {
+                failure = Some(error.message().to_owned());
+                break;
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match failure {
+                Some(message) => window.set_roles_message(message.into()),
+                None => window
+                    .set_roles_message("Saved. Empty means the router decides that role.".into()),
+            }
+        });
     });
 }
 
@@ -7146,44 +7242,65 @@ fn wire_settings_key_pool_pause(
             };
             let provider = window.get_settings_name().to_string();
             let address = slot.lock().expect("the address lock").address.clone();
-            let Some(minutes) = parse_tokens(minutes.as_str()) else {
-                window.set_key_pool_message("a pause is a whole number of minutes".into());
-                return;
-            };
-            if minutes <= 0 {
-                window.set_key_pool_message("a pause lasts at least one minute".into());
-                return;
-            }
-            if address.is_empty() || provider.is_empty() {
-                return;
-            }
-            let reason = match reason.trim() {
-                "" => "paused by you".to_owned(),
-                text => text.to_owned(),
-            };
-            let seconds = minutes.saturating_mul(60);
-            let weak = weak.clone();
-            let id = id.to_string();
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::provider_key_change(
-                    &address, &provider, "pause", &id, "", "", 0, 0, 0, seconds, &reason,
-                ));
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(window) = weak.upgrade() {
-                        match outcome {
-                            Ok(keys) => {
-                                paint_keys(&window, &keys);
-                                window.set_key_pause_reason("".into());
-                                window.set_key_pool_message(
-                                    format!("Key paused for {minutes} minute(s).").into(),
-                                );
-                            }
-                            Err(error) => window.set_key_pool_message(error.message().into()),
-                        }
-                    }
-                });
-            });
+            pause_key(
+                weak.clone(),
+                address,
+                provider,
+                id.to_string(),
+                minutes.to_string(),
+                reason.to_string(),
+            );
         }
+    });
+}
+
+/// Pauses one key for the stated number of minutes, with an optional reason.
+fn pause_key(
+    weak: slint::Weak<AppWindow>,
+    address: String,
+    provider: String,
+    id: String,
+    minutes: String,
+    reason: String,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let Some(minutes) = parse_tokens(minutes.as_str()) else {
+        window.set_key_pool_message("a pause is a whole number of minutes".into());
+        return;
+    };
+    if minutes <= 0 {
+        window.set_key_pool_message("a pause lasts at least one minute".into());
+        return;
+    }
+    if address.is_empty() || provider.is_empty() {
+        return;
+    }
+    let reason = match reason.trim() {
+        "" => "paused by you".to_owned(),
+        text => text.to_owned(),
+    };
+    let seconds = minutes.saturating_mul(60);
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::provider_key_change(
+            &address, &provider, "pause", &id, "", "", 0, 0, 0, seconds, &reason,
+        ));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(keys) => {
+                    paint_keys(&window, &keys);
+                    window.set_key_pause_reason("".into());
+                    window.set_key_pool_message(
+                        format!("Key paused for {minutes} minute(s).").into(),
+                    );
+                }
+                Err(error) => window.set_key_pool_message(error.message().into()),
+            }
+        });
     });
 }
 
@@ -7219,27 +7336,38 @@ fn wire_settings_key_pool_action(
             } else {
                 window.set_key_remove_pending("".into());
             }
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::provider_key_change(
-                    &address, &provider, &action, &id, "", "", 0, 0, 0, 0, "",
-                ));
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(window) = weak.upgrade() {
-                        match outcome {
-                            Ok(keys) => {
-                                let test = keys.test.clone();
-                                paint_keys(&window, &keys);
-                                if let Some(test) = test {
-                                    window.set_key_pool_message(test.message.into());
-                                }
-                            }
-                            Err(error) => window.set_key_pool_message(error.message().into()),
-                        }
-                    }
-                });
-            });
+            change_key(weak.clone(), address, provider, action, id);
         }
+    });
+}
+
+/// Sends one key action and paints the pool it answers with.
+fn change_key(
+    weak: slint::Weak<AppWindow>,
+    address: String,
+    provider: String,
+    action: String,
+    id: String,
+) {
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::provider_key_change(
+            &address, &provider, &action, &id, "", "", 0, 0, 0, 0, "",
+        ));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(keys) => {
+                    let test = keys.test.clone();
+                    paint_keys(&window, &keys);
+                    if let Some(test) = test {
+                        window.set_key_pool_message(test.message.into());
+                    }
+                }
+                Err(error) => window.set_key_pool_message(error.message().into()),
+            }
+        });
     });
 }
 

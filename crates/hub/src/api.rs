@@ -1424,6 +1424,11 @@ async fn window_control_route<A: Api>(state: &A, request: &Incoming<'_>) -> Opti
     if request.path.starts_with("/admin/") {
         return Some(admin_route(state, request).await);
     }
+    hook_route(state, request).await
+}
+
+/// The hook and health routes.
+async fn hook_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
     if let Some(name) = request.path.strip_prefix(crate::hooks::PING_PREFIX) {
         if request.method != "POST" {
             return Some(method_not_allowed("use POST for a ping"));
