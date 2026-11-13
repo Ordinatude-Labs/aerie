@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aerie — key pool panel</title>
+<style>
+  :root{
+    --ink:#070a0f; --panel:#0d131c; --raise:#121a26; --line:rgba(255,255,255,.08);
+    --text:#eef3fb; --muted:#9aa9bd; --faint:#718096;
+    --blue:#5b9dff; --violet:#a78bfa; --green:#34d399; --amber:#f5b74e; --rose:#fb7185;
+    --font:"Lato","Inter",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+    --mono:"DejaVu Sans Mono","SFMono-Regular",ui-monospace,monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:transparent}
+  body{font-family:var(--font);color:var(--text);font-size:12px;line-height:1.45;-webkit-font-smoothing:antialiased}
+  button{font-family:inherit;color:inherit}
+  .toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 8px;flex-wrap:wrap;padding-right:2px}
+  .seg{display:inline-flex;background:#101722;border:1px solid var(--line);border-radius:9px;padding:3px}
+  .seg button{border:0;background:transparent;color:var(--faint);font:700 10px var(--font);padding:4px 9px;border-radius:6px;cursor:pointer}
+  .seg button[aria-pressed="true"]{background:#22344e;color:#fff}
+  .hint{font-size:10.5px;color:var(--faint)}
+  .stage{position:relative;height:840px;border:1px solid rgba(255,255,255,.1);border-radius:17px;overflow:hidden;background:#080b11;box-shadow:0 28px 76px rgba(0,0,0,.6)}
+  .behind{position:absolute;inset:0;padding:18px 20px;filter:blur(1.2px);opacity:.34}
+  .behind .b-top{display:flex;align-items:center;gap:8px;margin-bottom:18px;color:#cbd7e6;font-weight:700;font-size:14px}
+  .behind .b-mark{width:19px;height:19px;border-radius:6px;background:#2f5d99;display:grid;place-items:center;font-size:9px;color:#fff}
+  .behind .layout{display:grid;grid-template-columns:180px 1fr;gap:26px;max-width:980px}
+  .behind .nav{display:flex;flex-direction:column;gap:7px;color:#8c9db2;font-size:11px}
+  .behind .nav b{color:#d5e2f1;background:#1a2636;border:1px solid #2b3a4d;border-radius:6px;padding:5px 7px}
+  .behind h2{font-size:18px;margin:0 0 5px}
+  .behind .sub{font-size:10px;color:#8c9db2;margin-bottom:12px}
+  .behind .card{border:1px solid #26313f;background:#101722;border-radius:9px;padding:10px;margin-bottom:10px}
+  .behind .card b{display:block;font-size:11px;margin-bottom:4px}
+  .behind .field{height:24px;border:1px solid #2a3645;background:#0c121b;border-radius:5px;margin:5px 0 9px}
+  .behind .line{height:8px;border-radius:4px;background:#1b2532;margin:6px 0}
+  .scrim{position:absolute;inset:0;background:rgba(4,7,11,.58);backdrop-filter:blur(2px)}
+  .drawer{position:absolute;right:0;top:0;bottom:0;width:620px;max-width:100%;background:linear-gradient(180deg,#0e151f,#0a0f17);border-left:1px solid rgba(255,255,255,.11);box-shadow:-22px 0 60px rgba(0,0,0,.45);display:flex;flex-direction:column;z-index:2}
+  .drawer-head{display:flex;align-items:flex-start;gap:10px;padding:16px 18px 11px;border-bottom:1px solid var(--line)}
+  .keymark{width:38px;height:38px;border-radius:10px;background:linear-gradient(145deg,rgba(91,157,255,.2),rgba(91,157,255,.06));border:1px solid rgba(91,157,255,.32);display:grid;place-items:center;color:#9cc4ff;flex:0 0 38px}
+  .keymark svg{width:19px;height:19px}
+  .drawer-head h1{margin:0;font-size:17px;letter-spacing:-.02em}
+  .drawer-head p{margin:2px 0 0;font-size:10px;color:var(--faint)}
+  .close{margin-left:auto;border:0;background:transparent;color:var(--muted);font-size:19px;line-height:1;cursor:pointer;padding:2px 4px}
+  .drawer-body{padding:12px 18px 10px;overflow:hidden;display:flex;flex-direction:column;gap:10px;flex:1}
+  .strip{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}
+  .stat{border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.022);padding:7px 8px}
+  .stat .k{font-size:8px;letter-spacing:.07em;text-transform:uppercase;color:var(--faint);font-weight:700}
+  .stat .v{font-size:13px;font-weight:700;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .stat .v small{font-size:9px;color:var(--muted);font-weight:500}
+  .banner{border:1px solid rgba(91,157,255,.2);background:rgba(91,157,255,.06);border-radius:8px;padding:7px 9px;font-size:10px;color:#bcd6f5;display:flex;gap:7px;align-items:flex-start}
+  .banner svg{width:13px;height:13px;flex:0 0 13px;margin-top:1px;color:#8fb7e8}
+  .banner b{color:#dcecff}
+  .section-head{display:flex;align-items:center;gap:8px;margin-top:1px}
+  .section-head h2{margin:0;font-size:12px;font-weight:700}
+  .section-head .right{margin-left:auto;display:flex;align-items:center;gap:6px}
+  .linkbtn{border:1px solid rgba(120,170,255,.24);background:rgba(91,157,255,.08);color:#bcd9ff;border-radius:6px;padding:4px 7px;font-size:9px;font-weight:700;cursor:pointer}
+  .linkbtn:hover{background:rgba(91,157,255,.14)}
+  .table{border:1px solid var(--line);border-radius:9px;overflow:hidden;background:#0a0f17}
+  .thead,.row{display:grid;grid-template-columns:minmax(128px,1.35fr) minmax(108px,1fr) minmax(94px,.8fr) 66px 32px;gap:7px;align-items:center;padding:8px 8px}
+  .thead{font-size:8px;letter-spacing:.06em;text-transform:uppercase;color:var(--faint);border-bottom:1px solid var(--line);background:rgba(255,255,255,.02);font-weight:700}
+  .row{border-top:1px solid rgba(255,255,255,.045);font-size:10px;color:#adbbce;position:relative;padding-top:8px;padding-bottom:8px}
+  .row:first-of-type{border-top:0}
+  .row:hover{background:rgba(255,255,255,.022)}
+  .keycell{display:flex;align-items:center;gap:6px;min-width:0}
+  .status{width:7px;height:7px;border-radius:50%;flex:0 0 7px;box-shadow:0 0 0 3px rgba(255,255,255,.03)}
+  .status.ok{background:var(--green)}.status.warn{background:var(--amber)}.status.off{background:#596677}.status.bad{background:var(--rose)}
+  .keycell .name{min-width:0}
+  .keycell b{display:block;font-size:11px;color:#e4edf8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .keycell span{display:block;font-size:8px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .next{font-size:7.5px;font-weight:700;color:#a7f3d0;background:rgba(52,211,153,.08);border:1px solid rgba(52,211,153,.2);padding:1px 4px;border-radius:4px;margin-left:4px}
+  .usage{min-width:0}
+  .usage .line{display:flex;justify-content:space-between;gap:4px;font-size:8.5px;color:var(--faint);white-space:nowrap}
+  .usage .line b{color:#b9c9dc;font-weight:600}
+  .bar{height:3px;border-radius:2px;background:rgba(255,255,255,.07);overflow:hidden;margin-top:3px}
+  .bar i{display:block;height:100%;border-radius:2px;background:linear-gradient(90deg,#5b9dff,#8fb7e8)}
+  .bar.warn i{background:linear-gradient(90deg,#f5b74e,#f7d38c)}
+  .state{font-size:8px;font-weight:700;white-space:nowrap;text-align:right}
+  .state.ok{color:#a7f3d0}.state.warn{color:#ffe2a8}.state.off{color:#8c9db2}.state.bad{color:#f3a2ae}
+  .rowbtn{border:0;background:transparent;color:#7d8a9c;font-size:15px;cursor:pointer;line-height:1;padding:0}
+  .rowbtn:hover{color:#fff}
+  .detail{display:none;border-top:1px solid rgba(255,255,255,.045);background:rgba(255,255,255,.012);padding:7px 9px 8px 23px}
+  .detail.open{display:block}
+  .detail-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px}
+  .detail .k{font-size:8px;text-transform:uppercase;letter-spacing:.05em;color:var(--faint);font-weight:700}
+  .detail .v{font-size:9px;color:#c8d6e6;margin-top:1px}
+  .modelrow{display:grid;grid-template-columns:1fr 44px 54px;gap:5px;font-size:8.5px;color:#9fb0c4;padding:2px 0;border-top:1px solid rgba(255,255,255,.04)}
+  .modelrow:first-of-type{border-top:0}
+  .modelrow b{font-family:var(--mono);font-size:8px;color:#cad8e8;font-weight:400}
+  .modelrow span:nth-child(2),.modelrow span:nth-child(3){text-align:right;font-variant-numeric:tabular-nums}
+  .clear{border:1px solid rgba(245,183,78,.3);background:rgba(245,183,74,.08);color:#ffe2a8;border-radius:5px;font-size:8.5px;font-weight:700;padding:3px 5px;cursor:pointer;white-space:nowrap}
+  .enable{border:1px solid rgba(120,170,255,.24);background:rgba(91,157,255,.08);color:#bcd9ff;border-radius:5px;font-size:8.5px;font-weight:700;padding:3px 5px;cursor:pointer;white-space:nowrap}
+  .addbox{border:1px solid var(--line);border-radius:9px;background:rgba(16,23,34,.72);padding:9px;margin-top:auto}
+  .addbox .head{display:flex;align-items:center;gap:6px;margin-bottom:6px}
+  .addbox h3{margin:0;font-size:11px}
+  .addbox .sub{font-size:8px;color:var(--faint);margin-left:auto}
+  .form{display:grid;grid-template-columns:1.15fr 1.7fr .9fr .9fr;gap:6px}
+  .field{display:flex;flex-direction:column;gap:3px;min-width:0}
+  .field label{font-size:7.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--faint);font-weight:700}
+  .field input{height:25px;border:1px solid #2a3645;border-radius:5px;background:#090e16;color:#d9e6f4;font:10px var(--font);padding:0 7px;min-width:0;outline:none}
+  .field input:focus{border-color:rgba(91,157,255,.55);box-shadow:0 0 0 2px rgba(91,157,255,.08)}
+  .field input.mono{font-family:var(--mono);font-size:9px}
+  .form-actions{display:flex;align-items:center;gap:7px;margin-top:6px}
+  .add{height:26px;padding:0 9px;border-radius:6px;border:1px solid rgba(140,190,255,.35);background:linear-gradient(180deg,#6cb0ff,#4a8be6);color:#07111f;font-size:9px;font-weight:800;cursor:pointer;box-shadow:0 2px 10px rgba(91,157,255,.22)}
+  .form-actions .note{font-size:8px;color:var(--faint)}
+  .foot{display:flex;justify-content:space-between;gap:10px;padding:8px 18px 12px;border-top:1px solid var(--line);font-size:8.5px;color:var(--faint);flex-wrap:wrap}
+  .foot b{color:#9fb0c4;font-weight:600}
+  .behavior{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:2px}
+  .behavior .item{border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.018);padding:7px 8px}
+  .behavior .k{font-size:8px;letter-spacing:.07em;text-transform:uppercase;color:var(--faint);font-weight:700}
+  .behavior .v{font-size:9px;line-height:1.4;color:#a9bbcf;margin-top:3px}
+  .behavior b{color:#d5e4f4;font-weight:600}
+  .empty-note{font-size:9px;color:#c4b28b;background:rgba(245,183,74,.055);border:1px solid rgba(245,183,74,.16);border-radius:7px;padding:6px 8px}
+  @media (max-width:760px){
+    .stage{height:900px;border-radius:14px}
+    .drawer{width:100%}
+    .behind{display:none}
+    .drawer-body{padding:10px 11px 8px}
+    .drawer-head{padding:12px 12px 9px}
+    .thead,.row{grid-template-columns:minmax(100px,1.3fr) minmax(94px,1fr) 62px 28px}
+    .thead span:nth-child(3),.row .state{display:none}
+    .form{grid-template-columns:1fr 1fr}
+    .form .field:nth-child(2){grid-column:1/-1}
+    .strip{grid-template-columns:1fr 1fr}
+    .strip .stat:last-child{grid-column:1/-1}
+    .foot{padding:7px 11px 10px}
+  }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <div class="seg" role="group" aria-label="Panel state">
+    <button type="button" class="on" data-state="pool" aria-pressed="true">Healthy pool</button>
+    <button type="button" data-state="empty" aria-pressed="false">Empty pool</button>
+  </div>
+  <div class="hint">Settings → Providers → Manage keys · read/write for the owner</div>
+</div>
+
+<div class="stage">
+  <div class="behind" aria-hidden="true">
+    <div class="b-top"><span class="b-mark">A</span>Aerie <span style="color:#6f7c8f;font-weight:400;font-size:11px;margin-left:3px">Settings</span></div>
+    <div class="layout">
+      <div class="nav"><b>Providers</b><span>Models</span><span>Work</span><span>Network</span><span>Teams</span><span>Security</span><span>Management</span><span>Advanced</span></div>
+      <div>
+        <h2>Providers</h2><div class="sub">Where model requests go, and the keys that pay for them.</div>
+        <div class="card"><b>Configured providers</b><div class="line" style="width:72%"></div><div class="line" style="width:51%"></div></div>
+        <div class="card"><b>Provider details</b><div class="line" style="width:34%"></div><div class="field"></div><div class="line" style="width:28%"></div><div class="field"></div><div class="line" style="width:42%"></div><div class="line"></div></div>
+      </div>
+    </div>
+  </div>
+  <div class="scrim"></div>
+
+  <aside class="drawer" role="dialog" aria-modal="true" aria-label="Key pool for OpenAI">
+    <div class="drawer-head">
+      <span class="keymark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8.5" cy="12" r="3.5"/><path d="M12 12h9M18 12v3M15 12v2.2"/></svg>
+      </span>
+      <div><h1>Key pool</h1><p>OpenAI · https://api.openai.com/v1</p></div>
+      <button class="close" aria-label="Close">×</button>
+    </div>
+
+    <div class="drawer-body" id="pool-state">
+      <div class="strip">
+        <div class="stat"><div class="k">Keys</div><div class="v">4 <small>· 2 healthy · 1 quarantined · 1 off</small></div></div>
+        <div class="stat"><div class="k">Next key</div><div class="v" id="next-key">prod-2 <small>· least recently used</small></div></div>
+        <div class="stat"><div class="k">Pool spend</div><div class="v">$4.12 <small>/ $25.00 month</small></div></div>
+      </div>
+
+      <div class="banner" id="pool-banner">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg>
+        <div><b>Pool in use.</b> The provider key above is ignored while at least one pool key is healthy.</div>
+      </div>
+
+      <div class="section-head">
+        <h2>Keys</h2>
+        <div class="right"><span class="hint">Least recently used wins</span></div>
+      </div>
+
+      <div class="table" id="key-table">
+        <div class="thead"><span>Key</span><span>Today</span><span>This month</span><span>Last used</span><span></span></div>
+
+        <div class="row" data-detail="d1">
+          <div class="keycell"><span class="status ok"></span><div class="name"><b>prod-1</b><span>primary rotation</span></div></div>
+          <div class="usage"><div class="line"><span>tokens</span><b>42k / 200k</b></div><div class="bar"><i style="width:21%"></i></div><div class="line"><span>$0.41 today</span><span></span></div></div>
+          <div class="usage"><div class="line"><span>cost</span><b>$4.12 / $25</b></div><div class="bar"><i style="width:16%"></i></div></div>
+          <div class="state ok">2m ago</div>
+          <button class="rowbtn" aria-label="More actions for prod-1">⋯</button>
+        </div>
+        <div class="detail" id="d1"><div class="detail-grid"><div><div class="k">Key id</div><div class="v mono">pk_8f2a…c19</div></div><div><div class="k">Caps</div><div class="v">200k tokens/day · $25/month</div></div></div></div>
+
+        <div class="row" data-detail="d2">
+          <div class="keycell"><span class="status ok"></span><div class="name"><b>prod-2 <span class="next">NEXT</span></b><span>rotation</span></div></div>
+          <div class="usage"><div class="line"><span>tokens</span><b>8.2k / 100k</b></div><div class="bar"><i style="width:8%"></i></div><div class="line"><span>$0.08 today</span><span></span></div></div>
+          <div class="usage"><div class="line"><span>cost</span><b>$1.04 / $15</b></div><div class="bar"><i style="width:7%"></i></div></div>
+          <div class="state ok">1h ago</div>
+          <button class="rowbtn" aria-label="More actions for prod-2">⋯</button>
+        </div>
+        <div class="detail open" id="d2"><div class="detail-grid" style="grid-template-columns:1fr"><div><div class="k">Today by model</div><div class="modelrow"><b>gpt-4o-mini</b><span>6 calls</span><span>8.2k · $0.03</span></div><div class="modelrow"><b>gpt-4o</b><span>1 call</span><span>2.1k · $0.05</span></div></div></div></div>
+
+        <div class="row" data-detail="d3">
+          <div class="keycell"><span class="status warn"></span><div class="name"><b>backup</b><span>partner key</span></div></div>
+          <div class="usage"><div class="line"><span>tokens</span><b>0 / none</b></div><div class="bar"><i style="width:0%"></i></div><div class="line"><span>$0.00 today</span><span></span></div></div>
+          <div class="usage"><div class="line"><span>cost</span><b>$0.00 / none</b></div><div class="bar"><i style="width:0%"></i></div></div>
+          <div class="state warn">12m left</div>
+          <button class="rowbtn" aria-label="More actions for backup">⋯</button>
+        </div>
+        <div class="detail" id="d3"><div class="detail-grid"><div><div class="k">Quarantine</div><div class="v">401 · 12 minutes remaining</div></div><div><div class="k">Action</div><button class="clear">Clear quarantine</button></div></div></div>
+
+        <div class="row" data-detail="d4">
+          <div class="keycell"><span class="status off"></span><div class="name"><b>batch</b><span>nightly only</span></div></div>
+          <div class="usage"><div class="line"><span>tokens</span><b>0 / 50k</b></div><div class="bar"><i style="width:0%"></i></div><div class="line"><span>$0.00 today</span><span></span></div></div>
+          <div class="usage"><div class="line"><span>cost</span><b>$0.00 / $8</b></div><div class="bar"><i style="width:0%"></i></div></div>
+          <div class="state off">off</div>
+          <button class="rowbtn" aria-label="More actions for batch">⋯</button>
+        </div>
+        <div class="detail" id="d4"><div class="detail-grid"><div><div class="k">State</div><div class="v">Disabled by you · kept with its history</div></div><div><div class="k">Action</div><button class="enable">Enable</button></div></div></div>
+      </div>
+
+      <div class="behavior">
+        <div class="item"><div class="k">Selection</div><div class="v"><b>Least recently used</b> healthy key wins. A cap skips to the next key.</div></div>
+        <div class="item"><div class="k">Quarantine</div><div class="v">One key is paused. Its usage and history stay; the rest of the pool keeps working.</div></div>
+        <div class="item"><div class="k">Nothing healthy</div><div class="v">Requests are <b>refused</b>. Aerie never falls back to a key you retired.</div></div>
+      </div>
+
+      <div class="empty-note" id="empty-note" style="display:none">No pool yet. Requests use the provider key above. Add a second key to spread rate limits and survive a rotation.</div>
+
+      <div class="addbox">
+        <div class="head"><h3>Add a key</h3><div class="sub">sealed on save · never shown again</div></div>
+        <div class="form">
+          <div class="field"><label>Label</label><input value="prod-3" aria-label="Key label"></div>
+          <div class="field"><label>Credential</label><input class="mono" type="password" value="sk-xxxxxxxxxxxxxxxx" aria-label="Credential"></div>
+          <div class="field"><label>Tokens / day</label><input value="200000" aria-label="Daily token cap"></div>
+          <div class="field"><label>Cost / month</label><input value="$25.00" aria-label="Monthly cost cap"></div>
+        </div>
+        <div class="form-actions"><button class="add">Add key</button><span class="note">A label unique within this provider. Zero or blank is no cap.</span></div>
+      </div>
+    </div>
+
+    <div class="foot"><span><b>Sealed.</b> No value is returned to this window, a model, or a tool.</span><span>Every change is audited · Provider key ignored while the pool is healthy</span></div>
+  </aside>
+</div>
+
+<script>
+  // Row expansion keeps the table scannable; the action menu is represented by the ellipsis.
+  document.querySelectorAll('.row').forEach(row=>{
+    row.addEventListener('click',(event)=>{
+      if(event.target.closest('.rowbtn')) return;
+      const detail=document.getElementById(row.dataset.detail);
+      if(detail) detail.classList.toggle('open');
+    });
+  });
+  // A light state switch for the design review: empty pool hides the table and next-key claim.
+  document.querySelectorAll('[data-state]').forEach(btn=>btn.addEventListener('click',()=>{
+    const empty=btn.dataset.state==='empty';
+    document.querySelectorAll('[data-state]').forEach(b=>b.setAttribute('aria-pressed',String(b===btn)));
+    document.getElementById('key-table').style.display=empty?'none':'block';
+    document.getElementById('empty-note').style.display=empty?'block':'none';
+    document.getElementById('next-key').innerHTML=empty?'provider key <small>· no pool</small>':'prod-2 <small>· least recently used</small>';
+    const banner=document.getElementById('pool-banner');
+    banner.style.display=empty?'none':'flex';
+  }));
+</script>
+</body>
+</html>

@@ -167,6 +167,18 @@ The dashboard never writes, approves, or returns a secret. A person's spend is a
 a team role grants more. Every chart has a text value and a table alternative; the view is not a
 second console for starting work.
 
+## Key pool
+
+Settings → Providers keeps the provider form; **Manage keys** opens a drawer for that provider's
+pool. The drawer shows healthy, disabled, quarantined, and at-cap keys, today's tokens and month cost
+against each cap, the key that will answer next, and the actions to enable, clear, pause, edit caps,
+or remove. The key value is write-only: the drawer never reads one back.
+
+The visual concept is [key-pool.html](assets/key-pool.html), with a [still](assets/key-pool.png). The
+selection, cap, quarantine, API, and empty/blocked rules are in
+[key-pool.md](../features/key-pool.md). A non-empty pool means the provider key above is not used;
+if every key is unavailable, a request is refused rather than silently falling back.
+
 ## Accessibility
 
 - Every control has an `accessible-role` and an `accessible-label`; a glyph on a `TouchArea` is not a
