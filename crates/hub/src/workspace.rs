@@ -1530,6 +1530,7 @@ pub async fn teams(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
                 "status": member.status,
             }));
         }
+        let bindings = aerie_store::teams::bindings(pool, &team.team.id).await?;
         let network =
             aerie_store::tailnet::get(pool, aerie_store::tailnet::Scope::Team, &team.team.id)
                 .await?;
@@ -1557,6 +1558,19 @@ pub async fn teams(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
                 }))
                 .collect::<Vec<_>>(),
             "roles": team.roles.iter().map(|role| role.name.clone()).collect::<Vec<_>>(),
+            // A role grants nothing on its own. The bindings are what the page must show beside
+            // the roles, because a member with a role and no binding has no permission anywhere.
+            "bindings": bindings
+                .iter()
+                .map(|binding| serde_json::json!({
+                    "id": binding.id,
+                    "member_id": binding.member_id,
+                    "member": binding.member_name,
+                    "role": binding.role,
+                    "scope_type": binding.scope_type,
+                    "scope_id": binding.scope_id,
+                }))
+                .collect::<Vec<_>>(),
         }));
     }
     let mut answer = serde_json::json!({ "teams": teams });
@@ -1604,6 +1618,15 @@ struct TeamRequest {
     token: String,
     #[serde(default)]
     invitation: String,
+    /// The binding to revoke, for `revoke-role`.
+    #[serde(default)]
+    binding: String,
+    /// The binding scope, for `grant-role`: `team` unless the caller names another.
+    #[serde(default)]
+    scope: String,
+    /// The scope's identifier, for `grant-role`; the team itself when empty.
+    #[serde(default)]
+    scope_id: String,
 }
 
 /// A change, and what it issued when it created an invitation: the identifier, the token, when it
@@ -1704,14 +1727,101 @@ async fn change_team(pool: &AnyPool, body: &[u8]) -> Result<Issued> {
         "revoke" => {
             aerie_store::teams::revoke(pool, &request.invitation, &actor).await?;
         }
+        "grant-role" => grant_team_role(pool, &request, &actor).await?,
+        "revoke-role" => revoke_team_role(pool, &request, &actor).await?,
         other => {
             return Err(AerieError::Invalid(format!(
                 "{other:?} is not a team action; use create, add-member, remove-member, invite, \
-                 accept, or revoke"
+                 accept, revoke, grant-role, or revoke-role"
             )));
         }
     }
     Ok(issued)
+}
+
+/// Records one role change with the actor and the scope, never a credential.
+async fn audit_team(
+    pool: &AnyPool,
+    actor: &str,
+    event: &str,
+    team: &str,
+    member: &str,
+    role: &str,
+    scope: &str,
+) {
+    let _ = aerie_store::append_audit(
+        pool,
+        Some(actor),
+        None,
+        event,
+        &serde_json::json!({
+            "team": team,
+            "member": member,
+            "role": role,
+            "scope": scope,
+        }),
+    )
+    .await;
+}
+
+/// Grants one role on the team scope and audits the change.
+async fn grant_team_role(pool: &AnyPool, request: &TeamRequest, actor: &str) -> Result<()> {
+    let team = aerie_store::teams::resolve(pool, &request.team).await?;
+    let Some(user) = aerie_store::users::get(pool, request.username.trim()).await? else {
+        return Err(AerieError::NotFound(format!(
+            "no account called {:?}",
+            request.username.trim()
+        )));
+    };
+    let Some(member) = aerie_store::teams::members(pool, &team)
+        .await?
+        .into_iter()
+        .find(|member| member.user_id == user.id)
+    else {
+        return Err(AerieError::NotFound(format!(
+            "{} is not a member of this team",
+            user.username
+        )));
+    };
+    let role = if request.role.trim().is_empty() {
+        "contributor"
+    } else {
+        request.role.trim()
+    };
+    let scope = if request.scope.trim().is_empty() {
+        "team"
+    } else {
+        request.scope.trim()
+    };
+    let scope_id = if request.scope_id.trim().is_empty() {
+        team.as_str()
+    } else {
+        request.scope_id.trim()
+    };
+    aerie_store::teams::bind(pool, &team, &member.id, role, scope, scope_id, actor).await?;
+    audit_team(
+        pool,
+        actor,
+        "team.role.granted",
+        &team,
+        &user.username,
+        role,
+        scope,
+    )
+    .await;
+    Ok(())
+}
+
+/// Revokes one binding and audits the change.
+async fn revoke_team_role(pool: &AnyPool, request: &TeamRequest, actor: &str) -> Result<()> {
+    if request.binding.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a role revoke names the binding".to_owned(),
+        ));
+    }
+    aerie_store::teams::unbind(pool, request.binding.trim()).await?;
+    audit_team(pool, actor, "team.role.revoked", &request.team, "", "", "").await;
+    Ok(())
 }
 
 /// The slug a team's name implies: lowercase, digits, and single dashes.
@@ -2958,6 +3068,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_role_is_bound_and_revoked_without_removing_the_member() {
+        let (store, dir) = store().await;
+        aerie_store::users::create(
+            store.pool(),
+            "second",
+            "a long password 2",
+            aerie_store::users::Role::Owner,
+        )
+        .await
+        .unwrap();
+        let create = serde_json::to_vec(&serde_json::json!({
+            "action": "create",
+            "name": "Lab Crew",
+        }))
+        .unwrap();
+        teams(store.pool(), Some(&create)).await.unwrap();
+        let add = serde_json::to_vec(&serde_json::json!({
+            "action": "add-member",
+            "team": "lab-crew",
+            "username": "second",
+        }))
+        .unwrap();
+        teams(store.pool(), Some(&add)).await.unwrap();
+        let grant = serde_json::to_vec(&serde_json::json!({
+            "action": "grant-role",
+            "team": "lab-crew",
+            "username": "second",
+            "role": "contributor",
+        }))
+        .unwrap();
+        let answer = teams(store.pool(), Some(&grant)).await.unwrap();
+        let bindings = answer.body["teams"][0]["bindings"].as_array().unwrap();
+        assert!(bindings.iter().any(|binding| {
+            binding["member"] == "second"
+                && binding["role"] == "contributor"
+                && binding["scope_type"] == "team"
+        }));
+        let id = bindings
+            .iter()
+            .find(|binding| binding["member"] == "second")
+            .and_then(|binding| binding["id"].as_str())
+            .unwrap()
+            .to_owned();
+        let revoke = serde_json::to_vec(&serde_json::json!({
+            "action": "revoke-role",
+            "team": "lab-crew",
+            "binding": id,
+        }))
+        .unwrap();
+        let answer = teams(store.pool(), Some(&revoke)).await.unwrap();
+        let bindings = answer.body["teams"][0]["bindings"].as_array().unwrap();
+        assert!(
+            bindings.iter().all(|binding| binding["member"] != "second"),
+            "the binding is gone and the member stays"
+        );
+        let members = answer.body["teams"][0]["members"].as_array().unwrap();
+        assert!(members.iter().any(|member| member["name"] == "second"));
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
     async fn a_team_change_that_names_nothing_real_says_which_part_is_missing() {
         let (store, dir) = store().await;
         let no_account = serde_json::to_vec(&serde_json::json!({
@@ -2991,9 +3163,7 @@ mod tests {
         let bad = serde_json::to_vec(&serde_json::json!({ "action": "archive" })).unwrap();
         let refused = teams(store.pool(), Some(&bad)).await.unwrap_err();
         assert!(
-            refused
-                .message()
-                .contains("create, add-member, remove-member, invite, accept, or revoke"),
+            refused.message().contains("grant-role"),
             "{}",
             refused.message()
         );

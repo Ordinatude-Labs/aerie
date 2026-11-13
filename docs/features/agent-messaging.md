@@ -9,7 +9,9 @@ built ([ADR 0028](../decisions/0028-phase-7-track-dropped.md), resumed by
 The store is `mailbox_messages` (migration `0116`); `send_message` (R1, through the gate) and
 `read_messages` (R0) are the tools. The window reads recent traffic across mailboxes, groups it into
 threads in the right column's **Messages** tab, and draws the same traffic as dots on the hub map.
-The thread is read-only: the existing human relay route is not wired to a reply control yet.
+The thread has a reply composer: a human reply goes to the bot whose mailbox is open, in the
+thread already on screen. One send is retried automatically when the hub does not answer; a second
+failure keeps the text and offers **Retry**.
 
 Parent: [docs/README.md](../README.md).
 
@@ -45,7 +47,9 @@ before a second bot can speak in it. That is finding UX-02 in the
 ## What is not built
 
 - A cross-process bot-to-bot frame, squads, roles, broadcast, and a group thread.
-- A reply control in the window; `send_message` exists, but the UI does not yet send one.
+- A reply control exists and posts the human relay. It does not yet spawn a bot turn; the message
+  waits in the bot's mailbox for the bot's own next read.
+- Attachment, secret, and approval actions in the thread.
 - The live trace; it needs a hub event stream (review Phase D).
 - Loop detection, hop limits, and per-thread quotas as UI state. They are design rules in §7.26.
 
