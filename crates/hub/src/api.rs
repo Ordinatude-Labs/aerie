@@ -3282,9 +3282,9 @@ async fn chat<A: Api>(
         let bot = named_bot(headers, peer.ip().is_loopback());
         // A routed destination may have a pool, and a key the provider refuses is the pool's
         // question: quarantine it and ask the router for another key. A destination with no pool key
-        // (the configured provider's own credential) has nothing to try, and a **streamed** reply is
-        // not retried: its events are already on their way to the channel, and replaying the request
-        // would put two answers in one turn.
+        // (the configured provider's own credential) has nothing to try. A streamed refusal is safe
+        // to retry as well: the reply has not been returned, so nothing was written to the client, and
+        // dropping the reply closes its channel and stops the sender.
         let mut skip: Vec<String> = Vec::new();
         let mut answered: Option<Response> = None;
         for attempt in 0..crate::route::MAX_KEY_ATTEMPTS {
@@ -3324,7 +3324,6 @@ async fn chat<A: Api>(
                 None => (forward(&destination, body).await, true),
             };
             if was_forwarded
-                && reply.stream.is_none()
                 && matches!(reply.status, 401 | 403 | 429)
                 && let (Some(pool), Some(key_id)) = (state.pool(), destination.key_id.as_deref())
             {
@@ -8261,6 +8260,158 @@ mod tests {
         assert!(
             requests[1].contains("second-pool-key"),
             "the retry used the second key"
+        );
+        let keys = aerie_store::provider_keys::list(store.pool(), &provider_id)
+            .await
+            .unwrap();
+        let first = keys.iter().find(|key| key.label == "one").unwrap();
+        assert!(
+            first
+                .quarantined_until
+                .is_some_and(|until| until > aerie_core::now_unix()),
+            "the refused key is quarantined"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_streamed_pass_through_quarantines_a_refused_key_and_tries_the_next_one() {
+        // A streamed request whose first key is refused must retry another key **before** anything
+        // reaches the client. The first reply is a 401 on a JSON body, the second a valid event
+        // stream; the client must see only the second.
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let Ok((mut stream, _)) = provider.accept().await else {
+                    return;
+                };
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while let Ok(count) = stream.read(&mut chunk).await {
+                    if count == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = head_end(&buffer) {
+                        let length = content_length(&buffer[..end]).unwrap_or(0);
+                        if buffer.len() >= end + length {
+                            break;
+                        }
+                    }
+                }
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).to_ascii_lowercase());
+                if attempt == 0 {
+                    let body = r#"{"error":{"message":"bad key"}}"#;
+                    let response = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                } else {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                                Transfer-Encoding: chunked\r\n\r\n";
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream
+                        .write_all(b"19\r\ndata: second-key-answer\n\n\r\n0\r\n\r\n")
+                        .await;
+                    let _ = stream.flush().await;
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let user = owner.user_id.to_string();
+        let master = aerie_store::secret_store::MasterKey::from_bytes([43u8; 32]);
+        master.write_new(&dir.path().join("master.key")).unwrap();
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        let provider_id = aerie_store::providers::add(
+            store.pool(),
+            Some(&user),
+            "laptop",
+            aerie_store::providers::Kind::OpenAICompatible,
+            &format!("http://{provider_address}"),
+            &sealer.seal("the-provider-key").unwrap(),
+            &["llama".to_owned()],
+        )
+        .await
+        .unwrap();
+        for (label, secret) in [("one", "first-pool-key"), ("two", "second-pool-key")] {
+            aerie_store::provider_keys::add(
+                store.pool(),
+                &provider_id,
+                label,
+                &sealer.seal(secret).unwrap(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        }
+        let issued = aerie_store::api_keys::issue_with(store.pool(), &user, "window", false)
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = std::sync::Arc::new(Hub::new(
+            store.pool().clone(),
+            None,
+            0,
+            Some(dir.path().to_path_buf()),
+        ));
+        tokio::spawn(serve_listener(
+            listener,
+            hub,
+            None,
+            Arc::new(Options {
+                pass_through: true,
+                ..Options::default()
+            }),
+        ));
+
+        let body = br#"{"model":"auto","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let mut request = head("POST", CHAT_PATH, Some(&issued.token), body.len()).into_bytes();
+        request.extend_from_slice(body);
+        client.write_all(&request).await.unwrap();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut seen = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = client.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "the stream closed before an event arrived");
+                seen.extend_from_slice(&buffer[..read]);
+                if seen
+                    .windows(b"second-key-answer".len())
+                    .any(|window| window == b"second-key-answer")
+                {
+                    break seen;
+                }
+            }
+        })
+        .await
+        .expect("the streamed answer arrived");
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "the first key was tried and refused");
+        assert!(
+            requests[1].contains("second-pool-key"),
+            "the retry used the second key: {}",
+            requests[1]
         );
         let keys = aerie_store::provider_keys::list(store.pool(), &provider_id)
             .await

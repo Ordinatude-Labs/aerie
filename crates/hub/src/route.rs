@@ -186,11 +186,28 @@ pub async fn choose_pinned(
     }
     let limits = &limits;
     let admitted = aerie_store::routing::admitted(pool, user_id, purpose, day).await?;
-    let choice =
-        match aerie_store::routing::choose(&admitted.candidates, limits, &admitted.disabled) {
+    // A provider whose pool is exhausted is asked about again with it left out, so the next provider
+    // can answer. A pin is not switched: the person named that model, and answering with another one
+    // under the name they chose is not a saving, it is a different call.
+    let mut provider_skip: Vec<String> = Vec::new();
+    let mut exhausted: Vec<String> = Vec::new();
+    let (choice, provider, sealed, key_id) = loop {
+        let mut disabled = admitted.disabled.clone();
+        disabled.extend(provider_skip.iter().cloned());
+        let remaining = admitted
+            .candidates
+            .iter()
+            .any(|candidate| !disabled.contains(&candidate.provider_id));
+        if !remaining && !exhausted.is_empty() {
+            return Err(AerieError::PolicyDenied(format!(
+                "every key on {} is quarantined or over its cap; lift a quarantine or add a key",
+                exhausted.join(", ")
+            )));
+        }
+        let choice = match aerie_store::routing::choose(&admitted.candidates, limits, &disabled) {
             Ok(choice) => choice,
-            // The refusals that never became candidates are part of the answer: a caller whose every
-            // model was refused by the grant gate needs those sentences, not "no model".
+            // The refusals that never became candidates are part of the answer: a caller whose
+            // every model was refused by the grant gate needs those sentences, not "no model".
             Err(error) if admitted.refused.is_empty() => return Err(error),
             Err(error) => {
                 return Err(AerieError::PolicyDenied(format!(
@@ -200,18 +217,19 @@ pub async fn choose_pinned(
                 )));
             }
         };
-    let provider = aerie_store::providers::by_id(pool, &choice.provider_id).await?;
-    // A provider with no key rows uses its own credential, which is what every installation had
-    // before a pool existed. A provider with rows uses a healthy one, and a pool whose every key is
-    // quarantined or over its cap is a refusal rather than a quiet fallback to a key a person may
-    // have retired.
-    let keys = aerie_store::provider_keys::list(pool, &provider.id).await?;
-    let (sealed, key_id) = if keys.is_empty() {
-        (
-            aerie_store::providers::sealed_credential_of(pool, &provider.id).await?,
-            None,
-        )
-    } else {
+        let provider = aerie_store::providers::by_id(pool, &choice.provider_id).await?;
+        // A provider with no key rows uses its own credential, which is what every installation had
+        // before a pool existed. A provider with rows uses a healthy one; when every key is skipped,
+        // quarantined, or over its cap, the next provider is asked.
+        let keys = aerie_store::provider_keys::list(pool, &provider.id).await?;
+        if keys.is_empty() {
+            break (
+                choice,
+                provider.clone(),
+                aerie_store::providers::sealed_credential_of(pool, &provider.id).await?,
+                None,
+            );
+        }
         match aerie_store::provider_keys::next_excluding(
             pool,
             &provider.id,
@@ -221,15 +239,23 @@ pub async fn choose_pinned(
         )
         .await?
         {
-            Some(key) => (
-                Some(aerie_store::provider_keys::sealed_credential(pool, &key.id).await?),
-                Some(key.id),
-            ),
-            None => {
+            Some(key) => {
+                break (
+                    choice,
+                    provider.clone(),
+                    Some(aerie_store::provider_keys::sealed_credential(pool, &key.id).await?),
+                    Some(key.id),
+                );
+            }
+            None if limits.pin.is_some() => {
                 return Err(AerieError::PolicyDenied(format!(
                     "every key on {} is quarantined or over its cap; lift a quarantine or add a key",
                     provider.name
                 )));
+            }
+            None => {
+                exhausted.push(provider.name.clone());
+                provider_skip.push(provider.id.clone());
             }
         }
     };
@@ -468,7 +494,8 @@ mod tests {
         assert_eq!(second.key_id.as_deref(), Some(keys[1].id.as_str()));
         assert_eq!(second.config.api_key.expose(), "second-pool-key");
 
-        // Every key quarantined is a refusal, not a quiet fall to the provider's own credential.
+        // Every key quarantined on every provider is a refusal, not a quiet fall to a provider's own
+        // credential.
         for key in aerie_store::provider_keys::list(store.pool(), &laptop.id)
             .await
             .unwrap()
@@ -477,6 +504,22 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let cloud = aerie_store::providers::resolve(store.pool(), Some(&user), "cloud")
+            .await
+            .unwrap();
+        let cloud_key = aerie_store::provider_keys::add(
+            store.pool(),
+            &cloud.id,
+            "cloud-one",
+            &sealer.seal("cloud-pool-key").unwrap(),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+        aerie_store::provider_keys::quarantine(store.pool(), &cloud_key.id, 3_600, "401")
+            .await
+            .unwrap();
         let refused = choose(
             store.pool(),
             dir.path(),
@@ -486,7 +529,103 @@ mod tests {
             &aerie_store::routing::limits_for("which model should answer this?"),
         )
         .await;
-        assert!(refused.is_err(), "an exhausted pool is refused");
+        let message = match refused {
+            Ok(routed) => panic!(
+                "an exhausted pool on every provider was routed to {}",
+                routed.provider.name
+            ),
+            Err(error) => error.message().to_owned(),
+        };
+        assert!(message.contains("every key on"), "{message}");
+        assert!(
+            message.contains("laptop") && message.contains("cloud"),
+            "{message}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_provider_whose_pool_is_exhausted_gives_way_to_the_next() {
+        let (dir, store, user) = fixture().await;
+        let laptop = aerie_store::providers::resolve(store.pool(), Some(&user), "laptop")
+            .await
+            .unwrap();
+        let master = aerie_store::secret_store::MasterKey::from_bytes([31u8; 32]);
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        for (label, secret) in [("one", "first-pool-key"), ("two", "second-pool-key")] {
+            let key = aerie_store::provider_keys::add(
+                store.pool(),
+                &laptop.id,
+                label,
+                &sealer.seal(secret).unwrap(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+            aerie_store::provider_keys::quarantine(store.pool(), &key.id, 3_600, "401")
+                .await
+                .unwrap();
+        }
+        // The free provider's whole pool is out, so the paid one answers with its own credential
+        // rather than the route refusing while a provider is right there.
+        let switched = choose(
+            store.pool(),
+            dir.path(),
+            &user,
+            aerie_store::grants::Purpose::General,
+            "2026-11-11",
+            &aerie_store::routing::limits_for("which model should answer this?"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(switched.provider.name, "cloud");
+        assert_eq!(switched.config.model, "big");
+        assert!(
+            switched.key_id.is_none(),
+            "the next provider's own credential, not the retired key"
+        );
+
+        // A pin is not switched: the person named that model, and another model under that name is
+        // not the call they asked for.
+        let cloud = aerie_store::providers::resolve(store.pool(), Some(&user), "cloud")
+            .await
+            .unwrap();
+        let cloud_key = aerie_store::provider_keys::add(
+            store.pool(),
+            &cloud.id,
+            "cloud-one",
+            &sealer.seal("cloud-pool-key").unwrap(),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+        aerie_store::provider_keys::quarantine(store.pool(), &cloud_key.id, 3_600, "401")
+            .await
+            .unwrap();
+        let pinned = choose_pinned(
+            store.pool(),
+            dir.path(),
+            &user,
+            aerie_store::grants::Purpose::General,
+            "2026-11-11",
+            &aerie_store::routing::limits_for("which model should answer this?"),
+            Some("big"),
+            &[],
+        )
+        .await;
+        let message = match pinned {
+            Ok(routed) => panic!(
+                "a pinned model with an exhausted pool fell to {}",
+                routed.provider.name
+            ),
+            Err(error) => error.message().to_owned(),
+        };
+        assert!(
+            message.contains("cloud"),
+            "the pinned provider is named: {message}"
+        );
         store.close().await;
     }
 
