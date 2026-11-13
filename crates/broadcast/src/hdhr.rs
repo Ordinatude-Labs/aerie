@@ -66,7 +66,7 @@ pub(crate) fn xmltv(now: i64) -> String {
 }
 
 /// Percent-encodes the characters a token may contain that are not safe in a query string.
-fn encode(token: &str) -> String {
+pub(crate) fn encode(token: &str) -> String {
     let mut out = String::with_capacity(token.len());
     for byte in token.bytes() {
         let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
@@ -109,6 +109,61 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
+/// The UPnP device description SSDP points at.
+pub(crate) fn device_xml(base: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <root xmlns=\"urn:schemas-upnp-org:device-1-0\">\
+         <specVersion><major>1</major><minor>0</minor></specVersion>\
+         <device>\
+         <deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>\
+         <friendlyName>Aerie Hub</friendlyName>\
+         <manufacturer>Aerie</manufacturer>\
+         <modelName>HDHomeRun</modelName>\
+         <modelNumber>HDTC-2US</modelNumber>\
+         <serialNumber>AERIE01</serialNumber>\
+         <UDN>uuid:aerie-broadcast</UDN>\
+         <presentationURL>{base}/</presentationURL>\
+         </device></root>\n"
+    )
+}
+
+/// The browser player page. It asks for the TV token and hands it to the HLS URL; no CDN script is
+/// loaded, so it works on a network with no internet access. Safari plays HLS natively; another
+/// browser needs its own HLS support or an IP-TV player.
+pub(crate) fn player_page() -> String {
+    r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aerie broadcast</title>
+<style>
+body{margin:0;background:#0c1118;color:#e8eef5;font:15px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh}
+main{width:min(900px,92vw)}h1{font-size:20px;margin:0 0 4px}p{color:#9fb0c2;margin:0 0 14px}
+input{background:#151b26;color:#e8eef5;border:1px solid #2b313b;border-radius:6px;padding:9px 10px;width:min(520px,70%)}
+button{background:#3b6ea5;color:white;border:0;border-radius:6px;padding:10px 14px;margin-left:6px;cursor:pointer}
+video{width:100%;margin-top:14px;background:#000;border-radius:8px}
+</style></head><body><main>
+<h1>Aerie broadcast</h1>
+<p>Paste the TV token from Settings → Management. The stream is read-only.</p>
+<input id="token" placeholder="aerie-broadcast-..." autocomplete="off">
+<button id="play">Play</button>
+<video id="video" controls autoplay muted playsinline></video>
+<p id="note">Safari plays this stream natively. Chrome and Firefox need an HLS-capable player or Plex.</p>
+<script>
+const params = new URLSearchParams(location.search);
+const field = document.getElementById('token');
+field.value = params.get('token') || '';
+const play = () => {
+  const token = field.value.trim();
+  if (!token) { field.focus(); return; }
+  document.getElementById('video').src = '/hls/index.m3u8?token=' + encodeURIComponent(token);
+};
+document.getElementById('play').addEventListener('click', play);
+field.addEventListener('keydown', (event) => { if (event.key === 'Enter') play(); });
+if (field.value) play();
+</script>
+</main></body></html>"#.to_owned()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

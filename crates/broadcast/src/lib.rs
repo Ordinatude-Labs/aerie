@@ -14,6 +14,7 @@
 mod encoder;
 mod hdhr;
 mod scene;
+mod ssdp;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -185,6 +186,7 @@ pub async fn run(config: Config) -> Result<()> {
     }
     let poller = Arc::clone(&state);
     tokio::spawn(async move { poll_scene(poller).await });
+    ssdp::spawn(Arc::clone(&state));
     serve(state).await
 }
 
@@ -200,18 +202,14 @@ fn parse_hub(address: &str) -> Result<Target> {
 async fn poll_scene(state: Arc<State>) {
     loop {
         let now = now_unix();
-        let bots = state.get_json("/workspace/bots").await;
-        let messages = state
-            .get_json(&format!(
-                "/workspace/recent_messages?since={}&limit=40",
-                now.saturating_sub(60)
-            ))
-            .await;
-        if let (Ok(bots), Ok(messages)) = (bots, messages) {
+        if let Ok(snapshot) = state.get_json("/window/scene").await {
             let mut scene = Scene {
-                bots: parse_bots(&bots),
-                messages: parse_messages(&messages),
-                updated_at: now,
+                bots: parse_bots(&snapshot),
+                messages: parse_messages(&snapshot),
+                updated_at: snapshot
+                    .get("updated_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(now),
             };
             scene
                 .messages
@@ -375,6 +373,11 @@ async fn route(state: &Arc<State>, request: &Request) -> Response {
         ),
         "/lineup_status.json" => json(200, hdhr::lineup_status().to_string()),
         "/lineup.json" => json(200, hdhr::lineup(&base, &state.config.token).to_string()),
+        "/device.xml" => Response::Text {
+            status: 200,
+            body: hdhr::device_xml(&base).into_bytes(),
+            content_type: "application/xml",
+        },
         "/xmltv.xml" => Response::Text {
             status: 200,
             body: hdhr::xmltv(now_unix()).into_bytes(),
@@ -394,9 +397,8 @@ async fn route(state: &Arc<State>, request: &Request) -> Response {
         ),
         "/" => Response::Text {
             status: 200,
-            body: b"Aerie broadcast\n\nHLS: /hls/index.m3u8?token=...\nHDHomeRun: /discover.json\n"
-                .to_vec(),
-            content_type: "text/plain; charset=utf-8",
+            body: hdhr::player_page().into_bytes(),
+            content_type: "text/html; charset=utf-8",
         },
         path if path == "/auto/v1" || path == "/auto/v1.ts" => stream_ts(state, request).await,
         "/hls/index.m3u8" => playlist(state, request).await,
@@ -449,7 +451,7 @@ async fn playlist(state: &Arc<State>, request: &Request) -> Response {
     };
     let token = request
         .token()
-        .map(|token| format!("?token={}", query_encode(&token)))
+        .map(|token| format!("?token={}", hdhr::encode(&token)))
         .unwrap_or_default();
     let rewritten: Vec<String> = body
         .lines()
@@ -540,13 +542,31 @@ async fn wait_for(path: &std::path::Path, limit: Duration) -> bool {
     false
 }
 
-fn base_url(state: &State, request: &Request) -> String {
+pub(crate) fn base_url_for_ssdp(state: &State) -> String {
+    public_or_local(state)
+}
+
+/// The configured public URL, or the machine's own address and the listen port.
+fn public_or_local(state: &State) -> String {
     if let Some(url) = &state.config.public_url {
         return url.trim_end_matches('/').to_owned();
     }
+    let port = state
+        .config
+        .listen
+        .rsplit_once(':')
+        .map(|(_, port)| port)
+        .unwrap_or("7090");
+    format!("http://{}:{port}", ssdp::local_ip())
+}
+
+fn base_url(state: &State, request: &Request) -> String {
+    if state.config.public_url.is_some() {
+        return public_or_local(state);
+    }
     match request.header("host") {
         Some(host) => format!("http://{}", host.trim()),
-        None => format!("http://{}", state.config.listen),
+        None => public_or_local(state),
     }
 }
 
@@ -560,19 +580,6 @@ fn text(status: u16, body: &str) -> Response {
         body: body.as_bytes().to_vec(),
         content_type: "text/plain; charset=utf-8",
     }
-}
-
-fn query_encode(token: &str) -> String {
-    let mut out = String::with_capacity(token.len());
-    for byte in token.bytes() {
-        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
-        if safe {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 struct Request {

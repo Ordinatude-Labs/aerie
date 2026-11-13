@@ -1955,6 +1955,7 @@ export component AppWindow inherits Window {
     in-out property <string> management-broadcast-url: "http://127.0.0.1:7090";
     in-out property <string> management-broadcast-health: "";
     callback management-broadcast-check(url: string);
+    callback management-broadcast-url-save(url: string);
     // The next state: the window sends the answer to the hub and the hub's reply sets the property
     // above. Disabling the broadcast revokes the TV token hub-side.
     callback management-dashboard-toggle(enabled: bool);
@@ -3358,6 +3359,10 @@ export component AppWindow inherits Window {
                                             Button {
                                                 text: "Check";
                                                 clicked => { root.management-broadcast-check(root.management-broadcast-url); }
+                                            }
+                                            Button {
+                                                text: "Save address";
+                                                clicked => { root.management-broadcast-url-save(root.management-broadcast-url); }
                                             }
                                         }
                                         if root.management-broadcast-health != "" : Text {

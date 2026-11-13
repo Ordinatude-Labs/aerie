@@ -181,8 +181,8 @@ each role binding and lets a manager bind a role to a member on the team scope o
 
 Settings → Management shows the live broadcast switch, the TV token once in a read-only field, and
 the sentence that turning it off revokes the token. The field is empty on every later read. A
-broadcast address field and **Check** action read the separate process's `/health` and show its bot
-count, TV viewers, HLS state, and ffmpeg version. The key
+broadcast address field, saved in the store, and **Check** action read the separate process's
+`/health` and show its bot count, TV viewers, HLS state, and ffmpeg version. The key
 value is write-only: the card never reads one back. The wider drawer concept adds cap editing, pause
 with a reason, and per-model expansion; it is the next slice.
 

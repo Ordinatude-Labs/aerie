@@ -3321,6 +3321,8 @@ pub struct ManagementState {
     pub updated_by: String,
     /// The plaintext token, returned only by the enable call that minted it.
     pub broadcast_token: String,
+    /// The persisted address of the separate broadcast process, or empty.
+    pub broadcast_url: String,
 }
 
 fn management_of(parsed: &serde_json::Value) -> ManagementState {
@@ -3339,6 +3341,10 @@ fn management_of(parsed: &serde_json::Value) -> ManagementState {
         updated_at: parsed["updated_at"].as_i64().unwrap_or(0),
         updated_by: parsed["updated_by"].as_str().unwrap_or_default().to_owned(),
         broadcast_token: parsed["broadcast_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        broadcast_url: parsed["broadcast_url"]
             .as_str()
             .unwrap_or_default()
             .to_owned(),
@@ -3373,12 +3379,27 @@ pub async fn management_change(
     action: &str,
     scope: Option<&str>,
 ) -> Result<ManagementState> {
-    let target = aerie_hub::http::Target::parse(address)?;
     let body = match scope {
         Some(scope) => serde_json::json!({ "action": action, "scope": scope }),
         None => serde_json::json!({ "action": action }),
     };
-    let bytes = serde_json::to_vec(&body)
+    post_management(address, &body).await
+}
+
+/// Stores the address of the separate broadcast process.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn management_set_broadcast_url(address: &str, url: &str) -> Result<ManagementState> {
+    let body = serde_json::json!({ "action": "broadcast-url", "url": url });
+    post_management(address, &body).await
+}
+
+/// Posts one management body and reads the state it answers with.
+async fn post_management(address: &str, body: &serde_json::Value) -> Result<ManagementState> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let bytes = serde_json::to_vec(body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the management body: {e}")))?;
     let request = aerie_hub::http::post_request(
         &target,
