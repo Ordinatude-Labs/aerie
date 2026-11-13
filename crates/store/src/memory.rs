@@ -26,7 +26,7 @@ use sqlx::{AnyPool, Row as _};
 /// neighbours — and a column added here and forgotten in one of them does not fail to compile. It
 /// panics with `ColumnNotFound` the first time that read runs, which is the bug this constant is.
 const COLUMNS: &str = "id, entry, kind, scope, scope_key, source, author, confidence, created_at, \
-     expires_at, pinned, forgotten";
+     expires_at, pinned, forgotten, embedding_model";
 
 /// Every kind an entry may have.
 pub const KINDS: [&str; 5] = ["fact", "preference", "procedure", "decision", "lesson"];
@@ -65,6 +65,8 @@ pub struct Entry {
     pub expires_at: Option<i64>,
     /// True when it is shown first.
     pub pinned: bool,
+    /// The model that produced its embedding, or empty when it has none.
+    pub embedding_model: String,
 }
 
 /// The fields a new entry is written from.
@@ -284,6 +286,163 @@ pub async fn search(pool: &AnyPool, filter: &Filter<'_>) -> Result<Vec<Entry>> {
     Ok(rows.iter().map(row_to_entry).collect())
 }
 
+/// Marks every entry whose expiry has passed as forgotten. Returns how many.
+///
+/// The reads already hide an expired entry; this is the hygiene that stops the table growing with
+/// rows nothing will ever show again, and it keeps `forgotten` an honest answer to "is this entry
+/// still in force".
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be written.
+pub async fn expire(pool: &AnyPool, now: i64) -> Result<u64> {
+    let changed = sqlx::query(
+        "UPDATE memory SET forgotten = 1, updated_at = $1 \
+         WHERE forgotten = 0 AND expires_at IS NOT NULL AND expires_at <= $1",
+    )
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(changed)
+}
+
+/// Stores one entry's embedding and the model that produced it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty vector, and [`AerieError::Storage`] when the row
+/// cannot be written.
+pub async fn set_embedding(pool: &AnyPool, id: &str, model: &str, vector: &[f32]) -> Result<()> {
+    if vector.is_empty() {
+        return Err(AerieError::Invalid("an embedding is not empty".to_owned()));
+    }
+    let json = serde_json::to_string(vector)
+        .map_err(|error| AerieError::Storage(format!("the embedding: {error}")))?;
+    sqlx::query(
+        "UPDATE memory SET embedding_json = $2, embedding_model = $3, updated_at = $4 \
+         WHERE id = $1 AND forgotten = 0",
+    )
+    .bind(id.trim())
+    .bind(json)
+    .bind(model.trim())
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Returns live entries that have no embedding yet, as `(id, text)`, oldest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn without_embedding(pool: &AnyPool, limit: i64) -> Result<Vec<(String, String)>> {
+    let rows = sqlx::query(
+        "SELECT id, entry FROM memory WHERE forgotten = 0 AND embedding_json = '' \
+         ORDER BY created_at ASC, id ASC LIMIT $1",
+    )
+    .bind(limit.clamp(1, 200))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| (row.get::<String, _>("id"), row.get::<String, _>("entry")))
+        .collect())
+}
+
+/// Clears every stored vector and the model that made it, and returns how many rows changed.
+///
+/// A vector is only comparable with one from the same model. When the embedding model changes, the
+/// old vectors are not wrong — they are unreadable by a search that compares in the new space — so a
+/// re-embed starts from nothing rather than mixing two spaces. Forgotten rows are cleared too: their
+/// vector is metadata about a value nobody reads, and leaving it would make the catalogue disagree
+/// with the live rows for no benefit.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be written.
+pub async fn clear_embeddings(pool: &AnyPool) -> Result<u64> {
+    let result = sqlx::query(
+        "UPDATE memory SET embedding_json = '', embedding_model = '' \
+         WHERE embedding_json != '' OR embedding_model != ''",
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Returns the live entries that match `filter` and have an embedding, newest first.
+///
+/// The filter is the same one [`search`] applies, so a semantic search and a word search narrow by
+/// kind, scope, and owner the same way. The vector is returned with the entry and the caller computes
+/// similarity, because the store does no arithmetic on floats.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a kind or scope the schema does not hold, and
+/// [`AerieError::Storage`] when the rows cannot be read.
+pub async fn embedded(pool: &AnyPool, filter: &Filter<'_>) -> Result<Vec<(Entry, Vec<f32>)>> {
+    let kind = filter.kind.unwrap_or_default().trim();
+    if !kind.is_empty() && !KINDS.contains(&kind) {
+        return Err(AerieError::Invalid(format!(
+            "{kind:?} is not a memory kind; use {}",
+            KINDS.join(", ")
+        )));
+    }
+    let scope = filter.scope.unwrap_or_default().trim();
+    if !scope.is_empty() && !SCOPES.contains(&scope) {
+        return Err(AerieError::Invalid(format!(
+            "{scope:?} is not a memory scope; use {}",
+            SCOPES.join(", ")
+        )));
+    }
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS}, embedding_json FROM memory \
+         WHERE forgotten = 0 AND embedding_json != '' \
+           AND (expires_at IS NULL OR expires_at > $1) \
+           AND ($2 = '' OR kind = $2) \
+           AND ($3 = '' OR scope = $3) \
+           AND ($4 = '' OR scope_key = $4) \
+         ORDER BY pinned DESC, created_at DESC, id \
+         LIMIT 500"
+    )))
+    .bind(now_unix())
+    .bind(kind)
+    .bind(scope)
+    .bind(filter.scope_key.unwrap_or_default().trim())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let vector: Vec<f32> =
+                serde_json::from_str(&row.get::<String, _>("embedding_json")).ok()?;
+            Some((row_to_entry(row), vector))
+        })
+        .collect())
+}
+
+/// Returns the cosine similarity of two vectors, or zero when either is empty or their lengths differ.
+#[must_use]
+pub fn cosine(left: &[f32], right: &[f32]) -> f32 {
+    if left.is_empty() || left.len() != right.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0_f32;
+    let mut left_norm = 0.0_f32;
+    let mut right_norm = 0.0_f32;
+    for (a, b) in left.iter().zip(right) {
+        dot += a * b;
+        left_norm += a * a;
+        right_norm += b * b;
+    }
+    if left_norm == 0.0 || right_norm == 0.0 {
+        return 0.0;
+    }
+    dot / (left_norm.sqrt() * right_norm.sqrt())
+}
+
 /// Marks one entry forgotten, and returns whether a row changed.
 ///
 /// Forgetting removes the entry from every search and every future prompt. It does not delete the
@@ -316,12 +475,16 @@ pub async fn forget(pool: &AnyPool, id: &str, scope_key: &str) -> Result<bool> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the row cannot be written.
-pub async fn pin(pool: &AnyPool, id: &str, pinned: bool) -> Result<bool> {
+pub async fn pin(pool: &AnyPool, id: &str, scope_key: &str, pinned: bool) -> Result<bool> {
+    // The scope is part of the identifier for the same reason it is in `forget`: an id alone is a
+    // name another bot could have been told.
     let changed = sqlx::query(
-        "UPDATE memory SET pinned = $2, updated_at = $3 WHERE id = $1 AND forgotten = 0",
+        "UPDATE memory SET pinned = $2, updated_at = $4 WHERE id = $1 AND scope_key = $3 \
+         AND forgotten = 0",
     )
     .bind(id.trim())
     .bind(i64::from(pinned))
+    .bind(scope_key.trim())
     .bind(now_unix())
     .execute(pool)
     .await?
@@ -338,7 +501,7 @@ pub async fn pin(pool: &AnyPool, id: &str, pinned: bool) -> Result<bool> {
 ///
 /// Returns [`AerieError::Invalid`] when the new text is empty or too long, and
 /// [`AerieError::Storage`] when the row cannot be written.
-pub async fn edit(pool: &AnyPool, id: &str, text: &str) -> Result<bool> {
+pub async fn edit(pool: &AnyPool, id: &str, scope_key: &str, text: &str) -> Result<bool> {
     let text = text.trim();
     if text.is_empty() {
         return Err(AerieError::Invalid("a memory entry needs text".to_owned()));
@@ -350,10 +513,12 @@ pub async fn edit(pool: &AnyPool, id: &str, text: &str) -> Result<bool> {
     }
     let text = scan(text);
     let changed = sqlx::query(
-        "UPDATE memory SET entry = $2, updated_at = $3 WHERE id = $1 AND forgotten = 0",
+        "UPDATE memory SET entry = $2, updated_at = $4 WHERE id = $1 AND scope_key = $3 \
+         AND forgotten = 0",
     )
     .bind(id.trim())
     .bind(&text)
+    .bind(scope_key.trim())
     .bind(now_unix())
     .execute(pool)
     .await?
@@ -430,6 +595,7 @@ fn row_to_entry(row: &sqlx::any::AnyRow) -> Entry {
         created_at: row.get("created_at"),
         expires_at: row.get("expires_at"),
         pinned: row.get::<i64, _>("pinned") != 0,
+        embedding_model: row.get("embedding_model"),
     }
 }
 
@@ -581,7 +747,7 @@ mod memory_tests {
         // An edit is a second way in, so it is redacted too.
         let secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
         assert!(
-            edit(store.pool(), &id, &format!("rotated to {secret}"))
+            edit(store.pool(), &id, "owner", &format!("rotated to {secret}"))
                 .await
                 .unwrap()
         );
@@ -675,6 +841,127 @@ mod memory_tests {
             .is_err()
         );
         assert_eq!(list(store.pool(), None, None).await.unwrap().len(), 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_embedding_is_stored_beside_its_model_and_the_backfill_sees_only_the_rest() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let first = new_entry(&store, "the deploy box is at .41").await.id;
+        let second = new_entry(&store, "the build box is at .42").await.id;
+        set_embedding(store.pool(), &first, "small-embed", &[1.0, 0.0, 0.5])
+            .await
+            .unwrap();
+        let missing = without_embedding(store.pool(), 100).await.unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(
+            missing[0].0, second,
+            "the embedded one is not offered again"
+        );
+        let embedded_rows = embedded(store.pool(), &Filter::default()).await.unwrap();
+        assert_eq!(embedded_rows.len(), 1);
+        assert_eq!(embedded_rows[0].0.embedding_model, "small-embed");
+        assert_eq!(embedded_rows[0].1, vec![1.0, 0.0, 0.5]);
+        assert!(
+            set_embedding(store.pool(), &first, "small-embed", &[])
+                .await
+                .is_err()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn clearing_the_embeddings_leaves_every_entry_for_the_rewrite() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let first = new_entry(&store, "the deploy box is at .41").await.id;
+        let second = new_entry(&store, "the build box is at .42").await.id;
+        set_embedding(store.pool(), &first, "small-embed", &[1.0, 0.0])
+            .await
+            .unwrap();
+        set_embedding(store.pool(), &second, "old-embed", &[0.0, 1.0])
+            .await
+            .unwrap();
+        let cleared = clear_embeddings(store.pool()).await.unwrap();
+        assert_eq!(cleared, 2);
+        assert!(
+            embedded(store.pool(), &Filter::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "no vector survives a rewrite"
+        );
+        let missing = without_embedding(store.pool(), 100).await.unwrap();
+        assert_eq!(missing.len(), 2, "both entries are offered to the rewrite");
+        // A second clear has nothing to do, which is what the command reports.
+        assert_eq!(clear_embeddings(store.pool()).await.unwrap(), 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn pin_and_edit_only_touch_the_given_scope() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let id = add(
+            store.pool(),
+            &New {
+                text: "the code word is otter",
+                kind: "fact",
+                scope: "workspace",
+                scope_key: "theirs",
+                source: "",
+                author: "owner",
+                confidence: 1.0,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        // Another bot's scope is the same answer as an id that does not exist.
+        assert!(!pin(store.pool(), &id, "mine", true).await.unwrap());
+        assert!(!edit(store.pool(), &id, "mine", "changed").await.unwrap());
+        assert!(pin(store.pool(), &id, "theirs", true).await.unwrap());
+        assert!(edit(store.pool(), &id, "theirs", "changed").await.unwrap());
+        let entry = list(store.pool(), None, Some("theirs")).await.unwrap();
+        assert!(entry[0].pinned);
+        assert_eq!(entry[0].text, "changed");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_entry_is_hidden_and_the_sweep_marks_it() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let id = add(
+            store.pool(),
+            &New {
+                text: "a fact with a deadline",
+                kind: "fact",
+                scope: "user",
+                scope_key: "owner",
+                source: "",
+                author: "owner",
+                confidence: 1.0,
+                expires_at: Some(now_unix().saturating_add(60)),
+            },
+        )
+        .await
+        .unwrap();
+        // `add` refuses an expiry that has already passed, so the clock is moved after the write.
+        sqlx::query("UPDATE memory SET expires_at = $2 WHERE id = $1")
+            .bind(&id)
+            .bind(now_unix().saturating_sub(1))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        // The read already hides it; the sweep is what makes `forgotten` say so.
+        assert!(list(store.pool(), None, None).await.unwrap().is_empty());
+        assert_eq!(expire(store.pool(), now_unix()).await.unwrap(), 1);
+        let forgotten: i64 = sqlx::query_scalar("SELECT forgotten FROM memory WHERE id = $1")
+            .bind(&id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(forgotten, 1);
+        // A second sweep finds nothing.
+        assert_eq!(expire(store.pool(), now_unix()).await.unwrap(), 0);
         store.close().await;
     }
 
@@ -794,7 +1081,7 @@ mod memory_tests {
             list(store.pool(), None, None).await.unwrap()[0].text,
             "a newer note"
         );
-        assert!(pin(store.pool(), &pinned, true).await.unwrap());
+        assert!(pin(store.pool(), &pinned, "aerie", true).await.unwrap());
         assert_eq!(
             list(store.pool(), None, None).await.unwrap()[0].id,
             pinned,
@@ -811,7 +1098,9 @@ mod memory_tests {
         assert!(live.iter().all(|entry| entry.id != forgot));
         assert_eq!(live.len(), 2);
         assert!(
-            !edit(store.pool(), &forgot, "something else").await.unwrap(),
+            !edit(store.pool(), &forgot, "this-one", "something else")
+                .await
+                .unwrap(),
             "a forgotten entry is not edited back to life"
         );
         store.close().await;

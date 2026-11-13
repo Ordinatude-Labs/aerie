@@ -301,6 +301,9 @@ async fn turn(
         consent: std::time::Duration::from_secs(crate::api::CARD_WAIT_SECS),
         timeout: std::time::Duration::from_secs(crate::api::TOOL_TIMEOUT_SECS),
         delegation: false,
+        // A routine is not attributed to a project: it has no project card to answer and no
+        // conversation to switch, so `propose_project_switch` refuses there.
+        project: None,
     };
     let executor = Guarded {
         admin: &admin,
@@ -764,6 +767,7 @@ mod tests {
             consent: std::time::Duration::from_secs(1),
             timeout: std::time::Duration::from_secs(1),
             delegation: false,
+            project: None,
         };
         let guarded = Guarded {
             admin: &admin,

@@ -235,6 +235,34 @@ pub fn catalogue() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "propose_project_switch".to_owned(),
+            description: "Propose that this work belongs in a different project, when its shape \
+                          does not match the project this conversation is attributed to. It names \
+                          the project, the category of work, and why, records a question for a \
+                          person, and waits for their answer. It cannot move the work itself: a \
+                          proposal with no answer runs nothing."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "The project the work belongs in."
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "The kind of work, such as change, review, or support."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why the work does not fit the current project."
+                    }
+                },
+                "required": ["project", "category", "reason"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
             name: "run_host".to_owned(),
             description: "Run a command on this machine, outside the container. It needs a person's \
                           permission every time, unless they have allowed it, and a refusal is one \
@@ -435,6 +463,51 @@ pub fn catalogue() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["id"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "pin_memory".to_owned(),
+            description: "Pin one memory entry so it is shown first, or unpin it. It needs the \
+                          entry's identifier, which `recall` returns in the text, and it only \
+                          touches an entry in this bot's own scope."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "The identifier of the entry."
+                    },
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "True to pin it first, false to unpin it. Default true."
+                    }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "edit_memory".to_owned(),
+            description: "Replace the text of one memory entry. The kind, scope, and source stay \
+                          the same; a claim that belongs somewhere else is a new entry. Secrets \
+                          are removed before the text is stored, and it only edits an entry in \
+                          this bot's own scope."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "The identifier of the entry."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "The whole new sentence."
+                    }
+                },
+                "required": ["id", "text"],
                 "additionalProperties": false
             }),
         },
@@ -813,6 +886,12 @@ pub struct Admin {
     /// The design's default is on when cost-aware routing is on; a routine that is read-only has no
     /// reason to spend on a second model, so it sets this to false.
     pub delegation: bool,
+    /// The project this conversation is attributed to, when one is.
+    ///
+    /// `propose_project_switch` compares this project's declaration with the category the bot names.
+    /// A conversation from a route that names no project has nothing to switch *from*, so the tool
+    /// refuses rather than guessing.
+    pub project: Option<String>,
 }
 
 impl Admin {
@@ -830,6 +909,7 @@ impl Admin {
             consent: self.consent,
             timeout: self.timeout,
             delegation: self.delegation,
+            project: self.project.clone(),
         }
     }
 
@@ -1865,6 +1945,201 @@ impl Admin {
         }
     }
 
+    /// Proposes that one piece of work belongs in another project, and waits for a person.
+    ///
+    /// The tool is a proposal and not a move. The design's rule is that a bot may notice a mismatch
+    /// itself, but the answer stays a person's: the question is written to the same
+    /// `project_fit_decisions` row the chat route uses, so the window's card and the command line see
+    /// it, and this call waits for that answer. A proposal nobody answers runs nothing.
+    ///
+    /// The suggestion is validated before it becomes a question: the named project must exist and
+    /// must accept the category, and the current project must actually be a mismatch. A suggestion
+    /// that fails either test is a refusal with the reason, so a bot cannot raise a card that asks a
+    /// person to approve something no project wants.
+    ///
+    /// The answer is handled honestly for the surface: `continue`/`allow` lets this turn go on in
+    /// the current project, `switch` records the person's choice but cannot re-resolve the provider,
+    /// key, roots, and sandbox **mid-turn**, so the tool tells the model to stop and say where the
+    /// work belongs, and `deny`/`cancel` is a refusal.
+    async fn propose_project_switch(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(gate) = &self.gate else {
+            return Outcome::refused(
+                "a project switch needs the store that holds the question, and this turn has none",
+            );
+        };
+        let Some(current) = self
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|project| !project.is_empty())
+        else {
+            return Outcome::refused(
+                "this conversation is not attributed to a project, so there is nothing to switch from",
+            );
+        };
+        let Some(target) = arguments["project"]
+            .as_str()
+            .map(str::trim)
+            .filter(|project| !project.is_empty())
+        else {
+            return Outcome::refused(
+                "propose_project_switch needs `project`, the project the work belongs in",
+            );
+        };
+        let Some(category) = arguments["category"]
+            .as_str()
+            .map(str::trim)
+            .filter(|category| !category.is_empty())
+        else {
+            return Outcome::refused("propose_project_switch needs `category`, the kind of work");
+        };
+        let Some(reason) = arguments["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        else {
+            return Outcome::refused("propose_project_switch needs `reason`");
+        };
+        if target == current {
+            return Outcome::refused(format!(
+                "the work is already attributed to {current}; name a different project"
+            ));
+        }
+        // The target must accept the work, or the question would offer a move that cannot be taken.
+        let target_fit =
+            match aerie_store::project_fit::evaluate(&gate.pool, target, category).await {
+                Ok(fit) => fit,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+        if !target_fit.clear {
+            return Outcome::refused(format!(
+                "{target} would not accept {category}: {}",
+                target_fit.reason
+            ));
+        }
+        // And the current project must be the mismatch, or there is nothing to ask about.
+        let fit = match aerie_store::project_fit::evaluate(&gate.pool, current, category).await {
+            Ok(fit) => fit,
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        };
+        if fit.clear {
+            return Outcome::refused(format!(
+                "{category} already fits {current}, so there is nothing to propose"
+            ));
+        }
+        // The suggestion is the first switch a card offers, then the projects that already declare
+        // the category. A duplicate of the suggestion is dropped.
+        let mut alternatives = vec![target.to_owned()];
+        for alternative in &fit.alternatives {
+            if alternative != target {
+                alternatives.push(alternative.clone());
+            }
+        }
+        let asked = aerie_store::project_fit::Fit {
+            clear: false,
+            reason: format!(
+                "the bot proposes moving this work to {target}: {reason}. {}",
+                fit.reason
+            ),
+            alternatives,
+            preference: fit.preference,
+        };
+        let seconds = i64::try_from(self.consent.as_secs()).unwrap_or(300).max(1);
+        let question = match aerie_store::project_fit::open_pending(
+            &gate.pool, current, category, &asked, seconds,
+        )
+        .await
+        {
+            Ok(question) => question,
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        };
+        let deadline = question
+            .expires_at
+            .unwrap_or_else(|| aerie_core::now_unix().saturating_add(seconds));
+        loop {
+            let answered = match aerie_store::project_fit::decision(&gate.pool, &question.id).await
+            {
+                Ok(answered) => answered,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+            if answered.state != "pending" {
+                return match answered.action.as_str() {
+                    "continue" | "allow" => {
+                        Outcome::ran(format!("a person let this work continue in {current}"))
+                    }
+                    "switch" => {
+                        let target = answered.switched_to.as_deref().unwrap_or(target);
+                        Outcome::ran(format!(
+                            "a person chose to move this work to {target}; this turn cannot change \
+                             project, so stop here and say the work belongs in {target}"
+                        ))
+                    }
+                    other => Outcome::refused(format!(
+                        "a person answered {other} for this work in {current}, so it did not run"
+                    )),
+                };
+            }
+            if aerie_core::now_unix() >= deadline {
+                let _ = aerie_store::project_fit::expire(&gate.pool, deadline).await;
+                return Outcome::refused(format!(
+                    "nobody answered the question about moving this work out of {current}, so it did \
+                     not run"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Pins or unpins one entry, in this bot's own scope only.
+    async fn pin_memory(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused("this hub has no store to pin a memory in");
+        };
+        let Some(id) = arguments["id"].as_str().map(str::trim) else {
+            return Outcome::refused("pin_memory needs `id`, the entry to pin");
+        };
+        let pinned = arguments["pinned"].as_bool().unwrap_or(true);
+        let key = match self.memory_scope_key(arguments) {
+            Ok(key) => key,
+            Err(refusal) => return refusal,
+        };
+        match aerie_store::memory::pin(&gate.pool, id, &key, pinned).await {
+            Ok(true) => Outcome::ran(if pinned {
+                format!("pinned {id}; it is shown first")
+            } else {
+                format!("unpinned {id}")
+            }),
+            Ok(false) => Outcome::ran(format!(
+                "no entry {id} in this bot's scope; nothing changed"
+            )),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// Replaces one entry's text, in this bot's own scope only.
+    async fn edit_memory(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused("this hub has no store to edit a memory in");
+        };
+        let Some(id) = arguments["id"].as_str().map(str::trim) else {
+            return Outcome::refused("edit_memory needs `id`, the entry to change");
+        };
+        let Some(text) = arguments["text"].as_str() else {
+            return Outcome::refused("edit_memory needs `text`, the whole new sentence");
+        };
+        let key = match self.memory_scope_key(arguments) {
+            Ok(key) => key,
+            Err(refusal) => return refusal,
+        };
+        match aerie_store::memory::edit(&gate.pool, id, &key, text).await {
+            Ok(true) => Outcome::ran(format!("edited {id}")),
+            Ok(false) => Outcome::ran(format!(
+                "no entry {id} in this bot's scope; nothing changed"
+            )),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
     async fn remember(&self, arguments: &serde_json::Value) -> Outcome {
         let Some(gate) = self.gate.as_ref() else {
             return Outcome::refused("this hub has no store to keep a memory in");
@@ -1967,12 +2242,31 @@ impl Admin {
             scope_key: (!key.is_empty()).then_some(key.as_str()),
             limit: arguments["limit"].as_i64().unwrap_or(10),
         };
-        match aerie_store::memory::search(&gate.pool, &filter).await {
-            Ok(entries) => match aerie_store::memory::preface(&entries) {
-                Some(block) => Outcome::ran(block),
-                None => Outcome::ran("no memory entries match"),
+        let entries = match filter.text {
+            // A semantic search spends one embedding call; the preference is the person's, and the
+            // word search is the fallback when the installation has no model to embed with.
+            Some(query)
+                if aerie_store::settings::memory_semantic(&gate.pool)
+                    .await
+                    .unwrap_or(false) =>
+            {
+                match crate::memory_index::search(&gate.pool, &self.data_dir, query, &filter).await
+                {
+                    Ok(scored) => scored.into_iter().map(|(entry, _)| entry).collect(),
+                    Err(error) => match aerie_store::memory::search(&gate.pool, &filter).await {
+                        Ok(entries) => entries,
+                        Err(_) => return Outcome::refused(error.message().to_owned()),
+                    },
+                }
+            }
+            _ => match aerie_store::memory::search(&gate.pool, &filter).await {
+                Ok(entries) => entries,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
             },
-            Err(error) => Outcome::refused(error.message().to_owned()),
+        };
+        match aerie_store::memory::preface(&entries) {
+            Some(block) => Outcome::ran(block),
+            None => Outcome::ran("no memory entries match"),
         }
     }
 
@@ -2248,6 +2542,7 @@ impl Admin {
             consent: self.consent,
             timeout: self.timeout,
             delegation: self.delegation,
+            project: self.project.clone(),
         };
         // `None` and not the empty image: this is the tool that means the host.
         // An R2/R3 host command needs a per-action approval when it reaches the machine's queue, and
@@ -2995,6 +3290,7 @@ impl Admin {
         match call.name.as_str() {
             "run" => self.run_command(&arguments).await,
             "run_subtask" => self.run_subtask(&arguments).await,
+            "propose_project_switch" => self.propose_project_switch(&arguments).await,
             "read_file" => self.read(&arguments).await,
             "write_file" => self.write(&arguments).await,
             "run_host" => self.run_on_host(&arguments).await,
@@ -3003,6 +3299,8 @@ impl Admin {
             "remember" => self.remember(&arguments).await,
             "recall" => self.recall(&arguments).await,
             "forget" => self.forget(&arguments).await,
+            "pin_memory" => self.pin_memory(&arguments).await,
+            "edit_memory" => self.edit_memory(&arguments).await,
             "send_message" => self.send_message(&arguments).await,
             "read_messages" => self.read_messages(&arguments).await,
             "board_list" => self.board_list(&arguments).await,
@@ -4096,10 +4394,10 @@ mod tests {
         let tools = catalogue();
         assert_eq!(
             tools.len(),
-            23,
-            "four in the container, one on this machine, one delegated to a cheaper model, two \
-             that schedule work, three that touch memory, two in the mailbox, four on the board, \
-             three in the shared workspace, and three on a connector"
+            26,
+            "four in the container, one on this machine, one delegated to a cheaper model, one that \
+             proposes a project switch, two that schedule work, five that touch memory, two in the \
+             mailbox, four on the board, three in the shared workspace, and three on a connector"
         );
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         names.sort_unstable();
@@ -4113,8 +4411,11 @@ mod tests {
                 "connector_list",
                 "connector_read",
                 "connector_write",
+                "edit_memory",
                 "forget",
                 "list_files",
+                "pin_memory",
+                "propose_project_switch",
                 "read_file",
                 "read_messages",
                 "recall",
@@ -4140,8 +4441,10 @@ mod tests {
                 "run_host" => "this machine",
                 // A subtask touches no machine and no file: it is one call to a cheaper model.
                 "run_subtask" => "cheaper model",
+                // A project is the installation's attribution, not a file in a workspace.
+                "propose_project_switch" => "project",
                 // A memory is not a file: it is a row the bot owns, and the sentence says so.
-                "remember" | "recall" | "forget" => "memory",
+                "remember" | "recall" | "forget" | "pin_memory" | "edit_memory" => "memory",
                 // The mailbox is the installation, not the filesystem: a message names a bot or the
                 // person, and the workspace only appears as a reference.
                 "send_message" | "read_messages" => "installation",
@@ -4191,7 +4494,243 @@ mod tests {
             consent: std::time::Duration::from_secs(5),
             timeout: std::time::Duration::from_secs(5),
             delegation: false,
+            project: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_project_switch_is_validated_before_anybody_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::projects::create(store.pool(), "Work")
+            .await
+            .unwrap();
+        aerie_store::projects::create(store.pool(), "Personal")
+            .await
+            .unwrap();
+        aerie_store::projects::set_categories(
+            store.pool(),
+            "Work",
+            &["change".to_owned(), "review".to_owned()],
+        )
+        .await
+        .unwrap();
+        aerie_store::projects::set_categories(
+            store.pool(),
+            "Personal",
+            &["support".to_owned(), "review".to_owned()],
+        )
+        .await
+        .unwrap();
+        let mut agent = admin(dir.path());
+        let call = |project: &str, category: &str| ToolCall {
+            id: "p1".to_owned(),
+            name: "propose_project_switch".to_owned(),
+            arguments: serde_json::json!({
+                "project": project,
+                "category": category,
+                "reason": "the request is a support question"
+            })
+            .to_string(),
+        };
+
+        // Without a store there is nowhere to record the question.
+        let without_store = Executor::run(&agent, &call("Personal", "support")).await;
+        assert_eq!(without_store.decision, Decision::Refused);
+        assert!(
+            without_store.content.contains("store"),
+            "{}",
+            without_store.content
+        );
+
+        agent.gate = Some(Gate {
+            subject: "bot".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(1),
+        });
+        // A conversation with no project has nothing to switch from.
+        let without_project = Executor::run(&agent, &call("Personal", "support")).await;
+        assert_eq!(without_project.decision, Decision::Refused);
+        assert!(
+            without_project.content.contains("not attributed"),
+            "{}",
+            without_project.content
+        );
+
+        agent.project = Some("Work".to_owned());
+        // The target must accept the category.
+        let wrong_target = Executor::run(&agent, &call("Personal", "change")).await;
+        assert_eq!(wrong_target.decision, Decision::Refused);
+        assert!(
+            wrong_target.content.contains("would not accept"),
+            "{}",
+            wrong_target.content
+        );
+        // A category the current project already declares is not a mismatch.
+        let already_fits = Executor::run(&agent, &call("Personal", "review")).await;
+        assert_eq!(already_fits.decision, Decision::Refused);
+        assert!(
+            already_fits.content.contains("already fits"),
+            "{}",
+            already_fits.content
+        );
+        // Naming the conversation's own project is not a switch.
+        let same = Executor::run(&agent, &call("Work", "support")).await;
+        assert_eq!(same.decision, Decision::Refused);
+        assert!(
+            same.content.contains("already attributed"),
+            "{}",
+            same.content
+        );
+
+        // None of the refusals left a question behind.
+        let pending = aerie_store::project_fit::pending(store.pool(), aerie_core::now_unix())
+            .await
+            .unwrap();
+        assert!(pending.is_empty(), "{pending:?}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_proposed_switch_waits_for_a_person_and_moves_nothing_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::projects::create(store.pool(), "Work")
+            .await
+            .unwrap();
+        aerie_store::projects::create(store.pool(), "Personal")
+            .await
+            .unwrap();
+        aerie_store::projects::set_categories(store.pool(), "Work", &["change".to_owned()])
+            .await
+            .unwrap();
+        aerie_store::projects::set_categories(store.pool(), "Personal", &["support".to_owned()])
+            .await
+            .unwrap();
+        let mut agent = admin(dir.path());
+        agent.project = Some("Work".to_owned());
+        agent.gate = Some(Gate {
+            subject: "bot".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(5),
+        });
+        agent.consent = std::time::Duration::from_secs(5);
+        let call = ToolCall {
+            id: "p1".to_owned(),
+            name: "propose_project_switch".to_owned(),
+            arguments: serde_json::json!({
+                "project": "Personal",
+                "category": "support",
+                "reason": "the request is a support question"
+            })
+            .to_string(),
+        };
+
+        // A person answers `continue`; the tool's wait ends and the turn may go on in Work.
+        let pool = store.pool().clone();
+        let answer =
+            tokio::spawn(async move { answer_next_project_question(&pool, "continue").await });
+        let continued = Executor::run(&agent, &call).await;
+        let question = answer.await.unwrap();
+        assert_eq!(
+            continued.decision,
+            Decision::Allowed,
+            "{}",
+            continued.content
+        );
+        assert!(
+            continued.content.contains("continue in Work"),
+            "{}",
+            continued.content
+        );
+        let decided = aerie_store::project_fit::decision(store.pool(), &question)
+            .await
+            .unwrap();
+        assert_eq!(decided.action, "continue");
+        assert_eq!(
+            decided.alternatives.first().map(String::as_str),
+            Some("Personal"),
+            "the bot's suggestion is the first switch the card offers"
+        );
+
+        // A refusal from the person is a refusal from the tool, and it cannot be bypassed.
+        let pool = store.pool().clone();
+        let answer = tokio::spawn(async move { answer_next_project_question(&pool, "deny").await });
+        let denied = Executor::run(&agent, &call).await;
+        answer.await.unwrap();
+        assert_eq!(denied.decision, Decision::Refused);
+        assert!(denied.content.contains("did not run"), "{}", denied.content);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_project_switch_proposal_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::projects::create(store.pool(), "Work")
+            .await
+            .unwrap();
+        aerie_store::projects::create(store.pool(), "Personal")
+            .await
+            .unwrap();
+        aerie_store::projects::set_categories(store.pool(), "Work", &["change".to_owned()])
+            .await
+            .unwrap();
+        aerie_store::projects::set_categories(store.pool(), "Personal", &["support".to_owned()])
+            .await
+            .unwrap();
+        let mut agent = admin(dir.path());
+        agent.project = Some("Work".to_owned());
+        agent.gate = Some(Gate {
+            subject: "bot".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(1),
+        });
+        // The shortest wait the store allows is one second.
+        agent.consent = std::time::Duration::from_secs(1);
+        let outcome = Executor::run(
+            &agent,
+            &ToolCall {
+                id: "p1".to_owned(),
+                name: "propose_project_switch".to_owned(),
+                arguments: serde_json::json!({
+                    "project": "Personal",
+                    "category": "support",
+                    "reason": "the request is a support question"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(outcome.decision, Decision::Refused);
+        assert!(
+            outcome.content.contains("nobody answered"),
+            "{}",
+            outcome.content
+        );
+        // The question was closed as expired, not left waiting.
+        let pending = aerie_store::project_fit::pending(store.pool(), aerie_core::now_unix())
+            .await
+            .unwrap();
+        assert!(pending.is_empty(), "{pending:?}");
+        store.close().await;
+    }
+
+    /// Answers the next pending project-fit question, and returns its identifier.
+    async fn answer_next_project_question(pool: &sqlx::AnyPool, action: &str) -> String {
+        for _ in 0..250 {
+            if let Ok(pending) =
+                aerie_store::project_fit::pending(pool, aerie_core::now_unix()).await
+                && let Some(question) = pending.first()
+            {
+                aerie_store::project_fit::answer(pool, &question.id, action, Some("owner"), None)
+                    .await
+                    .unwrap();
+                return question.id.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("no project-fit question appeared");
     }
 
     #[tokio::test]

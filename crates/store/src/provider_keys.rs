@@ -368,7 +368,25 @@ pub async fn clear_quarantine(pool: &AnyPool, id: &str) -> Result<Key> {
 ///
 /// Returns [`AerieError::Storage`] when the rows or their usage cannot be read.
 pub async fn next(pool: &AnyPool, provider_id: &str, day: &str, now: i64) -> Result<Option<Key>> {
-    choose(pool, provider_id, day, now).await
+    next_excluding(pool, provider_id, day, now, &[]).await
+}
+
+/// Returns the next healthy key while leaving out the identifiers a caller has already tried.
+///
+/// A failed call quarantines the key it used and asks again; this is the "again" that must not return
+/// the same key before its quarantine is visible to the row it just wrote.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows or their usage cannot be read.
+pub async fn next_excluding(
+    pool: &AnyPool,
+    provider_id: &str,
+    day: &str,
+    now: i64,
+    exclude: &[String],
+) -> Result<Option<Key>> {
+    choose(pool, provider_id, day, now, exclude).await
 }
 
 /// Chooses a key and reserves one slot in its rolling-minute window.
@@ -385,8 +403,9 @@ pub async fn reserve(
     provider_id: &str,
     day: &str,
     now: i64,
+    exclude: &[String],
 ) -> Result<Option<Reservation>> {
-    let Some(key) = choose(pool, provider_id, day, now).await? else {
+    let Some(key) = choose(pool, provider_id, day, now, exclude).await? else {
         return Ok(None);
     };
     let call_id = uuid::Uuid::new_v4().to_string();
@@ -433,7 +452,13 @@ pub async fn usable(pool: &AnyPool, id: &str, now: i64) -> Result<bool> {
 }
 
 /// The shared selection rule. [`next`] reads it; [`reserve`] writes a window row for the answer.
-async fn choose(pool: &AnyPool, provider_id: &str, day: &str, now: i64) -> Result<Option<Key>> {
+async fn choose(
+    pool: &AnyPool,
+    provider_id: &str,
+    day: &str,
+    now: i64,
+    exclude: &[String],
+) -> Result<Option<Key>> {
     let month = day.chars().take(7).collect::<String>();
     let rows = sqlx::query(
         "SELECT * FROM provider_keys WHERE provider_id = $1 AND enabled = 1 \
@@ -444,6 +469,9 @@ async fn choose(pool: &AnyPool, provider_id: &str, day: &str, now: i64) -> Resul
     .await?;
     for row in rows {
         let key = row_to_key(&row);
+        if exclude.iter().any(|id| id == &key.id) {
+            continue;
+        }
         if key.quarantined_until.is_some_and(|until| until > now) {
             continue;
         }
@@ -660,6 +688,36 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(b.id, second.id);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_excluded_key_is_not_chosen_again() {
+        let store = store_with_a_provider().await;
+        let provider = provider_id(&store).await;
+        let first = add(store.pool(), &provider, "one", "sealed-one", 0, 0)
+            .await
+            .unwrap();
+        let second = add(store.pool(), &provider, "two", "sealed-two", 0, 0)
+            .await
+            .unwrap();
+        let skip = vec![first.id.clone()];
+        let chosen = next_excluding(store.pool(), &provider, "2026-11-11", 0, &skip)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen.id, second.id);
+        // Excluding both is an exhausted pool, not a fallback to the first.
+        let none = next_excluding(
+            store.pool(),
+            &provider,
+            "2026-11-11",
+            0,
+            &[first.id, second.id],
+        )
+        .await
+        .unwrap();
+        assert!(none.is_none());
         store.close().await;
     }
 
@@ -894,13 +952,13 @@ mod tests {
             .await
             .unwrap();
         set_rate_limit(store.pool(), &key.id, 1).await.unwrap();
-        let reserved = reserve(store.pool(), &provider, "2026-11-13", now_unix())
+        let reserved = reserve(store.pool(), &provider, "2026-11-13", now_unix(), &[])
             .await
             .unwrap()
             .expect("the first call takes the only slot");
         assert_eq!(reserved.key.id, key.id);
         assert!(
-            reserve(store.pool(), &provider, "2026-11-13", now_unix())
+            reserve(store.pool(), &provider, "2026-11-13", now_unix(), &[])
                 .await
                 .unwrap()
                 .is_none(),
