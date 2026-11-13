@@ -24,9 +24,6 @@ struct Args {
     /// The hub address, with or without a scheme.
     #[arg(long, env = "AERIE_HUB", default_value = "http://127.0.0.1:8787")]
     hub: String,
-    /// Start in the 3D orbit (the only mode this window has).
-    #[arg(long, default_value_t = 1)]
-    _unused: u8,
 }
 
 fn main() -> ExitCode {
