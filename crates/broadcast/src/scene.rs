@@ -355,26 +355,40 @@ fn text(
             cursor += 6 * scale;
             continue;
         };
-        for (row, bits) in rows.iter().enumerate() {
-            for column in 0..5 {
-                if bits & (1 << (4 - column)) != 0 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            put(
-                                frame,
-                                width,
-                                cursor + column * scale + sx,
-                                y + row as i32 * scale + sy,
-                                colour,
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        draw_glyph(frame, width, &rows, cursor, y, scale, colour);
         cursor += 6 * scale;
     }
     let _ = height;
+}
+
+/// Draws one 5x7 glyph at `scale`, one filled block per set bit.
+fn draw_glyph(
+    frame: &mut [u8],
+    width: u32,
+    rows: &[u8; 7],
+    x: i32,
+    y: i32,
+    scale: i32,
+    colour: [u8; 3],
+) {
+    for (row, bits) in rows.iter().enumerate() {
+        for column in 0..5 {
+            if bits & (1 << (4 - column)) == 0 {
+                continue;
+            }
+            for sy in 0..scale {
+                for sx in 0..scale {
+                    put(
+                        frame,
+                        width,
+                        x + column * scale + sx,
+                        y + row as i32 * scale + sy,
+                        colour,
+                    );
+                }
+            }
+        }
+    }
 }
 
 const FONT: &[(char, [u8; 7])] = &[
