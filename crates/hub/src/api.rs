@@ -1253,6 +1253,11 @@ async fn setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respon
     if request.path == crate::management::PATH {
         return Some(management_route(state, request).await);
     }
+    provider_setup_route(state, request).await
+}
+
+/// The provider, model, pack, and policy routes.
+async fn provider_setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
     if request.path == crate::provider_config::PATH {
         return Some(
             providers_route(
@@ -1399,6 +1404,11 @@ async fn window_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respo
     {
         return Some(conversations_route(state, request).await);
     }
+    window_control_route(state, request).await
+}
+
+/// The window control, admin, hook, and health routes.
+async fn window_control_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
     if request.path == CANCEL_PATH {
         if request.method != "POST" {
             return Some(method_not_allowed("use POST to stop a turn"));
@@ -1543,6 +1553,11 @@ async fn openai_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respo
         .await;
         return Some(with_origin(response, request.origin.as_deref()));
     }
+    secret_route(state, request).await
+}
+
+/// The secret, approval, and model routes.
+async fn secret_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
     if request.path == SECRET_REQUEST_PATH {
         if request.method == "OPTIONS" {
             return Some(preflight(request.origin.as_deref()));

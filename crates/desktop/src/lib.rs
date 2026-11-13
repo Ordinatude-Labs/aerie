@@ -1303,305 +1303,12 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
         move |prompt| {
-            let text = prompt.trim().to_owned();
-            if text.is_empty() {
-                return;
-            }
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            // The queue is keyed by a conversation, and a bot is a conversation. The name is stable
-            // across messages on purpose: an identifier that changed per send would put every queued
-            // message in a queue of its own and nothing would ever drain.
-            let bot_name = {
-                let state = workspace.lock().expect("the workspace lock");
-                conversation_name(&state)
-            };
-            let conversation = Arc::new(format!(
-                "window-{:x}-{}",
-                std::process::id(),
-                bot_name.replace(' ', "-")
-            ));
-            // A stored conversation is created before the first turn, so the transcript the person
-            // is about to see has a row to be written to. A hub that is not ready leaves the
-            // transcript in memory and says so once; it does not throw the message away.
-            let address = slot.lock().expect("the address lock").address.clone();
-            let stored = ensure_conversation(&address, &bot_name, &window, &workspace);
-            // A message sent while a reply is on its way waits in the hub's queue. Refusing it (what
-            // this did) is how a person learns the second thing they thought of was thrown away.
-            if window.get_chat_busy() {
-                window.set_chat_prompt(slint::SharedString::default());
-                let conversation = Arc::clone(&conversation);
-                let weak = weak.clone();
-                std::thread::spawn(move || {
-                    let outcome = block_on(hub::enqueue(&address, &conversation, &text));
-                    let _ = slint::invoke_from_event_loop(move || {
-                        let Some(window) = weak.upgrade() else {
-                            return;
-                        };
-                        match outcome {
-                            Ok((_, waiting)) => {
-                                window.set_chat_queued(i32::try_from(waiting).unwrap_or(0));
-                                window.set_chat_message(
-                                    "queued: it will be sent when this reply arrives".into(),
-                                );
-                            }
-                            Err(error) => window.set_chat_message(error.message().into()),
-                        }
-                    });
-                });
-                return;
-            }
-            // What the message carries, read once so a change made during the send cannot split the
-            // question from the files it was asked about.
-            let (files, model, instructions) = {
-                let state = workspace.lock().expect("the workspace lock");
-                let bot = state.bots.get(state.selected);
-                let model = window
-                    .get_chat_model()
-                    .try_into()
-                    .ok()
-                    .and_then(|index: usize| state.models.get(index).cloned())
-                    .filter(|name| name != AUTO_LABEL);
-                let instructions = bot
-                    .map(|bot| bot.instructions.trim().to_owned())
-                    .filter(|instructions| !instructions.is_empty());
-                (state.files.clone(), model, instructions)
-            };
-            let shown = if files.is_empty() {
-                text.clone()
-            } else {
-                format!(
-                    "{text}\n\n{}",
-                    files
-                        .iter()
-                        .map(|file| format!("attached: {}", file.name))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            // The turn goes into the selected bot's conversation: two bots are two conversations,
-            // and neither is sent to the other.
-            let bot = bot_name;
-            let key = conversation::key(&bot, stored.as_deref());
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                state.files.clear();
-                state
-                    .histories
-                    .entry(key.clone())
-                    .or_default()
-                    .push(hub::ChatMessage {
-                        role: "user",
-                        content: shown.clone(),
-                    });
-            }
-            window.set_chat_prompt(slint::SharedString::default());
-            window.set_chat_message(slint::SharedString::default());
-            window.set_chat_busy(true);
-            window.set_chat_elapsed(0);
-            paint_chat(&window, &workspace);
-            paint_context(&window, &workspace);
-            window.set_chat_files(slint::ModelRc::new(slint::VecModel::from(Vec::<
-                AttachedFile,
-            >::new(
-            ))));
-            window.set_chat_file_message(slint::SharedString::default());
-
-            // Establish the trace before the request leaves. The audit row identifier is monotonic,
-            // so the highest row already present is the line between "before this turn" and "part
-            // of it". A failed read leaves a baseline of zero; the trace is then only the prompt and
-            // the answer, never a guess.
-            let baseline = block_on(hub::audit(&address))
-                .map(|events| events.iter().map(|event| event.id).max().unwrap_or(0))
-                .unwrap_or(0);
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                state.trace.clear();
-                state.trace_running = true;
-                state.trace_baseline = baseline;
-                state.trace_message.clear();
-                state.trace.push(TraceStep {
-                    id: 0,
-                    label: "You".to_owned(),
-                    detail: text.clone(),
-                    state: "done".to_owned(),
-                });
-                state.trace.push(TraceStep {
-                    id: 0,
-                    label: bot.clone(),
-                    detail: "working".to_owned(),
-                    state: "live".to_owned(),
-                });
-            }
-            paint_trace(&window, &workspace);
-            spawn_trace_poll(&window, address.clone(), Arc::clone(&workspace));
-            let weak = weak.clone();
-            let workspace = Arc::clone(&workspace);
-            let slot_for_queue = Arc::clone(&slot);
-            let key_for_thread = key.clone();
-            let stored_for_thread = stored.clone();
-            let shown_for_thread = shown.clone();
-            std::thread::spawn(move || {
-                let mut messages = workspace
-                    .lock()
-                    .expect("the workspace lock")
-                    .histories
-                    .get(&key_for_thread)
-                    .cloned()
-                    .unwrap_or_default();
-                // A bot's instructions are the system message it answers under. They are sent and
-                // not stored in the transcript: the conversation a person reads is what was said,
-                // and the instructions are not a turn.
-                if let Some(instructions) = instructions {
-                    messages.insert(
-                        0,
-                        hub::ChatMessage {
-                            role: "system",
-                            content: instructions,
-                        },
-                    );
-                }
-                // What a call line says is the window's summary of work the model already has as a
-                // tool result of its own turn. Sending it again would tell the model twice, and the
-                // second telling would be in a role the provider does not accept.
-                messages.retain(|message| message.role != transcript::CALL_ROLE);
-                let outcome = block_on(hub::chat_with(
-                    &address,
-                    &messages,
-                    &files,
-                    model.as_deref(),
-                    &bot,
-                ));
-                // A finished exchange is the stored turn, and only a finished one. A provider
-                // failure leaves nothing here to be read back as an answer the model never gave.
-                if let (Ok(reply), Some(id)) = (&outcome, stored_for_thread.as_deref()) {
-                    if let Err(error) =
-                        block_on(hub::append_turn(&address, id, "user", &shown_for_thread))
-                    {
-                        tracing::warn!(%error, "cannot store the question");
-                    } else if let Err(error) =
-                        block_on(hub::append_turn(&address, id, "assistant", &reply.content))
-                    {
-                        tracing::warn!(%error, "cannot store the reply");
-                    }
-                }
-                let conversation = conversation.clone();
-                let key = key_for_thread;
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    let end = turn_end(&outcome);
-                    {
-                        let mut state = workspace.lock().expect("the workspace lock");
-                        let history = state.histories.entry(key).or_default();
-                        match &outcome {
-                            // The reply is part of the conversation, so the next prompt sends what
-                            // the provider just said as well as what the person did.
-                            Ok(reply) => {
-                                // What it did goes into the transcript **before** what it said, in the
-                                // order it happened: a person reading a conversation should see the
-                                // work and then the answer.
-                                for call in &reply.calls {
-                                    // The whole step, not a line: the row can be drawn folded or
-                                    // whole, and a line cut here could never be opened again.
-                                    history.push(hub::ChatMessage {
-                                        role: transcript::CALL_ROLE,
-                                        content: transcript::encode(&transcript::Step {
-                                            tool: call.tool.clone(),
-                                            action: call.action.clone(),
-                                            decision: call.decision.clone(),
-                                        }),
-                                    });
-                                }
-                                history.push(hub::ChatMessage {
-                                    role: "assistant",
-                                    content: reply.content.clone(),
-                                });
-                            }
-                            // A refusal is not a turn: the question leaves the transcript so the
-                            // conversation is not advanced by an error. A **stop** is different:
-                            // the person did ask, so the prompt stays visible and no assistant
-                            // reply is invented for it.
-                            Err(_) => {
-                                if end != TurnEnd::Stopped {
-                                    history.pop();
-                                }
-                            }
-                        }
-                    }
-                    window.set_chat_busy(false);
-                    {
-                        let mut state = workspace.lock().expect("the workspace lock");
-                        state.trace_running = false;
-                        let (detail, state_word) = match end {
-                            TurnEnd::Replied => ("reply received".to_owned(), "done"),
-                            TurnEnd::Stopped => ("stopped by you".to_owned(), "cancelled"),
-                            TurnEnd::Failed => ("the reply did not arrive".to_owned(), "failed"),
-                        };
-                        if let Some(step) = state
-                            .trace
-                            .iter_mut()
-                            .rev()
-                            .find(|step| step.state == "live")
-                        {
-                            step.detail = detail;
-                            step.state = state_word.to_owned();
-                        } else {
-                            state.trace.push(TraceStep {
-                                id: 0,
-                                label: bot.clone(),
-                                detail,
-                                state: state_word.to_owned(),
-                            });
-                        }
-                    }
-                    paint_trace(&window, &workspace);
-                    match end {
-                        TurnEnd::Stopped => {
-                            // One line, in the composer's message slot. The prompt is already in
-                            // the transcript, so restoring it to the box would ask it twice.
-                            let waiting = window.get_chat_queued();
-                            window.set_chat_message(
-                                if waiting > 0 {
-                                    format!(
-                                        "Stopped · {waiting} message(s) still waiting; they send \
-                                         after your next reply"
-                                    )
-                                } else {
-                                    "Stopped".to_owned()
-                                }
-                                .into(),
-                            );
-                        }
-                        TurnEnd::Failed => {
-                            if let Err(error) = &outcome {
-                                window.set_chat_message(error.message().into());
-                                window.set_chat_prompt(text.into());
-                            }
-                        }
-                        TurnEnd::Replied => {}
-                    }
-                    paint_chat(&window, &workspace);
-                    paint_context(&window, &workspace);
-                    // The queue is drained one message at a time, in order, so a person who sent
-                    // three things sees three answers rather than one that addressed all of them.
-                    // A **stopped** turn drains nothing: the person asked for silence, and sending
-                    // the next waiting message on their behalf would undo the stop. A finished turn
-                    // keeps the stored conversation it belongs to.
-                    if end != TurnEnd::Stopped {
-                        drain_queue(
-                            &window,
-                            &slot_for_queue,
-                            &conversation,
-                            &workspace,
-                            stored.clone(),
-                            bot.clone(),
-                        );
-                    }
-                });
-            });
+            send_chat(
+                weak.clone(),
+                Arc::clone(&slot),
+                Arc::clone(&workspace),
+                prompt,
+            )
         }
     });
 
@@ -1790,6 +1497,356 @@ enum TurnEnd {
     Stopped,
     /// The hub refused it or the request failed.
     Failed,
+}
+
+/// One outgoing message: queued behind a reply, or started as the next turn.
+fn send_chat(
+    weak: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Embedded>>,
+    workspace: Arc<Mutex<Workspace>>,
+    prompt: slint::SharedString,
+) {
+    let text = prompt.trim().to_owned();
+    if text.is_empty() {
+        return;
+    }
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    // The queue is keyed by a conversation, and a bot is a conversation. The name is stable across
+    // messages on purpose: an identifier that changed per send would put every queued message in a
+    // queue of its own and nothing would ever drain.
+    let bot_name = {
+        let state = workspace.lock().expect("the workspace lock");
+        conversation_name(&state)
+    };
+    let conversation = Arc::new(format!(
+        "window-{:x}-{}",
+        std::process::id(),
+        bot_name.replace(' ', "-")
+    ));
+    // A stored conversation is created before the first turn, so the transcript the person is about
+    // to see has a row to be written to. A hub that is not ready leaves the transcript in memory and
+    // says so once; it does not throw the message away.
+    let address = slot.lock().expect("the address lock").address.clone();
+    let stored = ensure_conversation(&address, &bot_name, &window, &workspace);
+    // A message sent while a reply is on its way waits in the hub's queue. Refusing it (what this
+    // did) is how a person learns the second thing they thought of was thrown away.
+    if window.get_chat_busy() {
+        window.set_chat_prompt(slint::SharedString::default());
+        enqueue_chat(weak, address, Arc::clone(&conversation), text);
+        return;
+    }
+    // What the message carries, read once so a change made during the send cannot split the question
+    // from the files it was asked about.
+    let (files, model, instructions) = {
+        let state = workspace.lock().expect("the workspace lock");
+        let bot = state.bots.get(state.selected);
+        let model = window
+            .get_chat_model()
+            .try_into()
+            .ok()
+            .and_then(|index: usize| state.models.get(index).cloned())
+            .filter(|name| name != AUTO_LABEL);
+        let instructions = bot
+            .map(|bot| bot.instructions.trim().to_owned())
+            .filter(|instructions| !instructions.is_empty());
+        (state.files.clone(), model, instructions)
+    };
+    let shown = if files.is_empty() {
+        text.clone()
+    } else {
+        format!(
+            "{text}\n\n{}",
+            files
+                .iter()
+                .map(|file| format!("attached: {}", file.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    // The turn goes into the selected bot's conversation: two bots are two conversations, and
+    // neither is sent to the other.
+    let bot = bot_name;
+    let key = conversation::key(&bot, stored.as_deref());
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.files.clear();
+        state
+            .histories
+            .entry(key.clone())
+            .or_default()
+            .push(hub::ChatMessage {
+                role: "user",
+                content: shown.clone(),
+            });
+    }
+    window.set_chat_prompt(slint::SharedString::default());
+    window.set_chat_message(slint::SharedString::default());
+    window.set_chat_busy(true);
+    window.set_chat_elapsed(0);
+    paint_chat(&window, &workspace);
+    paint_context(&window, &workspace);
+    window.set_chat_files(slint::ModelRc::new(slint::VecModel::from(Vec::<
+        AttachedFile,
+    >::new())));
+    window.set_chat_file_message(slint::SharedString::default());
+
+    // Establish the trace before the request leaves. The audit row identifier is monotonic, so the
+    // highest row already present is the line between "before this turn" and "part of it". A failed
+    // read leaves a baseline of zero; the trace is then only the prompt and the answer, never a
+    // guess.
+    let baseline = block_on(hub::audit(&address))
+        .map(|events| events.iter().map(|event| event.id).max().unwrap_or(0))
+        .unwrap_or(0);
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.trace.clear();
+        state.trace_running = true;
+        state.trace_baseline = baseline;
+        state.trace_message.clear();
+        state.trace.push(TraceStep {
+            id: 0,
+            label: "You".to_owned(),
+            detail: text.clone(),
+            state: "done".to_owned(),
+        });
+        state.trace.push(TraceStep {
+            id: 0,
+            label: bot.clone(),
+            detail: "working".to_owned(),
+            state: "live".to_owned(),
+        });
+    }
+    paint_trace(&window, &workspace);
+    spawn_trace_poll(&window, address.clone(), Arc::clone(&workspace));
+    let turn = ChatTurn {
+        weak,
+        slot,
+        workspace,
+        address,
+        conversation,
+        files,
+        model,
+        bot,
+        stored,
+        shown,
+        text,
+        key,
+        instructions,
+    };
+    std::thread::spawn(move || run_chat_turn(turn));
+}
+
+/// Everything one sent turn needs after the composer is cleared.
+struct ChatTurn {
+    weak: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Embedded>>,
+    workspace: Arc<Mutex<Workspace>>,
+    address: String,
+    conversation: Arc<String>,
+    files: Vec<attach::Attachment>,
+    model: Option<String>,
+    bot: String,
+    stored: Option<String>,
+    shown: String,
+    text: String,
+    key: String,
+    instructions: Option<String>,
+}
+
+/// Queues one message behind a running reply.
+fn enqueue_chat(
+    weak: slint::Weak<AppWindow>,
+    address: String,
+    conversation: Arc<String>,
+    text: String,
+) {
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::enqueue(&address, &conversation, &text));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok((_, waiting)) => {
+                    window.set_chat_queued(i32::try_from(waiting).unwrap_or(0));
+                    window
+                        .set_chat_message("queued: it will be sent when this reply arrives".into());
+                }
+                Err(error) => window.set_chat_message(error.message().into()),
+            }
+        });
+    });
+}
+
+/// Asks the hub one turn, stores it when it finished, then applies it on the window's thread.
+fn run_chat_turn(turn: ChatTurn) {
+    let mut messages = turn
+        .workspace
+        .lock()
+        .expect("the workspace lock")
+        .histories
+        .get(&turn.key)
+        .cloned()
+        .unwrap_or_default();
+    // A bot's instructions are the system message it answers under. They are sent and not stored in
+    // the transcript: the conversation a person reads is what was said, and the instructions are not
+    // a turn.
+    if let Some(instructions) = &turn.instructions {
+        messages.insert(
+            0,
+            hub::ChatMessage {
+                role: "system",
+                content: instructions.clone(),
+            },
+        );
+    }
+    // What a call line says is the window's summary of work the model already has as a tool result
+    // of its own turn. Sending it again would tell the model twice, and the second telling would be
+    // in a role the provider does not accept.
+    messages.retain(|message| message.role != transcript::CALL_ROLE);
+    let outcome = block_on(hub::chat_with(
+        &turn.address,
+        &messages,
+        &turn.files,
+        turn.model.as_deref(),
+        &turn.bot,
+    ));
+    // A finished exchange is the stored turn, and only a finished one. A provider failure leaves
+    // nothing here to be read back as an answer the model never gave.
+    if let (Ok(reply), Some(id)) = (&outcome, turn.stored.as_deref()) {
+        if let Err(error) = block_on(hub::append_turn(&turn.address, id, "user", &turn.shown)) {
+            tracing::warn!(%error, "cannot store the question");
+        } else if let Err(error) = block_on(hub::append_turn(
+            &turn.address,
+            id,
+            "assistant",
+            &reply.content,
+        )) {
+            tracing::warn!(%error, "cannot store the reply");
+        }
+    }
+    let weak = turn.weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        apply_chat_turn(&window, turn, outcome);
+    });
+}
+
+/// Draws a finished turn, stops the trace, and drains the queue unless the person stopped it.
+fn apply_chat_turn(
+    window: &AppWindow,
+    turn: ChatTurn,
+    outcome: std::result::Result<hub::Reply, aerie_core::AerieError>,
+) {
+    let end = turn_end(&outcome);
+    {
+        let mut state = turn.workspace.lock().expect("the workspace lock");
+        let history = state.histories.entry(turn.key).or_default();
+        match &outcome {
+            // The reply is part of the conversation, so the next prompt sends what the provider just
+            // said as well as what the person did.
+            Ok(reply) => {
+                // What it did goes into the transcript **before** what it said, in the order it
+                // happened: a person reading a conversation should see the work and then the answer.
+                for call in &reply.calls {
+                    // The whole step, not a line: the row can be drawn folded or whole, and a line
+                    // cut here could never be opened again.
+                    history.push(hub::ChatMessage {
+                        role: transcript::CALL_ROLE,
+                        content: transcript::encode(&transcript::Step {
+                            tool: call.tool.clone(),
+                            action: call.action.clone(),
+                            decision: call.decision.clone(),
+                        }),
+                    });
+                }
+                history.push(hub::ChatMessage {
+                    role: "assistant",
+                    content: reply.content.clone(),
+                });
+            }
+            // A refusal is not a turn: the question leaves the transcript so the conversation is not
+            // advanced by an error. A **stop** is different: the person did ask, so the prompt stays
+            // visible and no assistant reply is invented for it.
+            Err(_) => {
+                if end != TurnEnd::Stopped {
+                    history.pop();
+                }
+            }
+        }
+    }
+    window.set_chat_busy(false);
+    {
+        let mut state = turn.workspace.lock().expect("the workspace lock");
+        state.trace_running = false;
+        let (detail, state_word) = match end {
+            TurnEnd::Replied => ("reply received".to_owned(), "done"),
+            TurnEnd::Stopped => ("stopped by you".to_owned(), "cancelled"),
+            TurnEnd::Failed => ("the reply did not arrive".to_owned(), "failed"),
+        };
+        if let Some(step) = state
+            .trace
+            .iter_mut()
+            .rev()
+            .find(|step| step.state == "live")
+        {
+            step.detail = detail;
+            step.state = state_word.to_owned();
+        } else {
+            state.trace.push(TraceStep {
+                id: 0,
+                label: turn.bot.clone(),
+                detail,
+                state: state_word.to_owned(),
+            });
+        }
+    }
+    paint_trace(window, &turn.workspace);
+    match end {
+        TurnEnd::Stopped => {
+            // One line, in the composer's message slot. The prompt is already in the transcript, so
+            // restoring it to the box would ask it twice.
+            let waiting = window.get_chat_queued();
+            window.set_chat_message(
+                if waiting > 0 {
+                    format!(
+                        "Stopped · {waiting} message(s) still waiting; they send after your next \
+                         reply"
+                    )
+                } else {
+                    "Stopped".to_owned()
+                }
+                .into(),
+            );
+        }
+        TurnEnd::Failed => {
+            if let Err(error) = &outcome {
+                window.set_chat_message(error.message().into());
+                window.set_chat_prompt(turn.text.clone().into());
+            }
+        }
+        TurnEnd::Replied => {}
+    }
+    paint_chat(window, &turn.workspace);
+    paint_context(window, &turn.workspace);
+    // The queue is drained one message at a time, in order, so a person who sent three things sees
+    // three answers rather than one that addressed all of them. A **stopped** turn drains nothing:
+    // the person asked for silence, and sending the next waiting message on their behalf would undo
+    // the stop. A finished turn keeps the stored conversation it belongs to.
+    if end != TurnEnd::Stopped {
+        drain_queue(
+            window,
+            &turn.slot,
+            &turn.conversation,
+            &turn.workspace,
+            turn.stored.clone(),
+            turn.bot.clone(),
+        );
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2357,6 +2414,84 @@ fn wire_workspace(
 
     // The menu opens settings, which is where the provider, the installation, security, and teams
     // are. Closing it puts the conversation back; the transcript was never unmounted.
+    wire_workspace_settings_toggle(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_bot_chosen(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_bot_icon_clicked(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_customize_close(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_customize_save(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_customize_workspace_save(
+        window,
+        data_dir,
+        slot,
+        workspace,
+        providers,
+        &teams_cache,
+    );
+    wire_workspace_customize_network_save(
+        window,
+        data_dir,
+        slot,
+        workspace,
+        providers,
+        &teams_cache,
+    );
+    wire_workspace_customize_image_save(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_grant_revoke(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_bot_new(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_chat_attach(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_chat_attach_path(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_chat_detach(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_chat_model_chosen(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_chat_suggestion_use(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_chat_suggestion_dismiss(
+        window,
+        data_dir,
+        slot,
+        workspace,
+        providers,
+        &teams_cache,
+    );
+    wire_workspace_chat_suggestion_never(
+        window,
+        data_dir,
+        slot,
+        workspace,
+        providers,
+        &teams_cache,
+    );
+    wire_workspace_steps_toggle(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_step_toggle(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_computer_start(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_computer_stop(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_project_fit_answer(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_privilege_answer(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_schedule_toggle(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_routine_toggle(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_routine_run(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_permissions_toggle(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_network_save(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_network_discover(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_network_code(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_team_create(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_team_chosen(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_team_add_member(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_team_invite(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_team_accept(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_team_revoke(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_team_remove_member(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_team_set_node(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_team_share(window, data_dir, slot, workspace, providers, &teams_cache);
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_settings_toggle(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_settings_toggle({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -2498,8 +2633,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // Choosing a bot reloads its vault and its model, and leaves the conversation alone.
+#[allow(unused_variables)]
+fn wire_workspace_bot_chosen(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_bot_chosen({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -2527,10 +2671,17 @@ fn wire_workspace(
             refresh_selected(&window, &slot, &workspace);
         }
     });
+}
 
-    // The bot's icon opens the panel that changes it. Selecting the bot is part of it: the panel is
-    // about the row that was clicked, and opening it on a different bot would be a panel about
-    // something else.
+#[allow(unused_variables)]
+fn wire_workspace_bot_icon_clicked(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_bot_icon_clicked({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
@@ -2554,7 +2705,17 @@ fn wire_workspace(
             open_customize(&window, &workspace);
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_workspace_customize_close(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_customize_close({
         let weak = window.as_weak();
         move || {
@@ -2564,9 +2725,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // A chip is the whole interaction: click a colour and the bot has it. There is no Save, because a
-    // colour is its own confirmation — the icon in the column changes as the panel closes.
+#[allow(unused_variables)]
+fn wire_workspace_customize_save(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_customize_save({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -2607,10 +2776,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // The workspace field in the same panel. Its own callback because it is its own route: a name
-    // that leaves the installation's workspace directory is refused there, in the hub's words, and
-    // the field keeps what was typed so it can be corrected.
+#[allow(unused_variables)]
+fn wire_workspace_customize_workspace_save(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_customize_workspace_save({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -2654,10 +2830,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // The network chips in the same panel. Its own route like the rest: a policy that leaves a bot
-    // able to reach more than a person chose is the one mistake this field can make, so it is the hub
-    // that decides what a policy is.
+#[allow(unused_variables)]
+fn wire_workspace_customize_network_save(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_customize_network_save({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -2704,10 +2887,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // The image field in the same panel. Its own route like the rest, because the image decides the
-    // container the bot's work runs in: a save writes the field and starts nothing, and an empty
-    // value asks for the machine's default image — never the host.
+#[allow(unused_variables)]
+fn wire_workspace_customize_image_save(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_customize_image_save({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -2749,9 +2939,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // Taking a permission back. It needs no confirmation, because the safe direction should always be
-    // one click: a dialog in front of a revocation is a dialog in front of the exit.
+#[allow(unused_variables)]
+fn wire_workspace_grant_revoke(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_grant_revoke({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -2772,9 +2970,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // A new bot is created with the name typed in the column and no model, which means the router
-    // chooses; settings is where its model and instructions are edited.
+#[allow(unused_variables)]
+fn wire_workspace_bot_new(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_bot_new({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -2815,9 +3021,17 @@ fn wire_workspace(
             });
         }
     });
+}
 
-    // The attach button opens the session's file dialog, on a thread of its own: a portal dialog
-    // blocks until the person answers it, and a blocked UI thread is a frozen window.
+#[allow(unused_variables)]
+fn wire_workspace_chat_attach(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_chat_attach({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
@@ -2838,7 +3052,17 @@ fn wire_workspace(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_workspace_chat_attach_path(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_chat_attach_path({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
@@ -2853,7 +3077,17 @@ fn wire_workspace(
             add_files(&window, &workspace, &[std::path::PathBuf::from(path)]);
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_workspace_chat_detach(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_chat_detach({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
@@ -2873,10 +3107,17 @@ fn wire_workspace(
             paint_files(&window, &workspace);
         }
     });
+}
 
-    // The picker's index is already bound to the property; this asks the hub what the model costs
-    // and whether a cheaper one could do the same work, so the sentence beside the picker is about
-    // the model a person just chose rather than the one the bot was saved with.
+#[allow(unused_variables)]
+fn wire_workspace_chat_model_chosen(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_chat_model_chosen({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -2888,10 +3129,17 @@ fn wire_workspace(
             refresh_fit(&window, &slot, &workspace);
         }
     });
+}
 
-    // The three answers to a right-sizing suggestion. "Use" asks for the suggested model for this
-    // conversation and records the answer; the other two keep the current model, and "Never" is the
-    // answer that stops the question for this kind of work.
+#[allow(unused_variables)]
+fn wire_workspace_chat_suggestion_use(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_chat_suggestion_use({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -2938,12 +3186,34 @@ fn wire_workspace(
             );
         }
     });
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_chat_suggestion_dismiss(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_chat_suggestion_dismiss({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
         move || answer_suggestion(&weak, &slot, &workspace, "deny", "kept the current model")
     });
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_chat_suggestion_never(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_chat_suggestion_never({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -2958,9 +3228,17 @@ fn wire_workspace(
             );
         }
     });
+}
 
-    // Folding a turn's steps is the window's own business: it changes nothing the hub knows, and a
-    // round trip for it would be a round trip for a click on a chevron.
+#[allow(unused_variables)]
+fn wire_workspace_steps_toggle(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_steps_toggle({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
@@ -2980,9 +3258,17 @@ fn wire_workspace(
             paint_chat(&window, &workspace);
         }
     });
+}
 
-    // Opening one step is the same kind of click one level down: the action was clipped to fit one
-    // line, and this is the person saying they want all of it.
+#[allow(unused_variables)]
+fn wire_workspace_step_toggle(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_step_toggle({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
@@ -3002,12 +3288,17 @@ fn wire_workspace(
             paint_chat(&window, &workspace);
         }
     });
+}
 
-    // The right column's Start button: spool the selected bot's computer up (ADR 0045).
-    //
-    // The press shows `starting` rather than `awake`, because nothing has answered yet and a state
-    // that lied would be repeated by the panel. A hub with no machine refuses, and that sentence is
-    // what the panel says.
+#[allow(unused_variables)]
+fn wire_workspace_computer_start(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_computer_start({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3051,10 +3342,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // The same button stops it. A start that has not answered yet can still be stopped, because
-    // the state a start leaves is `starting` and a person who cannot undo it is stuck with a panel
-    // that says "starting" forever.
+#[allow(unused_variables)]
+fn wire_workspace_computer_stop(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_computer_stop({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3093,10 +3391,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // One of the four answers to a privilege card. The id is the only thing sent, because the hub
-    // A project-fit answer. The parked request is polling the row, so the answer is the whole
-    // interaction: after it lands, the request either continues or is refused with the sentence.
+#[allow(unused_variables)]
+fn wire_workspace_project_fit_answer(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_project_fit_answer({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3131,7 +3436,17 @@ fn wire_workspace(
             }
         }
     });
-    // keys the decision on the request it wrote rather than on anything the window claims.
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_privilege_answer(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_privilege_answer({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3173,9 +3488,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // A schedule's switch in the right column. Pausing is the safety: a schedule a person cannot stop
-    // is work they started by accident.
+#[allow(unused_variables)]
+fn wire_workspace_schedule_toggle(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_schedule_toggle({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3212,10 +3535,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // A routine's own controls. Pausing is the same safety a schedule has, and Run now is the
-    // person saying "do it at the next tick" without waiting for the cron to come round. Both call
-    // the hub route the command line uses, so there is one implementation of each action.
+#[allow(unused_variables)]
+fn wire_workspace_routine_toggle(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_routine_toggle({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3245,7 +3575,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_workspace_routine_run(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_routine_run({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3267,9 +3607,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // The permissions control in the composer: always visible, one click to change, and saved as the
-    // bot's preference rather than held for this session (ADR 0044, amended).
+#[allow(unused_variables)]
+fn wire_workspace_permissions_toggle(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_permissions_toggle({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3311,9 +3659,17 @@ fn wire_workspace(
             }
         }
     });
+}
 
-    // The network, configured from the window: a credential that may mint keycodes, and the codes
-    // themselves with a QR beside them.
+#[allow(unused_variables)]
+fn wire_workspace_network_save(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_network_save({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3363,8 +3719,17 @@ fn wire_workspace(
             });
         }
     });
-    // Discovery: the machines on the person's own tailnet, and the suffix their names end with. A
-    // remote call, so it is a button that says what it does and not something a panel does on entry.
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_network_discover(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_network_discover({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3446,6 +3811,17 @@ fn wire_workspace(
             });
         }
     });
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_network_code(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_network_code({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3490,9 +3866,17 @@ fn wire_workspace(
             });
         }
     });
+}
 
-    // Teams: created, added to, and left from settings. Invitations are the exception, because an
-    // invitation is an email and a window has no mail configuration.
+#[allow(unused_variables)]
+fn wire_workspace_team_create(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_team_create({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3501,6 +3885,17 @@ fn wire_workspace(
             save_team(&weak, &slot, &teams_cache, "create", "", "", name.as_str());
         }
     });
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_team_chosen(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_team_chosen({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3516,6 +3911,17 @@ fn wire_workspace(
             let _ = &slot;
         }
     });
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_team_add_member(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_team_add_member({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3532,6 +3938,17 @@ fn wire_workspace(
             );
         }
     });
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_team_invite(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_team_invite({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3566,6 +3983,17 @@ fn wire_workspace(
             });
         }
     });
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_team_accept(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_team_accept({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3599,6 +4027,17 @@ fn wire_workspace(
             });
         }
     });
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_team_revoke(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_team_revoke({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3630,7 +4069,17 @@ fn wire_workspace(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_workspace_team_remove_member(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_team_remove_member({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3647,10 +4096,17 @@ fn wire_workspace(
             );
         }
     });
+}
 
-    // A team's own network: recording the node members reach, and sharing it with one person.
-    // Both go through the network route, because that is where a machine's place on a network lives;
-    // a share is per person and per team, so the team names itself in the change.
+#[allow(unused_variables)]
+fn wire_workspace_team_set_node(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_team_set_node({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3667,6 +4123,17 @@ fn wire_workspace(
             );
         }
     });
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_team_share(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
     window.on_team_share({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3683,16 +4150,8 @@ fn wire_workspace(
             );
         }
     });
-
-    let _ = data_dir;
 }
 
-/// Sends one change to a team's place on the network, and paints what came back.
-///
-/// `node` is the identifier for `team-node`; `dns_name` carries the node's name there and the email a
-/// node is shared with for `share`. The share link is shown once, after the redraw that would
-/// otherwise clear it.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn save_network_change(
     weak: &slint::Weak<AppWindow>,
     slot: &Arc<Mutex<Embedded>>,
@@ -6183,6 +6642,27 @@ fn wire_settings(
     slot: &Arc<Mutex<Embedded>>,
     providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
 ) {
+    wire_settings_provider_chosen(window, slot, providers);
+    wire_settings_provider_save(window, slot, providers);
+    wire_settings_roles_save(window, slot, providers);
+    wire_settings_pack_action(window, slot, providers);
+    wire_settings_settings_discover(window, slot, providers);
+    wire_settings_key_pool_refresh(window, slot, providers);
+    wire_settings_key_pool_add(window, slot, providers);
+    wire_settings_key_pool_details(window, slot, providers);
+    wire_settings_key_pool_caps(window, slot, providers);
+    wire_settings_key_pool_rate(window, slot, providers);
+    wire_settings_key_pool_pause(window, slot, providers);
+    wire_settings_key_pool_action(window, slot, providers);
+    wire_settings_settings_refresh(window, slot, providers);
+}
+
+#[allow(unused_variables)]
+fn wire_settings_provider_chosen(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_provider_chosen({
         let weak = window.as_weak();
         let cache = Arc::clone(providers);
@@ -6217,7 +6697,14 @@ fn wire_settings(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_settings_provider_save(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_provider_save({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6260,7 +6747,14 @@ fn wire_settings(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_settings_roles_save(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_roles_save({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6310,9 +6804,14 @@ fn wire_settings(
             });
         }
     });
+}
 
-    // One pack action, then the list as it stands. The hub's answer names the row id for an approve
-    // or an enable and the pack id for an install, and this passes whichever the row carried.
+#[allow(unused_variables)]
+fn wire_settings_pack_action(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_pack_action({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6343,7 +6842,14 @@ fn wire_settings(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_settings_settings_discover(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_settings_discover({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6374,7 +6880,14 @@ fn wire_settings(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_settings_key_pool_refresh(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_key_pool_refresh({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6401,7 +6914,14 @@ fn wire_settings(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_settings_key_pool_add(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_key_pool_add({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6462,7 +6982,14 @@ fn wire_settings(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_settings_key_pool_details(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_key_pool_details({
         let weak = window.as_weak();
         move |id| {
@@ -6510,7 +7037,14 @@ fn wire_settings(
             window.set_key_expanded(id.into());
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_settings_key_pool_caps(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_key_pool_caps({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6551,7 +7085,14 @@ fn wire_settings(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_settings_key_pool_rate(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_key_pool_rate({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6588,7 +7129,14 @@ fn wire_settings(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_settings_key_pool_pause(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_key_pool_pause({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6637,7 +7185,14 @@ fn wire_settings(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_settings_key_pool_action(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_key_pool_action({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6686,7 +7241,14 @@ fn wire_settings(
             });
         }
     });
+}
 
+#[allow(unused_variables)]
+fn wire_settings_settings_refresh(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+) {
     window.on_settings_refresh({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -6699,8 +7261,6 @@ fn wire_settings(
     });
 }
 
-/// The range the Manage view accepts, defaulted when it is not one of the three.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn manage_range_key(range: &str) -> &'static str {
     match range {
         "24h" => "24h",
