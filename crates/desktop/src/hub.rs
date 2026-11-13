@@ -3621,6 +3621,7 @@ pub async fn provider_keys(address: &str, provider: &str) -> Result<ProviderKeys
 /// # Errors
 ///
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+#[allow(clippy::too_many_arguments)]
 pub async fn provider_key_change(
     address: &str,
     provider: &str,

@@ -20,6 +20,7 @@
 // (ADR 0031).
 
 import { LineEdit, Button, ScrollView, CheckBox, ComboBox, TextEdit } from "std-widgets.slint";
+import { AerieTheme, PrimaryButton } from "theme.slint";
 import { HubView, HubNode, HubEdge, HubDot } from "hub.slint";
 import {
     ManageView,
@@ -448,7 +449,7 @@ component ManagementOption inherits Rectangle {
             width: 40px;
             height: 22px;
             border-radius: 11px;
-            background: root.on ? #3b6ea5 : #2b313b;
+            background: root.on ? AerieTheme.aerie-blue : #2b313b;
             Rectangle {
                 width: 18px;
                 height: 18px;
@@ -2336,9 +2337,8 @@ export component AppWindow inherits Window {
                                             text: "Fetch models";
                                             clicked => { root.settings-discover(root.settings-name, root.settings-base-url, root.settings-api-key); }
                                         }
-                                        Button {
+                                        PrimaryButton {
                                             text: "Save provider";
-                                            primary: true;
                                             clicked => {
                                                 root.provider-save(
                                                     root.settings-name,
@@ -2393,9 +2393,8 @@ export component AppWindow inherits Window {
                                         HorizontalLayout {
                                             spacing: 8px;
                                             alignment: start;
-                                            Button {
+                                            PrimaryButton {
                                                 text: root.key-rows.length == 0 ? "Add a key" : "Manage keys";
-                                                primary: true;
                                                 clicked => {
                                                     root.key-drawer-open = true;
                                                     root.key-expanded = "";
@@ -2441,9 +2440,8 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         alignment: start;
-                                        Button {
+                                        PrimaryButton {
                                             text: "Save roles";
-                                            primary: true;
                                             clicked => {
                                                 root.roles-save(
                                                     root.settings-planner,
@@ -2705,9 +2703,8 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         alignment: start;
-                                        Button {
+                                        PrimaryButton {
                                             text: root.network-busy ? "Saving…" : "Save network";
-                                            primary: true;
                                             enabled: !root.network-busy;
                                             clicked => { root.network-save(root.network-client-id, root.network-secret, root.network-dns); }
                                         }
@@ -2799,9 +2796,8 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                         }
-                                        Button {
+                                        PrimaryButton {
                                             text: "Create team";
-                                            primary: true;
                                             enabled: root.form-team-name != "";
                                             clicked => {
                                                 root.team-create(root.form-team-name);
@@ -3251,9 +3247,8 @@ export component AppWindow inherits Window {
                                             min-height: root.field-height;
                                             horizontal-stretch: 1;
                                         }
-                                        Button {
+                                        PrimaryButton {
                                             text: "Rename";
-                                            primary: true;
                                             clicked => { root.rename(root.form-name); }
                                         }
                                     }
@@ -3923,10 +3918,10 @@ export component AppWindow inherits Window {
                                 width: root.touch-target;
                                 height: root.touch-target;
                                 border-radius: 22px;
-                                background: root.chat-prompt == "" ? #2b313b : #3b6ea5;
+                                background: root.chat-prompt == "" ? #2b313b : AerieTheme.aerie-blue;
                                 Text {
                                     text: "↑";
-                                    color: root.chat-prompt == "" ? #7d8a9c : #ffffff;
+                                    color: root.chat-prompt == "" ? #7d8a9c : AerieTheme.on-aerie-blue;
                                     font-size: 18px;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -4270,7 +4265,7 @@ export component AppWindow inherits Window {
                                                 width: 34px;
                                                 height: 20px;
                                                 border-radius: 10px;
-                                                background: schedule.active ? #3b6ea5 : #2b313b;
+                                                background: schedule.active ? AerieTheme.aerie-blue : #2b313b;
                                                 Rectangle {
                                                     width: 16px;
                                                     height: 16px;
@@ -4714,7 +4709,7 @@ export component AppWindow inherits Window {
                                                 width: 34px;
                                                 height: 20px;
                                                 border-radius: 10px;
-                                                background: routine.active ? #3b6ea5 : #2b313b;
+                                                background: routine.active ? AerieTheme.aerie-blue : #2b313b;
                                                 Rectangle {
                                                     width: 16px;
                                                     height: 16px;
@@ -5237,9 +5232,8 @@ export component AppWindow inherits Window {
                         Text { text: "Credential"; color: #a3adbb; font-size: 10px; }
                         LineEdit { text <=> root.key-new-credential; min-height: root.field-height; input-type: password; placeholder-text: "sk-…"; }
                     }
-                    Button {
+                    PrimaryButton {
                         text: "Add key";
-                        primary: true;
                         clicked => {
                             root.key-pool-add(
                                 root.key-new-label,

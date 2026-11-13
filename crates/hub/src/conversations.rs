@@ -68,7 +68,7 @@ pub async fn answer(
             "the window reads its conversations on the machine the hub runs on",
         );
     }
-    let (path, query) = target.split_once('?').map_or((target, ""), |pair| pair);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let rest = path.strip_prefix(ITEM_PREFIX);
     let (id, messages) = match rest {
         None => ("", false),
