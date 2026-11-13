@@ -101,6 +101,8 @@ pub(crate) struct TsEncoder {
 pub(crate) struct HlsEncoder {
     pub(crate) running: AtomicBool,
     pub(crate) last_viewer: AtomicI64,
+    /// Bumped every time the encoder starts, so a TS tailer knows the segment numbering restarted.
+    pub(crate) generation: AtomicI64,
 }
 
 impl State {
@@ -119,6 +121,7 @@ impl State {
             hls: HlsEncoder {
                 running: AtomicBool::new(false),
                 last_viewer: AtomicI64::new(0),
+                generation: AtomicI64::new(0),
             },
             ffmpeg: ffmpeg_version(),
         }
@@ -411,6 +414,10 @@ async fn stream_ts(state: &Arc<State>, request: &Request) -> Response {
             503,
             "ffmpeg is not installed on the machine running the hub",
         );
+    }
+    // The tuner is served from the same segments HLS uses, so one encoder drives both outputs.
+    if let Err(error) = ensure_hls(state).await {
+        return text(503, error.message());
     }
     let guard = ViewerGuard::new(Arc::clone(state));
     match ensure_ts(state).await {

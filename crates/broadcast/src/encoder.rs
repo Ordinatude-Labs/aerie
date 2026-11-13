@@ -1,8 +1,9 @@
-//! The two optional encoders: one MPEG-TS stream for Plex and one HLS package for a browser or TV.
+//! The one ffmpeg encoder and the TS tailer that republishes its segments.
 //!
-//! ffmpeg is an external program, not a linked library. A viewer starts an encoder; when the last
-//! viewer has been gone for the configured linger, the child is killed and the segments are removed.
-//! The hub never starts ffmpeg by itself.
+//! HLS is the primary output: ffmpeg renders the scene into short MPEG-TS segments and a playlist.
+//! The HDHomeRun tuner is served by tailing those same segments in order, so one encoder drives both
+//! outputs. A viewer starts the encoder; after the configured linger with no HLS or TS viewer, the
+//! child is killed and the segments are removed on the next start.
 
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,89 +11,24 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use aerie_core::{AerieError, Result};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::warn;
 
 use crate::scene::render;
 use crate::{State, now_unix};
 
-/// Starts the MPEG-TS encoder when it is not running, and returns a subscription to its bytes.
-pub(crate) async fn ensure_ts(
-    state: &Arc<State>,
-) -> Result<tokio::sync::broadcast::Receiver<Vec<u8>>> {
-    let receiver = state.ts.tx.subscribe();
-    if !state.ts.running.swap(true, Ordering::SeqCst) {
-        let state = Arc::clone(state);
-        tokio::spawn(async move {
-            if let Err(error) = run_ts(Arc::clone(&state)).await {
-                warn!(%error, "the MPEG-TS encoder stopped");
-            }
-            state.ts.running.store(false, Ordering::SeqCst);
-        });
-    }
-    Ok(receiver)
-}
-
-async fn run_ts(state: Arc<State>) -> Result<()> {
-    let mut child = base_command(&state)
-        .args(["-f", "mpegts", "pipe:1"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| AerieError::Config(format!("cannot start ffmpeg for MPEG-TS: {error}")))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| AerieError::Config("ffmpeg did not open its input".to_owned()))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| AerieError::Config("ffmpeg did not open its output".to_owned()))?;
-    let sender = state.ts.tx.clone();
-    let reader = tokio::spawn(async move {
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            match stdout.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    let _ = sender.send(buffer[..read].to_vec());
-                }
-            }
-        }
-    });
-    let delay = Duration::from_millis(1_000 / state.config.fps.max(1) as u64);
-    loop {
-        let idle = state.ts.viewers.load(Ordering::SeqCst) == 0
-            && now_unix() - state.ts.last_viewer.load(Ordering::SeqCst)
-                > state.config.linger.as_secs() as i64;
-        if idle {
-            break;
-        }
-        let scene = state.scene.lock().map_err(lock_error)?.clone();
-        let frame = render(&scene, state.config.width, state.config.height, now_unix());
-        if stdin.write_all(&frame).await.is_err() {
-            break;
-        }
-        tokio::time::sleep(delay).await;
-    }
-    drop(stdin);
-    let _ = child.kill().await;
-    reader.abort();
-    Ok(())
-}
-
-/// Starts the HLS encoder when it is not running.
+/// Starts the encoder when it is not running.
 pub(crate) async fn ensure_hls(state: &Arc<State>) -> Result<()> {
     state.hls.last_viewer.store(now_unix(), Ordering::SeqCst);
     if state.hls.running.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
+    state.hls.generation.fetch_add(1, Ordering::SeqCst);
     let state = Arc::clone(state);
     tokio::spawn(async move {
         if let Err(error) = run_hls(Arc::clone(&state)).await {
-            warn!(%error, "the HLS encoder stopped");
+            warn!(%error, "the encoder stopped");
         }
         state.hls.running.store(false, Ordering::SeqCst);
     });
@@ -131,12 +67,15 @@ async fn run_hls(state: Arc<State>) -> Result<()> {
     let mut stdin = child
         .stdin
         .take()
-        .ok_or_else(|| AerieError::Config("ffmpeg did not open its HLS input".to_owned()))?;
+        .ok_or_else(|| AerieError::Config("ffmpeg did not open its input".to_owned()))?;
     let delay = Duration::from_millis(1_000 / state.config.fps.max(1) as u64);
     loop {
-        let idle = now_unix() - state.hls.last_viewer.load(Ordering::SeqCst)
-            > state.config.linger.as_secs() as i64;
-        if idle {
+        let last_viewer = state
+            .hls
+            .last_viewer
+            .load(Ordering::SeqCst)
+            .max(state.ts.last_viewer.load(Ordering::SeqCst));
+        if now_unix() - last_viewer > state.config.linger.as_secs() as i64 {
             break;
         }
         let scene = state.scene.lock().map_err(lock_error)?.clone();
@@ -149,6 +88,70 @@ async fn run_hls(state: Arc<State>) -> Result<()> {
     drop(stdin);
     let _ = child.kill().await;
     Ok(())
+}
+
+/// Starts the tailer that republishes new HLS segments as one continuous MPEG-TS stream.
+pub(crate) async fn ensure_ts(
+    state: &Arc<State>,
+) -> Result<tokio::sync::broadcast::Receiver<Vec<u8>>> {
+    let receiver = state.ts.tx.subscribe();
+    if !state.ts.running.swap(true, Ordering::SeqCst) {
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            run_tail(Arc::clone(&state)).await;
+            state.ts.running.store(false, Ordering::SeqCst);
+        });
+    }
+    Ok(receiver)
+}
+
+async fn run_tail(state: Arc<State>) {
+    let directory = state.config.segment_dir.clone();
+    let mut generation = state.hls.generation.load(Ordering::SeqCst);
+    let mut last = latest_sequence(&directory).await;
+    loop {
+        if state.ts.viewers.load(Ordering::SeqCst) == 0
+            && now_unix() - state.ts.last_viewer.load(Ordering::SeqCst)
+                > state.config.linger.as_secs() as i64
+        {
+            break;
+        }
+        let current = state.hls.generation.load(Ordering::SeqCst);
+        if current != generation {
+            generation = current;
+            last = latest_sequence(&directory).await;
+        }
+        let next = last.saturating_add(1);
+        let path = directory.join(format!("seg{next:03}.ts"));
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => {
+                let _ = state.ts.tx.send(bytes);
+                last = next;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+async fn latest_sequence(directory: &std::path::Path) -> i64 {
+    let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+        return -1;
+    };
+    let mut latest = -1;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(number) = name
+            .strip_prefix("seg")
+            .and_then(|rest| rest.strip_suffix(".ts"))
+        else {
+            continue;
+        };
+        if let Ok(number) = number.parse::<i64>() {
+            latest = latest.max(number);
+        }
+    }
+    latest
 }
 
 /// Records that a viewer is still reading the HLS package.

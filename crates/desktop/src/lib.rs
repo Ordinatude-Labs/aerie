@@ -8504,9 +8504,53 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
             );
         }
     });
+    window.on_management_broadcast_check({
+        let weak = window.as_weak();
+        move |url| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let url = url.to_string();
+            window.set_management_broadcast_health("Reading…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::broadcast_health(&url));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(health) => {
+                            let ffmpeg = health
+                                .ffmpeg
+                                .as_deref()
+                                .and_then(|version| version.lines().next())
+                                .unwrap_or("no ffmpeg");
+                            window.set_management_broadcast_health(
+                                format!(
+                                    "{} bots · {} TV viewer(s) · {} · {}",
+                                    health.bots,
+                                    health.ts_viewers,
+                                    if health.hls_running {
+                                        "HLS running"
+                                    } else {
+                                        "HLS idle"
+                                    },
+                                    ffmpeg
+                                )
+                                .into(),
+                            );
+                        }
+                        Err(error) => {
+                            window.set_management_broadcast_health(error.message().into());
+                        }
+                    }
+                });
+            });
+        }
+    });
 }
 
-/// Sends one manager switch to the hub and paints the state it answers with.
 fn submit_management(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
