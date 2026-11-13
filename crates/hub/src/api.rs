@@ -11002,4 +11002,42 @@ mod tests {
         assert_eq!(to - from, 3_600);
         assert!(usage_range("range=30m").is_err());
     }
+
+    #[tokio::test]
+    async fn a_refused_pool_key_is_quarantined_not_the_pool() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            None,
+            "provider",
+            aerie_store::providers::Kind::OpenAICompatible,
+            "https://example.test/v1",
+            "sealed",
+            &["model".to_owned()],
+        )
+        .await
+        .unwrap();
+        let provider = aerie_store::providers::resolve(store.pool(), None, "provider")
+            .await
+            .unwrap();
+        let key =
+            aerie_store::provider_keys::add(store.pool(), &provider.id, "prod-1", "sealed", 0, 0)
+                .await
+                .unwrap();
+        maybe_quarantine(
+            store.pool(),
+            Some(&key.id),
+            &AerieError::Invalid("the provider returned HTTP 401: no".to_owned()),
+        )
+        .await;
+        let after = aerie_store::provider_keys::get(store.pool(), &key.id)
+            .await
+            .unwrap();
+        assert!(
+            after
+                .quarantined_until
+                .is_some_and(|until| until > aerie_core::now_unix())
+        );
+        assert_eq!(after.last_error.as_deref(), Some("401"));
+    }
 }
