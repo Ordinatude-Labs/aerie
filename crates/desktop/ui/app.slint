@@ -1924,6 +1924,9 @@ export component AppWindow inherits Window {
     in-out property <bool> management-broadcast: false;
     in-out property <bool> management-available: false;
     in-out property <string> management-message: "";
+    // The TV token, present only in the answer to the enable that minted it. A read never
+    // carries it, so a window that is reopened shows an empty field rather than a stale secret.
+    in-out property <string> management-broadcast-token: "";
     // The next state: the window sends the answer to the hub and the hub's reply sets the property
     // above. Disabling the broadcast revokes the TV token hub-side.
     callback management-dashboard-toggle(enabled: bool);
@@ -3223,6 +3226,25 @@ export component AppWindow inherits Window {
                                         on: root.management-broadcast;
                                         enabled: root.management-available;
                                         chosen(next) => { root.management-broadcast-toggle(next); }
+                                    }
+                                    if root.management-broadcast && root.management-broadcast-token != "" : VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "TV token (shown once)";
+                                            color: #a3adbb;
+                                            font-size: 12px;
+                                        }
+                                        LineEdit {
+                                            text: root.management-broadcast-token;
+                                            read-only: true;
+                                            min-height: root.field-height;
+                                        }
+                                        Text {
+                                            text: "Paste it into aerie-broadcast as AERIE_BROADCAST_TOKEN. The hub cannot show it again; turning the broadcast off revokes it.";
+                                            color: #718096;
+                                            font-size: 10px;
+                                            wrap: word-wrap;
+                                        }
                                     }
                                     if root.management-message != "" : Text {
                                         text: root.management-message;

@@ -1415,6 +1415,24 @@ async fn window_control_route<A: Api>(state: &A, request: &Incoming<'_>) -> Opti
         }
         return Some(cancel_turn(state, request.raw, request.end, request.peer).await);
     }
+    if request.path == crate::management::VERIFY_PATH {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST to check a broadcast token"));
+        }
+        let Some(pool) = state.pool() else {
+            return Some(error_response(
+                ApiErrorCode::NotFound,
+                "this hub has no management settings",
+            ));
+        };
+        let answer = crate::management::verify(
+            pool,
+            request.peer,
+            request.raw.get(request.end..).unwrap_or_default(),
+        )
+        .await;
+        return Some(json_response(answer.status, &answer.body));
+    }
     if let Some(name) = request.path.strip_prefix(WINDOW_PATH_PREFIX) {
         if request.method != "GET" {
             return Some(method_not_allowed("the window's view is read only"));
