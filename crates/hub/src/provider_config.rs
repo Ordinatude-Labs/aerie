@@ -256,6 +256,21 @@ async fn read_keys(pool: &sqlx::AnyPool, provider_name: &str) -> Result<Answer> 
     })
 }
 
+/// Quarantines a key when a test's refusal is the provider rejecting its credential.
+async fn quarantine_refusal(pool: &sqlx::AnyPool, id: &str, message: &str) {
+    let reason = if message.contains("401") {
+        "401"
+    } else if message.contains("403") {
+        "403"
+    } else if message.contains("429") {
+        "429"
+    } else {
+        return;
+    };
+    let seconds = if reason == "429" { 300 } else { 3_600 };
+    let _ = aerie_store::provider_keys::quarantine(pool, id, seconds, reason).await;
+}
+
 /// Reads or changes one provider's key pool.
 ///
 /// The read never returns a credential. A write is loopback-owner only at the api layer, and an add
@@ -381,8 +396,8 @@ pub async fn keys(
                 .open(&sealed)?
                 .expose()
                 .to_owned();
-            let result = crate::provider::models_at(&provider.base_url, &credential).await;
-            let (ok, message, models) = match result {
+            let models_at = crate::provider::models_at(&provider.base_url, &credential).await;
+            let (ok, message, models) = match models_at {
                 Ok(models) => (
                     true,
                     format!(
@@ -394,16 +409,56 @@ pub async fn keys(
                 ),
                 Err(error) => {
                     let text = error.message().to_owned();
-                    if text.contains("401") || text.contains("403") {
-                        let _ = aerie_store::provider_keys::quarantine(
-                            pool,
-                            id,
-                            3600,
-                            if text.contains("401") { "401" } else { "403" },
-                        )
-                        .await;
+                    // Some servers serve chat and not `/models`. A 404/405 there says the list
+                    // route is absent, not that the key is bad, so check the credential with one
+                    // minimal completion before failing it.
+                    if text.contains("answered 404") || text.contains("answered 405") {
+                        match provider.models.first() {
+                            Some(model) => {
+                                match crate::provider::probe_at(
+                                    &provider.base_url,
+                                    &credential,
+                                    model,
+                                )
+                                .await
+                                {
+                                    Ok(()) => (
+                                        true,
+                                        format!(
+                                            "{} does not list models, but answered a one-token \
+                                             completion with {model}",
+                                            provider.name
+                                        ),
+                                        0,
+                                    ),
+                                    Err(probe) => {
+                                        let probe = probe.message().to_owned();
+                                        quarantine_refusal(pool, id, &probe).await;
+                                        (
+                                            false,
+                                            format!(
+                                                "{} does not list models; the completion test said: \
+                                                 {probe}",
+                                                provider.name
+                                            ),
+                                            0,
+                                        )
+                                    }
+                                }
+                            }
+                            None => (
+                                false,
+                                format!(
+                                    "{} does not list models and has no model configured to test",
+                                    provider.name
+                                ),
+                                0,
+                            ),
+                        }
+                    } else {
+                        quarantine_refusal(pool, id, &text).await;
+                        (false, text, 0)
                     }
-                    (false, text, 0)
                 }
             };
             audit_key(
@@ -438,7 +493,8 @@ pub async fn keys(
         }
         other => {
             return Err(AerieError::Invalid(format!(
-                "the key action {other:?} is not add, enable, disable, clear, pause, remove, or set_caps"
+                "the key action {other:?} is not add, enable, disable, clear, pause, remove, \
+                 set_caps, set_rate, or test"
             )));
         }
     }
@@ -896,6 +952,92 @@ mod tests {
             .await
             .unwrap();
         assert!(provider.enabled);
+    }
+    #[tokio::test]
+    async fn a_key_is_tested_with_a_completion_when_the_endpoint_has_no_model_list() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = [0u8; 2048];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buffer[..read]);
+                let (status, body) = if head.starts_with("GET ") {
+                    (404, "not here".to_owned())
+                } else {
+                    (200, "{}".to_owned())
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        let (store, dir) = store().await;
+        update(
+            store.pool(),
+            dir.path(),
+            &body("local", &format!("http://{address}/v1"), "sk-local"),
+        )
+        .await
+        .unwrap();
+        let added = keys(
+            store.pool(),
+            dir.path(),
+            "POST",
+            "/providers/keys",
+            &serde_json::to_vec(&serde_json::json!({
+                "action": "add",
+                "provider": "local",
+                "label": "one",
+                "credential": "sk-local",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let id = added.body["keys"][0]["id"].as_str().unwrap().to_owned();
+        let answer = keys(
+            store.pool(),
+            dir.path(),
+            "POST",
+            "/providers/keys",
+            &serde_json::to_vec(&serde_json::json!({
+                "action": "test",
+                "provider": "local",
+                "id": id,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let test = &answer.body["test"];
+        assert_eq!(test["ok"], serde_json::json!(true), "{}", test["message"]);
+        assert!(
+            test["message"]
+                .as_str()
+                .unwrap()
+                .contains("one-token completion"),
+            "{}",
+            test["message"]
+        );
+        let key = aerie_store::provider_keys::get(store.pool(), &id)
+            .await
+            .unwrap();
+        assert!(
+            key.quarantined_until.is_none(),
+            "a 404 list route is not a bad key"
+        );
+        server.abort();
+        store.close().await;
     }
 }
 

@@ -3553,6 +3553,10 @@ pub struct ProviderKeyModel {
     pub model: String,
     /// Calls made.
     pub calls: i64,
+    /// Input tokens.
+    pub input_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
     /// Millionths of a dollar.
     pub cost_micros: i64,
 }
@@ -3627,6 +3631,8 @@ pub async fn provider_key_change(
     tokens_per_day: i64,
     micros_per_month: i64,
     requests_per_minute: i64,
+    seconds: i64,
+    reason: &str,
 ) -> Result<ProviderKeys> {
     let body = serde_json::json!({
         "provider": provider,
@@ -3637,6 +3643,8 @@ pub async fn provider_key_change(
         "tokens_per_day": tokens_per_day,
         "micros_per_month": micros_per_month,
         "requests_per_minute": requests_per_minute,
+        "seconds": seconds,
+        "reason": reason,
     });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the key body: {e}")))?;

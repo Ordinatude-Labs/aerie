@@ -3098,6 +3098,10 @@ pub struct Loop<'a, E: Executor> {
     /// Where this turn's token is published under its run id, so the window's stop route can find
     /// it from the trace. `None` when there is no route to reach, as in a test or a routine.
     pub cancels: Option<&'a Cancels>,
+    /// The pool key this turn was routed to, when one was. Before each model call the loop checks
+    /// that the key is still usable, so a key another turn quarantined does not quietly serve the
+    /// rest of this turn.
+    pub key_id: Option<&'a str>,
 }
 
 /// One call, as a person watching would want it drawn.
@@ -3213,6 +3217,23 @@ impl<E: Executor> Loop<'_, E> {
                         turn.calls.len()
                     )
                 }));
+            }
+            // A key is chosen once for the turn. If another turn quarantined it while this one was
+            // running tools, asking again would spend the bad credential and could start more work.
+            // Stop at this boundary instead; the next turn routes to a healthy key.
+            if let (Some(pool), Some(key_id)) = (self.pool, self.key_id) {
+                match aerie_store::provider_keys::usable(pool, key_id, aerie_core::now_unix()).await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(AerieError::PolicyDenied(format!(
+                            "the pool key this turn was using was quarantined or disabled; the \
+                             turn stopped before its next model call, and {} tool call(s) had run",
+                            turn.calls.len()
+                        )));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             turn.turns += 1;
             if let (Some(trace), Some(run)) = (self.trace, run) {
@@ -3464,6 +3485,7 @@ mod tests {
             trace: None,
             cancel: None,
             cancels: None,
+            key_id: None,
         }
     }
 
@@ -3556,6 +3578,7 @@ mod tests {
             trace: Some(crate::trace::TraceSink::new(&trace, "bot-1")),
             cancel: None,
             cancels: None,
+            key_id: None,
         };
         loop_
             .run_with(
@@ -5090,6 +5113,7 @@ mod tests {
             trace: None,
             cancel: None,
             cancels: None,
+            key_id: None,
         };
         loop_
             .run_with(
@@ -6438,6 +6462,7 @@ mod tests {
             trace: None,
             cancel: Some(cancel),
             cancels: None,
+            key_id: None,
         };
         let error = loop_
             .run_with(
@@ -6512,6 +6537,7 @@ mod tests {
             trace: Some(crate::trace::TraceSink::new(&trace, "bot-1")),
             cancel: Some(cancel),
             cancels: Some(&cancels),
+            key_id: None,
         };
         let error = loop_
             .run_with(
@@ -6538,5 +6564,68 @@ mod tests {
         assert_eq!(last.kind, crate::trace::EventKind::RunCancelled);
         assert_eq!(last.state, "cancelled");
         assert_eq!(page.run_id, None);
+    }
+
+    #[tokio::test]
+    async fn a_turn_stops_before_asking_again_with_a_quarantined_key() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            None,
+            "provider",
+            aerie_store::providers::Kind::OpenAICompatible,
+            "https://example.test/v1",
+            "sealed",
+            &["model".to_owned()],
+        )
+        .await
+        .unwrap();
+        let provider = aerie_store::providers::resolve(store.pool(), None, "provider")
+            .await
+            .unwrap();
+        let key =
+            aerie_store::provider_keys::add(store.pool(), &provider.id, "bad", "sealed", 0, 0)
+                .await
+                .unwrap();
+        aerie_store::provider_keys::quarantine(store.pool(), &key.id, 3_600, "401")
+            .await
+            .unwrap();
+        let config: &'static aerie_llm::Config = Box::leak(Box::new(config()));
+        let loop_ = Loop {
+            config,
+            tools: Vec::new(),
+            executor: Table {
+                answer: Outcome::ran("must not run"),
+                ran: Mutex::new(Vec::new()),
+            },
+            pool: Some(store.pool()),
+            trace: None,
+            cancel: None,
+            cancels: None,
+            key_id: Some(&key.id),
+        };
+        let script = Script::new(vec![Assistant {
+            content: "must not be asked".to_owned(),
+            tool_calls: Vec::new(),
+        }]);
+        let error = loop_
+            .run_with(
+                &script,
+                vec![ChatMessage::User {
+                    content: "go".to_owned(),
+                }],
+            )
+            .await
+            .expect_err("a quarantined key does not answer");
+        assert!(
+            error.message().contains("quarantined or disabled"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            script.seen.lock().unwrap().is_empty(),
+            "the provider was asked"
+        );
+        store.close().await;
     }
 }

@@ -528,6 +528,7 @@ impl Hub {
         // The pool key and the provider are captured before the config is moved, because the usage
         // row names both and the key may be `None` for a provider with no pool.
         let key_id = routed.key_id.clone();
+        let call_id = routed.call_id.clone();
         let provider_id = routed.provider.id.clone();
         let provider_name = routed.provider.name.clone();
         let provider = crate::provider::Context {
@@ -582,6 +583,7 @@ impl Hub {
             if let Err(error) = aerie_store::provider_keys::record(
                 &self.pool,
                 key_id,
+                call_id.as_deref(),
                 &aerie_store::provider_keys::Spend {
                     provider_id: &provider_id,
                     model: &model,
@@ -3548,10 +3550,49 @@ async fn tools_turn<A: Api>(
         // window's `/window/cancel` write reads. The loop publishes the token under its run id.
         cancel: state.cancels().map(|_| crate::cancel::Cancel::new()),
         cancels: state.cancels(),
+        key_id: destination.key_id.as_deref(),
     };
     match tool_loop.run(messages).await {
         Ok(turn) => {
             call.finish(pool, turn.usage, "done").await;
+            // The turn may have asked the model several times; the key's ledger gets the whole
+            // turn once, under the model it was routed to. This is what the daily and monthly caps
+            // read for bot turns, which used to leave the pool's usage at zero.
+            if let (Some(key_id), Some(provider_row)) =
+                (destination.key_id.as_deref(), provider_row.as_ref())
+            {
+                let day = crate::cli::utc_day(aerie_core::now_unix());
+                let input = i64::try_from(turn.usage.input_tokens).unwrap_or(i64::MAX);
+                let output = i64::try_from(turn.usage.output_tokens).unwrap_or(i64::MAX);
+                let cost = aerie_store::prices::cost_micros(
+                    pool,
+                    &provider_row.id,
+                    &config.model,
+                    input,
+                    output,
+                )
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+                if let Err(error) = aerie_store::provider_keys::record(
+                    pool,
+                    key_id,
+                    destination.call_id.as_deref(),
+                    &aerie_store::provider_keys::Spend {
+                        provider_id: &provider_row.id,
+                        model: &config.model,
+                        day: &day,
+                        input_tokens: input,
+                        output_tokens: output,
+                        cost_micros: cost,
+                    },
+                )
+                .await
+                {
+                    tracing::warn!(%error, "cannot record a provider key's usage");
+                }
+            }
             Some(Response {
                 status: 200,
                 content_type: "application/json",
@@ -5391,6 +5432,8 @@ struct Destination {
     key: String,
     /// The pool key that supplied the credential, when one did.
     key_id: Option<String>,
+    /// The reserved rolling-minute slot that this turn completes, when a pool key was used.
+    call_id: Option<String>,
     /// The model the provider is asked for, or `None` to send the client's own choice.
     ///
     /// It is `Some` only for `auto`, where the hub chose and the client's word is not a model name.
@@ -5433,6 +5476,7 @@ async fn destination<A: Api>(
                 base_url: routed.config.base_url.clone(),
                 key: routed.config.api_key.expose().to_owned(),
                 key_id: routed.key_id.clone(),
+                call_id: routed.call_id.clone(),
                 model: Some(routed.config.model.clone()),
             }),
             Err(AerieError::PolicyDenied(message)) => {
@@ -5446,6 +5490,7 @@ async fn destination<A: Api>(
             base_url: base_url.to_owned(),
             key: key.to_owned(),
             key_id: None,
+            call_id: None,
             model: None,
         }),
         None => Err(error_response(

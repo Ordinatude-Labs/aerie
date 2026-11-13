@@ -171,8 +171,9 @@ second console for starting work.
 
 Settings → Providers keeps the provider form and a **Key pool** card. The first build shows
 healthy, disabled, quarantined, at-cap, and rate-limited keys, today's tokens and month cost against
-each cap, the key that will answer next, and actions to enable, disable, clear, test, remove
-(two-step), set a rolling rate, and add. The key
+each cap, and the key that will answer next. A **Manage keys** drawer holds the actions: enable,
+disable, clear, test, remove (two-step), edit caps, set a rolling rate, pause with a reason, and add.
+Expanding a row shows per-model usage today and the last refusal. The key
 value is write-only: the card never reads one back. The wider drawer concept adds cap editing, pause
 with a reason, and per-model expansion; it is the next slice.
 

@@ -135,6 +135,14 @@ export struct MemberRow {
 
 // One domain pack: what it is, and the one action its state offers. `primary` is the action word
 // (`install`, `approve`, `enable`, `disable`) and `primary-label` is what the button says.
+// One model's usage on one key today, for the expanded row.
+export struct KeyModel {
+    model: string,
+    calls: int,
+    tokens: int,
+    cost: string,
+}
+
 // One key in a provider's pool, as Settings draws it.
 export struct KeyRow {
     id: string,
@@ -145,6 +153,11 @@ export struct KeyRow {
     month: string,
     last: string,
     rate: string,
+    rate-value: int,
+    tokens-cap: int,
+    micros-cap: float,
+    quarantine-ends: string,
+    models: [KeyModel],
     next: bool,
     enabled: bool,
     quarantined: bool,
@@ -1742,22 +1755,32 @@ export component AppWindow inherits Window {
     in-out property <bool> settings-enabled: true;
     in-out property <string> settings-message: "";
     // The provider key pool. A non-empty pool replaces the provider key above; the value is
-    // write-only and the rows carry only states and usage.
+    // write-only and the rows carry only states and usage. The drawer is where the pool is managed;
+    // the Settings card is the summary a person can read without opening it.
     in-out property <[KeyRow]> key-rows: [];
     in-out property <bool> key-pool-provider-key-in-use: true;
     in-out property <string> key-pool-provider: "";
+    in-out property <string> key-pool-provider-url: "";
+    in-out property <string> key-pool-summary: "";
     in-out property <string> key-pool-message: "";
+    in-out property <bool> key-drawer-open: false;
+    in-out property <string> key-expanded: "";
     in-out property <string> key-remove-pending: "";
     in-out property <string> key-new-label: "";
     in-out property <string> key-new-credential: "";
     in-out property <string> key-new-tokens: "";
     in-out property <string> key-new-micros: "";
     in-out property <string> key-new-rate: "";
-    in-out property <[string]> key-labels: [];
-    in-out property <int> key-rate-index: 0;
-    in-out property <string> key-rate-value: "";
+    in-out property <string> key-edit-tokens: "";
+    in-out property <string> key-edit-micros: "";
+    in-out property <string> key-edit-rate: "";
+    in-out property <string> key-pause-minutes: "15";
+    in-out property <string> key-pause-reason: "";
     callback key-pool-add(label: string, credential: string, tokens: string, micros: string, rate: string);
-    callback key-pool-rate(index: int, rate: string);
+    callback key-pool-details(id: string);
+    callback key-pool-caps(id: string, tokens: string, micros: string);
+    callback key-pool-rate(id: string, rate: string);
+    callback key-pool-pause(id: string, minutes: string, reason: string);
     callback key-pool-action(action: string, id: string);
     callback key-pool-refresh();
     // Which model plans, works, and does utility calls. Each is "provider/model", and empty means
@@ -2361,138 +2384,25 @@ export component AppWindow inherits Window {
                                             font-size: 12px;
                                             wrap: word-wrap;
                                         }
-                                        if root.key-rows.length == 0 && !root.key-pool-provider-key-in-use : Text {
-                                            text: "Every key is unavailable. Requests are refused rather than falling back to the provider key.";
-                                            color: #f5b74e;
+                                        if root.key-pool-summary != "" : Text {
+                                            text: root.key-pool-summary;
+                                            color: #c9d6e5;
                                             font-size: 12px;
                                             wrap: word-wrap;
                                         }
-                                        for row[k] in root.key-rows : Rectangle {
-                                            border-radius: 8px;
-                                            background: #111722;
-                                            border-width: 1px;
-                                            border-color: row.next ? #2f5d99 : #232d3a;
-                                            HorizontalLayout {
-                                                padding: 8px;
-                                                spacing: 8px;
-                                                alignment: start;
-                                                VerticalLayout {
-                                                    width: 140px;
-                                                    spacing: 1px;
-                                                    Text {
-                                                        text: row.label + (row.next ? "  · NEXT" : "");
-                                                        color: #eef3fb;
-                                                        font-size: 13px;
-                                                        overflow: elide;
-                                                    }
-                                                    Text { text: row.status + " · " + row.detail + " · " + row.rate; color: #a3adbb; font-size: 10px; overflow: elide; }
-                                                }
-                                                VerticalLayout {
-                                                    width: 125px;
-                                                    spacing: 1px;
-                                                    Text { text: row.today; color: #c9d6e5; font-size: 11px; }
-                                                    Text { text: "today"; color: #718096; font-size: 9px; }
-                                                }
-                                                VerticalLayout {
-                                                    width: 100px;
-                                                    spacing: 1px;
-                                                    Text { text: row.month; color: #c9d6e5; font-size: 11px; }
-                                                    Text { text: "this month"; color: #718096; font-size: 9px; }
-                                                }
-                                                Text { text: row.last; color: #718096; font-size: 10px; width: 46px; overflow: elide; }
-                                                Rectangle { horizontal-stretch: 1; }
-                                                Button {
-                                                    text: "Test";
-                                                    width: 48px;
-                                                    clicked => { root.key-pool-action("test", row.id); }
-                                                }
-                                                if row.quarantined : Button {
-                                                    text: "Clear";
-                                                    width: 62px;
-                                                    clicked => { root.key-pool-action("clear", row.id); }
-                                                }
-                                                Button {
-                                                    text: row.enabled ? "Disable" : "Enable";
-                                                    width: 66px;
-                                                    clicked => { root.key-pool-action(row.enabled ? "disable" : "enable", row.id); }
-                                                }
-                                                Button {
-                                                    text: "Remove";
-                                                    width: 68px;
-                                                    clicked => { root.key-pool-action("remove", row.id); }
-                                                }
-                                            }
-                                        }
                                         HorizontalLayout {
                                             spacing: 8px;
                                             alignment: start;
-                                            Button { text: "Reload keys"; clicked => { root.key-pool-refresh(); } }
-                                        }
-                                        if root.key-rows.length > 0 : HorizontalLayout {
-                                            spacing: 6px;
-                                            alignment: start;
-                                            ComboBox {
-                                                model: root.key-labels;
-                                                current-index <=> root.key-rate-index;
-                                                width: 150px;
-                                            }
-                                            LineEdit {
-                                                text <=> root.key-rate-value;
-                                                min-height: root.field-height;
-                                                width: 105px;
-                                                placeholder-text: "requests/min";
-                                            }
                                             Button {
-                                                text: "Set rate";
-                                                clicked => { root.key-pool-rate(root.key-rate-index, root.key-rate-value); }
-                                            }
-                                            Text { text: "0 is no limit"; color: #718096; font-size: 10px; vertical-alignment: center; }
-                                        }
-                                        Rectangle { height: 1px; background: #232d3a; }
-                                        Text { text: "Add a key"; color: #eef3fb; font-size: 13px; font-weight: 600; }
-                                        Text { text: "The credential is sealed on save and never returned. Zero or blank is no cap."; color: #718096; font-size: 10px; wrap: word-wrap; }
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            alignment: start;
-                                            VerticalLayout {
-                                                spacing: 2px;
-                                                Text { text: "Label"; color: #a3adbb; font-size: 10px; }
-                                                LineEdit { text <=> root.key-new-label; min-height: root.field-height; placeholder-text: "prod-2"; }
-                                            }
-                                            VerticalLayout {
-                                                spacing: 2px;
-                                                horizontal-stretch: 1;
-                                                Text { text: "Credential"; color: #a3adbb; font-size: 10px; }
-                                                LineEdit { text <=> root.key-new-credential; min-height: root.field-height; input-type: password; placeholder-text: "sk-…"; }
-                                            }
-                                            VerticalLayout {
-                                                spacing: 2px;
-                                                Text { text: "Tokens / day"; color: #a3adbb; font-size: 10px; }
-                                                LineEdit { text <=> root.key-new-tokens; min-height: root.field-height; placeholder-text: "200000"; }
-                                            }
-                                            VerticalLayout {
-                                                spacing: 2px;
-                                                Text { text: "Requests / min"; color: #a3adbb; font-size: 10px; }
-                                                LineEdit { text <=> root.key-new-rate; min-height: root.field-height; placeholder-text: "0"; }
-                                            }
-                                            VerticalLayout {
-                                                spacing: 2px;
-                                                Text { text: "Cost / month"; color: #a3adbb; font-size: 10px; }
-                                                LineEdit { text <=> root.key-new-micros; min-height: root.field-height; placeholder-text: "25.00"; }
-                                            }
-                                            Button {
-                                                text: "Add key";
+                                                text: root.key-rows.length == 0 ? "Add a key" : "Manage keys";
                                                 primary: true;
                                                 clicked => {
-                                                    root.key-pool-add(
-                                                        root.key-new-label,
-                                                        root.key-new-credential,
-                                                        root.key-new-tokens,
-                                                        root.key-new-micros,
-                                                        root.key-new-rate,
-                                                    );
+                                                    root.key-drawer-open = true;
+                                                    root.key-expanded = "";
+                                                    root.key-pool-refresh();
                                                 }
                                             }
+                                            Button { text: "Reload"; clicked => { root.key-pool-refresh(); } }
                                         }
                                         if root.key-pool-message != "" : Text {
                                             text: root.key-pool-message;
@@ -5102,6 +5012,278 @@ export component AppWindow inherits Window {
         close => { root.customize-close(); }
         save(color) => { root.customize-save(color); }
         workspace-save(workspace) => { root.customize-workspace-save(workspace); }
+    }
+
+    // The key pool drawer: the pool is read and changed here, and the Settings card above only
+    // summarizes it. It is a modal over the window, closed by its close control or a click outside,
+    // so a person never edits a key while a Save on the page behind it is waiting.
+    if root.key-drawer-open && !root.wizard-open : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000aa;
+
+        TouchArea { clicked => { root.key-drawer-open = false; } }
+
+        drawer := Rectangle {
+            width: min(root.width, 620px);
+            height: root.height;
+            x: root.width - self.width;
+            background: #1b1f26;
+            border-width: 1px;
+            border-color: #2b313b;
+
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Key pool"; color: #eef3fb; font-size: 17px; font-weight: 600; }
+                        Text {
+                            text: root.key-pool-provider + (root.key-pool-provider-url == "" ? "" : " · " + root.key-pool-provider-url);
+                            color: #718096;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Reload"; clicked => { root.key-pool-refresh(); } }
+                    Button { text: "Close"; clicked => { root.key-drawer-open = false; } }
+                }
+
+                Text {
+                    text: root.key-pool-provider-key-in-use
+                        ? "No pool yet. Requests use the provider key above."
+                        : "Pool in use. The provider key above is ignored while a healthy pool key exists.";
+                    color: root.key-pool-provider-key-in-use ? #a3adbb : #8fb7e8;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                if root.key-pool-summary != "" : Text {
+                    text: root.key-pool-summary;
+                    color: #c9d6e5;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                ScrollView {
+                    VerticalLayout {
+                        spacing: 8px;
+                        for row[k] in root.key-rows : Rectangle {
+                            border-radius: 8px;
+                            background: #111722;
+                            border-width: 1px;
+                            border-color: row.next ? #2f5d99 : #232d3a;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+                                    VerticalLayout {
+                                        width: 180px;
+                                        spacing: 1px;
+                                        Text {
+                                            text: row.label + (row.next ? "  · NEXT" : "");
+                                            color: #eef3fb;
+                                            font-size: 13px;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: row.status + " · " + row.rate;
+                                            color: row.quarantined ? #f5b74e : #a3adbb;
+                                            font-size: 10px;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        width: 130px;
+                                        spacing: 1px;
+                                        Text { text: row.today; color: #c9d6e5; font-size: 11px; overflow: elide; }
+                                        Text { text: "today"; color: #718096; font-size: 9px; }
+                                    }
+                                    VerticalLayout {
+                                        width: 130px;
+                                        spacing: 1px;
+                                        Text { text: row.month; color: #c9d6e5; font-size: 11px; overflow: elide; }
+                                        Text { text: "this month"; color: #718096; font-size: 9px; }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: end;
+                                    Button {
+                                        text: root.key-expanded == row.id ? "Less" : "Details";
+                                        width: 68px;
+                                        clicked => { root.key-pool-details(row.id); }
+                                    }
+                                    Button {
+                                        text: "Test";
+                                        width: 58px;
+                                        clicked => { root.key-pool-action("test", row.id); }
+                                    }
+                                    if row.quarantined : Button {
+                                        text: "Clear";
+                                        width: 62px;
+                                        clicked => { root.key-pool-action("clear", row.id); }
+                                    }
+                                    Button {
+                                        text: row.enabled ? "Disable" : "Enable";
+                                        width: 74px;
+                                        clicked => { root.key-pool-action(row.enabled ? "disable" : "enable", row.id); }
+                                    }
+                                    Button {
+                                        text: "Remove";
+                                        width: 74px;
+                                        clicked => { root.key-pool-action("remove", row.id); }
+                                    }
+                                }
+                                if root.key-expanded == row.id : VerticalLayout {
+                                    spacing: 7px;
+                                    Rectangle { height: 1px; background: #232d3a; }
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        alignment: start;
+                                        Text { text: "Last used " + row.last; color: #718096; font-size: 10px; }
+                                    }
+                                    if row.detail != "" : Text {
+                                        text: "Last error: " + row.detail;
+                                        color: #f5b74e;
+                                        font-size: 10px;
+                                        wrap: word-wrap;
+                                    }
+                                    if row.quarantine-ends != "" : Text {
+                                        text: "Quarantined for another " + row.quarantine-ends;
+                                        color: #f5b74e;
+                                        font-size: 10px;
+                                    }
+                                    if row.models.length > 0 : VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: "TODAY BY MODEL"; color: #718096; font-size: 9px; font-weight: 600; }
+                                        for model in row.models : HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { text: model.model; color: #c9d6e5; font-size: 10px; width: 160px; overflow: elide; }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            Text { text: model.calls + " calls · " + model.tokens + " tokens"; color: #718096; font-size: 10px; }
+                                            Text { text: model.cost; color: #c9d6e5; font-size: 10px; width: 64px; horizontal-alignment: right; }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Text { text: "Caps"; color: #a3adbb; font-size: 10px; width: 42px; vertical-alignment: center; }
+                                        LineEdit { text <=> root.key-edit-tokens; width: 108px; placeholder-text: "tokens/day"; }
+                                        LineEdit { text <=> root.key-edit-micros; width: 88px; placeholder-text: "$/month"; }
+                                        Button {
+                                            text: "Save caps";
+                                            clicked => { root.key-pool-caps(row.id, root.key-edit-tokens, root.key-edit-micros); }
+                                        }
+                                        Text { text: "0 is no cap"; color: #718096; font-size: 9px; vertical-alignment: center; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Text { text: "Rate"; color: #a3adbb; font-size: 10px; width: 42px; vertical-alignment: center; }
+                                        LineEdit { text <=> root.key-edit-rate; width: 108px; placeholder-text: "requests/min"; }
+                                        Button {
+                                            text: "Save rate";
+                                            clicked => { root.key-pool-rate(row.id, root.key-edit-rate); }
+                                        }
+                                        Text { text: "rolling minute; 0 is no limit"; color: #718096; font-size: 9px; vertical-alignment: center; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Text { text: "Pause"; color: #a3adbb; font-size: 10px; width: 42px; vertical-alignment: center; }
+                                        LineEdit { text <=> root.key-pause-minutes; width: 52px; placeholder-text: "15"; }
+                                        Text { text: "min"; color: #718096; font-size: 9px; vertical-alignment: center; }
+                                        LineEdit { text <=> root.key-pause-reason; horizontal-stretch: 1; placeholder-text: "why (optional)"; }
+                                        Button {
+                                            text: "Pause key";
+                                            clicked => { root.key-pool-pause(row.id, root.key-pause-minutes, root.key-pause-reason); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.key-rows.length == 0 : Text {
+                            text: "No keys yet. Add one below to start a pool.";
+                            color: #718096;
+                            font-size: 11px;
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: #232d3a; }
+                Text { text: "Add a key"; color: #eef3fb; font-size: 13px; font-weight: 600; }
+                Text { text: "The credential is sealed on save and never returned. Zero or blank is no cap."; color: #718096; font-size: 10px; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Label"; color: #a3adbb; font-size: 10px; }
+                        LineEdit { text <=> root.key-new-label; width: 120px; min-height: root.field-height; placeholder-text: "prod-2"; }
+                    }
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text { text: "Credential"; color: #a3adbb; font-size: 10px; }
+                        LineEdit { text <=> root.key-new-credential; min-height: root.field-height; input-type: password; placeholder-text: "sk-…"; }
+                    }
+                    Button {
+                        text: "Add key";
+                        primary: true;
+                        clicked => {
+                            root.key-pool-add(
+                                root.key-new-label,
+                                root.key-new-credential,
+                                root.key-new-tokens,
+                                root.key-new-micros,
+                                root.key-new-rate,
+                            );
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Tokens / day"; color: #a3adbb; font-size: 10px; }
+                        LineEdit { text <=> root.key-new-tokens; min-height: root.field-height; placeholder-text: "200000"; }
+                    }
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Cost / month"; color: #a3adbb; font-size: 10px; }
+                        LineEdit { text <=> root.key-new-micros; min-height: root.field-height; placeholder-text: "25.00"; }
+                    }
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Requests / min"; color: #a3adbb; font-size: 10px; }
+                        LineEdit { text <=> root.key-new-rate; min-height: root.field-height; placeholder-text: "0"; }
+                    }
+                }
+                if root.key-pool-message != "" : Text {
+                    text: root.key-pool-message;
+                    color: #a3adbb;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "Keys are sealed. The window never reads a value back. Every change is audited.";
+                    color: #6f7885;
+                    font-size: 9px;
+                    wrap: word-wrap;
+                }
+            }
+        }
     }
 
     // The wizard covers the whole window while it is open. `z` is not a thing in Slint, so it is

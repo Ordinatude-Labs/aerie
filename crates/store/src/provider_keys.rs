@@ -98,6 +98,20 @@ impl Used {
     }
 }
 
+/// A key chosen for one call, and the rate-window row that reserves its slot.
+///
+/// The row is written when the key is chosen rather than after the reply, so two calls that start
+/// together cannot both spend the last request of a rolling window. A call that never reaches the
+/// provider still holds its slot for one minute, which is the same window the cap measures and the
+/// conservative side of it.
+#[derive(Clone, Debug)]
+pub struct Reservation {
+    /// The key that should make the call.
+    pub key: Key,
+    /// The `provider_key_calls` row this call holds.
+    pub call_id: String,
+}
+
 fn row_to_key(row: &sqlx::any::AnyRow) -> Key {
     Key {
         id: row.get("id"),
@@ -344,6 +358,9 @@ pub async fn clear_quarantine(pool: &AnyPool, id: &str) -> Result<Key> {
 
 /// Returns the key that should make the next call for one provider, or `None` when the pool is empty.
 ///
+/// This is the read the panel uses: it changes nothing, so opening a drawer cannot spend a rate
+/// slot. A caller about to make a request uses [`reserve`], which also holds the window slot.
+///
 /// A key is skipped when it is disabled, still quarantined at `now`, or over its day or month cap.
 /// The keys are considered least-recently-used first, so the pool is used evenly.
 ///
@@ -351,6 +368,72 @@ pub async fn clear_quarantine(pool: &AnyPool, id: &str) -> Result<Key> {
 ///
 /// Returns [`AerieError::Storage`] when the rows or their usage cannot be read.
 pub async fn next(pool: &AnyPool, provider_id: &str, day: &str, now: i64) -> Result<Option<Key>> {
+    choose(pool, provider_id, day, now).await
+}
+
+/// Chooses a key and reserves one slot in its rolling-minute window.
+///
+/// The reservation is the call row itself: it is written before the request leaves, and
+/// [`record`] completes it rather than adding a second row. That closes the gap where a burst of
+/// calls could all read the same count and each decide it was under the cap.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows or their usage cannot be read or written.
+pub async fn reserve(
+    pool: &AnyPool,
+    provider_id: &str,
+    day: &str,
+    now: i64,
+) -> Result<Option<Reservation>> {
+    let Some(key) = choose(pool, provider_id, day, now).await? else {
+        return Ok(None);
+    };
+    let call_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO provider_key_calls (id, key_id, called_at) VALUES ($1, $2, $3)")
+        .bind(&call_id)
+        .bind(&key.id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    // Two callers can read the same count before either writes. Re-read with this reservation
+    // included and give the slot back when it made the key over its rate, so a simultaneous burst
+    // resolves to one winner rather than quietly exceeding the cap.
+    if key.requests_per_minute > 0 {
+        let calls: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM provider_key_calls WHERE key_id = $1 AND called_at > $2",
+        )
+        .bind(&key.id)
+        .bind(now.saturating_sub(60))
+        .fetch_one(pool)
+        .await?;
+        if calls > key.requests_per_minute {
+            let _ = sqlx::query("DELETE FROM provider_key_calls WHERE id = $1")
+                .bind(&call_id)
+                .execute(pool)
+                .await;
+            return Ok(None);
+        }
+    }
+    Ok(Some(Reservation { key, call_id }))
+}
+
+/// True when one key may make a call now: enabled, not quarantined, and not already known bad.
+///
+/// A long turn asks this before each model call. A key another turn quarantined must not be used
+/// again by a turn that was already running when it happened.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read, and [`AerieError::NotFound`] when
+/// the key no longer exists.
+pub async fn usable(pool: &AnyPool, id: &str, now: i64) -> Result<bool> {
+    let key = get(pool, id).await?;
+    Ok(key.enabled && !key.quarantined_until.is_some_and(|until| until > now))
+}
+
+/// The shared selection rule. [`next`] reads it; [`reserve`] writes a window row for the answer.
+async fn choose(pool: &AnyPool, provider_id: &str, day: &str, now: i64) -> Result<Option<Key>> {
     let month = day.chars().take(7).collect::<String>();
     let rows = sqlx::query(
         "SELECT * FROM provider_keys WHERE provider_id = $1 AND enabled = 1 \
@@ -392,10 +475,19 @@ pub async fn next(pool: &AnyPool, provider_id: &str, day: &str, now: i64) -> Res
 
 /// Records what one call spent on one key, and marks the key used.
 ///
+/// `call_id` is the reservation [`reserve`] returned for this call. The reserved window row is
+/// stamped with the finish time instead of a second row being added; a call recorded without one
+/// (a direct caller or a test) still contributes a row of its own.
+///
 /// # Errors
 ///
-/// Returns [`AerieError::Storage`] when either row cannot be written.
-pub async fn record(pool: &AnyPool, key_id: &str, spend: &Spend<'_>) -> Result<()> {
+/// Returns [`AerieError::Storage`] when any row cannot be written.
+pub async fn record(
+    pool: &AnyPool,
+    key_id: &str,
+    call_id: Option<&str>,
+    spend: &Spend<'_>,
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO provider_key_usage (key_id, day, provider_id, model, calls, input_tokens, \
          output_tokens, cost_micros) VALUES ($1, $2, $3, $4, 1, $5, $6, $7) \
@@ -418,12 +510,25 @@ pub async fn record(pool: &AnyPool, key_id: &str, spend: &Spend<'_>) -> Result<(
         .bind(now)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO provider_key_calls (id, key_id, called_at) VALUES ($1, $2, $3)")
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(key_id)
-        .bind(now)
-        .execute(pool)
-        .await?;
+    match call_id {
+        Some(call_id) => {
+            sqlx::query("UPDATE provider_key_calls SET called_at = $2 WHERE id = $1")
+                .bind(call_id)
+                .bind(now)
+                .execute(pool)
+                .await?;
+        }
+        None => {
+            sqlx::query(
+                "INSERT INTO provider_key_calls (id, key_id, called_at) VALUES ($1, $2, $3)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(key_id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -538,6 +643,7 @@ mod tests {
         record(
             store.pool(),
             &a.id,
+            None,
             &Spend {
                 provider_id: &provider,
                 model: "model",
@@ -596,6 +702,7 @@ mod tests {
         record(
             store.pool(),
             &capped.id,
+            None,
             &Spend {
                 provider_id: &provider,
                 model: "model",
@@ -624,6 +731,7 @@ mod tests {
         record(
             store.pool(),
             &key.id,
+            None,
             &Spend {
                 provider_id: &provider,
                 model: "a-model",
@@ -638,6 +746,7 @@ mod tests {
         record(
             store.pool(),
             &key.id,
+            None,
             &Spend {
                 provider_id: &provider,
                 model: "b-model",
@@ -697,6 +806,7 @@ mod tests {
         record(
             store.pool(),
             &key.id,
+            None,
             &Spend {
                 provider_id: &provider.id,
                 model: "small",
@@ -711,6 +821,7 @@ mod tests {
         record(
             store.pool(),
             &key.id,
+            None,
             &Spend {
                 provider_id: &provider.id,
                 model: "big",
@@ -745,6 +856,7 @@ mod tests {
             record(
                 store.pool(),
                 &key.id,
+                None,
                 &Spend {
                     provider_id: &provider.id,
                     model: "model",
@@ -772,5 +884,50 @@ mod tests {
                 .is_some(),
             "zero removes the rate limit"
         );
+    }
+
+    #[tokio::test]
+    async fn a_reservation_holds_the_last_slot_until_its_window_clears() {
+        let store = store_with_a_provider().await;
+        let provider = provider_id(&store).await;
+        let key = add(store.pool(), &provider, "fast", "sealed", 0, 0)
+            .await
+            .unwrap();
+        set_rate_limit(store.pool(), &key.id, 1).await.unwrap();
+        let reserved = reserve(store.pool(), &provider, "2026-11-13", now_unix())
+            .await
+            .unwrap()
+            .expect("the first call takes the only slot");
+        assert_eq!(reserved.key.id, key.id);
+        assert!(
+            reserve(store.pool(), &provider, "2026-11-13", now_unix())
+                .await
+                .unwrap()
+                .is_none(),
+            "a slot is held before the call leaves, not after it returns"
+        );
+        // The reservation row is the call row: completing it must not add a second one.
+        record(
+            store.pool(),
+            &key.id,
+            Some(&reserved.call_id),
+            &Spend {
+                provider_id: &provider,
+                model: "model",
+                day: "2026-11-13",
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_micros: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM provider_key_calls WHERE key_id = $1")
+                .bind(&key.id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 1, "a completed reservation is one call, not two");
     }
 }

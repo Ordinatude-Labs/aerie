@@ -1,6 +1,6 @@
 # Key pool
 
-Status: partly built. The loopback route, the store cap/per-model/rate reads, automatic quarantine, per-key rate limits, key testing, and a live Settings → Providers → Key pool card are in the window. The drawer presentation, per-model expansion, and a separate pause-with-reason control remain.
+Status: built. The loopback route, the store cap/per-model/rate reads, automatic quarantine, per-key rate limits, key testing, a live Settings → Providers → Key pool summary, and a Manage keys drawer with expanded rows, cap editing, rate editing, pause-with-reason, and per-model usage are in the window.
 
 A provider has one credential by default. A **key pool** adds more credentials for the same
 endpoint, so a rate limit, a rotation, or one bad key does not stop the whole installation. The pool
@@ -11,8 +11,9 @@ The design is a **Manage keys** drawer opened from Settings → Providers, scope
 provider form stays where it is; the drawer is for the pool.
 
 Visual concept: [key-pool.html](../architecture/assets/key-pool.html), with a
-[still](../architecture/assets/key-pool.png) and the native card
-[here](../architecture/assets/key-pool-native.png).
+[still](../architecture/assets/key-pool.png), the native drawer
+[here](../architecture/assets/key-pool-native.png), and an
+[expanded row](../architecture/assets/key-pool-drawer-expanded.png).
 
 ## What a person needs to know at a glance
 
@@ -207,9 +208,20 @@ secondary is **Clear quarantine** on a quarantined row.
 ## Landed and open
 
 Landed: automatic quarantine of the chosen key on 401/403 (one hour) or 429 (five minutes), a
-rolling per-key request rate, a Test action that calls `/models` with the sealed key, cap and rate
-fields in the card, and the write-only add path.
+rolling per-key request rate reserved **before** the request leaves, per-model usage in the
+expanded row, cap editing, rate editing, pause-with-reason, key testing, the write-only add path,
+and the `Manage keys` drawer.
 
-Open: the drawer presentation, per-model expansion, pause-with-reason in the UI, and a distinct
-"quarantine cleared" history row. The automatic quarantine is limited to the routed chat and tool
-loop paths; a provider's own key has no pool row and is untouched.
+A Test action asks `/models` first. When the endpoint has no model list (404/405), it makes one
+one-token completion with the provider's first model, so a server that serves chat but not the list
+route is not reported as a bad key. A 401/403 on either probe quarantines the key.
+
+A reservation is the call row itself: it is written when the key is chosen and completed when the
+reply arrives, so two calls that start together cannot both take the last slot in a rolling minute.
+A call that never reaches the provider still holds its slot for one minute, which is the
+conservative side of the same window. A turn that was already running checks its key before each
+model call; if another call quarantined it, the turn stops at that boundary instead of spending the
+bad credential again.
+
+Open: a distinct "quarantine cleared" history row. The automatic quarantine covers the routed chat,
+the pass-through tool loop, and key testing; a provider's own key has no pool row and is untouched.

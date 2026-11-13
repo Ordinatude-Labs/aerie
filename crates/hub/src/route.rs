@@ -34,6 +34,8 @@ pub struct Routed {
     /// The pool key that made the call, when the provider has a pool. `None` means the provider's
     /// own credential was used.
     pub key_id: Option<String>,
+    /// The reserved rolling-minute slot that this call will complete, when a pool key was used.
+    pub call_id: Option<String>,
 }
 
 impl std::fmt::Debug for Routed {
@@ -168,22 +170,25 @@ pub async fn choose_pinned(
     // quarantined or over its cap is a refusal rather than a quiet fallback to a key a person may
     // have retired.
     let keys = aerie_store::provider_keys::list(pool, &provider.id).await?;
-    let (sealed, key_id) = if keys.is_empty() {
+    let (sealed, key_id, call_id) = if keys.is_empty() {
         (
             aerie_store::providers::sealed_credential_of(pool, &provider.id).await?,
             None,
+            None,
         )
     } else {
-        match aerie_store::provider_keys::next(pool, &provider.id, day, aerie_core::now_unix())
+        match aerie_store::provider_keys::reserve(pool, &provider.id, day, aerie_core::now_unix())
             .await?
         {
-            Some(key) => (
-                Some(aerie_store::provider_keys::sealed_credential(pool, &key.id).await?),
-                Some(key.id),
+            Some(reserved) => (
+                Some(aerie_store::provider_keys::sealed_credential(pool, &reserved.key.id).await?),
+                Some(reserved.key.id),
+                Some(reserved.call_id),
             ),
             None => {
                 return Err(AerieError::PolicyDenied(format!(
-                    "every key on {} is quarantined or over its cap; lift a quarantine or add a key",
+                    "every key on {} is quarantined, at its rate, or over its cap; lift a \
+                     quarantine or add a key",
                     provider.name
                 )));
             }
@@ -216,6 +221,7 @@ pub async fn choose_pinned(
         choice,
         provider,
         key_id,
+        call_id,
     })
 }
 
