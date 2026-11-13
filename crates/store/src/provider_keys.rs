@@ -35,6 +35,8 @@ pub struct Key {
     pub tokens_per_day: i64,
     /// Millionths of a dollar per calendar month the key may spend, or zero for no cap.
     pub micros_per_month: i64,
+    /// Requests per rolling minute the key may make, or zero for no limit.
+    pub requests_per_minute: i64,
     /// The second quarantine ends, or `None`.
     pub quarantined_until: Option<i64>,
     /// Why it was quarantined, for a person reading the list.
@@ -104,6 +106,7 @@ fn row_to_key(row: &sqlx::any::AnyRow) -> Key {
         enabled: row.get::<i64, _>("enabled") != 0,
         tokens_per_day: row.get("tokens_per_day"),
         micros_per_month: row.get("micros_per_month"),
+        requests_per_minute: row.get("requests_per_minute"),
         quarantined_until: row.get("quarantined_until"),
         last_error: row.get("last_error"),
         last_used_at: row.get("last_used_at"),
@@ -257,6 +260,29 @@ pub async fn set_caps(
     get(pool, id).await
 }
 
+/// Changes one key's rolling request rate without replacing its credential.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a negative rate and the store's refusal when the key is not
+/// there.
+pub async fn set_rate_limit(pool: &AnyPool, id: &str, requests_per_minute: i64) -> Result<Key> {
+    if requests_per_minute < 0 {
+        return Err(AerieError::Invalid(
+            "a key's rate is not negative".to_owned(),
+        ));
+    }
+    let changed = sqlx::query("UPDATE provider_keys SET requests_per_minute = $2 WHERE id = $1")
+        .bind(id)
+        .bind(requests_per_minute)
+        .execute(pool)
+        .await?;
+    if changed.rows_affected() == 0 {
+        return Err(AerieError::NotFound(format!("the provider key {id}")));
+    }
+    get(pool, id).await
+}
+
 /// Removes one key. Returns whether a row went.
 ///
 /// # Errors
@@ -338,6 +364,18 @@ pub async fn next(pool: &AnyPool, provider_id: &str, day: &str, now: i64) -> Res
         if key.quarantined_until.is_some_and(|until| until > now) {
             continue;
         }
+        if key.requests_per_minute > 0 {
+            let calls: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM provider_key_calls WHERE key_id = $1 AND called_at > $2",
+            )
+            .bind(&key.id)
+            .bind(now.saturating_sub(60))
+            .fetch_one(pool)
+            .await?;
+            if calls >= key.requests_per_minute {
+                continue;
+            }
+        }
         if key.tokens_per_day > 0 && used(pool, &key.id, day).await?.tokens() >= key.tokens_per_day
         {
             continue;
@@ -374,9 +412,16 @@ pub async fn record(pool: &AnyPool, key_id: &str, spend: &Spend<'_>) -> Result<(
     .bind(spend.cost_micros)
     .execute(pool)
     .await?;
+    let now = now_unix();
     sqlx::query("UPDATE provider_keys SET last_used_at = $2 WHERE id = $1")
         .bind(key_id)
-        .bind(now_unix())
+        .bind(now)
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO provider_key_calls (id, key_id, called_at) VALUES ($1, $2, $3)")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(key_id)
+        .bind(now)
         .execute(pool)
         .await?;
     Ok(())
@@ -684,5 +729,48 @@ mod tests {
         let total = used(store.pool(), &key.id, day).await.unwrap();
         assert_eq!(total.calls, 2);
         assert_eq!(total.tokens(), 36);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_skips_a_key_until_its_window_clears() {
+        let store = store_with_a_provider().await;
+        let provider = crate::providers::resolve(store.pool(), None, "provider")
+            .await
+            .unwrap();
+        let key = add(store.pool(), &provider.id, "fast", "sealed", 0, 0)
+            .await
+            .unwrap();
+        set_rate_limit(store.pool(), &key.id, 2).await.unwrap();
+        for _ in 0..2 {
+            record(
+                store.pool(),
+                &key.id,
+                &Spend {
+                    provider_id: &provider.id,
+                    model: "model",
+                    day: "2026-11-13",
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cost_micros: 1,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert!(
+            next(store.pool(), &provider.id, "2026-11-13", now_unix())
+                .await
+                .unwrap()
+                .is_none(),
+            "a key at its rolling rate is skipped"
+        );
+        set_rate_limit(store.pool(), &key.id, 0).await.unwrap();
+        assert!(
+            next(store.pool(), &provider.id, "2026-11-13", now_unix())
+                .await
+                .unwrap()
+                .is_some(),
+            "zero removes the rate limit"
+        );
     }
 }

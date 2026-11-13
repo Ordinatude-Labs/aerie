@@ -144,6 +144,7 @@ export struct KeyRow {
     today: string,
     month: string,
     last: string,
+    rate: string,
     next: bool,
     enabled: bool,
     quarantined: bool,
@@ -1751,7 +1752,12 @@ export component AppWindow inherits Window {
     in-out property <string> key-new-credential: "";
     in-out property <string> key-new-tokens: "";
     in-out property <string> key-new-micros: "";
-    callback key-pool-add(label: string, credential: string, tokens: string, micros: string);
+    in-out property <string> key-new-rate: "";
+    in-out property <[string]> key-labels: [];
+    in-out property <int> key-rate-index: 0;
+    in-out property <string> key-rate-value: "";
+    callback key-pool-add(label: string, credential: string, tokens: string, micros: string, rate: string);
+    callback key-pool-rate(index: int, rate: string);
     callback key-pool-action(action: string, id: string);
     callback key-pool-refresh();
     // Which model plans, works, and does utility calls. Each is "provider/model", and empty means
@@ -2379,7 +2385,7 @@ export component AppWindow inherits Window {
                                                         font-size: 13px;
                                                         overflow: elide;
                                                     }
-                                                    Text { text: row.status + " · " + row.detail; color: #a3adbb; font-size: 10px; overflow: elide; }
+                                                    Text { text: row.status + " · " + row.detail + " · " + row.rate; color: #a3adbb; font-size: 10px; overflow: elide; }
                                                 }
                                                 VerticalLayout {
                                                     width: 125px;
@@ -2395,6 +2401,11 @@ export component AppWindow inherits Window {
                                                 }
                                                 Text { text: row.last; color: #718096; font-size: 10px; width: 46px; overflow: elide; }
                                                 Rectangle { horizontal-stretch: 1; }
+                                                Button {
+                                                    text: "Test";
+                                                    width: 48px;
+                                                    clicked => { root.key-pool-action("test", row.id); }
+                                                }
                                                 if row.quarantined : Button {
                                                     text: "Clear";
                                                     width: 62px;
@@ -2416,6 +2427,26 @@ export component AppWindow inherits Window {
                                             spacing: 8px;
                                             alignment: start;
                                             Button { text: "Reload keys"; clicked => { root.key-pool-refresh(); } }
+                                        }
+                                        if root.key-rows.length > 0 : HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: start;
+                                            ComboBox {
+                                                model: root.key-labels;
+                                                current-index <=> root.key-rate-index;
+                                                width: 150px;
+                                            }
+                                            LineEdit {
+                                                text <=> root.key-rate-value;
+                                                min-height: root.field-height;
+                                                width: 105px;
+                                                placeholder-text: "requests/min";
+                                            }
+                                            Button {
+                                                text: "Set rate";
+                                                clicked => { root.key-pool-rate(root.key-rate-index, root.key-rate-value); }
+                                            }
+                                            Text { text: "0 is no limit"; color: #718096; font-size: 10px; vertical-alignment: center; }
                                         }
                                         Rectangle { height: 1px; background: #232d3a; }
                                         Text { text: "Add a key"; color: #eef3fb; font-size: 13px; font-weight: 600; }
@@ -2441,6 +2472,11 @@ export component AppWindow inherits Window {
                                             }
                                             VerticalLayout {
                                                 spacing: 2px;
+                                                Text { text: "Requests / min"; color: #a3adbb; font-size: 10px; }
+                                                LineEdit { text <=> root.key-new-rate; min-height: root.field-height; placeholder-text: "0"; }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 2px;
                                                 Text { text: "Cost / month"; color: #a3adbb; font-size: 10px; }
                                                 LineEdit { text <=> root.key-new-micros; min-height: root.field-height; placeholder-text: "25.00"; }
                                             }
@@ -2453,6 +2489,7 @@ export component AppWindow inherits Window {
                                                         root.key-new-credential,
                                                         root.key-new-tokens,
                                                         root.key-new-micros,
+                                                        root.key-new-rate,
                                                     );
                                                 }
                                             }

@@ -5931,13 +5931,25 @@ fn paint_keys(window: &AppWindow, keys: &hub::ProviderKeys) {
                 today: today.into(),
                 month: month.into(),
                 last: last.into(),
+                rate: if key.requests_per_minute > 0 {
+                    format!("{}/min", key.requests_per_minute)
+                } else {
+                    "no rate".to_owned()
+                }
+                .into(),
                 next: key.next,
                 enabled: key.enabled,
                 quarantined: key.status == "quarantined",
             }
         })
         .collect();
+    let labels: Vec<slint::SharedString> = keys
+        .keys
+        .iter()
+        .map(|key| key.label.clone().into())
+        .collect();
     window.set_key_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_key_labels(slint::ModelRc::new(slint::VecModel::from(labels)));
     window.set_key_pool_provider_key_in_use(keys.provider_key_in_use);
     window.set_key_pool_provider(keys.provider.clone().into());
     window.set_key_remove_pending(slint::SharedString::default());
@@ -6248,7 +6260,7 @@ fn wire_settings(
     window.on_key_pool_add({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        move |label, credential, tokens, micros| {
+        move |label, credential, tokens, micros, rate| {
             let Some(window) = weak.upgrade() else {
                 return;
             };
@@ -6260,6 +6272,10 @@ fn wire_settings(
             };
             let Some(micros) = parse_micros(micros.as_str()) else {
                 window.set_key_pool_message("the cost cap is a dollar amount".into());
+                return;
+            };
+            let Some(rate) = parse_tokens(rate.as_str()) else {
+                window.set_key_pool_message("the rate is a whole number of requests".into());
                 return;
             };
             if address.is_empty() || provider.is_empty() {
@@ -6276,6 +6292,7 @@ fn wire_settings(
                     credential.as_str(),
                     tokens,
                     micros,
+                    rate,
                 ));
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(window) = weak.upgrade() {
@@ -6286,10 +6303,51 @@ fn wire_settings(
                                 window.set_key_new_credential("".into());
                                 window.set_key_new_tokens("".into());
                                 window.set_key_new_micros("".into());
+                                window.set_key_new_rate("".into());
                                 window.set_key_pool_message(
                                     "Key stored. The value cannot be shown again.".into(),
                                 );
                             }
+                            Err(error) => window.set_key_pool_message(error.message().into()),
+                        }
+                    }
+                });
+            });
+        }
+    });
+
+    window.on_key_pool_rate({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |index, rate| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let provider = window.get_settings_name().to_string();
+            let address = slot.lock().expect("the address lock").address.clone();
+            let Some(rate) = parse_tokens(rate.as_str()) else {
+                window.set_key_pool_message("the rate is a whole number of requests".into());
+                return;
+            };
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            let Some(row) = window.get_key_rows().row_data(index) else {
+                return;
+            };
+            if address.is_empty() || provider.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let id = row.id.to_string();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::provider_key_change(
+                    &address, &provider, "set_rate", &id, "", "", 0, 0, rate,
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        match outcome {
+                            Ok(keys) => paint_keys(&window, &keys),
                             Err(error) => window.set_key_pool_message(error.message().into()),
                         }
                     }
@@ -6327,12 +6385,18 @@ fn wire_settings(
             let weak = weak.clone();
             std::thread::spawn(move || {
                 let outcome = block_on(hub::provider_key_change(
-                    &address, &provider, &action, &id, "", "", 0, 0,
+                    &address, &provider, &action, &id, "", "", 0, 0, 0,
                 ));
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(window) = weak.upgrade() {
                         match outcome {
-                            Ok(keys) => paint_keys(&window, &keys),
+                            Ok(keys) => {
+                                let test = keys.test.clone();
+                                paint_keys(&window, &keys);
+                                if let Some(test) = test {
+                                    window.set_key_pool_message(test.message.into());
+                                }
+                            }
                             Err(error) => window.set_key_pool_message(error.message().into()),
                         }
                     }

@@ -202,6 +202,7 @@ async fn key_row(
         "enabled": key.enabled,
         "tokens_per_day": key.tokens_per_day,
         "micros_per_month": key.micros_per_month,
+        "requests_per_minute": key.requests_per_minute,
         "quarantined_until": key.quarantined_until,
         "last_error": key.last_error,
         "last_used_at": key.last_used_at,
@@ -304,6 +305,10 @@ pub async fn keys(
                 request["micros_per_month"].as_i64().unwrap_or(0),
             )
             .await?;
+            let rate = request["requests_per_minute"].as_i64().unwrap_or(0);
+            if rate > 0 {
+                aerie_store::provider_keys::set_rate_limit(pool, &key.id, rate).await?;
+            }
             audit_key(
                 pool,
                 "provider.key.add",
@@ -348,6 +353,73 @@ pub async fn keys(
                 serde_json::json!({"provider": provider.name, "id": id}),
             )
             .await;
+        }
+        "set_rate" => {
+            aerie_store::provider_keys::set_rate_limit(
+                pool,
+                id,
+                request["requests_per_minute"].as_i64().unwrap_or(0),
+            )
+            .await?;
+            audit_key(
+                pool,
+                "provider.key.rate",
+                serde_json::json!({"provider": provider.name, "id": id}),
+            )
+            .await;
+        }
+        "test" => {
+            let key = aerie_store::provider_keys::get(pool, id).await?;
+            if key.provider_id != provider.id {
+                return Err(AerieError::Invalid(
+                    "the key does not belong to that provider".to_owned(),
+                ));
+            }
+            let sealed = aerie_store::provider_keys::sealed_credential(pool, id).await?;
+            let credential = crate::secrets::sealer_for(pool, data_dir)
+                .await?
+                .open(&sealed)?
+                .expose()
+                .to_owned();
+            let result = crate::provider::models_at(&provider.base_url, &credential).await;
+            let (ok, message, models) = match result {
+                Ok(models) => (
+                    true,
+                    format!(
+                        "{} answered and lists {} models",
+                        provider.name,
+                        models.len()
+                    ),
+                    models.len() as i64,
+                ),
+                Err(error) => {
+                    let text = error.message().to_owned();
+                    if text.contains("401") || text.contains("403") {
+                        let _ = aerie_store::provider_keys::quarantine(
+                            pool,
+                            id,
+                            3600,
+                            if text.contains("401") { "401" } else { "403" },
+                        )
+                        .await;
+                    }
+                    (false, text, 0)
+                }
+            };
+            audit_key(
+                pool,
+                "provider.key.test",
+                serde_json::json!({"provider": provider.name, "id": id, "ok": ok}),
+            )
+            .await;
+            let mut answer = read_keys(pool, name).await?;
+            if let Some(object) = answer.body.as_object_mut() {
+                object.insert(
+                    "test".to_owned(),
+                    serde_json::json!({"ok": ok, "label": key.label, "models": models, "message": message}),
+                );
+            }
+            return Ok(answer);
         }
         "set_caps" => {
             aerie_store::provider_keys::set_caps(

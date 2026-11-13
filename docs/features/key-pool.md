@@ -1,6 +1,6 @@
 # Key pool
 
-Status: partly built. The loopback route, the store cap/per-model reads, and a live Settings → Providers → Key pool card are in the window. The drawer presentation, cap editing controls, pause/reason UI, and per-model expansion remain.
+Status: partly built. The loopback route, the store cap/per-model/rate reads, automatic quarantine, per-key rate limits, key testing, and a live Settings → Providers → Key pool card are in the window. The drawer presentation, per-model expansion, and a separate pause-with-reason control remain.
 
 A provider has one credential by default. A **key pool** adds more credentials for the same
 endpoint, so a rate limit, a rotation, or one bad key does not stop the whole installation. The pool
@@ -116,8 +116,8 @@ The window needs a small read/write surface; the store functions already exist f
 GET  /providers/keys?provider=<name>
 POST /providers/keys
      { "action": "add", "provider": "...", "label": "...", "credential": "...",
-       "tokens_per_day": 0, "micros_per_month": 0 }
-     { "action": "enable|disable|clear|remove|pause|set_caps", "id": "...", ... }
+       "tokens_per_day": 0, "micros_per_month": 0, "requests_per_minute": 0 }
+     { "action": "enable|disable|clear|remove|pause|set_caps|set_rate|test", "id": "...", ... }
 ```
 
 The read returns:
@@ -204,12 +204,12 @@ secondary is **Clear quarantine** on a quarantined row.
 - The drawer and every action are reachable by keyboard, and the state is a word as well as a
   colour.
 
-## Open questions
+## Landed and open
 
-- Should the pool allow **editing caps** in the first slice, or is remove/re-add enough?
-- Should a key be **tested** from the panel (a provider call with its credential), or is that a
-  separate “Test” action on the provider?
-- Does the owner want a per-key **rate limit** as well as a daily token cap? The design names it,
-  but the store has no rate-limit column yet.
-- Is automatic 401/403 quarantine in scope? The current store supports a manual quarantine; the
-  panel should not imply an automatic one until it exists.
+Landed: automatic quarantine of the chosen key on 401/403 (one hour) or 429 (five minutes), a
+rolling per-key request rate, a Test action that calls `/models` with the sealed key, cap and rate
+fields in the card, and the write-only add path.
+
+Open: the drawer presentation, per-model expansion, pause-with-reason in the UI, and a distinct
+"quarantine cleared" history row. The automatic quarantine is limited to the routed chat and tool
+loop paths; a provider's own key has no pool row and is untouched.

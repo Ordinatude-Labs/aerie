@@ -560,6 +560,7 @@ impl Hub {
         let (reply, usage) = match crate::ask::ask(&context, None, prompt.to_owned()).await {
             Ok(answer) => answer,
             Err(error) => {
+                maybe_quarantine(&self.pool, key_id.as_deref(), &error).await;
                 call.finish_without_report(&self.pool, failure_status(&error))
                     .await;
                 return Err(error);
@@ -3581,6 +3582,7 @@ async fn tools_turn<A: Api>(
             })
         }
         Err(error) => {
+            maybe_quarantine(pool, destination.key_id.as_deref(), &error).await;
             call.finish_without_report(pool, failure_status(&error))
                 .await;
             // A stop is not a refusal: the client has to be able to tell the two apart, or a
@@ -3602,6 +3604,39 @@ async fn tools_turn<A: Api>(
 /// live number. [`finish`](Self::finish) updates that same row rather than adding a second one; a
 /// start that could not be written falls back to one final row, so a busy ledger never loses the
 /// spend and never duplicates it either.
+/// Quarantines a pool key after a provider refusal, and records it.
+///
+/// 401 and 403 mean the credential is not accepted; a 429 is a pace problem. Only the chosen key is
+/// quarantined, never the pool. The provider's own key has no key id and is untouched.
+async fn maybe_quarantine(pool: &sqlx::AnyPool, key_id: Option<&str>, error: &AerieError) {
+    let Some(key_id) = key_id else {
+        return;
+    };
+    let text = error.message();
+    let (seconds, reason) = if text.contains("HTTP 401") {
+        (3_600, "401")
+    } else if text.contains("HTTP 403") {
+        (3_600, "403")
+    } else if text.contains("HTTP 429") {
+        (300, "429")
+    } else {
+        return;
+    };
+    if let Err(error) = aerie_store::provider_keys::quarantine(pool, key_id, seconds, reason).await
+    {
+        tracing::warn!(%error, "cannot quarantine a provider key");
+        return;
+    }
+    let _ = aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "provider.key.auto_quarantine",
+        &serde_json::json!({"key_id": key_id, "reason": reason, "seconds": seconds}),
+    )
+    .await;
+}
+
 struct UsageCall {
     /// The running row's identifier, or `None` when the start write failed.
     id: Option<String>,
@@ -5354,6 +5389,8 @@ struct Destination {
     base_url: String,
     /// The key to send. It is the configured provider's or the routed row's, never the client's.
     key: String,
+    /// The pool key that supplied the credential, when one did.
+    key_id: Option<String>,
     /// The model the provider is asked for, or `None` to send the client's own choice.
     ///
     /// It is `Some` only for `auto`, where the hub chose and the client's word is not a model name.
@@ -5395,6 +5432,7 @@ async fn destination<A: Api>(
             Ok(routed) => Ok(Destination {
                 base_url: routed.config.base_url.clone(),
                 key: routed.config.api_key.expose().to_owned(),
+                key_id: routed.key_id.clone(),
                 model: Some(routed.config.model.clone()),
             }),
             Err(AerieError::PolicyDenied(message)) => {
@@ -5407,6 +5445,7 @@ async fn destination<A: Api>(
         Some((base_url, key)) => Ok(Destination {
             base_url: base_url.to_owned(),
             key: key.to_owned(),
+            key_id: None,
             model: None,
         }),
         None => Err(error_response(
