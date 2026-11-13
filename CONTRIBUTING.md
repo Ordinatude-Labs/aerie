@@ -102,6 +102,25 @@ local run.
 The triggers come back at the release phase, when a pull request needs a gate
 that does not depend on the author's machine.
 
+### SonarQube findings as issues
+
+A finding that lives only in the Sonar dashboard is a finding nobody has
+scheduled. `scripts/sonar-to-issues.py` reads the unresolved issues and creates
+one GitHub issue per finding, with the rule, severity, file and line, a link, and
+a hidden Sonar key. Running it again skips a finding that is already open, so it
+is safe after every scan.
+
+```bash
+SONAR_TOKEN=... scripts/sonar-to-issues.py            # the default branch
+SONAR_TOKEN=... scripts/sonar-to-issues.py --pr 74    # one pull request
+SONAR_TOKEN=... scripts/sonar-to-issues.py --dry-run  # print without creating
+```
+
+The script uses the project key in `sonar-project.properties` and
+`SONAR_HOST_URL` when it is set. It needs an authenticated `gh`; `--dry-run` does
+not. It creates issues under the `sonar` label and never writes a token or a
+source line into the issue.
+
 ## Windows builds
 
 The Windows binaries and the Windows installer are built on Linux, in a
