@@ -2594,6 +2594,12 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
     if name == "trace" {
         return window_trace(state, target);
     }
+    if name == "scene" {
+        let Some(pool) = state.pool() else {
+            return error_response(ApiErrorCode::NotFound, "this hub has no scene");
+        };
+        return window_scene(pool).await;
+    }
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no window surface");
     };
@@ -2607,6 +2613,56 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
         return window_checklist(pool, state).await;
     }
     window_admin(pool, name, state).await
+}
+
+/// The read-only scene the broadcast and the orbit share: bots, and recent traffic without bodies.
+async fn window_scene(pool: &sqlx::AnyPool) -> Response {
+    let now = aerie_core::now_unix();
+    if let Err(error) = aerie_store::bots::default_bot(pool).await {
+        tracing::error!(%error, "the scene's default bot failed");
+        return error_response(ApiErrorCode::Internal, "the read failed");
+    }
+    let bots = match aerie_store::bots::list(pool).await {
+        Ok(bots) => bots,
+        Err(error) => {
+            tracing::error!(%error, "the scene's bots failed");
+            return error_response(ApiErrorCode::Internal, "the read failed");
+        }
+    };
+    let messages = aerie_store::mailbox::recent(pool, now.saturating_sub(60), 100)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|message| {
+            serde_json::json!({
+                "from": message.from,
+                "to": message.to,
+                "created_at": message.created_at,
+            })
+        })
+        .collect::<Vec<_>>();
+    let bots = bots
+        .into_iter()
+        .map(|bot| {
+            serde_json::json!({
+                "id": bot.id,
+                "name": bot.name,
+                "role": bot.role,
+                "model": bot.model,
+                "enabled": bot.enabled,
+                "computer": bot.computer,
+                "color": bot.color,
+            })
+        })
+        .collect::<Vec<_>>();
+    json_response(
+        200,
+        &serde_json::json!({
+            "bots": bots,
+            "messages": messages,
+            "updated_at": now,
+        }),
+    )
 }
 
 /// The live run-event feed, which is process state rather than a store read.

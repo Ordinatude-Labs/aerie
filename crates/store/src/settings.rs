@@ -20,6 +20,9 @@ pub const SUBTASK_DELEGATION_KEY: &str = "subtask_delegation";
 /// The key the semantic-memory preference is stored under.
 pub const MEMORY_SEMANTIC_KEY: &str = "memory_semantic";
 
+/// The key the broadcast process's reachable address is stored under.
+pub const BROADCAST_URL_KEY: &str = "broadcast_url";
+
 /// The name a hub calls itself before anybody changes it.
 pub const DEFAULT_APP_NAME: &str = "Aerie";
 
@@ -63,6 +66,24 @@ pub async fn subtask_delegation(pool: &AnyPool) -> Result<bool> {
 /// Returns [`aerie_core::AerieError::Storage`] when the write fails.
 pub async fn set_subtask_delegation(pool: &AnyPool, on: bool) -> Result<()> {
     set_value(pool, SUBTASK_DELEGATION_KEY, if on { "on" } else { "off" }).await
+}
+
+/// Reads the address the manager gave the broadcast process, or the empty string.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the query fails.
+pub async fn broadcast_url(pool: &AnyPool) -> Result<String> {
+    Ok(stored(pool, BROADCAST_URL_KEY).await?.unwrap_or_default())
+}
+
+/// Stores the broadcast process's address. The caller checks its shape.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the write fails.
+pub async fn set_broadcast_url(pool: &AnyPool, url: &str) -> Result<()> {
+    set_value(pool, BROADCAST_URL_KEY, url.trim()).await
 }
 
 /// Reads the installation's name, or [`DEFAULT_APP_NAME`] when it has never been set.

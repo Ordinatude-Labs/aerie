@@ -8683,6 +8683,7 @@ fn paint_management(window: &AppWindow, state: &hub::ManagementState) {
     window.set_management_dashboard(state.dashboard_enabled);
     window.set_management_broadcast(state.broadcast_enabled);
     window.set_management_broadcast_token(state.broadcast_token.clone().into());
+    window.set_management_broadcast_url(state.broadcast_url.clone().into());
     window.set_management_message(slint::SharedString::default());
     // Off is off: a Manage view that is already open closes rather than showing a refused read.
     if !state.dashboard_enabled && window.get_manage_open() {
@@ -8730,6 +8731,38 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
             );
         }
     });
+    window.on_management_broadcast_url_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |url| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let url = url.to_string();
+            window.set_management_message("Saving…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::management_set_broadcast_url(&address, &url));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(state) => {
+                            paint_management(&window, &state);
+                            window.set_management_message("Broadcast address saved.".into());
+                        }
+                        Err(error) => window.set_management_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+
     window.on_management_broadcast_check({
         let weak = window.as_weak();
         move |url| {

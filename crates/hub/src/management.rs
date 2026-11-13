@@ -45,7 +45,7 @@ pub async fn answer(
     }
     match method {
         "GET" => match aerie_store::management::read(pool).await {
-            Ok(settings) => snapshot(&settings, None),
+            Ok(settings) => with_broadcast_url(pool, snapshot(&settings, None)).await,
             Err(error) => store_refusal(&error),
         },
         "POST" => change(pool, headers, body).await,
@@ -75,16 +75,14 @@ async fn change(pool: &AnyPool, headers: &[&str], body: &[u8]) -> HttpAnswer {
         action: String,
         #[serde(default)]
         scope: Option<String>,
+        #[serde(default)]
+        url: String,
     }
     let Ok(request) = serde_json::from_slice::<Request>(body) else {
         return refusal(
             ApiErrorCode::InvalidRequest,
             "the body is not a management change: it needs an action and an optional scope",
         );
-    };
-    let action = match Action::parse(&request.action) {
-        Ok(action) => action,
-        Err(error) => return store_refusal(&error),
     };
     // The owner is the loopback user. A hub with no owner has nobody to attribute
     // the change to, and remains private.
@@ -94,6 +92,43 @@ async fn change(pool: &AnyPool, headers: &[&str], body: &[u8]) -> HttpAnswer {
             "this hub has no owner, so no one may change the management switches",
         );
     };
+    if request.action == "broadcast-url" {
+        let url = request.url.trim();
+        if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+            return refusal(
+                ApiErrorCode::InvalidRequest,
+                "the broadcast address starts with http:// or https://",
+            );
+        }
+        if url
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return refusal(
+                ApiErrorCode::InvalidRequest,
+                "the broadcast address holds a space or a control character",
+            );
+        }
+        if let Err(error) = aerie_store::settings::set_broadcast_url(pool, url).await {
+            return store_refusal(&error);
+        }
+        let _ = aerie_store::append_audit(
+            pool,
+            Some(&owner.user_id.to_string()),
+            None,
+            "management.broadcast_url",
+            &serde_json::json!({"url": url}),
+        )
+        .await;
+        return match aerie_store::management::read(pool).await {
+            Ok(settings) => with_broadcast_url(pool, snapshot(&settings, None)).await,
+            Err(error) => store_refusal(&error),
+        };
+    }
+    let action = match Action::parse(&request.action) {
+        Ok(action) => action,
+        Err(error) => return store_refusal(&error),
+    };
     match aerie_store::management::change(
         pool,
         action,
@@ -102,7 +137,13 @@ async fn change(pool: &AnyPool, headers: &[&str], body: &[u8]) -> HttpAnswer {
     )
     .await
     {
-        Ok(changed) => snapshot(&changed.settings, changed.broadcast_token.as_deref()),
+        Ok(changed) => {
+            with_broadcast_url(
+                pool,
+                snapshot(&changed.settings, changed.broadcast_token.as_deref()),
+            )
+            .await
+        }
         Err(error) => store_refusal(&error),
     }
 }
@@ -135,6 +176,17 @@ pub async fn verify(pool: &AnyPool, peer: SocketAddr, body: &[u8]) -> HttpAnswer
         },
         Err(error) => store_refusal(&error),
     }
+}
+
+/// Adds the persisted broadcast address to a settings answer.
+async fn with_broadcast_url(pool: &AnyPool, mut answer: HttpAnswer) -> HttpAnswer {
+    let url = aerie_store::settings::broadcast_url(pool)
+        .await
+        .unwrap_or_default();
+    if let Some(object) = answer.body.as_object_mut() {
+        object.insert("broadcast_url".to_owned(), serde_json::Value::String(url));
+    }
+    answer
 }
 
 /// Builds the JSON the card draws.
@@ -380,6 +432,31 @@ mod tests {
         assert_eq!(answer.body["valid"], false);
         let remote = verify(store.pool(), peer(REMOTE), &body).await;
         assert_eq!(remote.status, 403);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_broadcast_address_is_stored_and_read_back() {
+        let store = store_with_owner().await;
+        let answer = send(
+            &store,
+            "POST",
+            r#"{"action":"broadcast-url","url":"http://192.168.1.5:7090"}"#,
+            LOOPBACK,
+        )
+        .await;
+        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        assert_eq!(answer.body["broadcast_url"], "http://192.168.1.5:7090");
+        let read = send(&store, "GET", "", LOOPBACK).await;
+        assert_eq!(read.body["broadcast_url"], "http://192.168.1.5:7090");
+        let bad = send(
+            &store,
+            "POST",
+            r#"{"action":"broadcast-url","url":"not a url"}"#,
+            LOOPBACK,
+        )
+        .await;
+        assert_eq!(bad.status, 400);
         store.close().await;
     }
 }

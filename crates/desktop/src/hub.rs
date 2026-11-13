@@ -3321,6 +3321,8 @@ pub struct ManagementState {
     pub updated_by: String,
     /// The plaintext token, returned only by the enable call that minted it.
     pub broadcast_token: String,
+    /// The persisted address of the separate broadcast process, or empty.
+    pub broadcast_url: String,
 }
 
 fn management_of(parsed: &serde_json::Value) -> ManagementState {
@@ -3339,6 +3341,10 @@ fn management_of(parsed: &serde_json::Value) -> ManagementState {
         updated_at: parsed["updated_at"].as_i64().unwrap_or(0),
         updated_by: parsed["updated_by"].as_str().unwrap_or_default().to_owned(),
         broadcast_token: parsed["broadcast_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        broadcast_url: parsed["broadcast_url"]
             .as_str()
             .unwrap_or_default()
             .to_owned(),
@@ -3397,6 +3403,32 @@ pub async fn management_change(
     Ok(management_of(&parsed))
 }
 
+/// Stores the address of the separate broadcast process.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn management_set_broadcast_url(address: &str, url: &str) -> Result<ManagementState> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = serde_json::json!({ "action": "broadcast-url", "url": url });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the management body: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        "/window/management",
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the management answer: {e}")))?;
+    Ok(management_of(&parsed))
+}
 /// Reads the manager dashboard's Overview.
 /// Reads the manager dashboard's Overview.
 ///

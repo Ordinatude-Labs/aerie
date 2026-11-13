@@ -21,6 +21,8 @@ hub does not accept that token.
 - `GET /auto/v1?token=...` — MPEG-TS, H.264 720p, one tuner.
 - `GET /hls/index.m3u8?token=...` — HLS; segment URLs are rewritten with the same token.
 - `GET /xmltv.xml` — one 24/7 channel.
+- `GET /device.xml` — the UPnP device description SSDP points at.
+- `GET /` — a browser player page that asks for the token and plays the HLS URL natively.
 - `GET /health` — the process, ffmpeg version, viewer count, and whether the token is still valid.
 
 Every request checks the token against the hub, so turning the broadcast off revokes a running
@@ -30,10 +32,16 @@ linger, and HLS stops after the last playlist or segment request.
 
 The first slice uses **one** ffmpeg encoder: it writes HLS segments, and the HDHomeRun
 `/auto/v1` route tails those same segments as one continuous MPEG-TS stream. It does not start an
-OpenGL context and does not link ffmpeg. Settings → Management carries the broadcast address and a
-**Check** action that reads `/health` and shows the bot count, TV viewers, HLS state, and ffmpeg
-version. Remaining for later: SSDP discovery, a native player page, persisting the address, and
-rotating the token without restarting the process.
+OpenGL context and does not link ffmpeg.
+
+The scene comes from one loopback read, `GET /window/scene`, which carries bots and recent message
+endpoints without bodies. SSDP answers `M-SEARCH` and points at `/device.xml`; when port 1900 is
+already owned, the listener logs a sentence and manual IP entry still works. Settings → Management
+carries the broadcast address, saves it in the store, and **Check** reads `/health` for the bot
+count, TV viewers, HLS state, and ffmpeg version. The address is also written into discovery and
+the lineup.
+
+Remaining for later: rotating the token without restarting the process.
 
 ## What a viewer should be able to do
 
