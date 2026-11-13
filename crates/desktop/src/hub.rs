@@ -3493,6 +3493,136 @@ pub async fn usage_grouped(address: &str, range: &str, group: &str) -> Result<Us
     })
 }
 
+/// One key in a provider's pool, as the window reads it.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProviderKey {
+    /// The key identifier.
+    pub id: String,
+    /// The label a person chose.
+    pub label: String,
+    /// False when a person turned it off.
+    pub enabled: bool,
+    /// Daily token cap; zero is no cap.
+    pub tokens_per_day: i64,
+    /// Monthly cost cap in millionths of a dollar; zero is no cap.
+    pub micros_per_month: i64,
+    /// The second quarantine ends, or none.
+    pub quarantined_until: Option<i64>,
+    /// The last refusal a person reads.
+    pub last_error: Option<String>,
+    /// When the router last chose it.
+    pub last_used_at: Option<i64>,
+    /// What it spent today.
+    pub today: ProviderKeyToday,
+    /// What it spent this month, in millionths.
+    pub month_cost_micros: i64,
+    /// Per-model usage today.
+    pub models: Vec<ProviderKeyModel>,
+    /// `healthy`, `disabled`, `quarantined`, `daily_cap`, or `monthly_cap`.
+    pub status: String,
+    /// True for the key the router would choose next.
+    pub next: bool,
+}
+
+/// One key's usage today.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProviderKeyToday {
+    /// Calls made.
+    pub calls: i64,
+    /// Input tokens.
+    pub input_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
+    /// Input and output together.
+    pub tokens: i64,
+    /// Millionths of a dollar.
+    pub cost_micros: i64,
+    /// True when a call's model has no price.
+    pub unpriced: bool,
+}
+
+/// One model's usage on one key today.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProviderKeyModel {
+    /// The model name.
+    pub model: String,
+    /// Calls made.
+    pub calls: i64,
+    /// Millionths of a dollar.
+    pub cost_micros: i64,
+}
+
+/// The key-pool read for one provider.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ProviderKeys {
+    /// The provider name.
+    pub provider: String,
+    /// True when the pool is empty and the provider's own credential is used.
+    pub provider_key_in_use: bool,
+    /// The key the router would choose now.
+    pub next_key_id: Option<String>,
+    /// The keys.
+    pub keys: Vec<ProviderKey>,
+}
+
+async fn provider_key_body(address: &str, path: &str, body: Option<&[u8]>) -> Result<ProviderKeys> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = match body {
+        Some(body) => aerie_hub::http::post_request(&target, path, &[], "application/json", body)?,
+        None => aerie_hub::http::get_request(&target, path, &[])?,
+    };
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the key pool: {e}")))
+}
+
+/// Reads one provider's key pool.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn provider_keys(address: &str, provider: &str) -> Result<ProviderKeys> {
+    let path = format!("/providers/keys?provider={}", provider.replace(' ', "%20"));
+    provider_key_body(address, &path, None).await
+}
+
+/// Changes one key and returns the pool as the hub now holds it.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn provider_key_change(
+    address: &str,
+    provider: &str,
+    action: &str,
+    id: &str,
+    label: &str,
+    credential: &str,
+    tokens_per_day: i64,
+    micros_per_month: i64,
+) -> Result<ProviderKeys> {
+    let body = serde_json::json!({
+        "provider": provider,
+        "action": action,
+        "id": id,
+        "label": label,
+        "credential": credential,
+        "tokens_per_day": tokens_per_day,
+        "micros_per_month": micros_per_month,
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the key body: {e}")))?;
+    provider_key_body(address, "/providers/keys", Some(&bytes)).await
+}
+
 /// Reads the bots, creating the installation's own on a hub that has none.
 ///
 /// # Errors

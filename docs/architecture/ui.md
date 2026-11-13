@@ -169,12 +169,14 @@ second console for starting work.
 
 ## Key pool
 
-Settings → Providers keeps the provider form; **Manage keys** opens a drawer for that provider's
-pool. The drawer shows healthy, disabled, quarantined, and at-cap keys, today's tokens and month cost
-against each cap, the key that will answer next, and the actions to enable, clear, pause, edit caps,
-or remove. The key value is write-only: the drawer never reads one back.
+Settings → Providers keeps the provider form and a **Key pool** card. The first build shows
+healthy, disabled, quarantined, and at-cap keys, today's tokens and month cost against each cap, the
+key that will answer next, and actions to enable, disable, clear, remove (two-step), and add. The key
+value is write-only: the card never reads one back. The wider drawer concept adds cap editing, pause
+with a reason, and per-model expansion; it is the next slice.
 
-The visual concept is [key-pool.html](assets/key-pool.html), with a [still](assets/key-pool.png). The
+The visual concept is [key-pool.html](assets/key-pool.html), with a [still](assets/key-pool.png) and
+the native card [here](assets/key-pool-native.png). The
 selection, cap, quarantine, API, and empty/blocked rules are in
 [key-pool.md](../features/key-pool.md). A non-empty pool means the provider key above is not used;
 if every key is unavailable, a request is refused rather than silently falling back.

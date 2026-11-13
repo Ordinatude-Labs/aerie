@@ -1190,6 +1190,9 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::provider_config::ROLES_PATH {
         return provider_roles_route(state, method, raw, end, peer).await;
     }
+    if path == crate::provider_config::KEYS_PATH {
+        return provider_keys_route(state, method, target, raw, end, options, peer).await;
+    }
     if path == crate::model_choice::PATH {
         return model_choice_route(state, method, target, raw, end, peer).await;
     }
@@ -2779,6 +2782,48 @@ async fn providers_route<A: Api>(
         return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
     };
     match crate::provider_config::update(pool, data_dir, raw.get(end..).unwrap_or_default()).await {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
+/// Answers the provider key-pool route.
+///
+/// The key value is write-only: a read returns labels, states, caps, and usage; a write accepts a
+/// credential and seals it before the row exists. Loopback only, like the provider route it extends.
+async fn provider_keys_route<A: Api>(
+    state: &A,
+    method: &str,
+    target: &str,
+    raw: &[u8],
+    end: usize,
+    options: &Options,
+    peer: SocketAddr,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "provider keys are managed from the machine the hub runs on",
+        );
+    }
+    if method != "GET" && method != "POST" {
+        return method_not_allowed("use GET or POST for provider keys");
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no providers");
+    };
+    let Some(data_dir) = options.data_dir.as_deref() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
+    };
+    match crate::provider_config::keys(
+        pool,
+        data_dir,
+        method,
+        target,
+        raw.get(end..).unwrap_or_default(),
+    )
+    .await
+    {
         Ok(answer) => json_response(answer.status, &answer.body),
         Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
     }

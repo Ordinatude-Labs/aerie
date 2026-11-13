@@ -35,6 +35,9 @@ pub const MODELS_PATH: &str = "/providers/models";
 /// The path that reads and writes the model roles: which model plans, works, and does utility calls.
 pub const ROLES_PATH: &str = "/providers/roles";
 
+/// The path that reads and writes one provider's key pool.
+pub const KEYS_PATH: &str = "/providers/keys";
+
 /// The kind a provider is given when the request does not name one.
 ///
 /// It is what the first-run form writes, and it is the only kind a window can honestly claim: an
@@ -130,6 +133,244 @@ struct RoleRequest {
     provider: String,
     #[serde(default)]
     model: String,
+}
+
+/// Reads one query value from a request target.
+fn key_query<'a>(target: &'a str, name: &str) -> Option<&'a str> {
+    target.split_once('?').and_then(|(_, query)| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name && !value.is_empty()).then_some(value)
+        })
+    })
+}
+
+/// The one word a person reads for a key's state, in the order the router skips it.
+fn key_status(
+    key: &aerie_store::provider_keys::Key,
+    used: &aerie_store::provider_keys::Used,
+    spent_month: i64,
+    now: i64,
+) -> &'static str {
+    if !key.enabled {
+        "disabled"
+    } else if key.quarantined_until.is_some_and(|until| until > now) {
+        "quarantined"
+    } else if key.tokens_per_day > 0 && used.tokens() >= key.tokens_per_day {
+        "daily_cap"
+    } else if key.micros_per_month > 0 && spent_month >= key.micros_per_month {
+        "monthly_cap"
+    } else {
+        "healthy"
+    }
+}
+
+/// Writes one audit row for a key change. A failure is logged, never returned: the key already
+/// changed, and a person reading the panel should not be told the change failed.
+async fn audit_key(pool: &sqlx::AnyPool, action: &str, detail: serde_json::Value) {
+    let Ok(owner) = aerie_store::bootstrap::current_owner(pool).await else {
+        return;
+    };
+    if let Err(error) = aerie_store::append_audit(
+        pool,
+        Some(&owner.user_id.to_string()),
+        None,
+        action,
+        &detail,
+    )
+    .await
+    {
+        tracing::warn!(%error, %action, "cannot audit a provider key change");
+    }
+}
+
+/// Reads one key with its caps, today's usage, and the per-model split. No credential is read.
+async fn key_row(
+    pool: &sqlx::AnyPool,
+    key: &aerie_store::provider_keys::Key,
+    day: &str,
+    month: &str,
+    now: i64,
+    next_id: Option<&str>,
+) -> Result<serde_json::Value> {
+    let used = aerie_store::provider_keys::used(pool, &key.id, day).await?;
+    let spent = aerie_store::provider_keys::spent_month(pool, &key.id, month).await?;
+    let models = aerie_store::provider_keys::by_model(pool, &key.id, day).await?;
+    Ok(serde_json::json!({
+        "id": key.id,
+        "label": key.label,
+        "enabled": key.enabled,
+        "tokens_per_day": key.tokens_per_day,
+        "micros_per_month": key.micros_per_month,
+        "quarantined_until": key.quarantined_until,
+        "last_error": key.last_error,
+        "last_used_at": key.last_used_at,
+        "today": {
+            "calls": used.calls,
+            "input_tokens": used.input_tokens,
+            "output_tokens": used.output_tokens,
+            "tokens": used.tokens(),
+            "cost_micros": used.cost_micros,
+            "unpriced": used.calls > 0 && used.cost_micros == 0,
+        },
+        "month_cost_micros": spent,
+        "models": models.iter().map(|model| serde_json::json!({
+            "model": model.model,
+            "calls": model.calls,
+            "input_tokens": model.input_tokens,
+            "output_tokens": model.output_tokens,
+            "cost_micros": model.cost_micros,
+        })).collect::<Vec<_>>(),
+        "status": key_status(key, &used, spent, now),
+        "next": next_id == Some(key.id.as_str()),
+    }))
+}
+
+/// Reads one provider's key pool.
+async fn read_keys(pool: &sqlx::AnyPool, provider_name: &str) -> Result<Answer> {
+    if provider_name.is_empty() {
+        return Err(AerieError::Invalid(
+            "the key pool names a provider".to_owned(),
+        ));
+    }
+    let day = crate::cli::utc_day(aerie_core::now_unix());
+    let month = day.chars().take(7).collect::<String>();
+    let now = aerie_core::now_unix();
+    let provider = aerie_store::providers::resolve(pool, None, provider_name).await?;
+    let keys = aerie_store::provider_keys::list(pool, &provider.id).await?;
+    let next = aerie_store::provider_keys::next(pool, &provider.id, &day, now).await?;
+    let next_id = next.as_ref().map(|key| key.id.as_str());
+    let mut rows = Vec::with_capacity(keys.len());
+    for key in &keys {
+        rows.push(key_row(pool, key, &day, &month, now, next_id).await?);
+    }
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "provider": provider.name,
+            "provider_key_in_use": keys.is_empty(),
+            "next_key_id": next_id,
+            "keys": rows,
+        }),
+    })
+}
+
+/// Reads or changes one provider's key pool.
+///
+/// The read never returns a credential. A write is loopback-owner only at the api layer, and an add
+/// seals the value before the row is written.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a malformed body or an unknown action, and the store's refusal
+/// when the provider or key is missing.
+pub async fn keys(
+    pool: &sqlx::AnyPool,
+    data_dir: &std::path::Path,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Result<Answer> {
+    let name = key_query(target, "provider").unwrap_or_default();
+    if method == "GET" {
+        return read_keys(pool, name).await;
+    }
+    let request: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| AerieError::Invalid("the body is not a key action".to_owned()))?;
+    let action = request["action"].as_str().unwrap_or_default();
+    let name = request["provider"].as_str().unwrap_or_default();
+    if name.is_empty() {
+        return Err(AerieError::Invalid(
+            "a key action names a provider".to_owned(),
+        ));
+    }
+    let provider = aerie_store::providers::resolve(pool, None, name).await?;
+    let id = request["id"].as_str().unwrap_or_default();
+    match action {
+        "add" => {
+            let credential = request["credential"].as_str().unwrap_or_default();
+            if credential.is_empty() {
+                return Err(AerieError::Invalid("a key needs a credential".to_owned()));
+            }
+            let sealed = crate::secrets::sealer_for(pool, data_dir)
+                .await?
+                .seal(credential)?;
+            let key = aerie_store::provider_keys::add(
+                pool,
+                &provider.id,
+                request["label"].as_str().unwrap_or_default(),
+                &sealed,
+                request["tokens_per_day"].as_i64().unwrap_or(0),
+                request["micros_per_month"].as_i64().unwrap_or(0),
+            )
+            .await?;
+            audit_key(
+                pool,
+                "provider.key.add",
+                serde_json::json!({"provider": provider.name, "label": key.label, "id": key.id}),
+            )
+            .await;
+        }
+        "enable" | "disable" => {
+            aerie_store::provider_keys::set_enabled(pool, id, action == "enable").await?;
+            audit_key(
+                pool,
+                &format!("provider.key.{action}"),
+                serde_json::json!({"provider": provider.name, "id": id}),
+            )
+            .await;
+        }
+        "clear" => {
+            aerie_store::provider_keys::clear_quarantine(pool, id).await?;
+            audit_key(
+                pool,
+                "provider.key.clear",
+                serde_json::json!({"provider": provider.name, "id": id}),
+            )
+            .await;
+        }
+        "pause" => {
+            let seconds = request["seconds"].as_i64().unwrap_or(900).max(1);
+            let reason = request["reason"].as_str().unwrap_or("paused by you");
+            aerie_store::provider_keys::quarantine(pool, id, seconds, reason).await?;
+            audit_key(
+                pool,
+                "provider.key.pause",
+                serde_json::json!({"provider": provider.name, "id": id, "seconds": seconds}),
+            )
+            .await;
+        }
+        "remove" => {
+            aerie_store::provider_keys::remove(pool, id).await?;
+            audit_key(
+                pool,
+                "provider.key.remove",
+                serde_json::json!({"provider": provider.name, "id": id}),
+            )
+            .await;
+        }
+        "set_caps" => {
+            aerie_store::provider_keys::set_caps(
+                pool,
+                id,
+                request["tokens_per_day"].as_i64().unwrap_or(0),
+                request["micros_per_month"].as_i64().unwrap_or(0),
+            )
+            .await?;
+            audit_key(
+                pool,
+                "provider.key.caps",
+                serde_json::json!({"provider": provider.name, "id": id}),
+            )
+            .await;
+        }
+        other => {
+            return Err(AerieError::Invalid(format!(
+                "the key action {other:?} is not add, enable, disable, clear, pause, remove, or set_caps"
+            )));
+        }
+    }
+    read_keys(pool, name).await
 }
 
 /// Writes one model role, or clears it.

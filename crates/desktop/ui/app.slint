@@ -135,6 +135,20 @@ export struct MemberRow {
 
 // One domain pack: what it is, and the one action its state offers. `primary` is the action word
 // (`install`, `approve`, `enable`, `disable`) and `primary-label` is what the button says.
+// One key in a provider's pool, as Settings draws it.
+export struct KeyRow {
+    id: string,
+    label: string,
+    status: string,
+    detail: string,
+    today: string,
+    month: string,
+    last: string,
+    next: bool,
+    enabled: bool,
+    quarantined: bool,
+}
+
 export struct PackRow {
     id: string,
     title: string,
@@ -1726,6 +1740,20 @@ export component AppWindow inherits Window {
     in-out property <string> settings-headers: "";
     in-out property <bool> settings-enabled: true;
     in-out property <string> settings-message: "";
+    // The provider key pool. A non-empty pool replaces the provider key above; the value is
+    // write-only and the rows carry only states and usage.
+    in-out property <[KeyRow]> key-rows: [];
+    in-out property <bool> key-pool-provider-key-in-use: true;
+    in-out property <string> key-pool-provider: "";
+    in-out property <string> key-pool-message: "";
+    in-out property <string> key-remove-pending: "";
+    in-out property <string> key-new-label: "";
+    in-out property <string> key-new-credential: "";
+    in-out property <string> key-new-tokens: "";
+    in-out property <string> key-new-micros: "";
+    callback key-pool-add(label: string, credential: string, tokens: string, micros: string);
+    callback key-pool-action(action: string, id: string);
+    callback key-pool-refresh();
     // Which model plans, works, and does utility calls. Each is "provider/model", and empty means
     // the router decides that role like any other call.
     in-out property <string> settings-planner: "";
@@ -2307,6 +2335,136 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+
+                                SettingsCard {
+                                    title: "Key pool";
+                                    detail: "A non-empty pool replaces the provider key above. The router chooses a healthy key under its caps, least recently used first. A key value is never shown again.";
+                                    if root.settings-name == "" : Text {
+                                        text: "Select a configured provider, or type its name above, to see its pool.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.settings-name != "" : VerticalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: root.key-pool-provider-key-in-use
+                                                ? "No pool yet. Requests use the provider key above."
+                                                : "Pool in use. The provider key above is ignored while a healthy pool key exists.";
+                                            color: root.key-pool-provider-key-in-use ? #a3adbb : #8fb7e8;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        if root.key-rows.length == 0 && !root.key-pool-provider-key-in-use : Text {
+                                            text: "Every key is unavailable. Requests are refused rather than falling back to the provider key.";
+                                            color: #f5b74e;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        for row[k] in root.key-rows : Rectangle {
+                                            border-radius: 8px;
+                                            background: #111722;
+                                            border-width: 1px;
+                                            border-color: row.next ? #2f5d99 : #232d3a;
+                                            HorizontalLayout {
+                                                padding: 8px;
+                                                spacing: 8px;
+                                                alignment: start;
+                                                VerticalLayout {
+                                                    width: 140px;
+                                                    spacing: 1px;
+                                                    Text {
+                                                        text: row.label + (row.next ? "  · NEXT" : "");
+                                                        color: #eef3fb;
+                                                        font-size: 13px;
+                                                        overflow: elide;
+                                                    }
+                                                    Text { text: row.status + " · " + row.detail; color: #a3adbb; font-size: 10px; overflow: elide; }
+                                                }
+                                                VerticalLayout {
+                                                    width: 125px;
+                                                    spacing: 1px;
+                                                    Text { text: row.today; color: #c9d6e5; font-size: 11px; }
+                                                    Text { text: "today"; color: #718096; font-size: 9px; }
+                                                }
+                                                VerticalLayout {
+                                                    width: 100px;
+                                                    spacing: 1px;
+                                                    Text { text: row.month; color: #c9d6e5; font-size: 11px; }
+                                                    Text { text: "this month"; color: #718096; font-size: 9px; }
+                                                }
+                                                Text { text: row.last; color: #718096; font-size: 10px; width: 46px; overflow: elide; }
+                                                Rectangle { horizontal-stretch: 1; }
+                                                if row.quarantined : Button {
+                                                    text: "Clear";
+                                                    width: 62px;
+                                                    clicked => { root.key-pool-action("clear", row.id); }
+                                                }
+                                                Button {
+                                                    text: row.enabled ? "Disable" : "Enable";
+                                                    width: 66px;
+                                                    clicked => { root.key-pool-action(row.enabled ? "disable" : "enable", row.id); }
+                                                }
+                                                Button {
+                                                    text: "Remove";
+                                                    width: 68px;
+                                                    clicked => { root.key-pool-action("remove", row.id); }
+                                                }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Button { text: "Reload keys"; clicked => { root.key-pool-refresh(); } }
+                                        }
+                                        Rectangle { height: 1px; background: #232d3a; }
+                                        Text { text: "Add a key"; color: #eef3fb; font-size: 13px; font-weight: 600; }
+                                        Text { text: "The credential is sealed on save and never returned. Zero or blank is no cap."; color: #718096; font-size: 10px; wrap: word-wrap; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                Text { text: "Label"; color: #a3adbb; font-size: 10px; }
+                                                LineEdit { text <=> root.key-new-label; min-height: root.field-height; placeholder-text: "prod-2"; }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Credential"; color: #a3adbb; font-size: 10px; }
+                                                LineEdit { text <=> root.key-new-credential; min-height: root.field-height; input-type: password; placeholder-text: "sk-…"; }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                Text { text: "Tokens / day"; color: #a3adbb; font-size: 10px; }
+                                                LineEdit { text <=> root.key-new-tokens; min-height: root.field-height; placeholder-text: "200000"; }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                Text { text: "Cost / month"; color: #a3adbb; font-size: 10px; }
+                                                LineEdit { text <=> root.key-new-micros; min-height: root.field-height; placeholder-text: "25.00"; }
+                                            }
+                                            Button {
+                                                text: "Add key";
+                                                primary: true;
+                                                clicked => {
+                                                    root.key-pool-add(
+                                                        root.key-new-label,
+                                                        root.key-new-credential,
+                                                        root.key-new-tokens,
+                                                        root.key-new-micros,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if root.key-pool-message != "" : Text {
+                                            text: root.key-pool-message;
+                                            color: #a3adbb;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
 
                             // Models: the role each kind of call prefers. A role is a preference,
                             // not a permission, and empty means the router decides.

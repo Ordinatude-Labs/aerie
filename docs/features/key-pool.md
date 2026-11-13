@@ -1,6 +1,6 @@
 # Key pool
 
-Status: design.
+Status: partly built. The loopback route, the store cap/per-model reads, and a live Settings → Providers → Key pool card are in the window. The drawer presentation, cap editing controls, pause/reason UI, and per-model expansion remain.
 
 A provider has one credential by default. A **key pool** adds more credentials for the same
 endpoint, so a rate limit, a rotation, or one bad key does not stop the whole installation. The pool
@@ -11,7 +11,8 @@ The design is a **Manage keys** drawer opened from Settings → Providers, scope
 provider form stays where it is; the drawer is for the pool.
 
 Visual concept: [key-pool.html](../architecture/assets/key-pool.html), with a
-[still](../architecture/assets/key-pool.png).
+[still](../architecture/assets/key-pool.png) and the native card
+[here](../architecture/assets/key-pool-native.png).
 
 ## What a person needs to know at a glance
 
@@ -112,8 +113,8 @@ live key. Re-adding a key with the same label is a new credential and a new row.
 The window needs a small read/write surface; the store functions already exist for most of it.
 
 ```text
-GET  /window/provider-keys?provider=<name>
-POST /window/provider-keys
+GET  /providers/keys?provider=<name>
+POST /providers/keys
      { "action": "add", "provider": "...", "label": "...", "credential": "...",
        "tokens_per_day": 0, "micros_per_month": 0 }
      { "action": "enable|disable|clear|remove|pause|set_caps", "id": "...", ... }

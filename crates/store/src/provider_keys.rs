@@ -60,6 +60,21 @@ pub struct Spend<'a> {
     pub cost_micros: i64,
 }
 
+/// What one key spent on one model on one day.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ModelUsage {
+    /// The model that answered.
+    pub model: String,
+    /// Calls made.
+    pub calls: i64,
+    /// Input tokens.
+    pub input_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
+    /// Millionths of a dollar.
+    pub cost_micros: i64,
+}
+
 /// What one key spent on one day.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Used {
@@ -205,6 +220,37 @@ pub async fn set_enabled(pool: &AnyPool, id: &str, enabled: bool) -> Result<Key>
         .bind(i64::from(enabled))
         .execute(pool)
         .await?;
+    if changed.rows_affected() == 0 {
+        return Err(AerieError::NotFound(format!("the provider key {id}")));
+    }
+    get(pool, id).await
+}
+
+/// Changes one key's caps without replacing its credential.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a negative cap, [`AerieError::NotFound`] when the key is not
+/// there, and [`AerieError::Storage`] when the row cannot be written.
+pub async fn set_caps(
+    pool: &AnyPool,
+    id: &str,
+    tokens_per_day: i64,
+    micros_per_month: i64,
+) -> Result<Key> {
+    if tokens_per_day < 0 || micros_per_month < 0 {
+        return Err(AerieError::Invalid(
+            "a key's cap is not negative".to_owned(),
+        ));
+    }
+    let changed = sqlx::query(
+        "UPDATE provider_keys SET tokens_per_day = $2, micros_per_month = $3 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(tokens_per_day)
+    .bind(micros_per_month)
+    .execute(pool)
+    .await?;
     if changed.rows_affected() == 0 {
         return Err(AerieError::NotFound(format!("the provider key {id}")));
     }
@@ -357,6 +403,31 @@ pub async fn used(pool: &AnyPool, key_id: &str, day: &str) -> Result<Used> {
         output_tokens: row.get("output_tokens"),
         cost_micros: row.get("cost_micros"),
     })
+}
+
+/// Returns one key's spend today, grouped by model, largest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn by_model(pool: &AnyPool, key_id: &str, day: &str) -> Result<Vec<ModelUsage>> {
+    let rows = sqlx::query(
+        "SELECT model, calls, input_tokens, output_tokens, cost_micros          FROM provider_key_usage WHERE key_id = $1 AND day = $2 ORDER BY cost_micros DESC, model ASC",
+    )
+    .bind(key_id)
+    .bind(day)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| ModelUsage {
+            model: row.get("model"),
+            calls: row.get("calls"),
+            input_tokens: row.get("input_tokens"),
+            output_tokens: row.get("output_tokens"),
+            cost_micros: row.get("cost_micros"),
+        })
+        .collect())
 }
 
 /// Returns what one key spent in a calendar month, in millionths of a dollar.
@@ -563,5 +634,55 @@ mod tests {
         assert!(remove(store.pool(), &key.id).await.unwrap());
         assert!(!remove(store.pool(), &key.id).await.unwrap());
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn caps_can_change_and_usage_keeps_the_model_split() {
+        let store = store_with_a_provider().await;
+        let provider = crate::providers::resolve(store.pool(), None, "provider")
+            .await
+            .unwrap();
+        let key = add(store.pool(), &provider.id, "prod-1", "sealed", 10, 20)
+            .await
+            .unwrap();
+        let changed = set_caps(store.pool(), &key.id, 1_000, 2_000).await.unwrap();
+        assert_eq!(changed.tokens_per_day, 1_000);
+        assert_eq!(changed.micros_per_month, 2_000);
+        let day = "2026-11-13";
+        record(
+            store.pool(),
+            &key.id,
+            &Spend {
+                provider_id: &provider.id,
+                model: "small",
+                day,
+                input_tokens: 10,
+                output_tokens: 2,
+                cost_micros: 30,
+            },
+        )
+        .await
+        .unwrap();
+        record(
+            store.pool(),
+            &key.id,
+            &Spend {
+                provider_id: &provider.id,
+                model: "big",
+                day,
+                input_tokens: 20,
+                output_tokens: 4,
+                cost_micros: 50,
+            },
+        )
+        .await
+        .unwrap();
+        let models = by_model(store.pool(), &key.id, day).await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].model, "big");
+        assert_eq!(models[0].cost_micros, 50);
+        let total = used(store.pool(), &key.id, day).await.unwrap();
+        assert_eq!(total.calls, 2);
+        assert_eq!(total.tokens(), 36);
     }
 }

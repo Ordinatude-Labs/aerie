@@ -2332,6 +2332,7 @@ fn wire_workspace(
                 if address.is_empty() {
                     return;
                 }
+                let key_provider = window.get_settings_name().to_string();
                 let weak = weak.clone();
                 let teams_cache = Arc::clone(&teams_cache);
                 let providers_cache = Arc::clone(&providers_cache);
@@ -2361,6 +2362,24 @@ fn wire_workspace(
                     let meta = block_on(hub::provider_meta(&address));
                     let packs = block_on(hub::packs(&address));
                     let management = block_on(hub::management(&address));
+                    // A window that has only just opened has not filled the provider form yet. Use
+                    // the active provider from the list this thread already read, so the pool is
+                    // not asked for an empty name and then left showing "no pool yet".
+                    let key_provider = if key_provider.is_empty() {
+                        listed
+                            .as_ref()
+                            .ok()
+                            .and_then(|list| {
+                                list.iter()
+                                    .find(|provider| provider.active)
+                                    .or_else(|| list.first())
+                            })
+                            .map(|provider| provider.name.clone())
+                            .unwrap_or_default()
+                    } else {
+                        key_provider
+                    };
+                    let keys = block_on(hub::provider_keys(&address, &key_provider));
                     let _ = slint::invoke_from_event_loop(move || {
                         let Some(window) = weak.upgrade() else {
                             return;
@@ -2421,6 +2440,10 @@ fn wire_workspace(
                                 window.set_management_available(false);
                                 window.set_management_message(error.message().into());
                             }
+                        }
+                        match keys {
+                            Ok(keys) => paint_keys(&window, &keys),
+                            Err(error) => window.set_key_pool_message(error.message().into()),
                         }
                     });
                 });
@@ -5833,6 +5856,94 @@ fn paint_roles(window: &AppWindow, roles: &[hub::RoleInfo]) {
     window.set_settings_utility(value("utility").into());
 }
 
+/// Parses a dollar amount from a settings field into millionths.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn parse_micros(text: &str) -> Option<i64> {
+    let text = text.trim().trim_start_matches('$').replace(',', "");
+    if text.is_empty() {
+        return Some(0);
+    }
+    let dollars: f64 = text.parse().ok()?;
+    if !dollars.is_finite() || dollars < 0.0 {
+        return None;
+    }
+    Some((dollars * 1_000_000.0).round() as i64)
+}
+
+/// Parses a token cap; blank is zero.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn parse_tokens(text: &str) -> Option<i64> {
+    let text = text.trim().replace(',', "");
+    if text.is_empty() {
+        return Some(0);
+    }
+    text.parse::<i64>().ok().filter(|tokens| *tokens >= 0)
+}
+
+/// Paints one provider's key pool.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_keys(window: &AppWindow, keys: &hub::ProviderKeys) {
+    let now = aerie_core::now_unix();
+    let rows: Vec<KeyRow> = keys
+        .keys
+        .iter()
+        .map(|key| {
+            let status = match key.status.as_str() {
+                "disabled" => "Disabled",
+                "quarantined" => "Quarantined",
+                "daily_cap" => "Daily cap",
+                "monthly_cap" => "Monthly cap",
+                _ => "Healthy",
+            };
+            let detail = key
+                .last_error
+                .as_deref()
+                .filter(|error| !error.is_empty())
+                .unwrap_or(if key.next { "next" } else { "" })
+                .to_owned();
+            let today = if key.tokens_per_day > 0 {
+                format!(
+                    "{} / {} tokens",
+                    fmt_tokens(key.today.tokens),
+                    fmt_tokens(key.tokens_per_day)
+                )
+            } else {
+                format!("{} tokens", fmt_tokens(key.today.tokens))
+            };
+            let month = if key.micros_per_month > 0 {
+                format!(
+                    "{} / {}",
+                    fmt_money(key.month_cost_micros),
+                    fmt_money(key.micros_per_month)
+                )
+            } else {
+                fmt_money(key.month_cost_micros)
+            };
+            let last = key
+                .last_used_at
+                .map(|used| format!("{} ago", fmt_elapsed(now.saturating_sub(used))))
+                .unwrap_or_else(|| "never".to_owned());
+            KeyRow {
+                id: key.id.clone().into(),
+                label: key.label.clone().into(),
+                status: status.into(),
+                detail: detail.into(),
+                today: today.into(),
+                month: month.into(),
+                last: last.into(),
+                next: key.next,
+                enabled: key.enabled,
+                quarantined: key.status == "quarantined",
+            }
+        })
+        .collect();
+    window.set_key_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_key_pool_provider_key_in_use(keys.provider_key_in_use);
+    window.set_key_pool_provider(keys.provider.clone().into());
+    window.set_key_remove_pending(slint::SharedString::default());
+    window.set_key_pool_message(slint::SharedString::default());
+}
+
 fn paint_providers(
     window: &AppWindow,
     cache: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
@@ -5918,6 +6029,7 @@ fn wire_settings(
     window.on_provider_chosen({
         let weak = window.as_weak();
         let cache = Arc::clone(providers);
+        let slot = Arc::clone(slot);
         move |name| {
             let Some(window) = weak.upgrade() else {
                 return;
@@ -5932,6 +6044,20 @@ fn wire_settings(
                 return;
             };
             fill_provider_form(&window, &provider);
+            let address = slot.lock().expect("the address lock").address.clone();
+            let weak = weak.clone();
+            let provider_name = provider.name.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::provider_keys(&address, &provider_name));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        match outcome {
+                            Ok(keys) => paint_keys(&window, &keys),
+                            Err(error) => window.set_key_pool_message(error.message().into()),
+                        }
+                    }
+                });
+            });
         }
     });
 
@@ -6086,6 +6212,129 @@ fn wire_settings(
                             );
                         }
                         Err(error) => window.set_settings_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+
+    window.on_key_pool_refresh({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let provider = window.get_settings_name().to_string();
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() || provider.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::provider_keys(&address, &provider));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        match outcome {
+                            Ok(keys) => paint_keys(&window, &keys),
+                            Err(error) => window.set_key_pool_message(error.message().into()),
+                        }
+                    }
+                });
+            });
+        }
+    });
+
+    window.on_key_pool_add({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |label, credential, tokens, micros| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let provider = window.get_settings_name().to_string();
+            let address = slot.lock().expect("the address lock").address.clone();
+            let Some(tokens) = parse_tokens(tokens.as_str()) else {
+                window.set_key_pool_message("the token cap is a whole number".into());
+                return;
+            };
+            let Some(micros) = parse_micros(micros.as_str()) else {
+                window.set_key_pool_message("the cost cap is a dollar amount".into());
+                return;
+            };
+            if address.is_empty() || provider.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::provider_key_change(
+                    &address,
+                    &provider,
+                    "add",
+                    "",
+                    label.as_str(),
+                    credential.as_str(),
+                    tokens,
+                    micros,
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        match outcome {
+                            Ok(keys) => {
+                                paint_keys(&window, &keys);
+                                window.set_key_new_label("".into());
+                                window.set_key_new_credential("".into());
+                                window.set_key_new_tokens("".into());
+                                window.set_key_new_micros("".into());
+                                window.set_key_pool_message(
+                                    "Key stored. The value cannot be shown again.".into(),
+                                );
+                            }
+                            Err(error) => window.set_key_pool_message(error.message().into()),
+                        }
+                    }
+                });
+            });
+        }
+    });
+
+    window.on_key_pool_action({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |action, id| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let provider = window.get_settings_name().to_string();
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() || provider.is_empty() {
+                return;
+            }
+            let action = action.to_string();
+            let id = id.to_string();
+            if action == "remove" {
+                if window.get_key_remove_pending().as_str() != id.as_str() {
+                    window.set_key_remove_pending(id.clone().into());
+                    window.set_key_pool_message(
+                        "Click Remove again to delete this key. Its usage history is kept.".into(),
+                    );
+                    return;
+                }
+                window.set_key_remove_pending("".into());
+            } else {
+                window.set_key_remove_pending("".into());
+            }
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::provider_key_change(
+                    &address, &provider, &action, &id, "", "", 0, 0,
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        match outcome {
+                            Ok(keys) => paint_keys(&window, &keys),
+                            Err(error) => window.set_key_pool_message(error.message().into()),
+                        }
                     }
                 });
             });
