@@ -1475,46 +1475,49 @@ fn wire_chat_chat_stop(
                 return;
             }
             let address = slot.lock().expect("the address lock").address.clone();
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                // The request can reach the hub in the moment between the window setting busy and
-                // the turn publishing its token. A short retry closes that race instead of
-                // answering "nothing is running" for a turn the person can see.
-                let mut stopped = false;
-                for _ in 0..10 {
-                    match block_on(hub::cancel(&address)) {
-                        Ok(true) => {
-                            stopped = true;
-                            break;
-                        }
-                        Ok(false) => {
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                        }
-                        Err(error) => {
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(window) = weak.upgrade() {
-                                    window.set_chat_message(
-                                        format!("could not stop the reply: {}", error.message())
-                                            .into(),
-                                    );
-                                }
-                            });
-                            return;
-                        }
-                    }
+            stop_chat(weak.clone(), address);
+        }
+    });
+}
+
+/// Asks the hub to stop the running turn, retrying briefly while it publishes its token.
+fn stop_chat(weak: slint::Weak<AppWindow>, address: String) {
+    std::thread::spawn(move || {
+        // The request can reach the hub in the moment between the window setting busy and the turn
+        // publishing its token. A short retry closes that race instead of answering "nothing is
+        // running" for a turn the person can see.
+        let mut stopped = false;
+        for _ in 0..10 {
+            match block_on(hub::cancel(&address)) {
+                Ok(true) => {
+                    stopped = true;
+                    break;
                 }
-                if !stopped {
+                Ok(false) => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(error) => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(window) = weak.upgrade() {
+                            window.set_chat_message(
+                                format!("could not stop the reply: {}", error.message()).into(),
+                            );
+                        }
+                    });
                     return;
                 }
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(window) = weak.upgrade() {
-                        // The transcript says "Stopped" when the turn returns; until then the run
-                        // line says what the click did, so the control never looks inert.
-                        window.set_chat_message("Stopping…".into());
-                    }
-                });
-            });
+            }
         }
+        if !stopped {
+            return;
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(window) = weak.upgrade() {
+                // The transcript says "Stopped" when the turn returns; until then the run line says
+                // what the click did, so the control never looks inert.
+                window.set_chat_message("Stopping…".into());
+            }
+        });
     });
 }
 
