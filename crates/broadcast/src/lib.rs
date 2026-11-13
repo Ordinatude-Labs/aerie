@@ -451,7 +451,7 @@ async fn playlist(state: &Arc<State>, request: &Request) -> Response {
     };
     let token = request
         .token()
-        .map(|token| format!("?token={}", query_encode(&token)))
+        .map(|token| format!("?token={}", hdhr::encode(&token)))
         .unwrap_or_default();
     let rewritten: Vec<String> = body
         .lines()
@@ -543,16 +543,30 @@ async fn wait_for(path: &std::path::Path, limit: Duration) -> bool {
 }
 
 pub(crate) fn base_url_for_ssdp(state: &State) -> String {
-    ssdp::base_url(state)
+    public_or_local(state)
 }
 
-fn base_url(state: &State, request: &Request) -> String {
+/// The configured public URL, or the machine's own address and the listen port.
+fn public_or_local(state: &State) -> String {
     if let Some(url) = &state.config.public_url {
         return url.trim_end_matches('/').to_owned();
     }
+    let port = state
+        .config
+        .listen
+        .rsplit_once(':')
+        .map(|(_, port)| port)
+        .unwrap_or("7090");
+    format!("http://{}:{port}", ssdp::local_ip())
+}
+
+fn base_url(state: &State, request: &Request) -> String {
+    if state.config.public_url.is_some() {
+        return public_or_local(state);
+    }
     match request.header("host") {
         Some(host) => format!("http://{}", host.trim()),
-        None => format!("http://{}", state.config.listen),
+        None => public_or_local(state),
     }
 }
 
@@ -566,19 +580,6 @@ fn text(status: u16, body: &str) -> Response {
         body: body.as_bytes().to_vec(),
         content_type: "text/plain; charset=utf-8",
     }
-}
-
-fn query_encode(token: &str) -> String {
-    let mut out = String::with_capacity(token.len());
-    for byte in token.bytes() {
-        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
-        if safe {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 struct Request {

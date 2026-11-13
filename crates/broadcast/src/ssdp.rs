@@ -57,22 +57,8 @@ pub(crate) fn spawn(state: Arc<State>) {
     });
 }
 
-/// The base URL a viewer on this network reaches, preferring the configured public URL.
-pub(crate) fn base_url(state: &State) -> String {
-    if let Some(url) = &state.config.public_url {
-        return url.trim_end_matches('/').to_owned();
-    }
-    let port = state
-        .config
-        .listen
-        .rsplit_once(':')
-        .map(|(_, port)| port)
-        .unwrap_or("7090");
-    format!("http://{}:{port}", local_ip())
-}
-
 /// The machine's first non-loopback IPv4 address, found without sending a packet.
-fn local_ip() -> String {
+pub(crate) fn local_ip() -> String {
     StdUdpSocket::bind("0.0.0.0:0")
         .and_then(|socket| {
             socket.connect("8.8.8.8:80")?;

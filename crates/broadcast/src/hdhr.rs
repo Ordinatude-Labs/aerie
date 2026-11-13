@@ -66,7 +66,7 @@ pub(crate) fn xmltv(now: i64) -> String {
 }
 
 /// Percent-encodes the characters a token may contain that are not safe in a query string.
-fn encode(token: &str) -> String {
+pub(crate) fn encode(token: &str) -> String {
     let mut out = String::with_capacity(token.len());
     for byte in token.bytes() {
         let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
