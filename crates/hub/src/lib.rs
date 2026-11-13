@@ -25,6 +25,7 @@ pub mod bitwarden;
 pub mod board;
 pub mod broker;
 pub mod caldav;
+pub mod cancel;
 pub mod captures;
 pub mod checklist;
 pub mod cli;

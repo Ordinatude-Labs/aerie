@@ -311,6 +311,10 @@ async fn turn(
         executor,
         pool: Some(pool),
         trace: None,
+        // A routine is not a window's turn: nobody is watching it in the composer, so there is no
+        // stop control to reach it.
+        cancel: None,
+        cancels: None,
     };
     let facts = crate::ask::facts(pool).await;
     let system = format!(

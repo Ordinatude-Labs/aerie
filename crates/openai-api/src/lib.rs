@@ -102,6 +102,8 @@ pub enum ApiErrorCode {
     ModelNotFound,
     /// The policy refused the action, or it waits for a human.
     PolicyDenied,
+    /// The caller stopped the turn, or it stopped at a cooperative boundary.
+    Cancelled,
     /// The hub had an internal failure.
     Internal,
 }
@@ -120,6 +122,7 @@ impl ApiErrorCode {
             Self::InsufficientQuota => 402,
             Self::ModelNotFound => 404,
             Self::PolicyDenied => 403,
+            Self::Cancelled => 409,
             Self::Internal => 500,
         }
     }

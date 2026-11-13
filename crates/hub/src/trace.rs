@@ -1,17 +1,18 @@
 //! The live run-event feed that the hub view and the trace draw.
 //!
 //! The feed is **one normalized, in-memory event stream**, not a second transcript. A turn appends
-//! six kinds of event — `run.started`, `model.asked`, `tool.started`, `tool.finished`,
-//! `run.finished`, and `run.failed` — to a bounded ring buffer. Each event carries a monotonically
-//! increasing id, the run it belongs to, a timestamp, the actor, the tool, a clipped action, the
-//! decision, the risk class, and a state word.
+//! seven kinds of event — `run.started`, `model.asked`, `tool.started`, `tool.finished`,
+//! `run.finished`, `run.failed`, and `run.cancelled` — to a bounded ring buffer. Each event carries
+//! a monotonically increasing id, the run it belongs to, a timestamp, the actor, the tool, a
+//! clipped action, the decision, the risk class, and a state word.
 //!
 //! What is deliberately **not** here:
 //!
 //! - **No token-level streaming.** The model's partial words are not events. A provider call is one
 //!   `model.asked` when it starts, and the answer arrives in the transcript when the turn ends.
-//! - **No cancel route.** The feed is read-only; stopping a turn needs a control the hub does not
-//!   have yet, so the window must not draw a Stop that implies one.
+//! - **No cancel in the feed itself.** The feed stays read-only. A stop arrives by
+//!   `POST /window/cancel`, and its one effect on this log is a `run.cancelled` event when the
+//!   loop reaches a boundary.
 //! - **No tool output and no credentials.** A tool's result is what the model already has; an event
 //!   carries only the action the card would draw, redacted and clipped. A trace is for watching, not
 //!   for reading a file or a secret back out of the hub.
@@ -36,7 +37,7 @@ pub const DEFAULT_CAPACITY: usize = 256;
 /// whole file in an argument must not turn the feed into a copy of that file.
 pub const ACTION_CAP: usize = 180;
 
-/// The six things that happen in a run.
+/// The seven things that happen in a run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub enum EventKind {
     /// A turn began.
@@ -57,6 +58,9 @@ pub enum EventKind {
     /// The turn stopped with an error.
     #[serde(rename = "run.failed")]
     RunFailed,
+    /// The turn stopped because the window asked it to.
+    #[serde(rename = "run.cancelled")]
+    RunCancelled,
 }
 
 impl EventKind {
@@ -70,6 +74,7 @@ impl EventKind {
             Self::ToolFinished => "tool.finished",
             Self::RunFinished => "run.finished",
             Self::RunFailed => "run.failed",
+            Self::RunCancelled => "run.cancelled",
         }
     }
 }
@@ -98,7 +103,8 @@ pub struct Event {
     pub decision: String,
     /// The risk class on a tool event, or empty when the executor named none.
     pub risk: String,
-    /// A state word from the live flow contract: `running`, `done`, `blocked`, or `failed`.
+    /// A state word from the live flow contract: `running`, `done`, `blocked`, `failed`, or
+    /// `cancelled`.
     pub state: String,
 }
 
@@ -268,6 +274,12 @@ impl TraceLog {
         self.end_run_event(run_id, actor, EventKind::RunFailed, "failed");
     }
 
+    /// Records that a turn stopped because it was asked to, and clears the current run when it is
+    /// this one.
+    pub fn cancel_run(&self, run_id: &str, actor: &str) {
+        self.end_run_event(run_id, actor, EventKind::RunCancelled, "cancelled");
+    }
+
     fn end_run_event(&self, run_id: &str, actor: &str, kind: EventKind, state: &str) {
         self.append(Pending {
             run_id,
@@ -387,6 +399,11 @@ impl<'a> TraceSink<'a> {
     pub fn fail_run(self, run_id: &str) {
         self.log.fail_run(run_id, self.actor);
     }
+
+    /// Records that the run was stopped by the window.
+    pub fn cancel_run(self, run_id: &str) {
+        self.log.cancel_run(run_id, self.actor);
+    }
 }
 
 /// Redacts and clips an action for the feed.
@@ -470,6 +487,22 @@ mod tests {
         // A failed run also stops being current.
         log.fail_run(&second, "bot-2");
         assert_eq!(log.since(0).run_id, None);
+    }
+
+    #[test]
+    fn a_cancelled_run_ends_with_its_own_event_and_stops_being_current() {
+        let log = TraceLog::new();
+        let run = log.start_run("bot-1");
+        log.model_asked(&run, "bot-1");
+        log.cancel_run(&run, "bot-1");
+
+        let page = log.since(0);
+        let last = page.events.last().expect("an event");
+        assert_eq!(last.kind, EventKind::RunCancelled);
+        assert_eq!(last.kind.as_str(), "run.cancelled");
+        assert_eq!(last.state, "cancelled");
+        assert_eq!(last.run_id, run);
+        assert_eq!(page.run_id, None);
     }
 
     #[test]

@@ -21,6 +21,7 @@
 //! and the length of the result. Not the result — a tool's output can be a file's contents, and the
 //! audit is a record of what happened rather than a copy of what was read.
 
+use crate::cancel::{Cancel, Cancels};
 use aerie_core::{AerieError, Result};
 use aerie_llm::{Assistant, ChatMessage, ToolCall, ToolSpec};
 use sqlx::AnyPool;
@@ -2759,6 +2760,20 @@ pub fn action_of(arguments: &str) -> String {
     value.to_string()
 }
 
+/// Describes the calls a stopped turn did not run, naming them so the sentence says what was skipped.
+///
+/// `ran` is how many calls in this reply had already finished, which is the other half of an honest
+/// report: a person should not read "stopped" and assume nothing happened.
+fn not_run(all: &[ToolCall], from: usize, ran: usize) -> String {
+    let names: Vec<&str> = all[from..].iter().map(|call| call.name.as_str()).collect();
+    let list = names.join(", ");
+    if ran == 0 {
+        format!("the turn was stopped before {list} ran; no call in this reply ran")
+    } else {
+        format!("the turn was stopped before {list} ran; {ran} earlier call(s) had already run")
+    }
+}
+
 /// Turns a model's name for a schedule into one a route can carry: lower case, and anything that is not
 /// a letter, a digit, `-` or `_` becomes `-`.
 fn slug_or(name: &str) -> String {
@@ -3077,6 +3092,12 @@ pub struct Loop<'a, E: Executor> {
     /// Where the live run events go. `None` is the default and a no-op: a caller that does not want
     /// a trace keeps exactly the behaviour it had, and a test never has to build one.
     pub trace: Option<crate::trace::TraceSink<'a>>,
+    /// The signal the window sets to stop this turn. `None` is a loop nobody can stop, which is
+    /// what a routine and a test get unless they ask for one.
+    pub cancel: Option<Cancel>,
+    /// Where this turn's token is published under its run id, so the window's stop route can find
+    /// it from the trace. `None` when there is no route to reach, as in a test or a routine.
+    pub cancels: Option<&'a Cancels>,
 }
 
 /// One call, as a person watching would want it drawn.
@@ -3137,16 +3158,32 @@ impl<E: Executor> Loop<'_, E> {
     ///
     /// As [`run`](Self::run).
     pub async fn run_with<A: Asker>(&self, asker: &A, messages: Vec<ChatMessage>) -> Result<Turn> {
-        // The run brackets the turn: start before the first provider call and finish or fail on the
-        // way out, including the "asked too many times" refusal below.
+        // The run brackets the turn: start before the first provider call and finish, cancel, or
+        // fail on the way out, including the "asked too many times" refusal below.
         let run = self.trace.map(crate::trace::TraceSink::start_run);
+        // Publish the token before the first ask, so a stop the window sends after it has read the
+        // run id can always land on this turn. There is no await between the two.
+        if let (Some(cancels), Some(run_id), Some(cancel)) =
+            (self.cancels, run.as_deref(), self.cancel.as_ref())
+        {
+            cancels.register(run_id, cancel.clone());
+        }
         let result = self.run_turn(asker, messages, run.as_deref()).await;
         if let (Some(trace), Some(run)) = (self.trace, run.as_deref()) {
             if result.is_ok() {
                 trace.finish_run(run);
+            } else if result
+                .as_ref()
+                .err()
+                .is_some_and(crate::cancel::is_cancelled)
+            {
+                trace.cancel_run(run);
             } else {
                 trace.fail_run(run);
             }
+        }
+        if let (Some(cancels), Some(run)) = (self.cancels, run.as_deref()) {
+            cancels.finish(run);
         }
         result
     }
@@ -3165,11 +3202,39 @@ impl<E: Executor> Loop<'_, E> {
                      stopped there, and nothing further was run"
                 )));
             }
+            if self.stopped() {
+                return Err(AerieError::Cancelled(if turn.turns == 0 {
+                    "the turn was stopped before the model was asked; no tool call was started"
+                        .to_owned()
+                } else {
+                    format!(
+                        "the turn was stopped before the model was asked again; {} tool call(s) \
+                         had run and no further call was started",
+                        turn.calls.len()
+                    )
+                }));
+            }
             turn.turns += 1;
             if let (Some(trace), Some(run)) = (self.trace, run) {
                 trace.model_asked(run);
             }
-            let (assistant, usage) = asker.ask(self.config, &messages).await?;
+            // A stop must be able to interrupt the wait on the provider, not only the moments
+            // between calls. Dropping the provider future closes the request; if the provider has
+            // already sent its answer, that answer is discarded and no tool runs from it.
+            let (assistant, usage) = match self.cancel.as_ref() {
+                Some(cancel) => tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Err(AerieError::Cancelled(format!(
+                            "the turn was stopped while the model was answering; {} tool call(s) \
+                             had already run and no further call was started",
+                            turn.calls.len()
+                        )));
+                    }
+                    answer = asker.ask(self.config, &messages) => answer?,
+                },
+                None => asker.ask(self.config, &messages).await?,
+            };
             turn.usage.input_tokens = turn.usage.input_tokens.saturating_add(usage.input_tokens);
             turn.usage.output_tokens = turn.usage.output_tokens.saturating_add(usage.output_tokens);
             // The assistant's own message is appended before its results: a provider that re-reads the
@@ -3183,13 +3248,21 @@ impl<E: Executor> Loop<'_, E> {
                 turn.content = assistant.content;
                 return Ok(turn);
             }
-            let (results, calls) = self.run_calls(&assistant, run).await;
+            let (results, calls, stopped) = self.run_calls(&assistant, run).await;
             turn.calls.extend(calls);
             for message in results {
                 messages.push(message.clone());
                 turn.tool_messages.push(message);
             }
+            if let Some(stopped) = stopped {
+                return Err(AerieError::Cancelled(stopped));
+            }
         }
+    }
+
+    /// True when the window has asked this turn to stop.
+    fn stopped(&self) -> bool {
+        self.cancel.as_ref().is_some_and(Cancel::is_cancelled)
     }
 
     /// Runs one reply's calls, at most [`MAX_PARALLEL`] at a time, in the order they were asked.
@@ -3201,10 +3274,25 @@ impl<E: Executor> Loop<'_, E> {
         &self,
         assistant: &Assistant,
         run: Option<&str>,
-    ) -> (Vec<ChatMessage>, Vec<Call>) {
-        let mut messages = Vec::with_capacity(assistant.tool_calls.len());
-        let mut calls = Vec::with_capacity(assistant.tool_calls.len());
-        for chunk in assistant.tool_calls.chunks(MAX_PARALLEL) {
+    ) -> (Vec<ChatMessage>, Vec<Call>, Option<String>) {
+        let all = &assistant.tool_calls;
+        let mut messages = Vec::with_capacity(all.len());
+        let mut calls = Vec::with_capacity(all.len());
+        let mut start = 0;
+        while start < all.len() {
+            // Check before the chunk's first call, and again before each call that would join it.
+            // The calls in a chunk start together, so this is the boundary at which a stop can
+            // honestly promise that the calls after it did not run.
+            let mut end = start;
+            let limit = (start + MAX_PARALLEL).min(all.len());
+            while end < limit && !self.stopped() {
+                end += 1;
+            }
+            if end == start {
+                let ran = calls.len();
+                return (messages, calls, Some(not_run(all, start, ran)));
+            }
+            let chunk = &all[start..end];
             // Every call in the chunk is announced before any of them runs, because they do run
             // together. A trace that said otherwise would be inventing a sequence.
             if let (Some(trace), Some(run)) = (self.trace, run) {
@@ -3237,8 +3325,14 @@ impl<E: Executor> Loop<'_, E> {
                     content: outcome.content,
                 });
             }
+            start = end;
+            // A stop that arrived while this chunk ran is reported before the next one starts.
+            if start < all.len() && self.stopped() {
+                let ran = calls.len();
+                return (messages, calls, Some(not_run(all, start, ran)));
+            }
         }
-        (messages, calls)
+        (messages, calls, None)
     }
 
     /// Writes the one audit row a call is owed.
@@ -3368,6 +3462,8 @@ mod tests {
             executor,
             pool: None,
             trace: None,
+            cancel: None,
+            cancels: None,
         }
     }
 
@@ -3458,6 +3554,8 @@ mod tests {
             },
             pool: None,
             trace: Some(crate::trace::TraceSink::new(&trace, "bot-1")),
+            cancel: None,
+            cancels: None,
         };
         loop_
             .run_with(
@@ -4990,6 +5088,8 @@ mod tests {
             },
             pool: Some(store.pool()),
             trace: None,
+            cancel: None,
+            cancels: None,
         };
         loop_
             .run_with(
@@ -6295,5 +6395,148 @@ mod tests {
             again.content
         );
         store.close().await;
+    }
+
+    /// An executor that cancels the turn as the first thing it does, and records what it ran.
+    struct Stopper {
+        cancel: Cancel,
+        ran: Mutex<Vec<String>>,
+    }
+
+    impl Executor for Stopper {
+        async fn run(&self, call: &ToolCall) -> Outcome {
+            self.ran.lock().unwrap().push(call.name.clone());
+            self.cancel.cancel();
+            Outcome::ran("ran anyway").with_risk("R0")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_the_second_ask_names_what_did_not_run_and_asks_once() {
+        // The first reply asks for one tool; the tool stops the turn. The loop must not ask the
+        // model again, and the error must say so rather than reading as a policy refusal.
+        let script = Script::new(vec![
+            Assistant {
+                content: String::new(),
+                tool_calls: vec![call("c1", "read_file")],
+            },
+            Assistant {
+                content: "this must never be asked for".to_owned(),
+                tool_calls: Vec::new(),
+            },
+        ]);
+        let cancel = Cancel::new();
+        let config: &'static aerie_llm::Config = Box::leak(Box::new(config()));
+        let loop_ = Loop {
+            config,
+            tools: Vec::new(),
+            executor: Stopper {
+                cancel: cancel.clone(),
+                ran: Mutex::new(Vec::new()),
+            },
+            pool: None,
+            trace: None,
+            cancel: Some(cancel),
+            cancels: None,
+        };
+        let error = loop_
+            .run_with(
+                &script,
+                vec![ChatMessage::User {
+                    content: "go".to_owned(),
+                }],
+            )
+            .await
+            .expect_err("a stopped turn is not a turn");
+        assert!(crate::cancel::is_cancelled(&error), "{error:?}");
+        assert!(
+            error.message().contains("before the model was asked again"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("1 tool call(s) had run"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(script.seen.lock().unwrap().len(), 1, "no second ask");
+    }
+
+    /// An asker that stops the turn just before it hands back a reply with two calls.
+    struct CancellingAsk {
+        answer: Mutex<Option<Assistant>>,
+        seen: Mutex<usize>,
+        cancel: Cancel,
+    }
+
+    impl Asker for CancellingAsk {
+        async fn ask(
+            &self,
+            _config: &aerie_llm::Config,
+            _messages: &[ChatMessage],
+        ) -> Result<(Assistant, aerie_llm::TokenUsage)> {
+            *self.seen.lock().unwrap() += 1;
+            self.cancel.cancel();
+            let answer = self.answer.lock().unwrap().take().unwrap_or(Assistant {
+                content: "no answer".to_owned(),
+                tool_calls: Vec::new(),
+            });
+            Ok((answer, aerie_llm::TokenUsage::default()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_a_tool_call_runs_none_of_them_and_writes_run_cancelled() {
+        // The reply names two tools and the stop arrives before either starts. Nothing runs, the
+        // sentence names both, and the trace ends with the cancel event rather than a failure.
+        let cancels = crate::cancel::Cancels::new();
+        let trace = crate::trace::TraceLog::with_capacity(16);
+        let cancel = Cancel::new();
+        let script = CancellingAsk {
+            answer: Mutex::new(Some(Assistant {
+                content: String::new(),
+                tool_calls: vec![call("c1", "read_file"), call("c2", "write_file")],
+            })),
+            seen: Mutex::new(0),
+            cancel: cancel.clone(),
+        };
+        let config: &'static aerie_llm::Config = Box::leak(Box::new(config()));
+        let loop_ = Loop {
+            config,
+            tools: Vec::new(),
+            executor: Table {
+                answer: Outcome::ran("should not run"),
+                ran: Mutex::new(Vec::new()),
+            },
+            pool: None,
+            trace: Some(crate::trace::TraceSink::new(&trace, "bot-1")),
+            cancel: Some(cancel),
+            cancels: Some(&cancels),
+        };
+        let error = loop_
+            .run_with(
+                &script,
+                vec![ChatMessage::User {
+                    content: "go".to_owned(),
+                }],
+            )
+            .await
+            .expect_err("a stopped turn is not a turn");
+        assert!(crate::cancel::is_cancelled(&error), "{error:?}");
+        assert!(
+            error.message().contains("read_file, write_file"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(*script.seen.lock().unwrap(), 1);
+        assert!(
+            !cancels.has_current(),
+            "the finished run is forgotten so a late stop cannot hit the next one"
+        );
+        let page = trace.since(0);
+        let last = page.events.last().expect("an event");
+        assert_eq!(last.kind, crate::trace::EventKind::RunCancelled);
+        assert_eq!(last.state, "cancelled");
+        assert_eq!(page.run_id, None);
     }
 }

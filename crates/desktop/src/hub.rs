@@ -666,6 +666,11 @@ pub async fn chat_with(
     )?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status == 409 {
+        // The hub's one 409 is a stopped turn. Keeping it a `Cancelled` preserves the difference
+        // from a refusal: the window keeps the prompt in the transcript and says "Stopped".
+        return Err(aerie_core::AerieError::Cancelled(reason(&answer.body)));
+    }
     if answer.status != 200 {
         return Err(aerie_core::AerieError::Invalid(refusal(
             answer.status,
@@ -937,6 +942,38 @@ pub async fn window_view(address: &str, surface: &str) -> Result<serde_json::Val
     }
     serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the {surface} answer: {e}")))
+}
+
+/// Asks the hub to stop the current turn.
+///
+/// This is the window's one write on a running turn. It names no run: the hub's current turn is the
+/// one the window started. `false` means the turn had already ended when the request arrived — a
+/// race the window retries briefly, because the person pressed Stop while the turn was visibly
+/// running.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses the request for a reason other than
+/// "nothing is running", or cannot be reached.
+pub async fn cancel(address: &str) -> Result<bool> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::api::CANCEL_PATH,
+        &[],
+        "application/json",
+        b"{}",
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    match answer.status {
+        200 => Ok(true),
+        404 => Ok(false),
+        _ => Err(aerie_core::AerieError::Invalid(refusal(
+            answer.status,
+            &answer.body,
+        ))),
+    }
 }
 
 /// Queues one message for a conversation, returning its identifier and how many now wait.

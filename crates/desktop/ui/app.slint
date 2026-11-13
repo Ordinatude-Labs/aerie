@@ -1688,6 +1688,9 @@ export component AppWindow inherits Window {
     // False in a session with no desktop portal, where the attach button cannot open a dialog.
     in-out property <bool> picker-available: true;
     callback chat-send(prompt: string);
+    // The same slot as Send while a reply is in flight: the one control a person reaches for next
+    // is the one that stops the wait.
+    callback chat-stop();
     callback chat-attach();
     callback chat-detach(index: int);
     callback chat-model-chosen(index: int);
@@ -3790,7 +3793,28 @@ export component AppWindow inherits Window {
                                 color: root.chat-window > 0 && root.chat-tokens * 100 / root.chat-window >= 90 ? #e8b4b4 : #9aa4b2;
                             }
 
-                            Rectangle {
+                            // One slot, two meanings: Send when the window is free, Stop while a
+                            // turn is in flight. The stop is a real write on the hub, so the
+                            // control says what it does and is not a cancel of the composer text.
+                            if root.chat-busy : Rectangle {
+                                width: root.touch-target;
+                                height: root.touch-target;
+                                border-radius: 22px;
+                                background: stop-area.has-hover ? #8a3b3b : #6b2f2f;
+                                Text {
+                                    text: "■";
+                                    color: #ffffff;
+                                    font-size: 14px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                stop-area := TouchArea {
+                                    clicked => { root.chat-stop(); }
+                                    accessible-role: button;
+                                    accessible-label: "Stop reply";
+                                }
+                            }
+                            if !root.chat-busy : Rectangle {
                                 width: root.touch-target;
                                 height: root.touch-target;
                                 border-radius: 22px;

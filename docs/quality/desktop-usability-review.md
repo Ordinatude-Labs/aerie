@@ -192,7 +192,7 @@ whole review is closed.
 | Settings width and Back to chat | Done (drawer still Phase C) |
 | Empty state and elapsed run line | Done |
 | Audit-backed run trace | Done (tool calls only; the event stream is Phase D) |
-| New conversation, history, Stop/retry | New conversation and history landed; Stop/retry next |
+| New conversation, history, Stop/retry | New conversation, history, and Stop/cancel landed; retry next |
 | Settings drawer, context tabs | Next |
 | Bot-to-bot thread, live trace, event stream | Phase D |
 
@@ -214,24 +214,30 @@ Landed:
   drawer is still Phase C.
 - The empty conversation is a “What should Aerie do?” card with three prompts and a **Connect a
   model** action when no model can answer.
-- The composer counts the seconds a reply has been running and says “Working · Ns”; there is still
-  no Stop, because the hub has no cancel route.
+- The composer counts the seconds a reply has been running and says “Working · Ns”. While it is
+  busy the send slot is a **Stop** control: it calls the loopback, owner-only `POST /window/cancel`
+  route, the loop stops before the next ask or tool call, and the composer says “Stopped”. A stopped
+  turn keeps the prompt in the transcript and does not drain the queue.
 - The right column draws a **RUN** list while a turn is in flight, read from the hub's existing
   `/window/audit` rows. A live node marks the turn, a tool appears after it finishes, and the answer
   replaces the live node when the turn ends. Nothing is invented. This is a bridge to the event
   stream, not the final live trace: there are no model tokens and no `started` event.
 
-Not landed: Stop/cancel, the full bot-to-bot thread, message dots in the hub map, run history in
+Not landed: retry, the full bot-to-bot thread, message dots in the hub map, run history in
 Manage, per-person/team roles, and the ffmpeg broadcast. Persisted conversation history and New
 conversation landed in the `feat/conversations` pass; the history list draws the selected bot's
-stored conversations and restores the newest on open. The event feed is step-level and the usage
-ledger starts at its migration date.
+stored conversations and restores the newest on open. Stop/cancel landed as cooperative
+cancellation at loop boundaries and an aborted in-flight provider call: the composer's send slot
+becomes Stop, the loopback owner-only `POST /window/cancel` route signals the running turn, and the
+hub reports it as cancelled rather than refused. The event feed is step-level and the usage ledger
+starts at its migration date.
 
 ## Wave 2
 
 | Area | State |
 |---|---|
-| Typed run-event stream and `/window/trace` | Landed: `run.started`, `model.asked`, `tool.started`, `tool.finished`, `run.finished`, `run.failed`; clipped action, no result, ring buffer, loopback-only |
+| Typed run-event stream and `/window/trace` | Landed: `run.started`, `model.asked`, `tool.started`, `tool.finished`, `run.finished`, `run.failed`, `run.cancelled`; clipped action, no result, ring buffer, loopback-only |
+| Stop on a running turn | Landed: composer Stop in the send slot, loopback owner-only `POST /window/cancel`, a cooperative signal checked before each ask and tool call, in-flight provider aborted, `run.cancelled` in the trace |
 | Usage ledger | Landed: `usage_events`, `record`/`finish`, totals and by-hour/agent/model/provider/user/project; unpriced calls marked |
 | Management switches | Landed: dashboard and broadcast off by default, owner-only, audited, broadcast token minted once and revoked on disable |
 | Native hub view | Landed: Hub entry, 2D map, software-projected 3D orbit, selection, transcript-backed terminal, keyboard focus |
@@ -240,7 +246,8 @@ ledger starts at its migration date.
 | Settings drawer and Context tabs | Landed: section navigation, Context tabs, Management switches wired to the hub |
 | Broadcast token UX | Backend and a one-time message; scope control and the ffmpeg stream remain |
 
-The event stream is step-level, in-memory, and has no cancel route. The usage ledger is the one meter;
+The event stream is step-level and in-memory; its one write path is the stop route, and a stop is
+cooperative rather than a kill. The usage ledger is the one meter;
 the hub, dashboard, and broadcast must read it rather than compute a second number. The broadcast
 remains optional and manager-enabled; it is not started by the desktop at launch.
 

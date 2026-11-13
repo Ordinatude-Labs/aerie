@@ -1492,6 +1492,7 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                     let Some(window) = weak.upgrade() else {
                         return;
                     };
+                    let end = turn_end(&outcome);
                     {
                         let mut state = workspace.lock().expect("the workspace lock");
                         let history = state.histories.entry(key).or_default();
@@ -1519,10 +1520,14 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                                     content: reply.content.clone(),
                                 });
                             }
-                            // A refusal is not a turn: the question stays in the transcript, and
-                            // the reply is dropped so the conversation is not advanced by an error.
+                            // A refusal is not a turn: the question leaves the transcript so the
+                            // conversation is not advanced by an error. A **stop** is different:
+                            // the person did ask, so the prompt stays visible and no assistant
+                            // reply is invented for it.
                             Err(_) => {
-                                history.pop();
+                                if end != TurnEnd::Stopped {
+                                    history.pop();
+                                }
                             }
                         }
                     }
@@ -1530,9 +1535,10 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                     {
                         let mut state = workspace.lock().expect("the workspace lock");
                         state.trace_running = false;
-                        let (detail, state_word) = match &outcome {
-                            Ok(_) => ("reply received".to_owned(), "done"),
-                            Err(_) => ("the reply did not arrive".to_owned(), "failed"),
+                        let (detail, state_word) = match end {
+                            TurnEnd::Replied => ("reply received".to_owned(), "done"),
+                            TurnEnd::Stopped => ("stopped by you".to_owned(), "cancelled"),
+                            TurnEnd::Failed => ("the reply did not arrive".to_owned(), "failed"),
                         };
                         if let Some(step) = state
                             .trace
@@ -1552,22 +1558,48 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                         }
                     }
                     paint_trace(&window, &workspace);
-                    if let Err(error) = &outcome {
-                        window.set_chat_message(error.message().into());
-                        window.set_chat_prompt(text.into());
+                    match end {
+                        TurnEnd::Stopped => {
+                            // One line, in the composer's message slot. The prompt is already in
+                            // the transcript, so restoring it to the box would ask it twice.
+                            let waiting = window.get_chat_queued();
+                            window.set_chat_message(
+                                if waiting > 0 {
+                                    format!(
+                                        "Stopped · {waiting} message(s) still waiting; they send \
+                                         after your next reply"
+                                    )
+                                } else {
+                                    "Stopped".to_owned()
+                                }
+                                .into(),
+                            );
+                        }
+                        TurnEnd::Failed => {
+                            if let Err(error) = &outcome {
+                                window.set_chat_message(error.message().into());
+                                window.set_chat_prompt(text.into());
+                            }
+                        }
+                        TurnEnd::Replied => {}
                     }
                     paint_chat(&window, &workspace);
                     paint_context(&window, &workspace);
                     // The queue is drained one message at a time, in order, so a person who sent
                     // three things sees three answers rather than one that addressed all of them.
-                    drain_queue(
-                        &window,
-                        &slot_for_queue,
-                        &conversation,
-                        &workspace,
-                        stored.clone(),
-                        bot.clone(),
-                    );
+                    // A **stopped** turn drains nothing: the person asked for silence, and sending
+                    // the next waiting message on their behalf would undo the stop. A finished turn
+                    // keeps the stored conversation it belongs to.
+                    if end != TurnEnd::Stopped {
+                        drain_queue(
+                            &window,
+                            &slot_for_queue,
+                            &conversation,
+                            &workspace,
+                            stored.clone(),
+                            bot.clone(),
+                        );
+                    }
                 });
             });
         }
@@ -1685,6 +1717,88 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
             open_conversation(&window, &slot, &workspace, bot, id);
         }
     });
+
+    // Stop is the same composer slot as Send while the turn is in flight (UX-04). It is a real
+    // loopback write, not a local flag: the hub checks the signal before the next ask and before
+    // each tool call, and reports the turn as cancelled rather than as a refusal.
+    window.on_chat_stop({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if !window.get_chat_busy() {
+                return;
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                // The request can reach the hub in the moment between the window setting busy and
+                // the turn publishing its token. A short retry closes that race instead of
+                // answering "nothing is running" for a turn the person can see.
+                let mut stopped = false;
+                for _ in 0..10 {
+                    match block_on(hub::cancel(&address)) {
+                        Ok(true) => {
+                            stopped = true;
+                            break;
+                        }
+                        Ok(false) => {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        Err(error) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(window) = weak.upgrade() {
+                                    window.set_chat_message(
+                                        format!("could not stop the reply: {}", error.message())
+                                            .into(),
+                                    );
+                                }
+                            });
+                            return;
+                        }
+                    }
+                }
+                if !stopped {
+                    return;
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        // The transcript says "Stopped" when the turn returns; until then the run
+                        // line says what the click did, so the control never looks inert.
+                        window.set_chat_message("Stopping…".into());
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// How a finished chat call should leave the conversation.
+///
+/// The distinction is the difference between a failure and a stop: a refused or failed turn is not
+/// part of the conversation, so its question leaves the transcript; a stopped turn was asked, so
+/// the prompt stays visible and no assistant reply is invented. Kept as a pure value so the rule is
+/// provable without a window, a hub, or a thread.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TurnEnd {
+    /// The model answered.
+    Replied,
+    /// The person stopped the turn.
+    Stopped,
+    /// The hub refused it or the request failed.
+    Failed,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn turn_end(outcome: &std::result::Result<hub::Reply, aerie_core::AerieError>) -> TurnEnd {
+    match outcome {
+        Ok(_) => TurnEnd::Replied,
+        Err(error) if matches!(error, aerie_core::AerieError::Cancelled(_)) => TurnEnd::Stopped,
+        Err(_) => TurnEnd::Failed,
+    }
 }
 
 /// Draws the context meter: the estimated tokens the conversation holds, and its window when the
@@ -7759,5 +7873,26 @@ mod conversation_tests {
         node.cost_hourly = true;
         assert_eq!(hub_metric(&node), "unpriced/h");
         assert_eq!(hub_metric(&hub_view::NodeData::default()), "");
+    }
+
+    #[test]
+    fn a_stopped_turn_is_not_a_failure_and_not_a_reply() {
+        // The rule the send handler follows: only a stop keeps the prompt in the transcript, and
+        // only a stop declines to drain the queue. A refusal still removes the question it never
+        // answered.
+        let stopped: std::result::Result<hub::Reply, aerie_core::AerieError> = Err(
+            aerie_core::AerieError::Cancelled("the turn was stopped".to_owned()),
+        );
+        assert_eq!(turn_end(&stopped), TurnEnd::Stopped);
+
+        let refused: std::result::Result<hub::Reply, aerie_core::AerieError> =
+            Err(aerie_core::AerieError::PolicyDenied("no".to_owned()));
+        assert_eq!(turn_end(&refused), TurnEnd::Failed);
+
+        let answered = Ok(hub::Reply {
+            content: "done".to_owned(),
+            calls: Vec::new(),
+        });
+        assert_eq!(turn_end(&answered), TurnEnd::Replied);
     }
 }

@@ -362,6 +362,14 @@ pub trait Api: Send + Sync {
         None
     }
 
+    /// Returns the cancellation registry for the turns this hub is running.
+    ///
+    /// A fake or a hub that runs no tool loop has none, and the stop route then says there is
+    /// nothing to stop rather than pretending a signal reached something.
+    fn cancels(&self) -> Option<&crate::cancel::Cancels> {
+        None
+    }
+
     /// Returns the provider the running hub answers with, as `(base_url, model)`.
     ///
     /// The admin status route names it beside the provider the store holds, so a provider added
@@ -447,6 +455,8 @@ struct Hub {
     sessions: Option<crate::session::SessionRegistry>,
     /// The live run events a window polls while a turn is in flight.
     trace: crate::trace::TraceLog,
+    /// The stop signals for the turns this hub is running, keyed by the run id the trace names.
+    cancels: crate::cancel::Cancels,
 }
 
 impl Hub {
@@ -464,6 +474,7 @@ impl Hub {
             limiter: Limiter::new(requests_per_minute),
             sessions: None,
             trace: crate::trace::TraceLog::new(),
+            cancels: crate::cancel::Cancels::new(),
         }
     }
 
@@ -724,6 +735,10 @@ impl Api for Hub {
 
     fn trace(&self) -> Option<&crate::trace::TraceLog> {
         Some(&self.trace)
+    }
+
+    fn cancels(&self) -> Option<&crate::cancel::Cancels> {
+        Some(&self.cancels)
     }
 
     async fn caller_for_loopback(&self) -> Result<Option<Caller>> {
@@ -1224,6 +1239,12 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         )
         .await;
         return json_response(answer.status, &answer.body);
+    }
+    if path == CANCEL_PATH {
+        if method != "POST" {
+            return method_not_allowed("use POST to stop a turn");
+        }
+        return cancel_turn(state, raw, end, peer).await;
     }
     if let Some(name) = path.strip_prefix(WINDOW_PATH_PREFIX) {
         if method != "GET" {
@@ -2179,6 +2200,14 @@ async fn open_desktop(
 /// where the authority is a person's.
 pub const WINDOW_PATH_PREFIX: &str = "/window/";
 
+/// The one window write: the stop control while a turn is in flight.
+///
+/// It grants nothing and reaches no decision. It names a run, or the current one, and sets that
+/// turn's cooperative stop signal. The peer must be loopback and the hub must have an owner, so a
+/// machine with no owner yet cannot be told to stop work by a stranger. It is deliberately under
+/// the `/window/` prefix but matched before the read-only view, whose `GET` rule it does not obey.
+pub const CANCEL_PATH: &str = "/window/cancel";
+
 /// The route that changes what the installation calls itself.
 ///
 /// The name is drawn in a title and a navigation bar and nothing else: it grants no permission and
@@ -2186,6 +2215,73 @@ pub const WINDOW_PATH_PREFIX: &str = "/window/";
 /// yet has no session to check and an unowned installation should not be rechristened from another
 /// machine. The peer must be loopback, which is where the window that runs this hub already is.
 pub const RENAME_PATH: &str = "/rename";
+
+async fn cancel_turn<A: Api>(state: &A, raw: &[u8], end: usize, peer: SocketAddr) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "only the window on this machine can stop a turn",
+        );
+    }
+    // The owner is the authority here, not a key and not a bot token. A hub with no owner has no
+    // person the stop could be attributed to, and its answer is the same refusal the window's reads
+    // give. This route is not reachable as a tool: it is not in the catalogue and needs no key.
+    match state.caller_for_loopback().await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                ApiErrorCode::PolicyDenied,
+                "only the owner at this machine can stop a turn",
+            );
+        }
+        Err(error) => {
+            tracing::error!(%error, "cannot read the owner for a stop request");
+            return error_response(
+                ApiErrorCode::PolicyDenied,
+                "the owner could not be read, so the turn was not stopped",
+            );
+        }
+    }
+    let run_id = match stop_target(raw.get(end..).unwrap_or_default()) {
+        Ok(run_id) => run_id,
+        Err(message) => return error_response(ApiErrorCode::InvalidRequest, message),
+    };
+    let Some(cancels) = state.cancels() else {
+        return error_response(
+            ApiErrorCode::NotFound,
+            "this hub is not running a turn it can stop",
+        );
+    };
+    match cancels.cancel(run_id.as_deref()) {
+        Some(stopped) => json_response(200, &json!({ "cancelled": true, "run_id": stopped })),
+        None => error_response(
+            ApiErrorCode::NotFound,
+            match run_id {
+                Some(id) => format!("{id} is not a turn that is running"),
+                None => "no turn is running".to_owned(),
+            },
+        ),
+    }
+}
+
+/// Reads the optional run id from a stop request.
+///
+/// An empty body, or an empty `run_id`, means "the current turn": the window's normal call. A body
+/// that is not a JSON object with a string `run_id` is a mistake worth naming rather than a stop
+/// that silently lands on the wrong run.
+fn stop_target(body: &[u8]) -> std::result::Result<Option<String>, &'static str> {
+    if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "the stop request is not JSON")?;
+    match value.get("run_id") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(id)) if id.trim().is_empty() => Ok(None),
+        Some(serde_json::Value::String(id)) => Ok(Some(id.trim().to_owned())),
+        Some(_) => Err("run_id has to be a string"),
+    }
+}
 
 /// Answers the window's read-only view of one surface.
 ///
@@ -2195,7 +2291,8 @@ pub const RENAME_PATH: &str = "/rename";
 /// counted, which the admin surface cannot answer because it has no sessions. `trace` is the live
 /// run-event feed, which is process state rather than a store read; `?since=<id>` asks for the
 /// events after the last one the window drew. Nothing here writes: the admin surface's one write is
-/// not reachable through this prefix, and a `GET` is the only method the caller accepts.
+/// not reachable through this prefix, and a `GET` is the only method the caller accepts. The one
+/// write under `/window/` is [`CANCEL_PATH`], and it is matched before this read-only prefix.
 async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAddr) -> Response {
     if !peer.ip().is_loopback() {
         return error_response(
@@ -3401,6 +3498,10 @@ async fn tools_turn<A: Api>(
         trace: state
             .trace()
             .map(|log| crate::trace::TraceSink::new(log, &bot.name)),
+        // The stop control: a token this turn can be interrupted through, and the registry the
+        // window's `/window/cancel` write reads. The loop publishes the token under its run id.
+        cancel: state.cancels().map(|_| crate::cancel::Cancel::new()),
+        cancels: state.cancels(),
     };
     match tool_loop.run(messages).await {
         Ok(turn) => {
@@ -3437,7 +3538,15 @@ async fn tools_turn<A: Api>(
         Err(error) => {
             call.finish_without_report(pool, failure_status(&error))
                 .await;
-            Some(error_response(ApiErrorCode::PolicyDenied, error.message()))
+            // A stop is not a refusal: the client has to be able to tell the two apart, or a
+            // person who pressed Stop would be shown a policy message and a prompt removed from
+            // their conversation.
+            let code = if crate::cancel::is_cancelled(&error) {
+                ApiErrorCode::Cancelled
+            } else {
+                ApiErrorCode::PolicyDenied
+            };
+            Some(error_response(code, error.message()))
         }
     }
 }
@@ -5920,6 +6029,8 @@ mod tests {
         loopback: bool,
         /// The live feed, when a test reads the window's trace route.
         trace: Option<crate::trace::TraceLog>,
+        /// The stop registry, when a test calls the window's cancel route.
+        cancels: Option<crate::cancel::Cancels>,
     }
 
     /// A provider endpoint on loopback that [`crate::provider::call`] can reach.
@@ -5941,6 +6052,7 @@ mod tests {
                 project: None,
                 loopback: false,
                 trace: None,
+                cancels: None,
             }
         }
     }
@@ -6036,6 +6148,10 @@ mod tests {
                 usage,
                 model: "test-model".to_owned(),
             })
+        }
+
+        fn cancels(&self) -> Option<&crate::cancel::Cancels> {
+            self.cancels.as_ref()
         }
 
         fn model(&self) -> &str {
@@ -7774,6 +7890,7 @@ mod tests {
             project: None,
             loopback: false,
             trace: None,
+            cancels: None,
         });
         let options = Arc::new(canonical_options(Options::default()).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
@@ -8260,6 +8377,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_window_stops_the_current_turn_and_a_named_one() {
+        // The stop is a loopback write with no key and no tool: it reads the owner the window
+        // already is, and sets the token the loop published for the turn.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let cancels = crate::cancel::Cancels::new();
+        let token = crate::cancel::Cancel::new();
+        cancels.register("run-7", token.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = Fake::with_reply("unused");
+        state.pool = Some(store.pool().clone());
+        state.loopback = true;
+        state.cancels = Some(cancels);
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
+
+        // An empty body means the current turn.
+        let (status, body) = send(address, &head("POST", CANCEL_PATH, None, 0), b"").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["cancelled"], true);
+        assert_eq!(body["run_id"], "run-7");
+        assert!(token.is_cancelled());
+
+        // Naming the run that already ran is not a stop of the next one.
+        let unknown = br#"{"run_id":"nope"}"#;
+        let (status, body) = send(
+            address,
+            &head("POST", CANCEL_PATH, None, unknown.len()),
+            unknown,
+        )
+        .await;
+        assert_eq!(status, 404, "{body}");
+
+        // A read is not a stop.
+        let (status, body) = send(address, &head("GET", CANCEL_PATH, None, 0), b"").await;
+        assert_eq!(status, 405, "{body}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_window_stop_is_loopback_and_owner_only() {
+        // A remote peer is refused before the registry is read, and a hub with no owner has nobody
+        // whose stop could be attributed, so it is refused too.
+        let remote: SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let mut fake = Fake::with_reply("unused");
+        fake.cancels = Some(crate::cancel::Cancels::new());
+        let response = cancel_turn(&fake, b"", 0, remote).await;
+        assert_eq!(response.status, 403);
+
+        let response = cancel_turn(&fake, b"", 0, peer()).await;
+        assert_eq!(
+            response.status, 403,
+            "a hub with no owner cannot be stopped by a loopback peer"
+        );
+
+        // With an owner but no turn, the answer is that nothing is running.
+        let mut owned = Fake::with_reply("unused");
+        owned.loopback = true;
+        let response = cancel_turn(&owned, b"", 0, peer()).await;
+        assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn a_stop_target_is_the_current_turn_unless_a_run_is_named() {
+        assert_eq!(stop_target(b"").unwrap(), None);
+        assert_eq!(stop_target(b"  \r\n").unwrap(), None);
+        assert_eq!(stop_target(b"{}").unwrap(), None);
+        assert_eq!(
+            stop_target(br#"{"run_id":"run-3"}"#).unwrap(),
+            Some("run-3".to_owned())
+        );
+        assert_eq!(
+            stop_target(br#"{"run_id":"  "}"#).unwrap(),
+            None,
+            "an empty name means the current turn"
+        );
+        assert!(stop_target(b"not json").is_err());
+        assert!(stop_target(br#"{"run_id":3}"#).is_err());
+    }
+
+    #[tokio::test]
     async fn a_request_without_a_key_is_refused() {
         // The same refusal as before the loopback trust existed, because this fake has no owner
         // to attribute a local request to.
@@ -8506,6 +8707,7 @@ mod tests {
             project: None,
             loopback: false,
             trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -8977,6 +9179,7 @@ mod tests {
             project: None,
             loopback: false,
             trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9095,6 +9298,7 @@ mod tests {
             project: Some(project.to_owned()),
             loopback: false,
             trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9157,6 +9361,7 @@ mod tests {
             project: Some("acme".to_owned()),
             loopback: false,
             trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9352,6 +9557,7 @@ mod tests {
             project: None,
             loopback: false,
             trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9420,6 +9626,7 @@ mod tests {
             project: None,
             loopback: false,
             trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9648,6 +9855,7 @@ mod tests {
             project: None,
             loopback: false,
             trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9733,6 +9941,7 @@ mod tests {
             project: None,
             loopback: false,
             trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9784,6 +9993,7 @@ mod tests {
             project: None,
             loopback: false,
             trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -9829,6 +10039,7 @@ mod tests {
             project: None,
             loopback: false,
             trace: None,
+            cancels: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -10081,6 +10292,7 @@ mod tests {
             project: None,
             loopback: false,
             trace: None,
+            cancels: None,
         });
         let options = Options {
             ui_dir: None,
