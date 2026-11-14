@@ -336,6 +336,48 @@ mod gl {
                 let _ = surface.swap_buffers(context);
             }
         }
+        fn resized(&mut self, size: PhysicalSize<u32>) {
+            if let (Some(context), Some(surface)) = (self.context.as_ref(), self.surface.as_ref())
+                && let (Some(width), Some(height)) = (
+                    NonZeroU32::new(size.width.max(1)),
+                    NonZeroU32::new(size.height.max(1)),
+                )
+            {
+                surface.resize(context, width, height);
+            }
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+
+        fn mouse_input(&mut self, state: ElementState, button: MouseButton) {
+            if button == MouseButton::Left {
+                self.dragging = state == ElementState::Pressed;
+            }
+        }
+
+        fn cursor_moved(&mut self, position: winit::dpi::PhysicalPosition<f64>) {
+            if self.dragging {
+                self.yaw += (position.x - self.last.0) as f32 * 0.008;
+                self.pitch =
+                    (self.pitch + (position.y - self.last.1) as f32 * 0.006).clamp(-1.2, 1.2);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            self.last = (position.x, position.y);
+        }
+
+        fn wheel(&mut self, delta: MouseScrollDelta) {
+            let amount = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y,
+                MouseScrollDelta::PixelDelta(position) => position.y as f32 / 60.0,
+            };
+            self.distance = (self.distance - amount * 0.4).clamp(3.5, 11.0);
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
     }
 
     impl ApplicationHandler<UserEvent> for App {
@@ -378,46 +420,12 @@ mod gl {
             match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
                 WindowEvent::RedrawRequested => self.draw(),
-                WindowEvent::Resized(size) => {
-                    if let (Some(context), Some(surface)) =
-                        (self.context.as_ref(), self.surface.as_ref())
-                    {
-                        let width = NonZeroU32::new(size.width.max(1));
-                        let height = NonZeroU32::new(size.height.max(1));
-                        if let (Some(width), Some(height)) = (width, height) {
-                            surface.resize(context, width, height);
-                        }
-                    }
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
-                }
+                WindowEvent::Resized(size) => self.resized(size),
                 WindowEvent::MouseInput { state, button, .. } => {
-                    if button == MouseButton::Left {
-                        self.dragging = state == ElementState::Pressed;
-                    }
+                    self.mouse_input(state, button);
                 }
-                WindowEvent::CursorMoved { position, .. } => {
-                    if self.dragging {
-                        self.yaw += (position.x - self.last.0) as f32 * 0.008;
-                        self.pitch = (self.pitch + (position.y - self.last.1) as f32 * 0.006)
-                            .clamp(-1.2, 1.2);
-                        if let Some(window) = &self.window {
-                            window.request_redraw();
-                        }
-                    }
-                    self.last = (position.x, position.y);
-                }
-                WindowEvent::MouseWheel { delta, .. } => {
-                    let amount = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => y,
-                        MouseScrollDelta::PixelDelta(position) => position.y as f32 / 60.0,
-                    };
-                    self.distance = (self.distance - amount * 0.4).clamp(3.5, 11.0);
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
-                }
+                WindowEvent::CursorMoved { position, .. } => self.cursor_moved(position),
+                WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
                 WindowEvent::KeyboardInput { event, .. }
                     if event.state == ElementState::Pressed
                         && event.logical_key
