@@ -106,14 +106,17 @@ def gh(*args: str, check: bool = True) -> str:
 
 
 def already_open(marker: str) -> bool:
-    # The marker is a comment, so a search for it finds only issues this script wrote.
+    # Listing the label is more reliable than a text search for an HTML comment: the search index
+    # may tokenize the marker, while the body check is exact.
     found = gh(
         "issue",
         "list",
         "--state",
         "open",
-        "--search",
-        f'"{marker}"',
+        "--label",
+        LABEL,
+        "--limit",
+        "200",
         "--json",
         "body",
     )
