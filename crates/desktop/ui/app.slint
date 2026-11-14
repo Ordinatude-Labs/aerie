@@ -1967,6 +1967,10 @@ export component AppWindow inherits Window {
     // above. Disabling the broadcast revokes the TV token hub-side.
     callback management-dashboard-toggle(enabled: bool);
     callback management-broadcast-toggle(enabled: bool);
+    // Replace the TV token. A running broadcast process on this machine claims the new value from
+    // the hub, so the stream keeps serving without a restart; every other holder of the old token
+    // stops working.
+    callback management-broadcast-rotate();
 
     // The network, as Settings shows it: what is configured, this machine's name, and the code the
     // hub last issued (shown once, with its QR).
@@ -3377,6 +3381,22 @@ export component AppWindow inherits Window {
                                             color: #a3adbb;
                                             font-size: 11px;
                                             wrap: word-wrap;
+                                        }
+                                    }
+                                    if root.management-broadcast : HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Button {
+                                            text: "Rotate token";
+                                            clicked => { root.management-broadcast-rotate(); }
+                                        }
+                                        Text {
+                                            text: "The broadcast process on this machine claims the new token without a restart; every other copy of the old one stops working.";
+                                            color: #a3adbb;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
                                         }
                                     }
                                     if root.management-message != "" : Text {

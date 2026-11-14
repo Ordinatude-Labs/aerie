@@ -30,6 +30,16 @@ process without restarting it. Discovery, the lineup, and the guide also return 
 broadcast is off. No viewer means no encoder: MPEG-TS stops after the last client and the configured
 linger, and HLS stops after the last playlist or segment request.
 
+**Rotating the token.** Settings → Management → **Rotate token** mints a new value and revokes the
+old one, with the new value shown once like an enable. The running `aerie-broadcast` keeps serving:
+the first request whose token the hub refuses makes it claim the replacement on the loopback
+`POST /window/broadcast/rotate-claim`, proving itself with the old token, and then verify and hold
+the new one. Discovery, the lineup, and new streams carry the new token from then on; every other
+copy of the old token stops working, which is the point of a rotation. The claim is one-shot and
+expires after ten minutes, and a hub restart forgets an unclaimed rotation — the owner rotates
+again. A process started with the old token also finds the claim on startup, so it does not need a
+copy of the new value.
+
 The first slice uses **one** ffmpeg encoder: it writes HLS segments, and the HDHomeRun
 `/auto/v1` route tails those same segments as one continuous MPEG-TS stream. It does not start an
 OpenGL context and does not link ffmpeg.
@@ -40,8 +50,6 @@ already owned, the listener logs a sentence and manual IP entry still works. Set
 carries the broadcast address, saves it in the store, and **Check** reads `/health` for the bot
 count, TV viewers, HLS state, and ffmpeg version. The address is also written into discovery and
 the lineup.
-
-Remaining for later: rotating the token without restarting the process.
 
 ## What a viewer should be able to do
 
