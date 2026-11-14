@@ -121,6 +121,11 @@ The script uses the project key in `sonar-project.properties` and
 not. It creates issues under the `sonar` label and never writes a token or a
 source line into the issue.
 
+A token can be saved once at `~/.config/aerie/sonar-token` with mode `600`
+instead of exporting it for every run. `SONAR_TOKEN_FILE` names another path. The
+script reads that file only when `SONAR_TOKEN` is unset, and refuses a file that
+another user on the machine can read.
+
 **Timing:** filing stays an on-demand command until the release phase. Do not
 schedule it or add it to a workflow before then. At release, when the project has
 a gate that starts by itself, it can run after the Sonar scan.

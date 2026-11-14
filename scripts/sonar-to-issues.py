@@ -8,6 +8,9 @@ copy. The script reads the project key from `sonar-project.properties`.
 Usage:
     SONAR_TOKEN=... scripts/sonar-to-issues.py [--pr 74] [--dry-run]
 
+When `SONAR_TOKEN` is unset, the script reads `~/.config/aerie/sonar-token` (or the path in
+`SONAR_TOKEN_FILE`). That file must be readable only by the user: mode 600 on a POSIX system.
+
 `SONAR_HOST_URL` defaults to the project's server. `--pr` reads that pull request's analysis instead
 of the default branch. `gh` must be authenticated when issues are created; `--dry-run` only prints.
 """
@@ -26,6 +29,29 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HOST = "https://sonarqube.ordinatude.dev"
 LABEL = "sonar"
+TOKEN_FILE = Path(
+    os.environ.get(
+        "SONAR_TOKEN_FILE",
+        str(Path.home() / ".config" / "aerie" / "sonar-token"),
+    )
+)
+
+
+def token_from_file() -> str:
+    """Reads the saved token, refusing a file other users on the machine can read."""
+    try:
+        token = TOKEN_FILE.read_text().strip()
+    except OSError:
+        return ""
+    if os.name == "posix":
+        mode = TOKEN_FILE.stat().st_mode
+        if mode & 0o077:
+            print(
+                f"{TOKEN_FILE} is readable by other users; run chmod 600 on it",
+                file=sys.stderr,
+            )
+            return ""
+    return token
 
 
 def project_key() -> str:
@@ -118,7 +144,12 @@ def main() -> int:
 
     token = os.environ.get("SONAR_TOKEN", "").strip()
     if not token:
-        print("SONAR_TOKEN is not set", file=sys.stderr)
+        token = token_from_file()
+    if not token:
+        print(
+            f"SONAR_TOKEN is not set and {TOKEN_FILE} is missing or unusable",
+            file=sys.stderr,
+        )
         return 2
     host = os.environ.get("SONAR_HOST_URL", DEFAULT_HOST).rstrip("/")
     project = project_key()
