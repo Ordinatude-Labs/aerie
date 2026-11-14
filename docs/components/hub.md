@@ -281,6 +281,7 @@ four routes exist for it:
 | `/window/conversations/{id}` | `GET`, `POST` | Loopback only | One conversation's messages, or a title update |
 | `/window/conversations/{id}/messages` | `POST` | Loopback only | Append one `user` or `assistant` turn, or replace the newest answer with `"replace": true`; a failed turn is not stored |
 | `/providers` | `GET`, `POST` | Loopback only | The installation's model providers: what is stored, and one save that seals a key, moves an endpoint, fixes a model list, or turns a provider off (ADR 0037) |
+| `/providers/grants` | `GET`, `POST` | Loopback only | The owner's provider grants with their caps, expiry, and usage, and one change: `grant` (provider, team or member, models, purposes, caps, days) or `revoke` |
 | `/bots` | `GET`, `POST` | Loopback only | The personas: name, model (empty means the router chooses), instructions, and the switch. The first read creates the installation's own assistant |
 | `/teams` | `GET`, `POST` | Loopback only | The teams and who is in them, and one change: `create` (the slug comes from the name), `add-member` (by account name), or `remove-member`. An invitation stays on the command line, because it is an email |
 | `/vault` | `GET`, `POST` | Loopback only | What one bot may reach — its own vault, the installation's, and its teams' — and one change: `put` (sealed with the master key), `share` (a move that keeps the ciphertext), or `remove`. **No answer carries a value** (ADR 0038) |

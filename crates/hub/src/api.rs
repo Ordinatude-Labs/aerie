@@ -1296,6 +1296,18 @@ async fn provider_setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Opti
             .await,
         );
     }
+    if request.path == crate::provider_grants::PATH {
+        return Some(
+            provider_grants_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
     if request.path == crate::provider_config::KEYS_PATH {
         return Some(
             provider_keys_route(
@@ -3189,6 +3201,26 @@ async fn providers_route<A: Api>(
         Ok(answer) => json_response(answer.status, &answer.body),
         Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
     }
+}
+
+/// Answers the provider-grant route: what an owner has shared, and the changes to it.
+///
+/// Loopback only, like the provider page it extends: a grant is the owner allowing somebody to
+/// spend their provider, and a bot holding a key may not give itself one.
+async fn provider_grants_route<A: Api>(
+    state: &A,
+    method: &str,
+    raw: &[u8],
+    end: usize,
+    peer: SocketAddr,
+) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no providers");
+    };
+    let answer =
+        crate::provider_grants::answer(pool, method, raw.get(end..).unwrap_or_default(), peer)
+            .await;
+    json_response(answer.status, &answer.body)
 }
 
 /// Answers the provider key-pool route.
