@@ -1614,6 +1614,8 @@ export component AppWindow inherits Window {
     callback hub-open-conversation();
     callback hub-mode-changed(mode: string);
     callback hub-motion-toggle();
+    callback hub-gl-orbit();
+    in-out property <string> hub-gl-message: "";
     callback hub-orbit(dx: length, dy: length);
     callback hub-zoom(delta: length);
 
@@ -3492,6 +3494,8 @@ export component AppWindow inherits Window {
                 open-conversation => { root.hub-open-conversation(); }
                 mode-changed(mode) => { root.hub-mode-changed(mode); }
                 motion-toggle => { root.hub-motion-toggle(); }
+                gl-orbit => { root.hub-gl-orbit(); }
+                gl-message: root.hub-gl-message;
                 orbit(dx, dy) => { root.hub-orbit(dx, dy); }
                 zoom(delta) => { root.hub-zoom(delta); }
             }

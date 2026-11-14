@@ -152,6 +152,8 @@ export component HubView inherits Rectangle {
     callback open-conversation();
     callback mode-changed(mode: string);
     callback motion-toggle();
+    callback gl-orbit();
+    in property <string> gl-message;
     callback orbit(dx: length, dy: length);
     callback zoom(delta: length);
 
@@ -291,6 +293,10 @@ export component HubView inherits Rectangle {
                     on: root.motion;
                     width: 96px;
                     toggled => { root.motion-toggle(); }
+                }
+                if root.mode == "3d" : Button {
+                    text: "GL orbit";
+                    clicked => { root.gl-orbit(); }
                 }
             }
         }
@@ -867,6 +873,13 @@ export component HubView inherits Rectangle {
                 if root.dots-summary != "" : Text {
                     text: root.dots-summary;
                     color: #8fb7e8;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.gl-message != "" : Text {
+                    text: root.gl-message;
+                    color: #a3adbb;
                     font-size: 11px;
                     vertical-alignment: center;
                     overflow: elide;

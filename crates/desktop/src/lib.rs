@@ -8992,6 +8992,41 @@ fn wire_hub(
         move |delta| zoom_hub(weak.clone(), Arc::clone(&workspace), delta)
     });
 
+    window.on_hub_gl_orbit({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                window.set_hub_gl_message("the hub is not ready yet".into());
+                return;
+            }
+            let binary = std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(|parent| parent.join("aerie-orbit")));
+            let Some(binary) = binary.filter(|path| path.is_file()) else {
+                window.set_hub_gl_message(
+                    "this build has no GL orbit binary; build aerie-orbit with --features gl"
+                        .into(),
+                );
+                return;
+            };
+            match std::process::Command::new(binary)
+                .arg("--hub")
+                .arg(format!("http://{address}"))
+                .spawn()
+            {
+                Ok(_) => window.set_hub_gl_message("GL orbit opened in its own window".into()),
+                Err(error) => {
+                    window.set_hub_gl_message(format!("the GL orbit did not start: {error}").into())
+                }
+            }
+        }
+    });
+
     // A running call's badge has to move while it runs: the ledger is re-read every five seconds,
     // and only while the map is open. Finishing the call replaces the estimate in the same row, so
     // the next tick shows the provider's numbers.
