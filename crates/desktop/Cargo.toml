@@ -26,6 +26,10 @@ path = "src/main.rs"
 # and iOS have no such store.
 default = ["keystore"]
 keystore = ["aerie-store/keystore-secret-service", "aerie-hub/keystore-secret-service"]
+# The optional offscreen GL frame behind the hub's 3D orbit. Off by default: the shipped view is
+# drawn with Slint primitives and starts no graphics context. A runtime probe and a sentence keep a
+# machine without EGL on the software path.
+gl-orbit = ["dep:aerie-orbit"]
 
 [dependencies]
 aerie-core.workspace = true
@@ -73,6 +77,8 @@ qrcode = { version = "0.14", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 notify-rust = { version = "4", default-features = false, features = ["d"] }
 ksni = "0.3"
+# The offscreen GL frame for the optional 3D backdrop, behind `gl-orbit`.
+aerie-orbit = { path = "../orbit", optional = true, features = ["gl"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { version = "1.18", default-features = false, features = [

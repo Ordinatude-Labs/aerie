@@ -154,6 +154,11 @@ export component HubView inherits Rectangle {
     callback motion-toggle();
     callback gl-orbit();
     in property <string> gl-message;
+    // The optional offscreen GL frame, drawn behind the labels in 3D. `gl-drawn` is false in 2D,
+    // before the first frame, and in every build without the feature.
+    in property <image> gl-frame;
+    in property <bool> gl-active: false;
+    property <bool> gl-drawn: gl-active && self.mode == "3d" && self.gl-frame.width > 0;
     callback orbit(dx: length, dy: length);
     callback zoom(delta: length);
 
@@ -328,6 +333,17 @@ export component HubView inherits Rectangle {
                 opacity: 0.5;
             }
 
+            // The optional GL frame. It is the constellation the Slint labels name, rendered into a
+            // square texture and placed so its scene units and the map's `unit` agree.
+            Image {
+                visible: root.gl-drawn;
+                x: root.centre-x - root.unit * 1.5;
+                y: root.centre-y - root.unit * 1.5;
+                width: root.unit * 3;
+                height: root.unit * 3;
+                source: root.gl-frame;
+            }
+
             // The drag surface is the whole map. Node touch areas are drawn later and win the hit.
             drag-area := TouchArea {
                 width: parent.width;
@@ -358,6 +374,7 @@ export component HubView inherits Rectangle {
 
             // Edges first, so every node sits on top of its own line.
             for edge in root.edges : Path {
+                visible: !root.gl-drawn;
                 x: root.centre-x - root.unit;
                 y: root.centre-y - root.unit;
                 width: root.unit * 2;
@@ -424,6 +441,7 @@ export component HubView inherits Rectangle {
                     opacity: node.opacity;
 
                     Rectangle {
+                        visible: !root.gl-drawn;
                         x: 80px - node.radius * root.unit * 1.9;
                         y: 42px - node.radius * root.unit * 1.9;
                         width: node.radius * root.unit * 3.8;
@@ -433,6 +451,7 @@ export component HubView inherits Rectangle {
                         opacity: 0.08 + (root.live && root.motion ? 0.06 * Math.sin(root.pulse * 6.283 * 1rad) : 0);
                     }
                     Rectangle {
+                        visible: !root.gl-drawn;
                         x: 80px - node.radius * root.unit * 1.55;
                         y: 42px - node.radius * root.unit * 1.55;
                         width: node.radius * root.unit * 3.1;
@@ -443,6 +462,7 @@ export component HubView inherits Rectangle {
                         opacity: 0.35;
                     }
                     Rectangle {
+                        visible: !root.gl-drawn;
                         x: 80px - node.radius * root.unit;
                         y: 42px - node.radius * root.unit;
                         width: node.radius * root.unit * 2;
@@ -453,6 +473,7 @@ export component HubView inherits Rectangle {
                         border-color: #8fb7e8;
                     }
                     Rectangle {
+                        visible: !root.gl-drawn;
                         x: 80px - node.radius * root.unit * 0.46;
                         y: 42px - node.radius * root.unit * 0.46;
                         width: node.radius * root.unit * 0.92;
@@ -494,7 +515,7 @@ export component HubView inherits Rectangle {
 
                     // A selected or hovered bot lifts, which is the only motion on the map.
                     Rectangle {
-                        visible: node.selected;
+                        visible: node.selected && !root.gl-drawn;
                         x: 80px - node.radius * root.unit * 1.7;
                         y: 42px - node.radius * root.unit * 1.7;
                         width: node.radius * root.unit * 3.4;
@@ -504,6 +525,7 @@ export component HubView inherits Rectangle {
                         opacity: 0.16 + (root.live && root.motion && node.selected ? 0.08 * Math.sin(root.pulse * 6.283 * 1rad) : 0);
                     }
                     Rectangle {
+                        visible: !root.gl-drawn;
                         x: 80px - node.radius * root.unit * 1.25;
                         y: 42px - node.radius * root.unit * 1.25;
                         width: node.radius * root.unit * 2.5;
@@ -513,6 +535,7 @@ export component HubView inherits Rectangle {
                         border-color: node.accent;
                     }
                     Image {
+                        visible: !root.gl-drawn;
                         source: node.icon;
                         x: 80px - node.radius * root.unit * 0.8;
                         y: 42px - node.radius * root.unit * 1.2;
@@ -561,6 +584,7 @@ export component HubView inherits Rectangle {
                     opacity: node.opacity;
 
                     Path {
+                        visible: !root.gl-drawn;
                         x: 80px - node.radius * root.unit;
                         y: 42px - node.radius * root.unit;
                         width: node.radius * root.unit * 2;
