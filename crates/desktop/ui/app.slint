@@ -1616,6 +1616,10 @@ export component AppWindow inherits Window {
     callback hub-motion-toggle();
     callback hub-gl-orbit();
     in-out property <string> hub-gl-message: "";
+    // The optional GL backdrop: the frame the offscreen renderer produced and whether the map is
+    // drawing it. Off is the shipped software view, and the properties stay empty then.
+    in-out property <image> hub-gl-frame;
+    in-out property <bool> hub-gl-active: false;
     callback hub-orbit(dx: length, dy: length);
     callback hub-zoom(delta: length);
 
@@ -3521,6 +3525,8 @@ export component AppWindow inherits Window {
                 motion-toggle => { root.hub-motion-toggle(); }
                 gl-orbit => { root.hub-gl-orbit(); }
                 gl-message: root.hub-gl-message;
+                gl-frame: root.hub-gl-frame;
+                gl-active: root.hub-gl-active;
                 orbit(dx, dy) => { root.hub-orbit(dx, dy); }
                 zoom(delta) => { root.hub-zoom(delta); }
             }

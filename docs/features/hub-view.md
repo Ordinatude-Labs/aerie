@@ -72,8 +72,8 @@ action. The terminal must not invent a command.
 
 The hub view must not become the reason a laptop cannot run a local model.
 
-- **No context at startup.** The window starts in 2D. A GL/wgpu device, framebuffer, or shader
-  compilation happens only when 3D is chosen.
+- **No context at startup.** The window starts in 2D. A GL context, framebuffer, or shader
+  compilation happens only when the person asks for the GL backdrop, and never in a default build.
 - **Stop when not visible.** Switching to 2D, closing the view, hiding the window, or locking the
   session stops the frame loop and releases the surface.
 - **30 fps cap, not 60.** The scene is a map, not a game. A 30 fps cap halves the cost and is enough
@@ -107,8 +107,26 @@ The hub view must not become the reason a laptop cannot run a local model.
   ```
 
   The first GL slice draws the constellation, not the labels and terminal cards; those stay in the
-  desktop's software view. A texture copied into the Slint surface is the next integration step.
-  The screenshot is [here](../architecture/assets/hub-orbit-gl.png).
+  desktop's software view. The screenshot is [here](../architecture/assets/hub-orbit-gl.png).
+
+  **The texture slice, as built:** the desktop can now render the frame in-process behind a cargo
+  feature, `gl-orbit` (`cargo build -p aerie-desktop --features gl-orbit`). `crates/orbit` is a
+  library and its binary; the library's offscreen renderer makes a surfaceless context with glutin
+  on EGL, draws the same nodes and edges into a 512-pixel square texture, reads it back, and the
+  window draws it as the map's backdrop with `slint::Image::from_rgba8`. The Slint labels, terminal
+  cards, selection, focus, and inspector stay on top, and the software node bodies and edges are
+  hidden while the frame is shown, so nothing is drawn twice. The frame covers `centre ± 1.5` scene
+  units, which is the same geometry the labels use; a node's label cannot drift from its point.
+
+  The feature is off by default, and a runtime probe means a machine without EGL gets one sentence
+  and the software view. It renders no window and runs no loop: a frame is asked for only when the
+  scene or the camera changed, so an idle map draws nothing and the 30 fps cap does not apply to it.
+  A build without the feature keeps the separate-window button it had.
+
+  What remains unverified on this branch: the desktop side has no test that compares the frame with
+  the labels on a person's screen. The renderer's read-back and size are tested, and the feature
+  compiles and its context starts under Mesa here, but the visual check on a real GPU and the
+  Windows/macOS path are still to do.
 
 ## Interaction
 

@@ -107,6 +107,7 @@ dependencies = [
  "aerie-core",
  "aerie-hub",
  "aerie-llm",
+ "aerie-orbit",
  "aerie-store",
  "ksni",
  "notify-rust",

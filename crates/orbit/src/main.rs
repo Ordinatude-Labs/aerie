@@ -61,6 +61,8 @@ mod gl {
     use std::time::Duration;
 
     use aerie_hub::http::{Limits, Target, exchange, get_request};
+    use aerie_orbit::scene::Bot;
+    use aerie_orbit::view::{as_bytes, line, project, vertex};
     use glow::HasContext;
     use glutin::config::ConfigTemplateBuilder;
     use glutin::context::{ContextAttributesBuilder, PossiblyCurrentContext};
@@ -89,13 +91,6 @@ mod gl {
 
     pub enum UserEvent {
         Scene(Vec<Bot>),
-    }
-
-    #[derive(Clone, Debug)]
-    pub struct Bot {
-        name: String,
-        color: [f32; 3],
-        enabled: bool,
     }
 
     fn poll(hub: String, proxy: EventLoopProxy<UserEvent>) {
@@ -133,34 +128,7 @@ mod gl {
             return Err(format!("the hub answered {}", answer.status).into());
         }
         let value: serde_json::Value = serde_json::from_slice(&answer.body)?;
-        let bots = value["bots"]
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .map(|row| Bot {
-                        name: row["name"].as_str().unwrap_or_default().to_owned(),
-                        color: parse_colour(row["color"].as_str().unwrap_or_default()),
-                        enabled: row["enabled"].as_bool().unwrap_or(true),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(bots)
-    }
-
-    fn parse_colour(value: &str) -> [f32; 3] {
-        let value = value.trim().strip_prefix('#').unwrap_or(value);
-        if value.len() == 6 {
-            let red = u8::from_str_radix(&value[0..2], 16).unwrap_or(91);
-            let green = u8::from_str_radix(&value[2..4], 16).unwrap_or(110);
-            let blue = u8::from_str_radix(&value[4..6], 16).unwrap_or(165);
-            return [
-                f32::from(red) / 255.0,
-                f32::from(green) / 255.0,
-                f32::from(blue) / 255.0,
-            ];
-        }
-        [0.36, 0.43, 0.65]
+        Ok(aerie_orbit::scene::parse_bots(&value))
     }
 
     struct GlState {
@@ -438,82 +406,13 @@ mod gl {
         }
     }
 
-    #[derive(Clone, Copy)]
-    struct Point {
-        x: f32,
-        y: f32,
-        size: f32,
-    }
-
-    fn project(x: f32, y: f32, z: f32, yaw: f32, pitch: f32, distance: f32) -> Point {
-        let (sin_yaw, cos_yaw) = yaw.sin_cos();
-        let (sin_pitch, cos_pitch) = pitch.sin_cos();
-        let x1 = x * cos_yaw + z * sin_yaw;
-        let z1 = -x * sin_yaw + z * cos_yaw;
-        let y1 = y * cos_pitch - z1 * sin_pitch;
-        let z2 = y * sin_pitch + z1 * cos_pitch;
-        let depth = (z2 + distance).max(0.2);
-        let scale = 1.7 / depth;
-        Point {
-            x: x1 * scale,
-            y: y1 * scale,
-            size: (0.32 * scale * 120.0).clamp(6.0, 40.0),
-        }
-    }
-
-    fn vertex(point: Point, colour: [f32; 3], alpha: f32, size: f32) -> [f32; 7] {
-        [
-            point.x, point.y, colour[0], colour[1], colour[2], alpha, size,
-        ]
-    }
-
-    fn line(from: Point, to: Point, colour: [f32; 4]) -> [f32; 14] {
-        [
-            from.x, from.y, colour[0], colour[1], colour[2], colour[3], 0.0, to.x, to.y, colour[0],
-            colour[1], colour[2], colour[3], 0.0,
-        ]
-    }
-
-    fn as_bytes(values: &[f32]) -> &[u8] {
-        unsafe {
-            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
-        }
-    }
-
     unsafe fn shader(gl: &glow::Context) -> Result<GlState, Box<dyn Error>> {
         let program = gl.create_program()?;
-        let vertex = compile(
-            gl,
-            glow::VERTEX_SHADER,
-            "#version 330 core
-             layout(location=0) in vec2 a_pos;
-             layout(location=1) in vec3 a_color;
-             layout(location=2) in float a_alpha;
-             layout(location=3) in float a_size;
-             out vec3 v_color;
-             out float v_alpha;
-             void main() {
-                 gl_Position = vec4(a_pos, 0.0, 1.0);
-                 gl_PointSize = a_size;
-                 v_color = a_color;
-                 v_alpha = a_alpha;
-             }",
-        )?;
+        let vertex = compile(gl, glow::VERTEX_SHADER, aerie_orbit::view::VERTEX_SHADER)?;
         let fragment = compile(
             gl,
             glow::FRAGMENT_SHADER,
-            "#version 330 core
-             in vec3 v_color;
-             in float v_alpha;
-             uniform int u_points;
-             out vec4 f_color;
-             void main() {
-                 if (u_points == 1) {
-                     vec2 c = gl_PointCoord * 2.0 - 1.0;
-                     if (dot(c, c) > 1.0) { discard; }
-                 }
-                 f_color = vec4(v_color, v_alpha);
-             }",
+            aerie_orbit::view::FRAGMENT_SHADER,
         )?;
         gl.attach_shader(program, vertex);
         gl.attach_shader(program, fragment);

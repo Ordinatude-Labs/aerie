@@ -19,6 +19,8 @@ pub mod agent;
 pub mod attach;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod conversation;
+#[cfg(all(feature = "gl-orbit", target_os = "linux"))]
+mod gl_orbit;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod hub;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -240,6 +242,10 @@ struct Workspace {
     shared_version: i64,
     /// The hub view's own state: the mode, the camera, and the selected node.
     hub: HubState,
+    /// The optional offscreen GL frame's worker. `None` until the person asks for it; the field
+    /// does not exist in a build without the feature.
+    #[cfg(all(feature = "gl-orbit", target_os = "linux"))]
+    gl: Option<gl_orbit::GlOrbit>,
     /// The last recent-mailbox read, for the Messages tab. It is recent traffic rather than one
     /// mailbox so a thread with two bots reads in both directions.
     mailbox: Vec<hub::MessageInfo>,
@@ -5601,6 +5607,38 @@ fn hub_metric(node: &hub_view::NodeData) -> String {
     parts.join(" · ")
 }
 
+/// The machines on the map: this window's own machine, then the tailnet's.
+fn hub_client_data(machines: &[MachineRow], machine_line: &str) -> Vec<hub_view::NodeData> {
+    // The local machine is always on the map: it is where this window runs, even when the tailnet
+    // has not been asked for anything.
+    let mut client_data = vec![hub_view::client_node(
+        "machine-this",
+        "This machine",
+        if machine_line.is_empty() {
+            "the window's own machine"
+        } else {
+            machine_line
+        },
+        "local",
+        "machine",
+    )];
+    for machine in machines {
+        let name = if machine.name.is_empty() {
+            machine.fqdn.to_string()
+        } else {
+            machine.name.to_string()
+        };
+        client_data.push(hub_view::client_node(
+            &format!("client-{}", machine.node),
+            &name,
+            &machine.detail,
+            "reachable",
+            "client",
+        ));
+    }
+    client_data
+}
+
 fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let machines: Vec<MachineRow> = window.get_machines().iter().collect();
     let address = window.get_hub_loopback().to_string();
@@ -5633,34 +5671,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         )
     };
 
-    // The local machine is always on the map: it is where this window runs, even when the tailnet
-    // has not been asked for anything.
-    let mut client_data = vec![hub_view::client_node(
-        "machine-this",
-        "This machine",
-        if machine_line.is_empty() {
-            "the window's own machine"
-        } else {
-            &machine_line
-        },
-        "local",
-        "machine",
-    )];
-    for machine in &machines {
-        let name = if machine.name.is_empty() {
-            machine.fqdn.to_string()
-        } else {
-            machine.name.to_string()
-        };
-        client_data.push(hub_view::client_node(
-            &format!("client-{}", machine.node),
-            &name,
-            &machine.detail,
-            "reachable",
-            "client",
-        ));
-    }
-
+    let client_data = hub_client_data(&machines, &machine_line);
     let map = hub_view::layout(&mode, bots.len(), client_data.len());
     let mut data: Vec<(hub_view::NodeData, hub_view::Vec3)> =
         Vec::with_capacity(1 + bots.len() + client_data.len());
@@ -5794,6 +5805,16 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_hub_selected_has_command(selected_data.has_command);
     window.set_hub_selected_bot(selected_data.bot_index);
     window.set_hub_selected_calls(selected_data.calls);
+    // The GL backdrop is drawn from the same projected nodes and edges the labels use, so a drag
+    // asks for one frame and the labels never drift from the frame. Nothing is asked for while the
+    // view is 2D or the frame is off.
+    #[cfg(all(feature = "gl-orbit", target_os = "linux"))]
+    {
+        let worker = workspace.lock().expect("the workspace lock").gl.clone();
+        if let Some(worker) = worker {
+            gl_orbit::request(window, &worker);
+        }
+    }
 }
 
 /// Applies the manager's usage to one bot node: its hourly total, or its running calls.
@@ -9210,33 +9231,41 @@ fn wire_hub(
     window.on_hub_gl_orbit({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
         move || {
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                window.set_hub_gl_message("the hub is not ready yet".into());
-                return;
-            }
-            let binary = std::env::current_exe()
-                .ok()
-                .and_then(|path| path.parent().map(|parent| parent.join("aerie-orbit")));
-            let Some(binary) = binary.filter(|path| path.is_file()) else {
-                window.set_hub_gl_message(
-                    "this build has no GL orbit binary; build aerie-orbit with --features gl"
-                        .into(),
-                );
-                return;
-            };
-            match std::process::Command::new(binary)
-                .arg("--hub")
-                .arg(format!("http://{address}"))
-                .spawn()
+            let _ = (&slot, &workspace);
+            #[cfg(all(feature = "gl-orbit", target_os = "linux"))]
             {
-                Ok(_) => window.set_hub_gl_message("GL orbit opened in its own window".into()),
-                Err(error) => {
-                    window.set_hub_gl_message(format!("the GL orbit did not start: {error}").into())
+                gl_orbit::toggle(&window, &workspace);
+            }
+            #[cfg(not(all(feature = "gl-orbit", target_os = "linux")))]
+            {
+                let address = slot.lock().expect("the address lock").address.clone();
+                if address.is_empty() {
+                    window.set_hub_gl_message("the hub is not ready yet".into());
+                    return;
+                }
+                let binary = std::env::current_exe()
+                    .ok()
+                    .and_then(|path| path.parent().map(|parent| parent.join("aerie-orbit")));
+                let Some(binary) = binary.filter(|path| path.is_file()) else {
+                    window.set_hub_gl_message(
+                        "this build has no GL orbit binary; build aerie-orbit with --features gl"
+                            .into(),
+                    );
+                    return;
+                };
+                match std::process::Command::new(binary)
+                    .arg("--hub")
+                    .arg(format!("http://{address}"))
+                    .spawn()
+                {
+                    Ok(_) => window.set_hub_gl_message("GL orbit opened in its own window".into()),
+                    Err(error) => window
+                        .set_hub_gl_message(format!("the GL orbit did not start: {error}").into()),
                 }
             }
         }
