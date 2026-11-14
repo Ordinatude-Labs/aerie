@@ -105,6 +105,8 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 Branch scans run on demand only and pull-request scans run automatically.
 `scripts/check.sh` is the authoritative gate on this machine until the release
 phase; see [CONTRIBUTING.md](../../CONTRIBUTING.md#continuous-integration).
+Sonar findings are filed by hand with `scripts/sonar-to-issues.py`; that stays on
+demand until the release phase and is not scheduled or wired into a workflow yet.
 
 The running record of what the build proved is plan
 [7.49](../plan/implementation-plan.md#749-findings-from-the-phase-1-build).
