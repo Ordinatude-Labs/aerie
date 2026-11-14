@@ -50,6 +50,27 @@ pub struct Step {
     pub decision: String,
 }
 
+/// Where the newest answer starts: the first call or reply after the last question.
+///
+/// A retry asks the question again and shows the new answer in place of the
+/// old one. Both the request and the transcript cut here: what is re-sent is
+/// the conversation up to the question, and what is replaced is everything the
+/// answer added. A conversation that ends on a question with no answer has
+/// nothing to replace, so this is its length.
+#[must_use]
+pub fn last_answer_start(messages: &[ChatMessage]) -> usize {
+    let mut start = messages.len();
+    while start > 0 {
+        let role = messages[start - 1].role;
+        if role == "assistant" || role == CALL_ROLE {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
 /// Turns a call into the text its message carries.
 ///
 /// JSON rather than prose because the row can be drawn two ways — clipped and whole — and a message
@@ -432,5 +453,27 @@ mod tests {
         let history = [said("assistant", "the artefact is clean")];
         let drawn = rows_named(&history, "Reviewer", &none(), &none());
         assert_eq!(drawn[0].role, "Reviewer");
+    }
+
+    #[test]
+    fn a_retry_replaces_the_calls_and_the_answer_after_the_question() {
+        let history = [
+            said("user", "what failed?"),
+            step("run", "cargo test", "allowed"),
+            said("assistant", "two tests"),
+        ];
+        assert_eq!(last_answer_start(&history), 1);
+
+        // A conversation with a second question has a second answer to replace,
+        // and the first one stays where it is.
+        let mut history = history.to_vec();
+        history.push(said("user", "and then?"));
+        history.push(said("assistant", "one test"));
+        assert_eq!(last_answer_start(&history), 4);
+
+        // A question waiting for its answer has nothing to replace.
+        let waiting = [said("user", "what failed?")];
+        assert_eq!(last_answer_start(&waiting), 1);
+        assert_eq!(last_answer_start(&[]), 0);
     }
 }

@@ -279,7 +279,7 @@ four routes exist for it:
 | `/window/{surface}` | `GET` | Loopback only | `status`, `secrets`, `teams`, `approvals`, `persist`, `notifications` — reads, and only reads (ADR 0032) |
 | `/window/conversations` | `GET`, `POST` | Loopback only | The owner's stored conversations: a bounded list for one `bot`, or a new conversation |
 | `/window/conversations/{id}` | `GET`, `POST` | Loopback only | One conversation's messages, or a title update |
-| `/window/conversations/{id}/messages` | `POST` | Loopback only | Append one `user` or `assistant` turn; a failed turn is not stored |
+| `/window/conversations/{id}/messages` | `POST` | Loopback only | Append one `user` or `assistant` turn, or replace the newest answer with `"replace": true`; a failed turn is not stored |
 | `/providers` | `GET`, `POST` | Loopback only | The installation's model providers: what is stored, and one save that seals a key, moves an endpoint, fixes a model list, or turns a provider off (ADR 0037) |
 | `/bots` | `GET`, `POST` | Loopback only | The personas: name, model (empty means the router chooses), instructions, and the switch. The first read creates the installation's own assistant |
 | `/teams` | `GET`, `POST` | Loopback only | The teams and who is in them, and one change: `create` (the slug comes from the name), `add-member` (by account name), or `remove-member`. An invitation stays on the command line, because it is an email |

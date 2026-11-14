@@ -192,7 +192,7 @@ whole review is closed.
 | Settings width and Back to chat | Done (drawer still Phase C) |
 | Empty state and elapsed run line | Done |
 | Audit-backed run trace | Done (tool calls only; the event stream is Phase D) |
-| New conversation, history, Stop/retry | New conversation, history, and Stop/cancel landed; retry next |
+| New conversation, history, Stop/retry | New conversation, history, Stop/cancel, and Retry landed |
 | Settings drawer, context tabs | Next |
 | Bot-to-bot thread, live trace, event stream | Phase D |
 
@@ -222,8 +222,14 @@ Landed:
   `/window/audit` rows. A live node marks the turn, a tool appears after it finishes, and the answer
   replaces the live node when the turn ends. Nothing is invented. This is a bridge to the event
   stream, not the final live trace: there are no model tokens and no `started` event.
+- A finished answer can be **retried**. The control appears under the transcript only when the turn
+  is idle and the transcript ends on an answer; the retry re-sends the conversation up to that
+  question, with the same words and the same attached file contents, and the new answer takes the
+  old one's place in the window and in the stored conversation
+  (`POST /window/conversations/<id>/messages` with `"replace": true`). A failed retry keeps the
+  answer it was replacing, so the person never loses a reply to a second attempt.
 
-Not landed: retry, a reply action in the bot thread, per-person/team roles, the optional ffmpeg
+Not landed: a reply action in the bot thread, per-person/team roles, the optional ffmpeg
 broadcast, and the visual-token unification. Persisted conversation history and New conversation
 landed; the history list draws the selected bot's stored conversations and restores the newest on
 open. Stop/cancel landed as cooperative cancellation at loop boundaries and an aborted in-flight
@@ -243,6 +249,7 @@ tool call already running cannot be killed, only the next one prevented.
 | Usage running rows and run history | Landed: running row at start, finish in place; `/window/runs`; queue/approval counts in overview |
 | Manage dashboard UI | Landed: Overview, Costs, Team, Runs, range control, agent table, active calls, queue/approvals |
 | Persisted conversations | Landed: New, History, restored latest, stored turns; tool steps remain transcript-only |
+| Retry an answer | Landed: Retry under an idle transcript that ends on an answer; re-asks the same words and attached file contents, replaces the answer in the transcript and in the stored conversation, and a failed retry keeps the answer it replaced |
 | Bot thread and map dots | Landed: thread grouped by `thread_id`, sender/recipient/kind/origin, handoff capsule; dots for the last 20 s |
 | Broadcast token UX | Backend and one-time message; scope control and ffmpeg stream remain |
 | Settings drawer and Context tabs | Landed: section navigation, Context tabs, Management switches wired to the hub |

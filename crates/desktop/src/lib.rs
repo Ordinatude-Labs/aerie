@@ -160,6 +160,17 @@ impl Default for HubState {
     }
 }
 
+/// The last request one transcript sent, kept for a retry.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Debug, Default)]
+struct LastRequest {
+    /// The words the person typed, without the attachment note the transcript shows.
+    text: String,
+    /// The files the message carried, with their contents. They are not re-read from disk: a file
+    /// that changed since the first attempt would make the retry answer a different question.
+    files: Vec<attach::Attachment>,
+}
+
 /// What the window holds between clicks: the bots it lists, the one the conversation is held with,
 /// the files the composer carries, and the models the picker offers.
 ///
@@ -186,6 +197,10 @@ struct Workspace {
     /// persona: switching to look at another one must not send the first one's
     /// turns to the second.
     histories: std::collections::BTreeMap<String, Vec<hub::ChatMessage>>,
+    /// The last request each transcript sent: the words the person typed and the files the composer
+    /// carried, before the attachment note was folded in. A retry asks exactly what was asked, so a
+    /// file is not silently dropped from the second attempt.
+    last_requests: std::collections::BTreeMap<String, LastRequest>,
     /// The stored conversation the window is in, per bot name. Empty or absent
     /// means the transcript has not been stored yet.
     current: std::collections::BTreeMap<String, String>,
@@ -1303,6 +1318,7 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
     wire_chat_chat_history_toggle(window, slot, workspace);
     wire_chat_chat_history_chosen(window, slot, workspace);
     wire_chat_chat_stop(window, slot, workspace);
+    wire_chat_chat_retry(window, slot, workspace);
 }
 
 #[allow(unused_variables)]
@@ -1521,6 +1537,104 @@ fn stop_chat(weak: slint::Weak<AppWindow>, address: String) {
     });
 }
 
+/// Wires the retry of the last answer.
+#[allow(unused_variables)]
+fn wire_chat_chat_retry(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_chat_retry({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            retry_chat(
+                window,
+                weak.clone(),
+                Arc::clone(&slot),
+                Arc::clone(&workspace),
+            );
+        }
+    });
+}
+
+/// Asks the last question again, in place of the answer the transcript ends on.
+///
+/// A retry is a replacement, not a second question: the conversation is re-sent up to the question,
+/// and the new answer takes the old one's place in the window and in the hub. A turn that is still
+/// running, a transcript that does not end on an answer, and a request whose words were never kept
+/// all do nothing rather than invent a retry.
+fn retry_chat(
+    window: AppWindow,
+    weak: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Embedded>>,
+    workspace: Arc<Mutex<Workspace>>,
+) {
+    if window.get_chat_busy() {
+        return;
+    }
+    let bot = {
+        let state = workspace.lock().expect("the workspace lock");
+        conversation_name(&state)
+    };
+    let address = slot.lock().expect("the address lock").address.clone();
+    let (key, request, stored, model, instructions) = {
+        let state = workspace.lock().expect("the workspace lock");
+        let key = history_key(&state, &bot);
+        let answered = state.histories.get(&key).is_some_and(|history| {
+            history
+                .last()
+                .is_some_and(|message| message.role == "assistant")
+        });
+        if !answered {
+            return;
+        }
+        let Some(request) = state.last_requests.get(&key).cloned() else {
+            return;
+        };
+        let stored = state.current.get(&bot).filter(|id| !id.is_empty()).cloned();
+        let model = window
+            .get_chat_model()
+            .try_into()
+            .ok()
+            .and_then(|index: usize| state.models.get(index).cloned())
+            .filter(|name| name != AUTO_LABEL);
+        let instructions = state
+            .bots
+            .get(state.selected)
+            .map(|bot| bot.instructions.trim().to_owned())
+            .filter(|instructions| !instructions.is_empty());
+        (key, request, stored, model, instructions)
+    };
+    begin_chat_turn(
+        &window,
+        ChatTurn {
+            weak,
+            slot,
+            workspace,
+            address,
+            conversation: Arc::new(format!(
+                "window-{:x}-{}",
+                std::process::id(),
+                bot.replace(' ', "-")
+            )),
+            files: request.files,
+            model,
+            bot,
+            stored,
+            shown: request.text.clone(),
+            text: request.text,
+            key,
+            instructions,
+            retry: true,
+        },
+    );
+}
+
 fn send_chat(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -1593,6 +1707,15 @@ fn send_chat(
     {
         let mut state = workspace.lock().expect("the workspace lock");
         state.files.clear();
+        // What a retry asks is what was asked, not the transcript's rendering of it: the words and
+        // the files, kept before the attachment note was folded into the visible message.
+        state.last_requests.insert(
+            key.clone(),
+            LastRequest {
+                text: text.clone(),
+                files: files.clone(),
+            },
+        );
         state
             .histories
             .entry(key.clone())
@@ -1602,12 +1725,38 @@ fn send_chat(
                 content: shown.clone(),
             });
     }
+    begin_chat_turn(
+        &window,
+        ChatTurn {
+            weak,
+            slot,
+            workspace,
+            address,
+            conversation,
+            files,
+            model,
+            bot,
+            stored,
+            shown,
+            text,
+            key,
+            instructions,
+            retry: false,
+        },
+    );
+}
+
+/// Starts one turn: clears the composer, marks the window busy, and opens the trace.
+///
+/// A send and a retry both come through here, so the run line, the busy slot, and the trace are the
+/// same for the answer that is asked twice as for the question that was typed.
+fn begin_chat_turn(window: &AppWindow, turn: ChatTurn) {
     window.set_chat_prompt(slint::SharedString::default());
     window.set_chat_message(slint::SharedString::default());
     window.set_chat_busy(true);
     window.set_chat_elapsed(0);
-    paint_chat(&window, &workspace);
-    paint_context(&window, &workspace);
+    paint_chat(window, &turn.workspace);
+    paint_context(window, &turn.workspace);
     window.set_chat_files(slint::ModelRc::new(slint::VecModel::from(Vec::<
         AttachedFile,
     >::new())));
@@ -1617,11 +1766,11 @@ fn send_chat(
     // highest row already present is the line between "before this turn" and "part of it". A failed
     // read leaves a baseline of zero; the trace is then only the prompt and the answer, never a
     // guess.
-    let baseline = block_on(hub::audit(&address))
+    let baseline = block_on(hub::audit(&turn.address))
         .map(|events| events.iter().map(|event| event.id).max().unwrap_or(0))
         .unwrap_or(0);
     {
-        let mut state = workspace.lock().expect("the workspace lock");
+        let mut state = turn.workspace.lock().expect("the workspace lock");
         state.trace.clear();
         state.trace_running = true;
         state.trace_baseline = baseline;
@@ -1629,33 +1778,18 @@ fn send_chat(
         state.trace.push(TraceStep {
             id: 0,
             label: "You".to_owned(),
-            detail: text.clone(),
+            detail: turn.text.clone(),
             state: "done".to_owned(),
         });
         state.trace.push(TraceStep {
             id: 0,
-            label: bot.clone(),
+            label: turn.bot.clone(),
             detail: "working".to_owned(),
             state: "live".to_owned(),
         });
     }
-    paint_trace(&window, &workspace);
-    spawn_trace_poll(&window, address.clone(), Arc::clone(&workspace));
-    let turn = ChatTurn {
-        weak,
-        slot,
-        workspace,
-        address,
-        conversation,
-        files,
-        model,
-        bot,
-        stored,
-        shown,
-        text,
-        key,
-        instructions,
-    };
+    paint_trace(window, &turn.workspace);
+    spawn_trace_poll(window, turn.address.clone(), Arc::clone(&turn.workspace));
     std::thread::spawn(move || run_chat_turn(turn));
 }
 
@@ -1674,6 +1808,8 @@ struct ChatTurn {
     text: String,
     key: String,
     instructions: Option<String>,
+    /// Ask again and replace the answer this transcript ends on, instead of adding a turn.
+    retry: bool,
 }
 
 /// Queues one message behind a running reply.
@@ -1727,9 +1863,17 @@ fn run_chat_turn(turn: ChatTurn) {
     // of its own turn. Sending it again would tell the model twice, and the second telling would be
     // in a role the provider does not accept.
     messages.retain(|message| message.role != transcript::CALL_ROLE);
+    // A retry asks the same question, so the answer being replaced is not part of the request: the
+    // model would otherwise read its own last reply and refine it instead of answering again.
+    let sent = if turn.retry {
+        messages.truncate(transcript::last_answer_start(&messages));
+        messages
+    } else {
+        messages
+    };
     let outcome = block_on(hub::chat_with(
         &turn.address,
-        &messages,
+        &sent,
         &turn.files,
         turn.model.as_deref(),
         &turn.bot,
@@ -1737,7 +1881,24 @@ fn run_chat_turn(turn: ChatTurn) {
     // A finished exchange is the stored turn, and only a finished one. A provider failure leaves
     // nothing here to be read back as an answer the model never gave.
     if let (Ok(reply), Some(id)) = (&outcome, turn.stored.as_deref()) {
-        if let Err(error) = block_on(hub::append_turn(&turn.address, id, "user", &turn.shown)) {
+        if turn.retry {
+            // The stored answer takes the new one's place. A conversation whose answer the hub no
+            // longer has is appended to rather than left without the reply the person can see.
+            let replaced = block_on(hub::replace_last_answer(&turn.address, id, &reply.content))
+                .unwrap_or(false);
+            if !replaced
+                && let Err(error) = block_on(hub::append_turn(
+                    &turn.address,
+                    id,
+                    "assistant",
+                    &reply.content,
+                ))
+            {
+                tracing::warn!(%error, "cannot store the reply");
+            }
+        } else if let Err(error) =
+            block_on(hub::append_turn(&turn.address, id, "user", &turn.shown))
+        {
             tracing::warn!(%error, "cannot store the question");
         } else if let Err(error) = block_on(hub::append_turn(
             &turn.address,
@@ -1764,69 +1925,114 @@ fn apply_chat_turn(
     outcome: std::result::Result<hub::Reply, aerie_core::AerieError>,
 ) {
     let end = turn_end(&outcome);
-    {
-        let mut state = turn.workspace.lock().expect("the workspace lock");
-        let history = state.histories.entry(turn.key).or_default();
-        match &outcome {
-            // The reply is part of the conversation, so the next prompt sends what the provider just
-            // said as well as what the person did.
-            Ok(reply) => {
-                // What it did goes into the transcript **before** what it said, in the order it
-                // happened: a person reading a conversation should see the work and then the answer.
-                for call in &reply.calls {
-                    // The whole step, not a line: the row can be drawn folded or whole, and a line
-                    // cut here could never be opened again.
-                    history.push(hub::ChatMessage {
-                        role: transcript::CALL_ROLE,
-                        content: transcript::encode(&transcript::Step {
-                            tool: call.tool.clone(),
-                            action: call.action.clone(),
-                            decision: call.decision.clone(),
-                        }),
-                    });
-                }
+    record_finished_turn(&turn.workspace, &turn.key, turn.retry, end, &outcome);
+    window.set_chat_busy(false);
+    finish_trace(&turn.workspace, &turn.bot, end);
+    paint_trace(window, &turn.workspace);
+    show_turn_end(window, &turn, end, &outcome);
+    paint_chat(window, &turn.workspace);
+    paint_context(window, &turn.workspace);
+    // The queue is drained one message at a time, in order, so a person who sent three things sees
+    // three answers rather than one that addressed all of them. A **stopped** turn drains nothing:
+    // the person asked for silence, and sending the next waiting message on their behalf would undo
+    // the stop. A finished turn keeps the stored conversation it belongs to.
+    if end != TurnEnd::Stopped {
+        drain_queue(
+            window,
+            &turn.slot,
+            &turn.conversation,
+            &turn.workspace,
+            turn.stored.clone(),
+            turn.bot.clone(),
+        );
+    }
+}
+
+/// Applies what a finished turn said to the transcript it belongs to.
+fn record_finished_turn(
+    workspace: &Arc<Mutex<Workspace>>,
+    key: &str,
+    retry: bool,
+    end: TurnEnd,
+    outcome: &std::result::Result<hub::Reply, aerie_core::AerieError>,
+) {
+    let mut state = workspace.lock().expect("the workspace lock");
+    let history = state.histories.entry(key.to_owned()).or_default();
+    match outcome {
+        // The reply is part of the conversation, so the next prompt sends what the provider just
+        // said as well as what the person did.
+        Ok(reply) => {
+            // A retry replaces the answer the transcript ends on; everything the old answer added —
+            // its calls and its words — goes, and the new answer takes its place.
+            if retry {
+                let start = transcript::last_answer_start(history);
+                history.truncate(start);
+            }
+            // What it did goes into the transcript **before** what it said, in the order it
+            // happened: a person reading a conversation should see the work and then the answer.
+            for call in &reply.calls {
+                // The whole step, not a line: the row can be drawn folded or whole, and a line cut
+                // here could never be opened again.
                 history.push(hub::ChatMessage {
-                    role: "assistant",
-                    content: reply.content.clone(),
+                    role: transcript::CALL_ROLE,
+                    content: transcript::encode(&transcript::Step {
+                        tool: call.tool.clone(),
+                        action: call.action.clone(),
+                        decision: call.decision.clone(),
+                    }),
                 });
             }
-            // A refusal is not a turn: the question leaves the transcript so the conversation is not
-            // advanced by an error. A **stop** is different: the person did ask, so the prompt stays
-            // visible and no assistant reply is invented for it.
-            Err(_) => {
-                if end != TurnEnd::Stopped {
-                    history.pop();
-                }
+            history.push(hub::ChatMessage {
+                role: "assistant",
+                content: reply.content.clone(),
+            });
+        }
+        // A refusal is not a turn: the question leaves the transcript so the conversation is not
+        // advanced by an error. A **stop** is different: the person did ask, so the prompt stays
+        // visible and no assistant reply is invented for it. A failed retry keeps the answer it was
+        // replacing, because the person can still read it.
+        Err(_) => {
+            if !retry && end != TurnEnd::Stopped {
+                history.pop();
             }
         }
     }
-    window.set_chat_busy(false);
+}
+
+/// Ends the run trace with the word the turn ended on.
+fn finish_trace(workspace: &Arc<Mutex<Workspace>>, bot: &str, end: TurnEnd) {
+    let mut state = workspace.lock().expect("the workspace lock");
+    state.trace_running = false;
+    let (detail, state_word) = match end {
+        TurnEnd::Replied => ("reply received".to_owned(), "done"),
+        TurnEnd::Stopped => ("stopped by you".to_owned(), "cancelled"),
+        TurnEnd::Failed => ("the reply did not arrive".to_owned(), "failed"),
+    };
+    if let Some(step) = state
+        .trace
+        .iter_mut()
+        .rev()
+        .find(|step| step.state == "live")
     {
-        let mut state = turn.workspace.lock().expect("the workspace lock");
-        state.trace_running = false;
-        let (detail, state_word) = match end {
-            TurnEnd::Replied => ("reply received".to_owned(), "done"),
-            TurnEnd::Stopped => ("stopped by you".to_owned(), "cancelled"),
-            TurnEnd::Failed => ("the reply did not arrive".to_owned(), "failed"),
-        };
-        if let Some(step) = state
-            .trace
-            .iter_mut()
-            .rev()
-            .find(|step| step.state == "live")
-        {
-            step.detail = detail;
-            step.state = state_word.to_owned();
-        } else {
-            state.trace.push(TraceStep {
-                id: 0,
-                label: turn.bot.clone(),
-                detail,
-                state: state_word.to_owned(),
-            });
-        }
+        step.detail = detail;
+        step.state = state_word.to_owned();
+    } else {
+        state.trace.push(TraceStep {
+            id: 0,
+            label: bot.to_owned(),
+            detail,
+            state: state_word.to_owned(),
+        });
     }
-    paint_trace(window, &turn.workspace);
+}
+
+/// Says what the end of the turn means in the composer's message slot.
+fn show_turn_end(
+    window: &AppWindow,
+    turn: &ChatTurn,
+    end: TurnEnd,
+    outcome: &std::result::Result<hub::Reply, aerie_core::AerieError>,
+) {
     match end {
         TurnEnd::Stopped => {
             // One line, in the composer's message slot. The prompt is already in the transcript, so
@@ -1845,28 +2051,12 @@ fn apply_chat_turn(
             );
         }
         TurnEnd::Failed => {
-            if let Err(error) = &outcome {
+            if let Err(error) = outcome {
                 window.set_chat_message(error.message().into());
                 window.set_chat_prompt(turn.text.clone().into());
             }
         }
         TurnEnd::Replied => {}
-    }
-    paint_chat(window, &turn.workspace);
-    paint_context(window, &turn.workspace);
-    // The queue is drained one message at a time, in order, so a person who sent three things sees
-    // three answers rather than one that addressed all of them. A **stopped** turn drains nothing:
-    // the person asked for silence, and sending the next waiting message on their behalf would undo
-    // the stop. A finished turn keeps the stored conversation it belongs to.
-    if end != TurnEnd::Stopped {
-        drain_queue(
-            window,
-            &turn.slot,
-            &turn.conversation,
-            &turn.workspace,
-            turn.stored.clone(),
-            turn.bot.clone(),
-        );
     }
 }
 
@@ -2139,8 +2329,20 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 .collect()
         })
         .unwrap_or_default();
+    // Retry is offered only where it is a replacement: an idle turn, no sentence in the composer's
+    // message slot, and a transcript that ends on an answer to a question this window still holds.
+    // A stopped turn ends on its question, and a failed one has already put it back in the box.
+    let retry = !window.get_chat_busy()
+        && window.get_chat_message().is_empty()
+        && state.histories.get(&key).is_some_and(|history| {
+            history
+                .last()
+                .is_some_and(|message| message.role == "assistant")
+        })
+        && state.last_requests.contains_key(&key);
     drop(state);
     window.set_chat_title(title.into());
+    window.set_chat_retry_available(retry);
     window.set_chat_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     // A new transcript row is a new terminal line if the map is open.
     if window.get_hub_open() {

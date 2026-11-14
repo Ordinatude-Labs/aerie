@@ -1196,9 +1196,35 @@ pub async fn conversation(address: &str, id: &str) -> Result<StoredConversation>
 ///
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn append_turn(address: &str, id: &str, role: &str, content: &str) -> Result<()> {
+    post_turn(address, id, false, role, content).await?;
+    Ok(())
+}
+
+/// Replaces the newest stored answer with another one.
+///
+/// The window's retry asks the same question again and shows the new answer where the old one was,
+/// so the stored conversation stays what the person read. Returns `false` when the conversation had
+/// no answer to replace, which the caller turns into an append rather than a lost reply.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn replace_last_answer(address: &str, id: &str, content: &str) -> Result<bool> {
+    let answer = post_turn(address, id, true, "assistant", content).await?;
+    Ok(answer["replaced"].as_bool().unwrap_or(false))
+}
+
+/// Writes one turn, or the replacement of the newest answer, and returns the hub's answer.
+async fn post_turn(
+    address: &str,
+    id: &str,
+    replace: bool,
+    role: &str,
+    content: &str,
+) -> Result<serde_json::Value> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("{}{id}/messages", aerie_hub::conversations::ITEM_PREFIX);
-    let body = serde_json::json!({ "role": role, "content": content });
+    let body = serde_json::json!({ "role": role, "content": content, "replace": replace });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the turn: {e}")))?;
     let request = aerie_hub::http::post_request(&target, &path, &[], "application/json", &bytes)?;
@@ -1207,7 +1233,8 @@ pub async fn append_turn(address: &str, id: &str, role: &str, content: &str) -> 
     if answer.status != 200 {
         return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
     }
-    Ok(())
+    serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the stored turn: {e}")))
 }
 
 /// The first-run answers, as the window collected them.
