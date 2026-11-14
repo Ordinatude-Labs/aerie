@@ -38,6 +38,8 @@ pub const DEFAULT_HUB: &str = "http://127.0.0.1:8787";
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:7090";
 /// The path the hub answers a broadcast token check on.
 const VERIFY_PATH: &str = "/window/broadcast/verify";
+/// The path the hub hands a rotated token to this process on.
+const CLAIM_PATH: &str = "/window/broadcast/rotate-claim";
 
 /// Everything the process needs to start.
 #[derive(Clone, Debug)]
@@ -86,6 +88,9 @@ impl Config {
 pub(crate) struct State {
     pub(crate) config: Config,
     hub: Target,
+    /// The token the hub currently accepts. It starts as the configured one and is replaced when
+    /// the owner rotates it, so the process keeps serving without a restart.
+    token: Mutex<String>,
     scene: Mutex<Scene>,
     pub(crate) ts: TsEncoder,
     pub(crate) hls: HlsEncoder,
@@ -109,9 +114,11 @@ pub(crate) struct HlsEncoder {
 impl State {
     fn new(config: Config, hub: Target) -> Self {
         let (tx, _) = tokio::sync::broadcast::channel(32);
+        let token = Mutex::new(config.token.clone());
         Self {
             config,
             hub,
+            token,
             scene: Mutex::new(Scene::default()),
             ts: TsEncoder {
                 running: AtomicBool::new(false),
@@ -126,6 +133,74 @@ impl State {
             },
             ffmpeg: ffmpeg_version(),
         }
+    }
+
+    /// The token this process presents to the hub.
+    fn token(&self) -> String {
+        match self.token.lock() {
+            Ok(token) => token.clone(),
+            Err(error) => error.into_inner().clone(),
+        }
+    }
+
+    /// Holds a token that replaced the one this process started with.
+    fn hold(&self, token: &str) {
+        match self.token.lock() {
+            Ok(mut current) => *current = token.to_owned(),
+            Err(error) => *error.into_inner() = token.to_owned(),
+        }
+    }
+
+    /// Whether the hub accepts this process's token, claiming a rotation when it no longer does.
+    ///
+    /// A refusal is the hub saying the token was revoked or rotated. An unreachable hub is neither,
+    /// so the process keeps the token it has and tries again on the next request.
+    async fn enabled(&self) -> bool {
+        let token = self.token();
+        match self.verify(&token).await {
+            Ok(true) => true,
+            Ok(false) => {
+                if self.adopt_rotation(&token).await {
+                    return true;
+                }
+                // A concurrent request may have claimed the replacement a moment
+                // before this one; the claim is one-shot, so the loser reads the
+                // token the winner already holds rather than reporting the
+                // broadcast off.
+                let held = self.token();
+                held != token && self.verify(&held).await.unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Asks the hub for the token that replaced this one and holds it once the hub accepts it.
+    ///
+    /// The old token is the proof: the hub hands the replacement only to the process the rotation
+    /// displaced, on loopback, once, and within its claim window.
+    async fn adopt_rotation(&self, previous: &str) -> bool {
+        let Ok(body) = serde_json::to_vec(&serde_json::json!({"token": previous})) else {
+            return false;
+        };
+        let Ok(answer) = self.post_json(CLAIM_PATH, &body).await else {
+            return false;
+        };
+        if answer.get("claimed").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        let Some(token) = answer
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+        else {
+            return false;
+        };
+        if !self.verify(token).await.unwrap_or(false) {
+            return false;
+        }
+        self.hold(token);
+        info!("the broadcast token was rotated; the new one is in use");
+        true
     }
 
     async fn verify(&self, token: &str) -> Result<bool> {
@@ -175,7 +250,8 @@ impl State {
 pub async fn run(config: Config) -> Result<()> {
     let hub = parse_hub(&config.hub)?;
     let state = Arc::new(State::new(config, hub));
-    if !state.verify(&state.config.token).await? {
+    let initial = state.token();
+    if !state.verify(&initial).await? && !state.adopt_rotation(&initial).await {
         return Err(AerieError::PolicyDenied(
             "the broadcast token is not accepted; enable the broadcast in Settings → Management and use the token it shows once".to_owned(),
         ));
@@ -359,20 +435,21 @@ enum Response {
 }
 
 async fn route(state: &Arc<State>, request: &Request) -> Response {
-    let enabled = state.verify(&state.config.token).await.unwrap_or(false);
+    let enabled = state.enabled().await;
     if request.path != "/health" && !enabled {
         // Disabling the broadcast revokes this process's token; discovery and the tuner disappear
         // with it, not only the stream.
         return text(404, "the broadcast is off");
     }
     let base = base_url(state, request);
+    let token = state.token();
     match request.path.as_str() {
         "/discover.json" => json(
             200,
             hdhr::discover(&base, env!("CARGO_PKG_VERSION")).to_string(),
         ),
         "/lineup_status.json" => json(200, hdhr::lineup_status().to_string()),
-        "/lineup.json" => json(200, hdhr::lineup(&base, &state.config.token).to_string()),
+        "/lineup.json" => json(200, hdhr::lineup(&base, &token).to_string()),
         "/device.xml" => Response::Text {
             status: 200,
             body: hdhr::device_xml(&base).into_bytes(),
@@ -387,7 +464,7 @@ async fn route(state: &Arc<State>, request: &Request) -> Response {
             200,
             serde_json::json!({
                 "process": "aerie-broadcast",
-                "enabled": state.verify(&state.config.token).await.unwrap_or(false),
+                "enabled": enabled,
                 "ffmpeg": state.ffmpeg.clone(),
                 "bots": state.snapshot().map(|scene| scene.bots.len()).unwrap_or(0),
                 "ts_viewers": state.ts.viewers.load(Ordering::SeqCst),
@@ -706,6 +783,17 @@ mod tests {
             headers: Vec::new(),
         };
         assert_eq!(request.token().as_deref(), Some("aerie-broadcast-abc"));
+    }
+
+    #[test]
+    fn a_rotated_token_replaces_the_one_the_process_started_with() {
+        let state = State::new(
+            Config::new("aerie-broadcast-old"),
+            parse_hub("127.0.0.1:8787").unwrap(),
+        );
+        assert_eq!(state.token(), "aerie-broadcast-old");
+        state.hold("aerie-broadcast-new");
+        assert_eq!(state.token(), "aerie-broadcast-new");
     }
 
     #[test]

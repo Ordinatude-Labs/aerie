@@ -8933,6 +8933,19 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
             );
         }
     });
+    window.on_management_broadcast_rotate({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move || {
+            submit_management(
+                weak.clone(),
+                Arc::clone(&slot),
+                "broadcast-rotate",
+                None,
+                true,
+            );
+        }
+    });
     wire_management_url(window, slot);
 
     window.on_management_broadcast_check({

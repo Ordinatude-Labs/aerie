@@ -11,6 +11,7 @@
 //! are built.
 
 use std::net::SocketAddr;
+use std::sync::Mutex;
 
 use aerie_core::AerieError;
 use aerie_openai_api::{ApiError, ApiErrorCode};
@@ -24,6 +25,34 @@ pub const PATH: &str = "/window/management";
 
 /// The loopback path a broadcast process asks to validate a TV token.
 pub const VERIFY_PATH: &str = "/window/broadcast/verify";
+
+/// The loopback path a broadcast process claims a just-rotated token on.
+pub const CLAIM_PATH: &str = "/window/broadcast/rotate-claim";
+
+/// How long a rotated token waits for the broadcast process on this machine.
+///
+/// The window is short on purpose: rotation is a revocation, and a value that
+/// hangs around in memory is a value that can be taken. It is also long enough
+/// for a process that is only touched when a viewer asks for the lineup.
+const CLAIM_WINDOW_SECS: i64 = 600;
+
+/// The plaintext of a rotation, held in memory only until the process claims it.
+///
+/// It is never written to the store: the stored value is the new token's hash.
+/// A hub that restarts before the claim forgets the rotation; the owner rotates
+/// again and the process that still holds the old token picks up the new one.
+static PENDING_ROTATION: Mutex<Option<PendingRotation>> = Mutex::new(None);
+
+/// One rotation waiting for the broadcast process.
+struct PendingRotation {
+    /// The hash of the token the rotation revoked. The claimant proves it is the
+    /// process that held that token by presenting it.
+    previous_hash: String,
+    /// The new token, still in plaintext.
+    token: String,
+    /// When the claim stops being accepted.
+    expires_at: i64,
+}
 
 /// Answers one read or one change.
 ///
@@ -138,6 +167,7 @@ async fn change(pool: &AnyPool, headers: &[&str], body: &[u8]) -> HttpAnswer {
     .await
     {
         Ok(changed) => {
+            remember_rotation(action, &changed);
             with_broadcast_url(
                 pool,
                 snapshot(&changed.settings, changed.broadcast_token.as_deref()),
@@ -145,6 +175,92 @@ async fn change(pool: &AnyPool, headers: &[&str], body: &[u8]) -> HttpAnswer {
             .await
         }
         Err(error) => store_refusal(&error),
+    }
+}
+
+/// Keeps a rotation's plaintext for the broadcast process, and drops one that a
+/// later switch made moot.
+fn remember_rotation(action: Action, changed: &aerie_store::management::Changed) {
+    let pending = match action {
+        Action::BroadcastRotate => changed
+            .previous_token_hash
+            .as_ref()
+            .zip(changed.broadcast_token.as_ref())
+            .map(|(previous_hash, token)| PendingRotation {
+                previous_hash: previous_hash.clone(),
+                token: token.clone(),
+                expires_at: aerie_core::now_unix() + CLAIM_WINDOW_SECS,
+            }),
+        // Turning the broadcast on or off replaces the secret by itself: an
+        // older rotation is no longer the token the process should hold.
+        Action::BroadcastOn | Action::BroadcastOff => None,
+        Action::DashboardOn | Action::DashboardOff => return,
+    };
+    match PENDING_ROTATION.lock() {
+        Ok(mut slot) => *slot = pending,
+        Err(error) => {
+            // The lock is poisoned only by a panic while holding it, and a
+            // rotation that cannot be remembered is not worth crashing over.
+            let mut slot = error.into_inner();
+            *slot = pending;
+        }
+    }
+}
+
+/// Answers the broadcast process's claim on a rotated token.
+///
+/// The caller proves it is the process the rotation replaced by presenting the
+/// old token. Only a loopback peer may ask, the same rule the verify route
+/// follows: a leaked token used from the network has no route here. The claim
+/// is one-shot and expires; afterward the new token is only in the process that
+/// claimed it and as a hash in the store.
+pub fn claim(peer: SocketAddr, body: &[u8]) -> HttpAnswer {
+    if !peer.ip().is_loopback() {
+        return refusal(
+            ApiErrorCode::PolicyDenied,
+            "a rotated broadcast token is claimed by the process on the machine the hub runs on",
+        );
+    }
+    #[derive(serde::Deserialize)]
+    struct Request {
+        token: String,
+    }
+    let Ok(request) = serde_json::from_slice::<Request>(body) else {
+        return refusal(
+            ApiErrorCode::InvalidRequest,
+            "the body is not a broadcast token claim",
+        );
+    };
+    let now = aerie_core::now_unix();
+    let mut slot = match PENDING_ROTATION.lock() {
+        Ok(slot) => slot,
+        Err(error) => error.into_inner(),
+    };
+    let Some(pending) = slot.as_ref() else {
+        return HttpAnswer {
+            status: 200,
+            body: serde_json::json!({"claimed": false}),
+        };
+    };
+    if now > pending.expires_at {
+        *slot = None;
+        return HttpAnswer {
+            status: 200,
+            body: serde_json::json!({"claimed": false, "reason": "the rotation expired"}),
+        };
+    }
+    let presented = aerie_store::api_keys::hash_token(&request.token);
+    if presented != pending.previous_hash {
+        return HttpAnswer {
+            status: 200,
+            body: serde_json::json!({"claimed": false}),
+        };
+    }
+    let token = pending.token.clone();
+    *slot = None;
+    HttpAnswer {
+        status: 200,
+        body: serde_json::json!({"claimed": true, "token": token}),
     }
 }
 
@@ -257,6 +373,16 @@ mod tests {
         answer(store.pool(), method, &[], body.as_bytes(), peer(address)).await
     }
 
+    /// The rotation handoff is one slot for the whole hub process, so the tests
+    /// that move the broadcast token take turns: a parallel test's `broadcast-on`
+    /// or `broadcast-off` would otherwise clear a rotation between its write and
+    /// its claim.
+    static BROADCAST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn broadcast_lock() -> tokio::sync::MutexGuard<'static, ()> {
+        BROADCAST_LOCK.lock().await
+    }
+
     #[tokio::test]
     async fn a_fresh_installation_reads_as_off() {
         let store = store_with_owner().await;
@@ -295,6 +421,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_broadcast_token_comes_back_once_and_never_on_a_read() {
+        let _guard = broadcast_lock().await;
         let store = store_with_owner().await;
         let answer = send(
             &store,
@@ -348,12 +475,11 @@ mod tests {
             let answer = send(&store, method, r#"{"action":"dashboard-on"}"#, REMOTE).await;
             assert_eq!(answer.status, 403, "{method}: {:?}", answer.body);
         }
-        assert_eq!(
-            aerie_store::management::read(store.pool())
+        assert!(
+            !aerie_store::management::read(store.pool())
                 .await
                 .unwrap()
-                .dashboard_enabled,
-            false
+                .dashboard_enabled
         );
         store.close().await;
     }
@@ -417,6 +543,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_broadcast_process_checks_a_token_on_loopback_only() {
+        let _guard = broadcast_lock().await;
         let store = store_with_owner().await;
         let enabled = send(&store, "POST", r#"{"action":"broadcast-on"}"#, LOOPBACK).await;
         let token = enabled.body["broadcast_token"]
@@ -432,6 +559,57 @@ mod tests {
         assert_eq!(answer.body["valid"], false);
         let remote = verify(store.pool(), peer(REMOTE), &body).await;
         assert_eq!(remote.status, 403);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_rotated_token_is_claimed_once_by_the_broadcast_process() {
+        let _guard = broadcast_lock().await;
+        let store = store_with_owner().await;
+        let enabled = send(&store, "POST", r#"{"action":"broadcast-on"}"#, LOOPBACK).await;
+        let old = enabled.body["broadcast_token"]
+            .as_str()
+            .expect("a token")
+            .to_owned();
+
+        let rotated = send(&store, "POST", r#"{"action":"broadcast-rotate"}"#, LOOPBACK).await;
+        assert_eq!(rotated.status, 200, "{:?}", rotated.body);
+        let new = rotated.body["broadcast_token"]
+            .as_str()
+            .expect("the rotation returns the new token")
+            .to_owned();
+        assert_ne!(new, old);
+
+        // The old token is revoked the moment the rotation lands.
+        let old_body = serde_json::to_vec(&serde_json::json!({"token": old})).unwrap();
+        assert_eq!(
+            verify(store.pool(), peer(LOOPBACK), &old_body).await.body["valid"],
+            false
+        );
+
+        // A process that does not hold the old token cannot claim the new one,
+        // and a remote peer has no route at all.
+        let wrong =
+            serde_json::to_vec(&serde_json::json!({"token": "aerie-broadcast-other"})).unwrap();
+        assert_eq!(claim(peer(LOOPBACK), &wrong).body["claimed"], false);
+        assert_eq!(claim(peer(REMOTE), &old_body).status, 403);
+
+        // The process that does hold it gets the new value once.
+        let claimed = claim(peer(LOOPBACK), &old_body);
+        assert_eq!(claimed.status, 200, "{:?}", claimed.body);
+        assert_eq!(claimed.body["claimed"], true);
+        assert_eq!(claimed.body["token"], new);
+        assert_eq!(claim(peer(LOOPBACK), &old_body).body["claimed"], false);
+
+        // And the claimed value is the one the hub accepts.
+        let new_body = serde_json::to_vec(&serde_json::json!({"token": new})).unwrap();
+        assert_eq!(
+            verify(store.pool(), peer(LOOPBACK), &new_body).await.body["valid"],
+            true
+        );
+        // The card never showed the old value again.
+        let read = send(&store, "GET", "", LOOPBACK).await;
+        assert!(read.body.get("broadcast_token").is_none());
         store.close().await;
     }
 

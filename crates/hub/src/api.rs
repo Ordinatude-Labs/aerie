@@ -1415,6 +1415,18 @@ async fn window_control_route<A: Api>(state: &A, request: &Incoming<'_>) -> Opti
         }
         return Some(cancel_turn(state, request.raw, request.end, request.peer).await);
     }
+    if request.path == crate::management::CLAIM_PATH {
+        if request.method != "POST" {
+            return Some(method_not_allowed(
+                "use POST to claim a rotated broadcast token",
+            ));
+        }
+        let answer = crate::management::claim(
+            request.peer,
+            request.raw.get(request.end..).unwrap_or_default(),
+        );
+        return Some(json_response(answer.status, &answer.body));
+    }
     if request.path == crate::management::VERIFY_PATH {
         if request.method != "POST" {
             return Some(method_not_allowed("use POST to check a broadcast token"));

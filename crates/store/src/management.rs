@@ -104,6 +104,10 @@ pub enum Action {
     BroadcastOn,
     /// Stop the broadcast and revoke its token.
     BroadcastOff,
+    /// Replace the broadcast token, revoking the old one. The broadcast
+    /// process on this machine claims the new value from the hub, so the
+    /// stream keeps running without a restart.
+    BroadcastRotate,
 }
 
 impl Action {
@@ -115,6 +119,7 @@ impl Action {
             Self::DashboardOff => "dashboard-off",
             Self::BroadcastOn => "broadcast-on",
             Self::BroadcastOff => "broadcast-off",
+            Self::BroadcastRotate => "broadcast-rotate",
         }
     }
 
@@ -123,16 +128,17 @@ impl Action {
     /// # Errors
     ///
     /// Returns [`AerieError::Invalid`] for an unknown action, with a sentence
-    /// naming the four this build accepts.
+    /// naming the five this build accepts.
     pub fn parse(text: &str) -> Result<Self> {
         match text.trim() {
             "dashboard-on" => Ok(Self::DashboardOn),
             "dashboard-off" => Ok(Self::DashboardOff),
             "broadcast-on" => Ok(Self::BroadcastOn),
             "broadcast-off" => Ok(Self::BroadcastOff),
+            "broadcast-rotate" => Ok(Self::BroadcastRotate),
             other => Err(AerieError::Invalid(format!(
                 "the management action {other:?} is not one this build knows; use \
-                 dashboard-on, dashboard-off, broadcast-on, or broadcast-off"
+                 dashboard-on, dashboard-off, broadcast-on, broadcast-off, or broadcast-rotate"
             ))),
         }
     }
@@ -143,8 +149,13 @@ impl Action {
 pub struct Changed {
     /// The settings after the change.
     pub settings: Settings,
-    /// The plaintext broadcast token, only on the enable that minted it.
+    /// The plaintext broadcast token, only on the enable that minted it or the
+    /// rotation that replaced one.
     pub broadcast_token: Option<String>,
+    /// The hash of the token a rotation revoked, so the hub can recognise the
+    /// broadcast process that still holds it. The plaintext old token is never
+    /// stored, and neither is this after the claim window.
+    pub previous_token_hash: Option<String>,
 }
 
 fn settings_from_row(row: &sqlx::any::AnyRow) -> Result<Settings> {
@@ -190,7 +201,9 @@ pub async fn read(pool: &AnyPool) -> Result<Settings> {
 ///
 /// Enabling the broadcast mints a token only when none is stored. Enabling it
 /// again keeps the existing token, because a second enable is not a second
-/// secret; the owner disables it first to revoke one.
+/// secret; the owner disables it first to revoke one. Rotating replaces the
+/// stored hash with a new token's, and the answer carries the hash of the token
+/// it revoked so the hub can recognise the process that still holds it.
 ///
 /// # Errors
 ///
@@ -246,50 +259,50 @@ pub async fn change(
     };
     let current_scope = Scope::parse(&row.try_get::<String, _>("broadcast_scope")?)?;
     let stored_hash: String = row.try_get("broadcast_token_hash")?;
+    let dashboard_now = crate::pool::read_flag(&row, "dashboard_enabled")?;
+    let enabled_now = crate::pool::read_flag(&row, "broadcast_enabled")?;
     let next_scope = match scope {
         Some(text) => Scope::parse(text)?,
         None => current_scope,
     };
     let now = now_unix();
 
-    let (dashboard_enabled, broadcast_enabled, token_hash, broadcast_token) = match action {
-        Action::DashboardOn => (
-            true,
-            crate::pool::read_flag(&row, "broadcast_enabled")?,
-            stored_hash,
-            None,
-        ),
-        Action::DashboardOff => (
-            false,
-            crate::pool::read_flag(&row, "broadcast_enabled")?,
-            stored_hash,
-            None,
-        ),
-        Action::BroadcastOn => {
-            // `None` on a second enable: the token that already exists is the
-            // token, and minting another would leave the first unrevoked and
-            // unreturned.
-            let token = stored_hash
-                .is_empty()
-                .then(|| format!("aerie-broadcast-{}", crate::api_keys::random_value()));
-            let hash = token
-                .as_deref()
-                .map_or_else(|| stored_hash.clone(), crate::api_keys::hash_token);
-            (
-                crate::pool::read_flag(&row, "dashboard_enabled")?,
-                true,
-                hash,
-                token,
-            )
-        }
-        Action::BroadcastOff => (
-            crate::pool::read_flag(&row, "dashboard_enabled")?,
-            false,
-            // Clearing the hash is the revocation.
-            String::new(),
-            None,
-        ),
-    };
+    let (dashboard_enabled, broadcast_enabled, token_hash, broadcast_token, previous_token_hash) =
+        match action {
+            Action::DashboardOn => (true, enabled_now, stored_hash, None, None),
+            Action::DashboardOff => (false, enabled_now, stored_hash, None, None),
+            Action::BroadcastOn => {
+                // `None` on a second enable: the token that already exists is the
+                // token, and minting another would leave the first unrevoked and
+                // unreturned.
+                let token = stored_hash.is_empty().then(mint_token);
+                let hash = token
+                    .as_deref()
+                    .map_or_else(|| stored_hash.clone(), crate::api_keys::hash_token);
+                (dashboard_now, true, hash, token, None)
+            }
+            Action::BroadcastOff => (
+                dashboard_now,
+                false,
+                // Clearing the hash is the revocation.
+                String::new(),
+                None,
+                None,
+            ),
+            Action::BroadcastRotate => {
+                // Rotation is a replacement of a live secret, not a way to start
+                // the broadcast: with the switch off there is nothing to rotate.
+                if !enabled_now || stored_hash.is_empty() {
+                    tx.rollback().await?;
+                    return Err(AerieError::Invalid(
+                        "enable the broadcast before rotating its token".to_owned(),
+                    ));
+                }
+                let token = mint_token();
+                let hash = crate::api_keys::hash_token(&token);
+                (dashboard_now, true, hash, Some(token), Some(stored_hash))
+            }
+        };
 
     sqlx::query(
         "UPDATE management SET dashboard_enabled = $1, broadcast_enabled = $2, \
@@ -314,6 +327,7 @@ pub async fn change(
         "broadcast_scope": next_scope.as_str(),
         "token_issued": broadcast_token.is_some(),
         "token_revoked": action == Action::BroadcastOff,
+        "token_rotated": action == Action::BroadcastRotate,
     });
     crate::audit::append_audit_in_transaction(
         &mut tx,
@@ -335,7 +349,13 @@ pub async fn change(
             updated_by: actor_user_id.to_owned(),
         },
         broadcast_token,
+        previous_token_hash,
     })
+}
+
+/// Mints one broadcast token.
+fn mint_token() -> String {
+    format!("aerie-broadcast-{}", crate::api_keys::random_value())
 }
 
 /// Whether a broadcast token is the one this installation currently accepts.
@@ -506,6 +526,59 @@ mod tests {
             .unwrap();
         assert!(second.broadcast_token.is_some());
         assert!(second.settings.broadcast_token_present);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn rotating_replaces_the_token_and_hands_the_old_hash_to_the_caller() {
+        let store = Store::open_memory().await.unwrap();
+        let actor = owner(&store).await;
+        let enabled = change(store.pool(), Action::BroadcastOn, None, &actor)
+            .await
+            .unwrap();
+        let old = enabled.broadcast_token.expect("a token was issued");
+        let old_hash = crate::api_keys::hash_token(&old);
+        assert!(verify_token(store.pool(), &old).await.unwrap());
+
+        let rotated = change(store.pool(), Action::BroadcastRotate, None, &actor)
+            .await
+            .unwrap();
+        let new = rotated.broadcast_token.clone().expect("a token was issued");
+        assert_ne!(new, old);
+        assert_eq!(
+            rotated.previous_token_hash.as_deref(),
+            Some(old_hash.as_str()),
+            "the hub needs the old hash to recognise the broadcast process"
+        );
+        assert!(rotated.settings.broadcast_enabled);
+        assert!(rotated.settings.broadcast_token_present);
+
+        // The rotation is the revocation of the old one and the acceptance of
+        // the new one, in one change.
+        assert!(!verify_token(store.pool(), &old).await.unwrap());
+        assert!(verify_token(store.pool(), &new).await.unwrap());
+        assert_eq!(
+            rotated.settings.broadcast_scope,
+            enabled.settings.broadcast_scope
+        );
+        let rows = audit_rows(&store).await;
+        let detail: serde_json::Value = serde_json::from_str(&rows[1].2).unwrap();
+        assert_eq!(detail["action"], "broadcast-rotate");
+        assert_eq!(detail["token_rotated"], true);
+        assert_eq!(detail["token_issued"], true);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_rotation_with_the_broadcast_off_is_refused() {
+        let store = Store::open_memory().await.unwrap();
+        let actor = owner(&store).await;
+        let error = change(store.pool(), Action::BroadcastRotate, None, &actor)
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("enable the broadcast"), "{error}");
+        assert!(!read(store.pool()).await.unwrap().broadcast_enabled);
+        assert!(audit_rows(&store).await.is_empty());
         store.close().await;
     }
 
