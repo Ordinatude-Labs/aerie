@@ -2723,6 +2723,101 @@ fn wire_workspace(
     wire_workspace_team_share(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_team_grant_role(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_team_revoke_role(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_provider_grants(window, slot);
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_provider_grants(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_provider_grant_create({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        #[allow(clippy::too_many_arguments)]
+        move |provider,
+              kind,
+              grantee,
+              models,
+              purposes,
+              tokens_day,
+              tokens_month,
+              cost_month,
+              days| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            window.set_provider_grants_message("Granting…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::create_provider_grant(
+                    &address,
+                    provider.as_str(),
+                    kind.as_str(),
+                    grantee.as_str(),
+                    models.as_str(),
+                    purposes.as_str(),
+                    tokens_day.as_str(),
+                    tokens_month.as_str(),
+                    cost_month.as_str(),
+                    days.as_str(),
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(board) => {
+                            paint_provider_grants(&window, &board);
+                            window.set_provider_grants_message(
+                                "Grant saved. The router checks it before the next call.".into(),
+                            );
+                        }
+                        Err(error) => {
+                            window.set_provider_grants_message(error.message().into());
+                        }
+                    }
+                });
+            });
+        }
+    });
+    window.on_provider_grant_revoke({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let id = id.to_string();
+            window.set_provider_grants_message("Revoking…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::revoke_provider_grant(&address, &id));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(board) => {
+                            paint_provider_grants(&window, &board);
+                            window.set_provider_grants_message(
+                                "Grant revoked. New calls are refused; calls already running are not killed."
+                                    .into(),
+                            );
+                        }
+                        Err(error) => {
+                            window.set_provider_grants_message(error.message().into());
+                        }
+                    }
+                });
+            });
+        }
+    });
 }
 
 #[allow(unused_variables)]
@@ -2800,6 +2895,7 @@ struct SettingsReads {
     security: std::result::Result<Vec<PanelRow>, aerie_core::AerieError>,
     checklist: std::result::Result<serde_json::Value, aerie_core::AerieError>,
     teams: std::result::Result<Vec<hub::TeamInfo>, aerie_core::AerieError>,
+    provider_grants: std::result::Result<hub::ProviderGrantBoard, aerie_core::AerieError>,
     grants: std::result::Result<Vec<hub::GrantInfo>, aerie_core::AerieError>,
     meta:
         std::result::Result<(Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>), aerie_core::AerieError>,
@@ -2821,6 +2917,9 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
         Ok::<_, aerie_core::AerieError>(surfaces::security(&status, &approvals, &persist))
     });
     let teams = block_on(hub::teams(address));
+    // The provider grants are their own read: the team page is where they are drawn, and one
+    // failing read must not blank the members beside it.
+    let provider_grants = block_on(hub::provider_grants(address));
     // The checklist is its own read because it names the key method and the chain, and one failing
     // check must not blank the fleet facts beside it.
     let checklist = block_on(hub::window_view(address, "checklist"));
@@ -2854,6 +2953,7 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
         security,
         checklist,
         teams,
+        provider_grants,
         grants,
         meta,
         packs,
@@ -2906,6 +3006,10 @@ fn apply_settings_reads(
             window.set_grants_message(slint::SharedString::default());
         }
         Err(error) => window.set_grants_message(error.message().into()),
+    }
+    match reads.provider_grants {
+        Ok(board) => paint_provider_grants(window, &board),
+        Err(error) => window.set_provider_grants_message(error.message().into()),
     }
     match reads.teams {
         Ok(list) => {
@@ -4649,6 +4753,98 @@ fn save_team_role(
             }
         });
     });
+}
+
+/// Draws the provider grants and the choices a new one offers.
+///
+/// The numbers are the store's: usage is the row the next cap check reads, and the terms are the
+/// grant's own caps and expiry. Nothing here estimates what a call would cost.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_provider_grants(window: &AppWindow, board: &hub::ProviderGrantBoard) {
+    let now = aerie_core::now_unix();
+    let rows: Vec<ProviderGrantRow> = board
+        .grants
+        .iter()
+        .map(|grant| ProviderGrantRow {
+            id: grant.id.clone().into(),
+            provider: grant.provider.clone().into(),
+            grantee: format!("{} ({})", grant.grantee, grant.grantee_kind).into(),
+            terms: provider_grant_terms(grant, now).into(),
+            usage: format!(
+                "{} today · {} this month · {} this month",
+                fmt_tokens(grant.tokens_today),
+                fmt_tokens(grant.tokens_this_month),
+                fmt_money(grant.micros_this_month)
+            )
+            .into(),
+            state: if grant.revoked {
+                "revoked"
+            } else if grant.expired {
+                "expired"
+            } else {
+                "active"
+            }
+            .into(),
+            active: !grant.revoked && !grant.expired,
+        })
+        .collect();
+    window.set_provider_grant_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_grant_providers(slint::ModelRc::new(slint::VecModel::from(
+        board
+            .providers
+            .iter()
+            .map(|name| slint::SharedString::from(name.clone()))
+            .collect::<Vec<_>>(),
+    )));
+    window.set_grant_teams(slint::ModelRc::new(slint::VecModel::from(
+        board
+            .teams
+            .iter()
+            .map(|name| slint::SharedString::from(name.clone()))
+            .collect::<Vec<_>>(),
+    )));
+    window.set_grant_members(slint::ModelRc::new(slint::VecModel::from(
+        board
+            .members
+            .iter()
+            .map(|name| slint::SharedString::from(name.clone()))
+            .collect::<Vec<_>>(),
+    )));
+    window.set_provider_grants_message(slint::SharedString::default());
+}
+
+/// The one line under a grant: what it may be used for, what it costs, and how long it lasts.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn provider_grant_terms(grant: &hub::ProviderGrantInfo, now: i64) -> String {
+    let purposes = if grant.purposes.is_empty() {
+        "any purpose".to_owned()
+    } else {
+        grant.purposes.join(", ")
+    };
+    let mut caps: Vec<String> = Vec::new();
+    if let Some(tokens) = grant.tokens_per_day {
+        caps.push(format!("{}/day", fmt_tokens(tokens)));
+    }
+    if let Some(tokens) = grant.tokens_per_month {
+        caps.push(format!("{}/month", fmt_tokens(tokens)));
+    }
+    if let Some(micros) = grant.micros_per_month {
+        caps.push(format!("{}/month", fmt_money(micros)));
+    }
+    let caps = if caps.is_empty() {
+        "no cap".to_owned()
+    } else {
+        caps.join(" · ")
+    };
+    let days = ((grant.expires_at - now).max(0) + 86_399) / 86_400;
+    format!(
+        "{} · {} · {} · {} day{} left",
+        grant.models.join(", "),
+        purposes,
+        caps,
+        days,
+        if days == 1 { "" } else { "s" }
+    )
 }
 
 /// Draws the teams, and the members of the chosen one.

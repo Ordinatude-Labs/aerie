@@ -4575,6 +4575,238 @@ async fn post_team_change(address: &str, body: &serde_json::Value) -> Result<Vec
     Ok(teams_in(&parsed))
 }
 
+/// One provider grant as the Teams page draws it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProviderGrantInfo {
+    /// The identifier a revocation names.
+    pub id: String,
+    /// The provider it shares.
+    pub provider: String,
+    /// `team` or `member`.
+    pub grantee_kind: String,
+    /// The team's name or the person's username.
+    pub grantee: String,
+    /// The models it allows.
+    pub models: Vec<String>,
+    /// The purposes it allows; empty means every purpose.
+    pub purposes: Vec<String>,
+    /// Tokens per UTC day, when capped.
+    pub tokens_per_day: Option<i64>,
+    /// Tokens per month, when capped.
+    pub tokens_per_month: Option<i64>,
+    /// Micro-dollars per month, when capped.
+    pub micros_per_month: Option<i64>,
+    /// When it stops being usable.
+    pub expires_at: i64,
+    /// True once the owner took it back.
+    pub revoked: bool,
+    /// True when its expiry has passed.
+    pub expired: bool,
+    /// Tokens spent today against it.
+    pub tokens_today: i64,
+    /// Tokens spent this month against it.
+    pub tokens_this_month: i64,
+    /// Micro-dollars spent this month against it.
+    pub micros_this_month: i64,
+}
+
+/// The grants, and the choices a new one offers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProviderGrantBoard {
+    /// The owner's grants, newest first.
+    pub grants: Vec<ProviderGrantInfo>,
+    /// The enabled providers the owner can share.
+    pub providers: Vec<String>,
+    /// The teams they can share with.
+    pub teams: Vec<String>,
+    /// The active members they can share with.
+    pub members: Vec<String>,
+}
+
+/// Reads the owner's provider grants and the options for a new one.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn provider_grants(address: &str) -> Result<ProviderGrantBoard> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::provider_grants::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the grant board: {e}")))?;
+    Ok(grant_board_in(&parsed))
+}
+
+/// Adds one grant from the window's form, and returns the board as it now stands.
+///
+/// The caps arrive as text because that is what a field holds. A value that is not a whole number
+/// is refused here, naming the field, rather than sent as zero and read as "no cap".
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when a field is not a number or the hub refuses.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_provider_grant(
+    address: &str,
+    provider: &str,
+    grantee_kind: &str,
+    grantee: &str,
+    models: &str,
+    purposes: &str,
+    tokens_per_day: &str,
+    tokens_per_month: &str,
+    micros_per_month: &str,
+    days: &str,
+) -> Result<ProviderGrantBoard> {
+    let models: Vec<&str> = models
+        .split(',')
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .collect();
+    let purposes: Vec<&str> = purposes
+        .split(',')
+        .map(str::trim)
+        .filter(|purpose| !purpose.is_empty())
+        .collect();
+    let body = serde_json::json!({
+        "action": "grant",
+        "provider": provider.trim(),
+        "grantee_kind": grantee_kind.trim(),
+        "grantee": grantee.trim(),
+        "models": models,
+        "purposes": purposes,
+        "tokens_per_day": cap(tokens_per_day, "tokens per day")?,
+        "tokens_per_month": cap(tokens_per_month, "tokens per month")?,
+        "micros_per_month": cost_cap(micros_per_month)?,
+        "days": days.trim().parse::<i64>().map_err(|_| {
+            aerie_core::AerieError::Invalid(format!(
+                "{:?} is not a number of days for the grant",
+                days.trim()
+            ))
+        })?,
+    });
+    post_grant_board(address, &body).await
+}
+
+/// Revokes one grant, and returns the board as it now stands.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn revoke_provider_grant(address: &str, id: &str) -> Result<ProviderGrantBoard> {
+    let body = serde_json::json!({ "action": "revoke", "grant": id });
+    post_grant_board(address, &body).await
+}
+
+/// Sends one change and reads the board from its answer.
+async fn post_grant_board(address: &str, body: &serde_json::Value) -> Result<ProviderGrantBoard> {
+    let bytes = serde_json::to_vec(body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the grant: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::provider_grants::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the grant board: {e}")))?;
+    Ok(grant_board_in(&parsed))
+}
+
+/// One cost cap, in the dollars a person types, to the micro-dollars the store keeps.
+fn cost_cap(text: &str) -> Result<Option<i64>> {
+    let text = text.trim().replace(',', "");
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let value = text.parse::<f64>().map_err(|_| {
+        aerie_core::AerieError::Invalid(format!("{text:?} is not an amount of dollars per month"))
+    })?;
+    if value < 0.0 || !value.is_finite() {
+        return Err(aerie_core::AerieError::Invalid(
+            "a cost cap cannot be negative".to_owned(),
+        ));
+    }
+    let micros = (value * 1_000_000.0).round();
+    if micros == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(micros.min(i64::MAX as f64) as i64))
+}
+
+/// One cap field: empty is no cap, a positive whole number is the cap.
+fn cap(text: &str, label: &str) -> Result<Option<i64>> {
+    let text = text.trim().replace('_', "");
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let value = text.parse::<i64>().map_err(|_| {
+        aerie_core::AerieError::Invalid(format!("{text:?} is not a number of {label}"))
+    })?;
+    if value < 0 {
+        return Err(aerie_core::AerieError::Invalid(format!(
+            "{label} cannot be negative"
+        )));
+    }
+    Ok((value > 0).then_some(value))
+}
+
+/// The board one hub answer holds.
+fn grant_board_in(body: &serde_json::Value) -> ProviderGrantBoard {
+    ProviderGrantBoard {
+        grants: body["grants"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| ProviderGrantInfo {
+                        id: row["id"].as_str().unwrap_or_default().to_owned(),
+                        provider: row["provider"].as_str().unwrap_or_default().to_owned(),
+                        grantee_kind: row["grantee_kind"].as_str().unwrap_or_default().to_owned(),
+                        grantee: row["grantee"].as_str().unwrap_or_default().to_owned(),
+                        models: strings(&row["models"]),
+                        purposes: strings(&row["purposes"]),
+                        tokens_per_day: row["tokens_per_day"].as_i64(),
+                        tokens_per_month: row["tokens_per_month"].as_i64(),
+                        micros_per_month: row["micros_per_month"].as_i64(),
+                        expires_at: row["expires_at"].as_i64().unwrap_or(0),
+                        revoked: row["revoked"].as_bool().unwrap_or(false),
+                        expired: row["expired"].as_bool().unwrap_or(false),
+                        tokens_today: row["usage"]["tokens_today"].as_i64().unwrap_or(0),
+                        tokens_this_month: row["usage"]["tokens_this_month"].as_i64().unwrap_or(0),
+                        micros_this_month: row["usage"]["micros_this_month"].as_i64().unwrap_or(0),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        providers: strings(&body["providers"]),
+        teams: strings(&body["teams"]),
+        members: strings(&body["members"]),
+    }
+}
+
+/// One JSON array of names.
+fn strings(value: &serde_json::Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod refusal_tests {
     use super::*;
@@ -4903,4 +5135,65 @@ pub async fn broadcast_health(url: &str) -> Result<BroadcastHealth> {
     }
     serde_json::from_slice(&answer.body)
         .map_err(|error| aerie_core::AerieError::Storage(format!("the broadcast health: {error}")))
+}
+
+#[cfg(test)]
+mod provider_grant_tests {
+    use super::*;
+
+    #[test]
+    fn the_board_reads_a_grant_and_its_usage() {
+        let body = serde_json::json!({
+            "grants": [{
+                "id": "g1",
+                "provider": "local",
+                "grantee_kind": "team",
+                "grantee": "Lab",
+                "models": ["qwen3-coder"],
+                "purposes": ["verification"],
+                "tokens_per_day": 1000,
+                "tokens_per_month": null,
+                "micros_per_month": 2000000,
+                "expires_at": 100,
+                "revoked": false,
+                "expired": false,
+                "usage": {
+                    "tokens_today": 42,
+                    "tokens_this_month": 84,
+                    "micros_this_month": 500
+                }
+            }],
+            "providers": ["local"],
+            "teams": ["Lab"],
+            "members": ["ada"]
+        });
+        let board = grant_board_in(&body);
+        assert_eq!(board.grants.len(), 1);
+        let grant = &board.grants[0];
+        assert_eq!(grant.provider, "local");
+        assert_eq!(grant.grantee, "Lab");
+        assert_eq!(grant.grantee_kind, "team");
+        assert_eq!(grant.models, vec!["qwen3-coder".to_owned()]);
+        assert_eq!(grant.tokens_per_day, Some(1000));
+        // A null cap is absent, not zero: zero would read as a cap of nothing.
+        assert_eq!(grant.tokens_per_month, None);
+        assert_eq!(grant.micros_per_month, Some(2_000_000));
+        assert_eq!(grant.tokens_today, 42);
+        assert_eq!(grant.micros_this_month, 500);
+        assert_eq!(board.providers, vec!["local".to_owned()]);
+        assert_eq!(board.members, vec!["ada".to_owned()]);
+    }
+
+    #[test]
+    fn a_cap_field_is_empty_or_a_positive_number_and_a_cost_is_dollars() {
+        assert_eq!(cap("", "tokens per day").unwrap(), None);
+        assert_eq!(cap(" 1_000 ", "tokens per day").unwrap(), Some(1000));
+        assert_eq!(cap("0", "tokens per day").unwrap(), None);
+        assert!(cap("-5", "tokens per day").is_err());
+        assert!(cap("many", "tokens per day").is_err());
+        assert_eq!(cost_cap("").unwrap(), None);
+        assert_eq!(cost_cap("2").unwrap(), Some(2_000_000));
+        assert_eq!(cost_cap("0.25").unwrap(), Some(250_000));
+        assert!(cost_cap("-1").is_err());
+    }
 }

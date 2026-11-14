@@ -665,6 +665,19 @@ pub struct Usage {
     pub micros_this_month: i64,
 }
 
+/// The usage a grant has recorded for one day and its month.
+///
+/// The window shows it beside a grant so a person can see how close a cap is before a call is
+/// refused. It is the same row [`permits`] and [`charge`] read, so the number a person sees is the
+/// number the next call is checked against.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a row cannot be read.
+pub async fn usage(pool: &AnyPool, grant_id: &str, day: &str) -> Result<Usage> {
+    usage_of(pool, grant_id, day).await
+}
+
 async fn usage_of(pool: &AnyPool, grant_id: &str, day: &str) -> Result<Usage> {
     let month = month_start(day);
     let tokens_today: i64 = sqlx::query_scalar(
