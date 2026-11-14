@@ -1667,6 +1667,9 @@ export component AppWindow inherits Window {
     in-out property <int> chat-elapsed: 0;
     // A refusal from the hub, or why the reply did not arrive.
     in-out property <string> chat-message: "";
+    // True when the transcript ends on an answer that can be asked again. Retry re-asks the last
+    // question and replaces that answer in the transcript and in the stored conversation.
+    in-out property <bool> chat-retry-available: false;
     // The calls waiting for an answer. Empty is the ordinary state; a card is drawn only from a
     // pending request row the hub wrote, so nothing a model says can raise one.
     // What a bot's container may reach, in the customize panel: `off`, `allowlist`, or `on`, and the
@@ -1727,6 +1730,8 @@ export component AppWindow inherits Window {
     // False in a session with no desktop portal, where the attach button cannot open a dialog.
     in-out property <bool> picker-available: true;
     callback chat-send(prompt: string);
+    // Ask the last question again, in place of the answer the transcript ends on.
+    callback chat-retry();
     // The same slot as Send while a reply is in flight: the one control a person reaches for next
     // is the one that stops the wait.
     callback chat-stop();
@@ -3759,6 +3764,40 @@ export component AppWindow inherits Window {
                                 if row.step : TouchArea {
                                     clicked => { root.step-toggle(row.index); }
                                 }
+                            }
+                        }
+                        // The last answer can be asked again. A retry is a replacement, not a second
+                        // question, so the conversation stays what the person read.
+                        if root.chat-retry-available : HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Rectangle {
+                                width: 84px;
+                                height: 30px;
+                                border-radius: 6px;
+                                background: retry-area.has-hover ? #333b47 : #2b313b;
+                                border-width: 1px;
+                                border-color: #3b4553;
+                                Text {
+                                    text: "Retry";
+                                    color: #e8eaed;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                retry-area := TouchArea {
+                                    clicked => { root.chat-retry(); }
+                                    accessible-role: button;
+                                    accessible-label: "Retry the last answer";
+                                }
+                            }
+                            Text {
+                                text: "Ask the last question again; the new answer replaces this one.";
+                                color: #9aa4b2;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
                             }
                         }
                     }

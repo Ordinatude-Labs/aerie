@@ -103,6 +103,46 @@ pub async fn append(
     Ok(())
 }
 
+/// Replaces the newest assistant reply of a conversation with another one.
+///
+/// The window's retry asks the same question again and shows the new answer in
+/// place of the old one. Storing the reply without a second question is what
+/// keeps the stored conversation the same as the transcript a person read: a
+/// question answered twice is not a conversation with two questions.
+///
+/// Returns `false` when the conversation has no assistant reply to replace, so
+/// the caller can append rather than lose the answer.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the content is empty and
+/// [`AerieError::Storage`] when the update fails, for example when the
+/// conversation does not exist.
+pub async fn replace_last_answer(
+    pool: &AnyPool,
+    conversation_id: &str,
+    content: &str,
+    tokens: i64,
+) -> Result<bool> {
+    if content.trim().is_empty() {
+        return Err(AerieError::Invalid("the message is empty".to_owned()));
+    }
+    let updated = sqlx::query(
+        "UPDATE messages SET content = $2, tokens = $3, created_at = $4 \
+         WHERE id = ( \
+             SELECT id FROM messages WHERE conversation_id = $1 AND role = 'assistant' \
+             ORDER BY created_at DESC, id DESC LIMIT 1 \
+         )",
+    )
+    .bind(conversation_id)
+    .bind(content)
+    .bind(tokens)
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(updated.rows_affected() > 0)
+}
+
 /// Returns the last `limit` messages of a conversation, oldest first.
 ///
 /// The query takes the most recent rows and the result is reversed, so the
@@ -396,6 +436,46 @@ mod tests {
             ]
         );
         assert!(history(store.pool(), &id, 0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retry_replaces_the_newest_answer_and_keeps_the_question() {
+        let (store, owner) = store_with_owner().await;
+        let id = create(store.pool(), &owner, "Chat").await.unwrap();
+        append(store.pool(), &id, "user", "what failed?", 1)
+            .await
+            .unwrap();
+        append(store.pool(), &id, "assistant", "two tests", 2)
+            .await
+            .unwrap();
+
+        assert!(
+            replace_last_answer(store.pool(), &id, "one test, about time", 3)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            history(store.pool(), &id, 10).await.unwrap(),
+            vec![
+                ("user".to_owned(), "what failed?".to_owned()),
+                ("assistant".to_owned(), "one test, about time".to_owned()),
+            ]
+        );
+
+        // A conversation with no reply has nothing to replace, and the caller
+        // appends instead.
+        let other = create(store.pool(), &owner, "Empty").await.unwrap();
+        assert!(
+            !replace_last_answer(store.pool(), &other, "an answer", 0)
+                .await
+                .unwrap()
+        );
+        assert!(history(store.pool(), &other, 10).await.unwrap().is_empty());
+        assert!(
+            replace_last_answer(store.pool(), &other, "   ", 0)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

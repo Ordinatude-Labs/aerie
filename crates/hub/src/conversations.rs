@@ -3,7 +3,8 @@
 //! The chat route is OpenAI's shape and knows nothing about a title, a list, or
 //! a bot. The window needs those, so this module serves them on the `/window/`
 //! prefix: a bounded list for one owner and one bot, one conversation's
-//! messages, a new conversation, and the two turns of a finished exchange.
+//! messages, a new conversation, the two turns of a finished exchange, and the
+//! replacement of the newest answer when the window retries it.
 //!
 //! It is the window's owner path, not a tool. Every request must come from
 //! loopback, the same rule the other window reads follow (ADR 0032), and no
@@ -47,8 +48,9 @@ const SEPARATOR: &str = " · ";
 /// The shape is `/window/conversations` for a list (`GET`) or a new
 /// conversation (`POST`), `/window/conversations/<id>` for a history (`GET`) or
 /// a title update (`POST`), and `/window/conversations/<id>/messages` for an
-/// appended turn (`POST`). `target` carries the query string; `body` is the
-/// request body.
+/// appended turn or a replaced answer (`POST`, with `"replace": true` to
+/// replace the newest assistant reply). `target` carries the query string;
+/// `body` is the request body.
 ///
 /// # Errors
 ///
@@ -184,7 +186,8 @@ async fn history(pool: &AnyPool, owner: &str, id: &str, query: &str) -> Result<A
     })
 }
 
-/// Appends one turn to a conversation the owner holds.
+/// Appends one turn to a conversation the owner holds, or replaces the newest
+/// answer when the request asks for it.
 ///
 /// A first question renames a conversation from [`DEFAULT_SUBJECT`] to the
 /// question, so the history list says what the conversation was about without
@@ -200,9 +203,27 @@ async fn append(pool: &AnyPool, owner: &str, id: &str, body: &[u8]) -> Result<An
     if request.content.trim().is_empty() {
         return Err(AerieError::Invalid("the message is empty".to_owned()));
     }
+    if request.replace && role != "assistant" {
+        return Err(AerieError::Invalid(
+            "only an assistant reply is replaced; a question is appended".to_owned(),
+        ));
+    }
     let Some(row) = aerie_store::conversations::get(pool, owner, id).await? else {
         return Err(AerieError::NotFound(format!("conversation {id}")));
     };
+    if request.replace {
+        let replaced = aerie_store::conversations::replace_last_answer(
+            pool,
+            id,
+            request.content.trim(),
+            request.tokens.unwrap_or(0),
+        )
+        .await?;
+        return Ok(Answer {
+            status: 200,
+            body: serde_json::json!({ "ok": true, "replaced": replaced }),
+        });
+    }
     // The first question is the title, unless the window already supplied one. The check is on
     // the stored subject and on there being no earlier message, so a second question cannot rename
     // the conversation under the person reading it.
@@ -228,7 +249,7 @@ async fn append(pool: &AnyPool, owner: &str, id: &str, body: &[u8]) -> Result<An
     .await?;
     Ok(Answer {
         status: 200,
-        body: serde_json::json!({ "ok": true }),
+        body: serde_json::json!({ "ok": true, "replaced": false }),
     })
 }
 
@@ -274,6 +295,10 @@ struct Request {
     content: String,
     /// The provider's output tokens, when it reported them.
     tokens: Option<i64>,
+    /// Replace the newest assistant reply instead of appending a turn. The
+    /// window's retry asks the question again and shows the new answer where
+    /// the old one was, so the stored conversation stays what the person read.
+    replace: bool,
 }
 
 impl Request {
@@ -486,6 +511,70 @@ mod tests {
             "Aerie · What is failing in the build?"
         );
         assert_eq!(history.body["conversation"]["message_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_retry_replaces_the_answer_the_person_read() {
+        let (store, _owner) = store_with_owner().await;
+        let created = ask(store.pool(), "POST", PATH, br#"{"bot":"Aerie"}"#).await;
+        let id = created.body["conversation"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let target = format!("{ITEM_PREFIX}{id}/messages");
+        ask(
+            store.pool(),
+            "POST",
+            &target,
+            br#"{"role":"user","content":"why did it fail?"}"#,
+        )
+        .await;
+        ask(
+            store.pool(),
+            "POST",
+            &target,
+            br#"{"role":"assistant","content":"a missing key"}"#,
+        )
+        .await;
+
+        let replaced = ask(
+            store.pool(),
+            "POST",
+            &target,
+            br#"{"role":"assistant","content":"a stale key","replace":true}"#,
+        )
+        .await;
+        assert_eq!(replaced.status, 200, "{}", replaced.body);
+        assert_eq!(replaced.body["replaced"], true);
+
+        let history = ask(store.pool(), "GET", &format!("{ITEM_PREFIX}{id}"), b"").await;
+        assert_eq!(history.body["conversation"]["message_count"], 2);
+        assert_eq!(history.body["messages"][0]["role"], "user");
+        assert_eq!(history.body["messages"][1]["content"], "a stale key");
+
+        // Replacing with no reply stored is refused a lie: it answers `false`
+        // so the window can append instead.
+        let other = ask(store.pool(), "POST", PATH, br#"{"bot":"Aerie"}"#).await;
+        let other_id = other.body["conversation"]["id"].as_str().unwrap();
+        let empty = ask(
+            store.pool(),
+            "POST",
+            &format!("{ITEM_PREFIX}{other_id}/messages"),
+            br#"{"role":"assistant","content":"an answer","replace":true}"#,
+        )
+        .await;
+        assert_eq!(empty.status, 200, "{}", empty.body);
+        assert_eq!(empty.body["replaced"], false);
+
+        // A question is not replaced by a retry.
+        let question = ask(
+            store.pool(),
+            "POST",
+            &target,
+            br#"{"role":"user","content":"again","replace":true}"#,
+        )
+        .await;
+        assert_eq!(question.status, 400, "{}", question.body);
     }
 
     #[tokio::test]
