@@ -126,9 +126,11 @@ instead of exporting it for every run. `SONAR_TOKEN_FILE` names another path. Th
 script reads that file only when `SONAR_TOKEN` is unset, and refuses a file that
 another user on the machine can read.
 
-**Timing:** filing stays an on-demand command until the release phase. Do not
-schedule it or add it to a workflow before then. At release, when the project has
-a gate that starts by itself, it can run after the Sonar scan.
+**Timing:** filing is automated by `.github/workflows/sonar-issues.yml`. It scans
+the default branch once a day and after a manual dispatch, then creates the
+issues. Pull requests are not a trigger: a finding on an open pull request is the
+review's job, and the PR scan decorates it already. The script can still be run by
+hand for a particular pull request.
 
 ## Windows builds
 

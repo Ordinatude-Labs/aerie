@@ -1,0 +1,44 @@
+name: File SonarQube findings
+
+# The one place Sonar findings become scheduled work. It scans the default branch on a schedule,
+# then files every unresolved bug, vulnerability, or code smell as a GitHub issue. Pull requests are
+# deliberately not a trigger: a finding on an open pull request is the review's job, and filing it
+# would create an issue for work that may never merge.
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily, a little after 06:00 UTC, so a night's merges are in the scan.
+    - cron: "17 6 * * *"
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: sonar-issues
+  cancel-in-progress: true
+
+jobs:
+  file:
+    name: Scan and file findings
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0 # The scanner needs history for the SCM blame data.
+          ref: main
+
+      - name: Scan the default branch
+        uses: SonarSource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602 # v6.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        timeout-minutes: 10
+
+      - name: File unresolved findings
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/sonar-to-issues.py
