@@ -4807,6 +4807,165 @@ fn strings(value: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// One access request as the Teams page draws it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AccessRequestInfo {
+    /// The identifier an answer names.
+    pub id: String,
+    /// Who asked.
+    pub requester: String,
+    /// Who was asked.
+    pub target: String,
+    /// `provider`, `machine`, `project`, or `resource`.
+    pub kind: String,
+    /// The scope's type and identifier.
+    pub scope_type: String,
+    /// The scope's identifier.
+    pub scope_id: String,
+    /// One line naming what is needed.
+    pub summary: String,
+    /// Why it is needed.
+    pub reason: String,
+    /// The task or conversation it belongs to.
+    pub task: String,
+    /// The provider's name, or empty.
+    pub provider: String,
+    /// The models asked for.
+    pub models: Vec<String>,
+    /// The purposes asked for.
+    pub purposes: Vec<String>,
+    /// `open`, `allowed`, `denied`, or `expired`.
+    pub state: String,
+    /// The decision, or empty while open.
+    pub decision: String,
+    /// `once`, `task`, `project`, `standing`, or empty.
+    pub decision_scope: String,
+    /// Tokens per day an allowance carries.
+    pub tokens_per_day: Option<i64>,
+    /// Micro-dollars per month an allowance carries.
+    pub micros_per_month: Option<i64>,
+    /// When an allowance stops.
+    pub decision_expires_at: Option<i64>,
+    /// The provider grant an allowance created.
+    pub grant_id: String,
+    /// When the question stops waiting.
+    pub expires_at: i64,
+    /// When it was asked.
+    pub created_at: i64,
+    /// True when the request was made to this account, so it can be answered here.
+    pub asked_of_me: bool,
+    /// True when its waiting period has passed.
+    pub expired: bool,
+}
+
+/// Reads the access requests this account asked for or was asked.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn access_requests(address: &str) -> Result<Vec<AccessRequestInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::collaboration::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the access requests: {e}")))?;
+    Ok(access_requests_in(&parsed))
+}
+
+/// Answers one request, and returns the list as it now stands.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when a cap or a lifetime is not a number, or when the hub
+/// refuses the answer.
+pub async fn answer_access_request(
+    address: &str,
+    id: &str,
+    decision: &str,
+    tokens_per_day: &str,
+    micros_per_month: &str,
+    days: &str,
+) -> Result<Vec<AccessRequestInfo>> {
+    let days = days.trim();
+    let body = serde_json::json!({
+        "action": "answer",
+        "request": id,
+        "decision": decision,
+        "tokens_per_day": cap(tokens_per_day, "tokens per day")?,
+        "micros_per_month": cost_cap(micros_per_month)?,
+        "days": if days.is_empty() {
+            None
+        } else {
+            Some(days.parse::<i64>().map_err(|_| {
+                aerie_core::AerieError::Invalid(format!(
+                    "{days:?} is not a number of days for the allowance"
+                ))
+            })?)
+        },
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the answer: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::collaboration::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the access requests: {e}")))?;
+    Ok(access_requests_in(&parsed))
+}
+
+/// The requests one hub answer holds.
+fn access_requests_in(body: &serde_json::Value) -> Vec<AccessRequestInfo> {
+    body["requests"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| AccessRequestInfo {
+                    id: row["id"].as_str().unwrap_or_default().to_owned(),
+                    requester: row["requester"].as_str().unwrap_or_default().to_owned(),
+                    target: row["target"].as_str().unwrap_or_default().to_owned(),
+                    kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+                    scope_type: row["scope_type"].as_str().unwrap_or_default().to_owned(),
+                    scope_id: row["scope_id"].as_str().unwrap_or_default().to_owned(),
+                    summary: row["summary"].as_str().unwrap_or_default().to_owned(),
+                    reason: row["reason"].as_str().unwrap_or_default().to_owned(),
+                    task: row["task"].as_str().unwrap_or_default().to_owned(),
+                    provider: row["provider"].as_str().unwrap_or_default().to_owned(),
+                    models: strings(&row["models"]),
+                    purposes: strings(&row["purposes"]),
+                    state: row["state"].as_str().unwrap_or_default().to_owned(),
+                    decision: row["decision"].as_str().unwrap_or_default().to_owned(),
+                    decision_scope: row["decision_scope"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    tokens_per_day: row["tokens_per_day"].as_i64(),
+                    micros_per_month: row["micros_per_month"].as_i64(),
+                    decision_expires_at: row["decision_expires_at"].as_i64(),
+                    grant_id: row["grant_id"].as_str().unwrap_or_default().to_owned(),
+                    expires_at: row["expires_at"].as_i64().unwrap_or(0),
+                    created_at: row["created_at"].as_i64().unwrap_or(0),
+                    asked_of_me: row["asked_of_me"].as_bool().unwrap_or(false),
+                    expired: row["expired"].as_bool().unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod refusal_tests {
     use super::*;
@@ -5182,6 +5341,63 @@ mod provider_grant_tests {
         assert_eq!(grant.micros_this_month, 500);
         assert_eq!(board.providers, vec!["local".to_owned()]);
         assert_eq!(board.members, vec!["ada".to_owned()]);
+    }
+
+    #[test]
+    fn access_requests_read_the_question_and_whether_it_is_ours_to_answer() {
+        let body = serde_json::json!({
+            "requests": [
+                {
+                    "id": "r1",
+                    "requester": "ada",
+                    "target": "owner",
+                    "kind": "provider",
+                    "scope_type": "team",
+                    "scope_id": "lab",
+                    "summary": "small for review",
+                    "reason": "a second family",
+                    "task": "task-1",
+                    "provider": "local",
+                    "models": ["small"],
+                    "purposes": ["verification"],
+                    "state": "open",
+                    "decision": "",
+                    "decision_scope": "",
+                    "tokens_per_day": null,
+                    "micros_per_month": null,
+                    "decision_expires_at": null,
+                    "grant_id": "",
+                    "expires_at": 100,
+                    "created_at": 10,
+                    "asked_of_me": true,
+                    "expired": false
+                },
+                {
+                    "id": "r2",
+                    "requester": "owner",
+                    "target": "ada",
+                    "kind": "machine",
+                    "summary": "a container",
+                    "reason": "the build",
+                    "state": "allowed",
+                    "decision": "allow-task",
+                    "decision_scope": "task",
+                    "tokens_per_day": 5,
+                    "micros_per_month": 1000,
+                    "asked_of_me": false,
+                    "expired": false
+                }
+            ]
+        });
+        let rows = access_requests_in(&body);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].asked_of_me);
+        assert_eq!(rows[0].models, vec!["small".to_owned()]);
+        assert_eq!(rows[0].provider, "local");
+        assert!(!rows[1].asked_of_me);
+        assert_eq!(rows[1].decision, "allow-task");
+        assert_eq!(rows[1].tokens_per_day, Some(5));
+        assert_eq!(rows[1].micros_per_month, Some(1000));
     }
 
     #[test]

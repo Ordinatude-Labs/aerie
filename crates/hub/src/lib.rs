@@ -29,6 +29,7 @@ pub mod cancel;
 pub mod captures;
 pub mod checklist;
 pub mod cli;
+pub mod collaboration;
 pub mod connector;
 pub mod conversations;
 pub mod cron;

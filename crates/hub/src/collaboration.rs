@@ -1,0 +1,525 @@
+//! Access requests, as the window reads and answers them (§7.45.8).
+//!
+//! A request is made by the account that needs something and answered by the account that has it.
+//! This route is loopback, like the window's other surfaces: on a shared hub the window signs in as
+//! the owner, so the owner is the one who sees requests made to them and who can answer. A
+//! requester names themselves when their own agent calls the route on the same machine; in the
+//! federated model the same request arrives as a signed message instead, and the store is unchanged.
+//!
+//! No answer carries a secret, a provider credential, or a response body. A provider allowance
+//! creates a bounded provider grant, which is the permission the router already checks.
+
+use std::net::SocketAddr;
+
+use aerie_core::AerieError;
+use aerie_openai_api::{ApiError, ApiErrorCode};
+use aerie_store::collaboration::{Answer, Decision, Kind, NewRequest, REQUEST_TTL_SECS};
+use aerie_store::grants::{Caps, Purpose};
+use sqlx::AnyPool;
+
+use crate::admin_api::Answer as HttpAnswer;
+
+/// The path that reads and answers access requests.
+pub const PATH: &str = "/collaboration/requests";
+
+/// How many requests one read returns.
+const LIST_LIMIT: i64 = 50;
+
+/// Answers a read or a change.
+///
+/// # Errors
+///
+/// Refusals are [`HttpAnswer`] values rather than Rust errors.
+pub async fn answer(pool: &AnyPool, method: &str, body: &[u8], peer: SocketAddr) -> HttpAnswer {
+    if !peer.ip().is_loopback() {
+        return refusal(
+            ApiErrorCode::PolicyDenied,
+            "access requests are read and answered at the machine the hub runs on",
+        );
+    }
+    let owner = match aerie_store::bootstrap::current_owner(pool).await {
+        Ok(owner) => owner.user_id.to_string(),
+        Err(error) => {
+            tracing::warn!(%error, "the collaboration route has no owner");
+            return refusal(ApiErrorCode::NotFound, "this hub has no owner yet");
+        }
+    };
+    match method {
+        "GET" => board(pool, &owner).await,
+        "POST" => match change(pool, &owner, body).await {
+            Ok(answer) => answer,
+            Err(error) => store_refusal(&error),
+        },
+        other => refusal(
+            ApiErrorCode::MethodNotAllowed,
+            format!("use GET or POST for access requests, not {other}"),
+        ),
+    }
+}
+
+/// One requested change.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct Change {
+    /// `request` or `answer`.
+    action: String,
+    /// The account asking, for an agent on this machine. The owner when empty.
+    requester: String,
+    /// The account asked.
+    target: String,
+    /// `provider`, `machine`, `project`, or `resource`.
+    kind: String,
+    /// The scope's type and identifier.
+    scope_type: String,
+    /// The scope's identifier.
+    scope_id: String,
+    /// One line naming what is needed.
+    summary: String,
+    /// Why it is needed.
+    reason: String,
+    /// The task or conversation it belongs to.
+    task: String,
+    /// The provider's name, for a provider request.
+    provider: String,
+    /// The models asked for.
+    models: Vec<String>,
+    /// The purposes asked for.
+    purposes: Vec<String>,
+    /// The request an answer names.
+    request: String,
+    /// `allow-once`, `allow-task`, `allow-project`, `allow-standing`, `deny`, or `deny-always`.
+    decision: String,
+    /// Tokens per UTC day for the allowance.
+    tokens_per_day: Option<i64>,
+    /// Micro-dollars per month for the allowance.
+    micros_per_month: Option<i64>,
+    /// How many days a standing allowance lasts.
+    days: Option<i64>,
+}
+
+/// Applies one change and answers with the board as it now stands.
+async fn change(pool: &AnyPool, owner: &str, body: &[u8]) -> aerie_core::Result<HttpAnswer> {
+    let Ok(request) = serde_json::from_slice::<Change>(body) else {
+        return Ok(refusal(
+            ApiErrorCode::InvalidRequest,
+            "the body is not an access-request change",
+        ));
+    };
+    match request.action.as_str() {
+        "request" => {
+            // The audit and the request name an account identifier; a body may name a
+            // username because that is what a person and their agent know.
+            let (requester, requester_name) = if request.requester.trim().is_empty() {
+                (owner.to_owned(), owner_name(pool, owner).await)
+            } else {
+                let named = request.requester.trim();
+                (account_id(pool, named).await?, named.to_owned())
+            };
+            let Some(kind) = Kind::parse(&request.kind) else {
+                return Ok(refusal(
+                    ApiErrorCode::InvalidRequest,
+                    "a request kind is provider, machine, project, or resource",
+                ));
+            };
+            let mut purposes = Vec::with_capacity(request.purposes.len());
+            for purpose in &request.purposes {
+                if purpose.trim().is_empty() {
+                    continue;
+                }
+                purposes.push(Purpose::parse(purpose.trim()).ok_or_else(|| {
+                    AerieError::Invalid(format!(
+                        "{purpose:?} is not a purpose; use verification, cheap-subtask, \
+                         summarization, or general"
+                    ))
+                })?);
+            }
+            let id = aerie_store::collaboration::request(
+                pool,
+                &NewRequest {
+                    requester: &requester,
+                    target: &request.target,
+                    kind,
+                    scope_type: &request.scope_type,
+                    scope_id: &request.scope_id,
+                    summary: &request.summary,
+                    reason: &request.reason,
+                    task: &request.task,
+                    provider: Some(&request.provider),
+                    models: &request.models,
+                    purposes: &purposes,
+                    expires_at: Some(aerie_core::now_unix() + REQUEST_TTL_SECS),
+                },
+            )
+            .await?;
+            let _ = aerie_store::append_audit(
+                pool,
+                Some(&requester),
+                None,
+                "collaboration.requested",
+                &serde_json::json!({
+                    "request": id,
+                    "target": request.target.trim(),
+                    "kind": request.kind.trim(),
+                    "scope_type": request.scope_type.trim(),
+                    "scope_id": request.scope_id.trim(),
+                    "provider": request.provider.trim(),
+                }),
+            )
+            .await;
+            notify(
+                pool,
+                "collaboration.requested",
+                &format!(
+                    "{} asks for {}: {}",
+                    requester_name,
+                    request.kind.trim(),
+                    request.summary.trim()
+                ),
+            )
+            .await;
+        }
+        "answer" => {
+            let Some(decision) = Decision::parse(&request.decision) else {
+                return Ok(refusal(
+                    ApiErrorCode::InvalidRequest,
+                    "an answer is allow-once, allow-task, allow-project, allow-standing, deny, or \
+                     deny-always",
+                ));
+            };
+            let id = request.request.trim();
+            if id.is_empty() {
+                return Ok(refusal(
+                    ApiErrorCode::InvalidRequest,
+                    "an answer names the request it answers",
+                ));
+            }
+            let caps = Caps {
+                tokens_per_day: request.tokens_per_day.filter(|value| *value > 0),
+                tokens_per_month: None,
+                micros_per_month: request.micros_per_month.filter(|value| *value > 0),
+            };
+            aerie_store::collaboration::answer(
+                pool,
+                owner,
+                id,
+                &Answer {
+                    decision,
+                    caps,
+                    days: request.days,
+                },
+            )
+            .await?;
+            let _ = aerie_store::append_audit(
+                pool,
+                Some(owner),
+                None,
+                "collaboration.answered",
+                &serde_json::json!({
+                    "request": id,
+                    "decision": decision.as_str(),
+                    "tokens_per_day": caps.tokens_per_day,
+                    "micros_per_month": caps.micros_per_month,
+                    "days": request.days,
+                }),
+            )
+            .await;
+            notify(
+                pool,
+                "collaboration.answered",
+                &format!("access request {id} was answered: {}", decision.as_str()),
+            )
+            .await;
+        }
+        other => {
+            return Ok(refusal(
+                ApiErrorCode::InvalidRequest,
+                format!("the access-request action {other:?} is not request or answer"),
+            ));
+        }
+    }
+    Ok(board(pool, owner).await)
+}
+
+/// Reads the requests an account asked for or was asked.
+async fn board(pool: &AnyPool, owner: &str) -> HttpAnswer {
+    if let Err(error) = aerie_store::collaboration::expire(pool, aerie_core::now_unix()).await {
+        tracing::warn!(%error, "access requests could not be expired");
+    }
+    let rows = match aerie_store::collaboration::recent_for(pool, owner, LIST_LIMIT).await {
+        Ok(rows) => rows,
+        Err(error) => return store_refusal(&error),
+    };
+    let now = aerie_core::now_unix();
+    let requests: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|request| {
+            serde_json::json!({
+                "id": request.id,
+                "requester": request.requester,
+                "target": request.target,
+                "kind": request.kind,
+                "scope_type": request.scope_type,
+                "scope_id": request.scope_id,
+                "summary": request.summary,
+                "reason": request.reason,
+                "task": request.task,
+                "provider": request.provider,
+                "models": &request.models,
+                "purposes": &request.purposes,
+                "state": request.state,
+                "decision": request.decision,
+                "decision_scope": request.decision_scope,
+                "tokens_per_day": request.caps.tokens_per_day,
+                "micros_per_month": request.caps.micros_per_month,
+                "decision_expires_at": request.decision_expires_at,
+                "grant_id": request.grant_id,
+                "expires_at": request.expires_at,
+                "created_at": request.created_at,
+                "asked_of_me": request.target_user_id == owner,
+                "expired": request.state == "expired" || request.expires_at <= now,
+            })
+        })
+        .collect();
+    HttpAnswer {
+        status: 200,
+        body: serde_json::json!({ "requests": requests }),
+    }
+}
+
+/// Resolves an account by username or identifier.
+async fn account_id(pool: &AnyPool, name_or_id: &str) -> aerie_core::Result<String> {
+    if let Some(user) = aerie_store::users::get(pool, name_or_id).await? {
+        return Ok(user.id);
+    }
+    if let Some(user) = aerie_store::users::get_by_id(pool, name_or_id).await? {
+        return Ok(user.id);
+    }
+    Err(AerieError::NotFound(format!("account {name_or_id:?}")))
+}
+
+/// The username an identifier belongs to, or the identifier when the account is gone.
+async fn owner_name(pool: &AnyPool, id: &str) -> String {
+    aerie_store::users::get_by_id(pool, id)
+        .await
+        .ok()
+        .flatten()
+        .map(|user| user.username)
+        .unwrap_or_else(|| id.to_owned())
+}
+
+/// Sends one notification to the window. A failure is logged: the request is stored either way.
+async fn notify(pool: &AnyPool, event: &str, summary: &str) {
+    let note = aerie_store::desktop_notifications::New {
+        event,
+        severity: "info",
+        summary,
+        ts: aerie_core::now_unix(),
+        link: None,
+        rule: None,
+    };
+    if let Err(error) = aerie_store::desktop_notifications::push(pool, &note).await {
+        tracing::warn!(%error, %event, "cannot deliver an access-request notification");
+    }
+}
+
+/// Turns a storage or validation error into the API's error shape.
+fn store_refusal(error: &AerieError) -> HttpAnswer {
+    let code = match error.code() {
+        "invalid" => ApiErrorCode::InvalidRequest,
+        "policy_denied" => ApiErrorCode::PolicyDenied,
+        "not_found" => ApiErrorCode::NotFound,
+        _ => {
+            tracing::error!(%error, "an access-request change failed");
+            ApiErrorCode::Internal
+        }
+    };
+    refusal(code, error.message())
+}
+
+/// Builds one refusal.
+fn refusal(code: ApiErrorCode, message: impl Into<String>) -> HttpAnswer {
+    let body = serde_json::to_value(ApiError::new(code, message))
+        .unwrap_or_else(|_| serde_json::json!({"error": {"message": "the request failed"}}));
+    HttpAnswer {
+        status: code.http_status(),
+        body,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aerie_store::Store;
+
+    fn loopback() -> SocketAddr {
+        "127.0.0.1:41235".parse().unwrap()
+    }
+
+    struct Fixture {
+        store: Store,
+    }
+
+    async fn fixture() -> Fixture {
+        let store = Store::open_memory().await.unwrap();
+        let bootstrap =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let owner = bootstrap.user_id.to_string();
+        let member = aerie_store::users::create(
+            store.pool(),
+            "ada",
+            "another long password",
+            aerie_store::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &owner)
+            .await
+            .unwrap();
+        aerie_store::teams::add_member(store.pool(), &team, &member.id, "active")
+            .await
+            .unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            Some(&owner),
+            "local",
+            aerie_store::providers::Kind::OpenAICompatible,
+            "http://127.0.0.1:11434",
+            "",
+            &["small".to_owned()],
+        )
+        .await
+        .unwrap();
+        Fixture { store }
+    }
+
+    async fn ask(store: &Store, method: &str, body: &str) -> HttpAnswer {
+        answer(store.pool(), method, body.as_bytes(), loopback()).await
+    }
+
+    #[tokio::test]
+    async fn a_request_arrives_open_and_an_allowed_answer_creates_the_grant() {
+        let fixture = fixture().await;
+        let created = ask(
+            &fixture.store,
+            "POST",
+            r#"{"action":"request","requester":"ada","target":"owner","kind":"provider",
+                 "scope_type":"team","scope_id":"lab","summary":"small for review",
+                 "reason":"a second family","provider":"local","models":["small"],
+                 "purposes":["verification"]}"#,
+        )
+        .await;
+        assert_eq!(created.status, 200, "{:?}", created.body);
+        let request = &created.body["requests"][0];
+        assert_eq!(request["state"], "open");
+        assert_eq!(request["requester"], "ada");
+        assert_eq!(request["target"], "owner");
+        assert_eq!(request["asked_of_me"], true);
+        assert_eq!(request["provider"], "local");
+        assert_eq!(request["models"][0], "small");
+        let id = request["id"].as_str().unwrap().to_owned();
+
+        let allowed = ask(
+            &fixture.store,
+            "POST",
+            &format!(
+                r#"{{"action":"answer","request":"{id}","decision":"allow-once",
+                     "tokens_per_day":500}}"#
+            ),
+        )
+        .await;
+        assert_eq!(allowed.status, 200, "{:?}", allowed.body);
+        let request = &allowed.body["requests"][0];
+        assert_eq!(request["state"], "allowed");
+        assert_eq!(request["decision"], "allow-once");
+        assert!(!request["grant_id"].as_str().unwrap().is_empty());
+
+        // The permission the router will read is a stored, active grant.
+        let grant = request["grant_id"].as_str().unwrap().to_owned();
+        let state: String = sqlx::query_scalar("SELECT state FROM provider_grants WHERE id = $1")
+            .bind(&grant)
+            .fetch_one(fixture.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(state, "active");
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_deny_always_and_a_remote_peer_are_refused() {
+        let fixture = fixture().await;
+        let created = ask(
+            &fixture.store,
+            "POST",
+            r#"{"action":"request","requester":"ada","target":"owner","kind":"provider",
+                 "scope_type":"team","scope_id":"lab","summary":"small","reason":"review",
+                 "provider":"local","models":["small"]}"#,
+        )
+        .await;
+        let id = created.body["requests"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let denied = ask(
+            &fixture.store,
+            "POST",
+            &format!(r#"{{"action":"answer","request":"{id}","decision":"deny-always"}}"#),
+        )
+        .await;
+        assert_eq!(denied.status, 200, "{:?}", denied.body);
+        assert_eq!(denied.body["requests"][0]["state"], "denied");
+        let again = ask(
+            &fixture.store,
+            "POST",
+            r#"{"action":"request","requester":"ada","target":"owner","kind":"provider",
+                 "scope_type":"team","scope_id":"lab","summary":"small","reason":"review",
+                 "provider":"local","models":["small"]}"#,
+        )
+        .await;
+        assert_eq!(again.status, 403, "{:?}", again.body);
+
+        let remote: SocketAddr = "192.0.2.8:4000".parse().unwrap();
+        assert_eq!(
+            answer(fixture.store.pool(), "GET", b"", remote)
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            answer(fixture.store.pool(), "POST", b"{}", remote)
+                .await
+                .status,
+            403
+        );
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_provider_allowance_without_a_cap_is_refused() {
+        let fixture = fixture().await;
+        let created = ask(
+            &fixture.store,
+            "POST",
+            r#"{"action":"request","requester":"ada","target":"owner","kind":"provider",
+                 "scope_type":"team","scope_id":"lab","summary":"small","reason":"review",
+                 "provider":"local","models":["small"]}"#,
+        )
+        .await;
+        let id = created.body["requests"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let refused = ask(
+            &fixture.store,
+            "POST",
+            &format!(r#"{{"action":"answer","request":"{id}","decision":"allow-once"}}"#),
+        )
+        .await;
+        assert_eq!(refused.status, 400, "{:?}", refused.body);
+        // Nothing moved.
+        let read = ask(&fixture.store, "GET", "").await;
+        assert_eq!(read.body["requests"][0]["state"], "open");
+        fixture.store.close().await;
+    }
+}

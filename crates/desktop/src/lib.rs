@@ -2724,6 +2724,133 @@ fn wire_workspace(
     wire_workspace_team_grant_role(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_team_revoke_role(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_provider_grants(window, slot);
+    wire_workspace_access_requests(window, slot);
+}
+
+/// Draws access requests: the ones this account answered or asked, and the ones it can answer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_access_requests(window: &AppWindow, rows: &[hub::AccessRequestInfo]) {
+    let drawn: Vec<AccessRequestRow> = rows
+        .iter()
+        .map(|request| AccessRequestRow {
+            id: request.id.clone().into(),
+            who: format!("{} · {}", request.requester, request.kind).into(),
+            terms: access_request_terms(request).into(),
+            reason: request.reason.clone().into(),
+            state: if request.state == "open" && request.expired {
+                "expired".to_owned()
+            } else if request.state == "open" {
+                "waiting".to_owned()
+            } else {
+                request.state.clone()
+            }
+            .into(),
+            answerable: request.asked_of_me && request.state == "open" && !request.expired,
+        })
+        .collect();
+    let open: Vec<&hub::AccessRequestInfo> = rows
+        .iter()
+        .filter(|request| request.asked_of_me && request.state == "open" && !request.expired)
+        .collect();
+    let labels: Vec<slint::SharedString> = open
+        .iter()
+        .map(|request| {
+            slint::SharedString::from(format!("{}: {}", request.requester, request.summary))
+        })
+        .collect();
+    let ids: Vec<slint::SharedString> = open
+        .iter()
+        .map(|request| slint::SharedString::from(request.id.clone()))
+        .collect();
+    window.set_access_request_rows(slint::ModelRc::new(slint::VecModel::from(drawn)));
+    window.set_access_request_options(slint::ModelRc::new(slint::VecModel::from(labels)));
+    window.set_access_request_ids(slint::ModelRc::new(slint::VecModel::from(ids)));
+    if window.get_access_request_index() as usize >= open.len() {
+        window.set_access_request_index(0);
+    }
+    window.set_access_requests_message(slint::SharedString::default());
+}
+
+/// The terms under one request: the scope, the provider and models when there are any, and the
+/// window it waits in.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn access_request_terms(request: &hub::AccessRequestInfo) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(
+        match (request.scope_type.as_str(), request.scope_id.as_str()) {
+            ("", "") => "no scope".to_owned(),
+            (kind, "") => kind.to_owned(),
+            (kind, id) => format!("{kind} {id}"),
+        },
+    );
+    if !request.provider.is_empty() {
+        parts.push(request.provider.clone());
+    }
+    if !request.models.is_empty() {
+        parts.push(request.models.join(", "));
+    }
+    if !request.purposes.is_empty() {
+        parts.push(request.purposes.join(", "));
+    }
+    if !request.task.is_empty() {
+        parts.push(format!("task {}", request.task));
+    }
+    if request.state == "open" {
+        let now = aerie_core::now_unix();
+        let hours = (request.expires_at - now).max(0) / 3_600;
+        parts.push(format!("waits {hours}h more"));
+    } else if let Some(expires) = request.decision_expires_at {
+        let days = ((expires - aerie_core::now_unix()).max(0) + 86_399) / 86_400;
+        parts.push(format!("allowance {days}d left"));
+    }
+    parts.join(" · ")
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_access_requests(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_access_request_answer({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, decision, tokens_day, cost_month, days| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let id = id.to_string();
+            window.set_access_requests_message("Answering…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::answer_access_request(
+                    &address,
+                    &id,
+                    decision.as_str(),
+                    tokens_day.as_str(),
+                    cost_month.as_str(),
+                    days.as_str(),
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(rows) => {
+                            paint_access_requests(&window, &rows);
+                            window.set_access_requests_message(
+                                "Answered. A provider allowance is a grant the router checks next."
+                                    .into(),
+                            );
+                        }
+                        Err(error) => {
+                            window.set_access_requests_message(error.message().into());
+                        }
+                    }
+                });
+            });
+        }
+    });
 }
 
 #[allow(unused_variables)]
@@ -2896,6 +3023,7 @@ struct SettingsReads {
     checklist: std::result::Result<serde_json::Value, aerie_core::AerieError>,
     teams: std::result::Result<Vec<hub::TeamInfo>, aerie_core::AerieError>,
     provider_grants: std::result::Result<hub::ProviderGrantBoard, aerie_core::AerieError>,
+    access_requests: std::result::Result<Vec<hub::AccessRequestInfo>, aerie_core::AerieError>,
     grants: std::result::Result<Vec<hub::GrantInfo>, aerie_core::AerieError>,
     meta:
         std::result::Result<(Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>), aerie_core::AerieError>,
@@ -2920,6 +3048,8 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
     // The provider grants are their own read: the team page is where they are drawn, and one
     // failing read must not blank the members beside it.
     let provider_grants = block_on(hub::provider_grants(address));
+    // The requests this account asked for or was asked: the window answers the ones made to it.
+    let access_requests = block_on(hub::access_requests(address));
     // The checklist is its own read because it names the key method and the chain, and one failing
     // check must not blank the fleet facts beside it.
     let checklist = block_on(hub::window_view(address, "checklist"));
@@ -2954,6 +3084,7 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
         checklist,
         teams,
         provider_grants,
+        access_requests,
         grants,
         meta,
         packs,
@@ -3010,6 +3141,10 @@ fn apply_settings_reads(
     match reads.provider_grants {
         Ok(board) => paint_provider_grants(window, &board),
         Err(error) => window.set_provider_grants_message(error.message().into()),
+    }
+    match reads.access_requests {
+        Ok(rows) => paint_access_requests(window, &rows),
+        Err(error) => window.set_access_requests_message(error.message().into()),
     }
     match reads.teams {
         Ok(list) => {
