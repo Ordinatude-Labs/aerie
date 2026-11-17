@@ -240,6 +240,94 @@ async fn change(pool: &AnyPool, owner: &str, body: &[u8]) -> aerie_core::Result<
     Ok(board(pool, owner).await)
 }
 
+/// Asks the owner of a provider the router refused for access, once.
+///
+/// The routing gate already knows which providers another account owns and which models it
+/// refused. This turns the first such refusal into a request and returns its identifier, so a
+/// caller can tell the person that the work is waiting for an answer instead of failing with a
+/// sentence nobody can act on. A request already open for the same provider is reused.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the routing or request read fails, and the same errors as
+/// [`aerie_store::collaboration::request`] when the request cannot be written.
+pub async fn request_missing_grant(
+    pool: &AnyPool,
+    requester: &str,
+    purpose: Purpose,
+) -> aerie_core::Result<Option<String>> {
+    let day = crate::cli::utc_day(aerie_core::now_unix());
+    let admitted = aerie_store::routing::admitted(pool, requester, purpose, &day).await?;
+    for blocked in admitted.blocked {
+        let Some(owner) = blocked
+            .owner_user_id
+            .as_deref()
+            .filter(|owner| *owner != requester)
+        else {
+            continue;
+        };
+        if let Some(id) = aerie_store::collaboration::open_for(
+            pool,
+            requester,
+            Kind::Provider,
+            "provider",
+            &blocked.provider_id,
+        )
+        .await?
+        {
+            return Ok(Some(id));
+        }
+        let models = [blocked.model.clone()];
+        let purposes = [purpose];
+        let id = aerie_store::collaboration::request(
+            pool,
+            &NewRequest {
+                requester,
+                target: owner,
+                kind: Kind::Provider,
+                scope_type: "provider",
+                scope_id: &blocked.provider_id,
+                summary: &format!("{} on {}", blocked.model, blocked.provider),
+                reason: "the router could not find a grant for this call",
+                task: "",
+                provider: Some(&blocked.provider),
+                models: &models,
+                purposes: &purposes,
+                expires_at: None,
+            },
+        )
+        .await?;
+        let _ = aerie_store::append_audit(
+            pool,
+            Some(requester),
+            None,
+            "collaboration.requested",
+            &serde_json::json!({
+                "request": id,
+                "target": owner,
+                "kind": Kind::Provider.as_str(),
+                "provider": blocked.provider,
+                "model": blocked.model,
+                "purpose": purpose.as_str(),
+                "reason": blocked.reason,
+                "by": "router",
+            }),
+        )
+        .await;
+        notify(
+            pool,
+            "collaboration.requested",
+            &format!(
+                "an agent asks for {} on {}: the router found no grant",
+                blocked.model, blocked.provider
+            ),
+        )
+        .await;
+        return Ok(Some(id));
+    }
+    Ok(None)
+}
+
 /// Reads the requests an account asked for or was asked.
 async fn board(pool: &AnyPool, owner: &str) -> HttpAnswer {
     if let Err(error) = aerie_store::collaboration::expire(pool, aerie_core::now_unix()).await {
@@ -492,6 +580,46 @@ mod tests {
                 .status,
             403
         );
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_route_asks_the_provider_owner_once() {
+        let fixture = fixture().await;
+        let member = aerie_store::users::get(fixture.store.pool(), "ada")
+            .await
+            .unwrap()
+            .unwrap();
+        let id = request_missing_grant(
+            fixture.store.pool(),
+            &member.id,
+            aerie_store::grants::Purpose::General,
+        )
+        .await
+        .unwrap()
+        .expect("a request was made");
+        let read = ask(&fixture.store, "GET", "").await;
+        assert_eq!(read.status, 200, "{:?}", read.body);
+        let request = &read.body["requests"][0];
+        assert_eq!(request["id"], id);
+        assert_eq!(request["requester"], "ada");
+        assert_eq!(request["target"], "owner");
+        assert_eq!(request["kind"], "provider");
+        assert_eq!(request["provider"], "local");
+        assert_eq!(request["state"], "open");
+
+        // The same refusal joins the request already waiting.
+        let again = request_missing_grant(
+            fixture.store.pool(),
+            &member.id,
+            aerie_store::grants::Purpose::General,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(again, id);
+        let read = ask(&fixture.store, "GET", "").await;
+        assert_eq!(read.body["requests"].as_array().unwrap().len(), 1);
         fixture.store.close().await;
     }
 

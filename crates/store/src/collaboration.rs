@@ -532,6 +532,33 @@ async fn allow_provider(
     .await
 }
 
+/// Returns the identifier of an open request for the same thing, when one is waiting.
+///
+/// A router that refuses the same call twice must not ask the same person twice: the second
+/// refusal joins the request already in their list.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn open_for(
+    pool: &AnyPool,
+    requester: &str,
+    kind: Kind,
+    scope_type: &str,
+    scope_id: &str,
+) -> Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT id FROM access_requests          WHERE requester_user_id = $1 AND kind = $2 AND scope_type = $3 AND scope_id = $4          AND state = 'open' ORDER BY created_at LIMIT 1",
+    )
+    .bind(requester)
+    .bind(kind.as_str())
+    .bind(scope_type)
+    .bind(scope_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Into::into)
+}
+
 /// Marks expired requests as expired and returns how many moved.
 ///
 /// The read calls this first, so a card never shows an expired request as

@@ -461,6 +461,32 @@ struct Hub {
 }
 
 impl Hub {
+    /// Turns a refused route into a paused turn when a missing grant is the reason.
+    ///
+    /// The request the router writes is what the owner answers; the reply says so in one sentence
+    /// and spends nothing. A refusal that is not about a grant keeps its own sentence.
+    async fn paused_answer(&self, user_id: &str, error: AerieError) -> Result<Answered> {
+        if matches!(error, AerieError::PolicyDenied(_))
+            && let Ok(Some(_request)) = crate::collaboration::request_missing_grant(
+                &self.pool,
+                user_id,
+                aerie_store::grants::Purpose::General,
+            )
+            .await
+        {
+            return Ok(Answered {
+                reply:
+                    "This call needs a provider that belongs to another account, and there is no \
+                        grant for it yet. I have asked its owner for access; the request is in \
+                        Settings → Teams. When it is allowed, Retry this answer."
+                        .to_owned(),
+                usage: aerie_llm::TokenUsage::default(),
+                model: "none".to_owned(),
+            });
+        }
+        Err(error)
+    }
+
     fn new(
         pool: AnyPool,
         config: Option<Config>,
@@ -504,7 +530,7 @@ impl Hub {
         // A key that answers 401, 403, or 429 is quarantined and the call moves to the next key of the
         // same provider. Three attempts is enough for a small pool and bounded for a broken one.
         for _ in 0..crate::route::MAX_KEY_ATTEMPTS {
-            let routed = crate::route::choose_pinned(
+            let routed = match crate::route::choose_pinned(
                 &self.pool,
                 data_dir,
                 user_id,
@@ -514,7 +540,11 @@ impl Hub {
                 None,
                 &skip,
             )
-            .await?;
+            .await
+            {
+                Ok(routed) => routed,
+                Err(error) => return self.paused_answer(user_id, error).await,
+            };
             // The gate is the same rule the configured path uses: a credential that belongs to
             // another account is charged to a grant. Here the chosen provider is usually somebody
             // else's, which is exactly the case the gate exists for.
@@ -11770,6 +11800,82 @@ mod tests {
         );
         store.close().await;
         store2.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_grant_pauses_with_a_request_and_resumes_once_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, hub, owner) = routing_hub(Some(dir.path().to_path_buf())).await;
+        let member = aerie_store::users::create(
+            store.pool(),
+            "ada",
+            "another long password",
+            aerie_store::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &owner)
+            .await
+            .unwrap();
+        aerie_store::teams::add_member(store.pool(), &team, &member.id, "active")
+            .await
+            .unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            Some(&owner),
+            "local",
+            aerie_store::providers::Kind::OpenAICompatible,
+            "http://127.0.0.1:11434",
+            "",
+            &["small".to_owned()],
+        )
+        .await
+        .unwrap();
+
+        // No grant: the turn does not fail on a sentence nobody can act on. It asks the owner and
+        // says so, and the question is not sent to a provider.
+        let paused = hub.ask(&member.id, "hello", Some("auto")).await.unwrap();
+        assert!(
+            paused.reply.contains("Retry this answer"),
+            "{}",
+            paused.reply
+        );
+        let requests = aerie_store::collaboration::recent_for(store.pool(), &member.id, 10)
+            .await
+            .unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].state, "open");
+        assert_eq!(requests[0].target_user_id, owner);
+        assert_eq!(requests[0].provider, "local");
+
+        // The owner allows it standing; the next turn is routed rather than paused. The provider
+        // at 127.0.0.1:11434 is not listening, so the call itself fails, which is a different
+        // answer from "no grant".
+        aerie_store::collaboration::answer(
+            store.pool(),
+            &owner,
+            &requests[0].id,
+            &aerie_store::collaboration::Answer {
+                decision: aerie_store::collaboration::Decision::AllowStanding,
+                caps: aerie_store::grants::Caps {
+                    tokens_per_day: Some(1_000),
+                    tokens_per_month: None,
+                    micros_per_month: None,
+                },
+                days: Some(30),
+            },
+        )
+        .await
+        .unwrap();
+        let resumed = hub.ask(&member.id, "hello again", Some("auto")).await;
+        assert!(
+            resumed
+                .as_ref()
+                .err()
+                .is_some_and(|error| !error.message().contains("grant")),
+            "{resumed:?}"
+        );
+        store.close().await;
     }
 
     #[tokio::test]
