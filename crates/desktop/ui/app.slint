@@ -2035,7 +2035,7 @@ export component AppWindow inherits Window {
     );
     // A binding's scope: the team itself, or one shared project by name. The identifier is
     // resolved on the hub, so a rename does not move the permission.
-    in-out property <[string]> team-scope-kinds: ["Team", "Project"];
+    in-out property <[string]> team-scope-kinds: ["Team", "Project", "Machine"];
     in-out property <int> team-scope-index: 0;
     in-out property <string> form-team-project: "";
     callback team-revoke-role(team: string, binding: string);
@@ -3120,7 +3120,7 @@ export component AppWindow inherits Window {
                                             width: 150px;
                                             placeholder-text: "project name";
                                         }
-                                        Button {
+                                        if root.team-scope-index != 2 : Button {
                                             text: "Bind role";
                                             enabled: root.team-scope-index == 0 || root.form-team-project != "";
                                             clicked => {
@@ -3133,6 +3133,54 @@ export component AppWindow inherits Window {
                                                 );
                                                 if (root.team-scope-index == 1) {
                                                     root.form-team-project = "";
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // A machine scope names one enrolled machine; the permission is
+                                    // the same binding, narrower than the team's.
+                                    if root.team-scope-index == 2 : VerticalLayout {
+                                        spacing: 4px;
+                                        if root.machines.length == 0 : Text {
+                                            text: "No machines have been discovered yet. Discover them under Settings → Network, then bind the role here.";
+                                            color: #a3adbb;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        for machine[idx] in root.machines : Rectangle {
+                                            height: 34px;
+                                            border-radius: 6px;
+                                            background: #111722;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 6px;
+                                                spacing: 8px;
+                                                Text {
+                                                    text: machine.name;
+                                                    color: #eef3fb;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: machine.detail;
+                                                    color: #a3adbb;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                Button {
+                                                    text: "Bind here";
+                                                    enabled: root.team-member-names.length > 0 && root.team-roles.length > 0;
+                                                    clicked => {
+                                                        root.team-grant-role(
+                                                            root.teams[root.team-index].name,
+                                                            root.team-member-names[root.team-member-index],
+                                                            root.team-roles[root.team-role-index],
+                                                            "machine",
+                                                            machine.node,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }

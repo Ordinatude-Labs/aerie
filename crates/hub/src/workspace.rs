@@ -3531,6 +3531,28 @@ mod binding_scope_tests {
         assert_eq!(binding["scope_name"], "release");
         assert_eq!(binding["role"], "reviewer");
 
+        // A machine scope is the enrolled machine's identifier, and the page has no name to look
+        // up, so it shows the identifier rather than inventing one.
+        let machine = "00000000-0000-0000-0000-000000000009";
+        let machine_grant = serde_json::to_vec(&serde_json::json!({
+            "action": "grant-role",
+            "team": "Lab",
+            "username": "ada",
+            "role": "contributor",
+            "scope": "machine",
+            "scope_id": machine,
+        }))
+        .unwrap();
+        let read = teams(store.pool(), Some(&machine_grant)).await.unwrap();
+        let machine_binding = read.body["teams"][0]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|binding| binding["scope_type"] == "machine")
+            .expect("the machine binding");
+        assert_eq!(machine_binding["scope_id"], machine);
+        assert_eq!(machine_binding["scope_name"], machine);
+
         // A project that does not exist is refused, and the name is resolved, not stored raw.
         let missing = serde_json::to_vec(&serde_json::json!({
             "action": "grant-role",
