@@ -337,6 +337,24 @@ pub struct Admitted {
     pub disabled: Vec<String>,
     /// The models that were listed and refused, each as `provider/model: why`.
     pub refused: Vec<String>,
+    /// The candidates another account owns and the grant gate refused, with enough to ask
+    /// that account. This is what turns a refusal into an access request (§7.45.8).
+    pub blocked: Vec<Blocked>,
+}
+
+/// One model a grant gate refused, and the account that could allow it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Blocked {
+    /// The provider's identifier.
+    pub provider_id: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model the call needed.
+    pub model: String,
+    /// The account that owns the provider and pays for it, when a person owns it.
+    pub owner_user_id: Option<String>,
+    /// The gate's sentence.
+    pub reason: String,
 }
 
 /// A cheaper model that could have done the same work.
@@ -481,12 +499,29 @@ pub async fn admitted(
                     candidate.remaining_micros = remaining;
                     admitted.candidates.push(candidate);
                 }
-                Err(error) => admitted.refused.push(format!(
-                    "{}/{}: {}",
-                    candidate.provider,
-                    candidate.model,
-                    error.message()
-                )),
+                Err(error) => {
+                    admitted.refused.push(format!(
+                        "{}/{}: {}",
+                        candidate.provider,
+                        candidate.model,
+                        error.message()
+                    ));
+                    // The owner is what a request needs. A provider with no owner is the
+                    // installation's own row, and there is nobody to ask.
+                    if provider
+                        .owner_user_id
+                        .as_deref()
+                        .is_some_and(|owner| owner != user_id)
+                    {
+                        admitted.blocked.push(Blocked {
+                            provider_id: candidate.provider_id.clone(),
+                            provider: candidate.provider.clone(),
+                            model: candidate.model.clone(),
+                            owner_user_id: provider.owner_user_id.clone(),
+                            reason: error.message().to_owned(),
+                        });
+                    }
+                }
             }
         }
     }
