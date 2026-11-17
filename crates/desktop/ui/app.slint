@@ -2026,7 +2026,18 @@ export component AppWindow inherits Window {
     callback team-chosen(index: int);
     callback team-add-member(team: string, username: string);
     callback team-remove-member(team: string, username: string);
-    callback team-grant-role(team: string, member: string, role: string);
+    callback team-grant-role(
+        team: string,
+        member: string,
+        role: string,
+        scope: string,
+        scope-id: string,
+    );
+    // A binding's scope: the team itself, or one shared project by name. The identifier is
+    // resolved on the hub, so a rename does not move the permission.
+    in-out property <[string]> team-scope-kinds: ["Team", "Project"];
+    in-out property <int> team-scope-index: 0;
+    in-out property <string> form-team-project: "";
     callback team-revoke-role(team: string, binding: string);
     callback provider-chosen(name: string);
     callback provider-save(name: string, base-url: string, models: string, api-key: string, enabled: bool, headers: string);
@@ -3096,16 +3107,33 @@ export component AppWindow inherits Window {
                                         ComboBox {
                                             model: root.team-roles;
                                             current-index <=> root.team-role-index;
+                                            width: 130px;
+                                        }
+                                        ComboBox {
+                                            model: root.team-scope-kinds;
+                                            current-index <=> root.team-scope-index;
+                                            width: 98px;
+                                        }
+                                        if root.team-scope-index == 1 : LineEdit {
+                                            text <=> root.form-team-project;
+                                            min-height: root.field-height;
                                             width: 150px;
+                                            placeholder-text: "project name";
                                         }
                                         Button {
                                             text: "Bind role";
+                                            enabled: root.team-scope-index == 0 || root.form-team-project != "";
                                             clicked => {
                                                 root.team-grant-role(
                                                     root.teams[root.team-index].name,
                                                     root.team-member-names[root.team-member-index],
                                                     root.team-roles[root.team-role-index],
+                                                    root.team-scope-index == 0 ? "team" : "project",
+                                                    root.team-scope-index == 0 ? "" : root.form-team-project,
                                                 );
+                                                if (root.team-scope-index == 1) {
+                                                    root.form-team-project = "";
+                                                }
                                             }
                                         }
                                     }

@@ -4938,7 +4938,7 @@ fn wire_workspace_team_grant_role(
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let teams_cache = Arc::clone(teams_cache);
-        move |team, member, role| {
+        move |team, member, role, scope, scope_id| {
             save_team_role(
                 &weak,
                 &slot,
@@ -4947,6 +4947,8 @@ fn wire_workspace_team_grant_role(
                 team.as_str(),
                 member.as_str(),
                 role.as_str(),
+                scope.as_str(),
+                scope_id.as_str(),
             );
         }
     });
@@ -4974,12 +4976,15 @@ fn wire_workspace_team_revoke_role(
                 team.as_str(),
                 binding.as_str(),
                 "",
+                "",
+                "",
             );
         }
     });
 }
 
 /// Grants or revokes one role binding and repaints the selected team.
+#[allow(clippy::too_many_arguments)]
 fn save_team_role(
     weak: &slint::Weak<AppWindow>,
     slot: &Arc<Mutex<Embedded>>,
@@ -4988,6 +4993,8 @@ fn save_team_role(
     team: &str,
     member: &str,
     role: &str,
+    scope: &str,
+    scope_id: &str,
 ) {
     let address = slot.lock().expect("the address lock").address.clone();
     if address.is_empty() {
@@ -4998,9 +5005,13 @@ fn save_team_role(
     let team = team.to_owned();
     let member = member.to_owned();
     let role = role.to_owned();
+    let scope = scope.to_owned();
+    let scope_id = scope_id.to_owned();
     std::thread::spawn(move || {
         let outcome = if grant {
-            block_on(hub::grant_team_role(&address, &team, &member, &role))
+            block_on(hub::grant_team_role(
+                &address, &team, &member, &role, &scope, &scope_id,
+            ))
         } else {
             block_on(hub::revoke_team_role(&address, &team, &member))
         };
@@ -5229,7 +5240,7 @@ fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
                     id: binding.id.clone().into(),
                     member: binding.member.clone().into(),
                     role: binding.role.clone().into(),
-                    scope: binding.scope_type.clone().into(),
+                    scope: format!("{} · {}", binding.scope_type, binding.scope_name).into(),
                 })
                 .collect()
         })
