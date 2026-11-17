@@ -13,9 +13,20 @@ the answer carries no credential. The router already asks `grants::permits` befo
 `grants::charge` after it, and a grant is charged to the paying owner (row 158 in the plan predates
 that wiring).
 
+Access requests have their first surface. A member's agent posts a request for a provider (or a
+machine, project, or resource) with what is needed and why; the target sees it in Settings → Teams
+and answers allow-once, this task, this project, standing, deny, or deny-always. A provider
+allowance becomes a bounded provider grant — the permission the router already checks — so a target
+is not handing over a key. Standing needs a cap and an expiry, a provider allowance needs a cap, a
+deny-always is remembered per requester/kind/scope, and every request and answer is audited and
+delivered as a notification. The request row hashes the question, so a federated decision can be
+bound to it later. Not wired yet: a job pausing itself at `needs_collaboration` and resuming on the
+answer; that is the requester's loop and cross-hub transport, not this surface.
+
 Still to build: a member adding their own provider credential on a shared hub (the window signs in
-as the owner today), access requests and collaboration approvals, federated hubs, shared-project
-role bindings in the UI, review workflows, and a team audit export. The source is §7.45.
+as the owner today), the paused-job and federated transport for requests, federated hubs,
+shared-project role bindings in the UI, review workflows, and a team audit export. The source is
+§7.45.
 
 Version 2 adds invites, roles, and cross-user collaboration. No user spends tokens on another user's request without a bound approval. A provider grant can allow one model and deny another.
 

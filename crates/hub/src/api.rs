@@ -1250,10 +1250,41 @@ async fn setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respon
         }
         return Some(rename(state, request.raw, request.end, request.peer).await);
     }
+    if request.path == crate::collaboration::PATH {
+        return Some(
+            collaboration_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
     if request.path == crate::management::PATH {
         return Some(management_route(state, request).await);
     }
     provider_setup_route(state, request).await
+}
+
+/// Answers the access-request route: what was asked, and the six answers.
+///
+/// Loopback only, like the window's other surfaces. A request names two accounts and nobody else
+/// may read it; the answer carries no credential, and a provider allowance is a bounded grant.
+async fn collaboration_route<A: Api>(
+    state: &A,
+    method: &str,
+    raw: &[u8],
+    end: usize,
+    peer: SocketAddr,
+) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no owner");
+    };
+    let answer =
+        crate::collaboration::answer(pool, method, raw.get(end..).unwrap_or_default(), peer).await;
+    json_response(answer.status, &answer.body)
 }
 
 /// The provider, model, pack, and policy routes.

@@ -142,6 +142,16 @@ export struct TeamBindingRow {
     scope: string,
 }
 
+// One access request: who asked, for what, why, and whether it can be answered here.
+export struct AccessRequestRow {
+    id: string,
+    who: string,
+    terms: string,
+    reason: string,
+    state: string,
+    answerable: bool,
+}
+
 // One provider grant: what an owner shared, with whom, on what terms, and how much is left. The
 // key behind it never reaches this struct.
 export struct ProviderGrantRow {
@@ -1949,6 +1959,40 @@ export component AppWindow inherits Window {
         days: string,
     );
     callback provider-grant-revoke(id: string);
+    // Access requests: asked by an account that lacks something, answered by the account that has
+    // it. Only the target can answer; the options and ids are parallel lists.
+    in-out property <[AccessRequestRow]> access-request-rows: [];
+    in-out property <[string]> access-request-options: [];
+    in-out property <[string]> access-request-ids: [];
+    in-out property <int> access-request-index: 0;
+    property <[string]> access-answer-options: [
+        "Allow once",
+        "This task",
+        "This project",
+        "Standing",
+        "Deny",
+        "Deny always",
+    ];
+    property <[string]> access-answer-values: [
+        "allow-once",
+        "allow-task",
+        "allow-project",
+        "allow-standing",
+        "deny",
+        "deny-always",
+    ];
+    in-out property <int> access-answer-index: 0;
+    in-out property <string> access-tokens-day: "";
+    in-out property <string> access-cost-month: "";
+    in-out property <string> access-days: "30";
+    in-out property <string> access-requests-message: "";
+    callback access-request-answer(
+        id: string,
+        decision: string,
+        tokens-day: string,
+        cost-month: string,
+        days: string,
+    );
     in-out property <string> form-team-name: "";
     in-out property <string> form-team-member: "";
     in-out property <string> teams-message: "";
@@ -3391,6 +3435,115 @@ export component AppWindow inherits Window {
                                     }
                                     if root.provider-grants-message != "" : Text {
                                         text: root.provider-grants-message;
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                SettingsCard {
+                                    title: "Access requests";
+                                    detail: "A member who lacks your provider — or a machine, project, or resource — asks here. Nothing is spent while a request waits. An allowance is a bounded grant with a cap and an expiry, and deny-always is remembered for that requester and scope.";
+                                    for request in root.access-request-rows : Rectangle {
+                                        border-radius: 8px;
+                                        background: #111722;
+                                        border-width: 1px;
+                                        border-color: request.answerable ? #2f5d99 : #26303d;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: request.who;
+                                                    color: #eef3fb;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                Text {
+                                                    text: request.state;
+                                                    color: request.answerable ? #8fb7e8 : #a3adbb;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Text {
+                                                text: request.terms;
+                                                color: #a3adbb;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: request.reason;
+                                                color: #7d8a9c;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    if root.access-request-rows.length == 0 : Text {
+                                        text: "No requests yet. One arrives when somebody asks to use a provider or another shared thing of yours.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.access-request-options.length > 0 : VerticalLayout {
+                                        spacing: 6px;
+                                        ComboBox {
+                                            model: root.access-request-options;
+                                            current-index <=> root.access-request-index;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            ComboBox {
+                                                model: root.access-answer-options;
+                                                current-index <=> root.access-answer-index;
+                                                width: 150px;
+                                            }
+                                            LineEdit {
+                                                text <=> root.access-tokens-day;
+                                                min-height: root.field-height;
+                                                horizontal-stretch: 1;
+                                                placeholder-text: "tokens/day";
+                                            }
+                                            LineEdit {
+                                                text <=> root.access-cost-month;
+                                                min-height: root.field-height;
+                                                horizontal-stretch: 1;
+                                                placeholder-text: "USD/month";
+                                            }
+                                            LineEdit {
+                                                text <=> root.access-days;
+                                                min-height: root.field-height;
+                                                width: 80px;
+                                                placeholder-text: "days";
+                                            }
+                                            PrimaryButton {
+                                                text: "Answer";
+                                                enabled: root.access-request-index < root.access-request-ids.length;
+                                                clicked => {
+                                                    root.access-request-answer(
+                                                        root.access-request-ids[root.access-request-index],
+                                                        root.access-answer-values[root.access-answer-index],
+                                                        root.access-tokens-day,
+                                                        root.access-cost-month,
+                                                        root.access-days,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: "A provider allowance needs a cap. Standing needs a cap and an expiry; deny-always is remembered for this requester and scope.";
+                                            color: #7d8a9c;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    if root.access-requests-message != "" : Text {
+                                        text: root.access-requests-message;
                                         color: #a3adbb;
                                         font-size: 12px;
                                         wrap: word-wrap;
