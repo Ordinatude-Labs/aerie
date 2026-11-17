@@ -4,9 +4,9 @@ Status: first slice built. The store has teams, members, seeded roles, role bind
 visibility levels, and shared projects. The window can create a team, add and remove members, invite
 by link, set the team's network node, and now list roles beside the members, bind a role to a member
 on the team scope, and revoke a binding. The role/binding split is the rule: a role grants nothing
-until a binding names a member and a scope. A binding can now be made on the team itself or on one
-shared project by name; the hub resolves the project to its identifier, so a rename does not move
-the permission, and the page shows the project's name rather than an id.
+until a binding names a member and a scope. A binding can now be made on the team itself, on one
+shared project by name, or on one enrolled machine; the hub resolves the project to its identifier,
+so a rename does not move the permission, and the page shows the project's name rather than an id.
 
 Provider grants have their window surface too: Settings → Teams lists the owner's grants with the
 provider, the team or member, the models and purposes, the caps and the days left, and the usage the
@@ -33,8 +33,8 @@ moved on or the request is denied or expired, the window says so and does nothin
 cross-hub transport for requests is still to come.
 
 Still to build: a member adding their own provider credential on a shared hub (the window signs in
-as the owner today), the federated transport for requests, federated hubs, machine-scope bindings
-in the UI, review workflows, and a team audit export. The source is §7.45.
+as the owner today), the federated transport for requests, federated hubs, review workflows, and a team
+audit export. The source is §7.45.
 
 Version 2 adds invites, roles, and cross-user collaboration. No user spends tokens on another user's request without a bound approval. A provider grant can allow one model and deny another.
 
