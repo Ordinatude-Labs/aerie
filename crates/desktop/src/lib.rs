@@ -173,6 +173,22 @@ struct LastRequest {
     files: Vec<attach::Attachment>,
 }
 
+/// A paused turn the window is watching for an access decision.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Debug)]
+struct PendingResume {
+    /// The transcript the paused answer belongs to.
+    key: String,
+    /// The paused answer itself, so a conversation that moved on is not retried.
+    reply: String,
+    /// The access request the owner answers.
+    request: String,
+    /// The account asked.
+    target: String,
+    /// The provider that was refused.
+    provider: String,
+}
+
 /// What the window holds between clicks: the bots it lists, the one the conversation is held with,
 /// the files the composer carries, and the models the picker offers.
 ///
@@ -203,6 +219,8 @@ struct Workspace {
     /// carried, before the attachment note was folded in. A retry asks exactly what was asked, so a
     /// file is not silently dropped from the second attempt.
     last_requests: std::collections::BTreeMap<String, LastRequest>,
+    /// The turn waiting on an access request, when one paused for a missing grant.
+    resume: Option<PendingResume>,
     /// The stored conversation the window is in, per bot name. Empty or absent
     /// means the transcript has not been stored yet.
     current: std::collections::BTreeMap<String, String>,
@@ -1641,6 +1659,90 @@ fn retry_chat(
     );
 }
 
+/// Watches one access request and retries the paused turn when it is allowed.
+///
+/// The poll is slow (every ten seconds) and stops on the first decision: allowed, denied, or
+/// expired. It holds no copy of a conversation beyond the paused answer's own words, and a
+/// transcript that moved on is left alone rather than retried under a different question.
+fn watch_collaboration(
+    weak: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Embedded>>,
+    workspace: Arc<Mutex<Workspace>>,
+    pending: PendingResume,
+) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let Some(state) = decided_request(&slot, &pending.request) else {
+                continue;
+            };
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot);
+            let workspace = Arc::clone(&workspace);
+            let pending = pending.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                resume_paused(window, weak, slot, workspace, pending, &state);
+            });
+            return;
+        }
+    });
+}
+
+/// The decision on one request, or `None` while it is open, absent, or unreadable.
+fn decided_request(slot: &Arc<Mutex<Embedded>>, request: &str) -> Option<String> {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return None;
+    }
+    let rows = block_on(hub::access_requests(&address)).ok()?;
+    let row = rows.iter().find(|row| row.id == request)?;
+    (row.state != "open").then(|| row.state.clone())
+}
+
+/// Retries the pause when it is allowed, or says why it will not resume.
+fn resume_paused(
+    window: AppWindow,
+    weak: slint::Weak<AppWindow>,
+    slot: Arc<Mutex<Embedded>>,
+    workspace: Arc<Mutex<Workspace>>,
+    pending: PendingResume,
+    state: &str,
+) {
+    let current = workspace.lock().expect("the workspace lock").resume.take();
+    if current.as_ref().map(|current| &current.request) != Some(&pending.request) {
+        return;
+    }
+    if state != "allowed" {
+        window.set_chat_message(
+            format!(
+                "{} did not allow {}; the request is {state}.",
+                pending.target, pending.provider
+            )
+            .into(),
+        );
+        paint_chat(&window, &workspace);
+        return;
+    }
+    // The answer resumes the turn that paused, and only that one: a conversation that moved on
+    // is left as the person left it.
+    let still_waiting = workspace
+        .lock()
+        .expect("the workspace lock")
+        .histories
+        .get(&pending.key)
+        .and_then(|history| history.last())
+        .is_some_and(|message| message.role == "assistant" && message.content == pending.reply);
+    if !still_waiting {
+        paint_chat(&window, &workspace);
+        return;
+    }
+    window.set_chat_message("Access allowed; asking the same question again…".into());
+    retry_chat(window, weak, slot, workspace);
+}
+
 fn send_chat(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -1936,6 +2038,34 @@ fn apply_chat_turn(
     finish_trace(&turn.workspace, &turn.bot, end);
     paint_trace(window, &turn.workspace);
     show_turn_end(window, &turn, end, &outcome);
+    // A paused turn is watched, not left for the person to poll: the window checks the request and
+    // retries the same question as soon as the owner allows it. Nothing is retried if the
+    // conversation moved on before the answer arrived.
+    if let Ok(reply) = &outcome
+        && let Some(pause) = &reply.collaboration
+    {
+        let pending = PendingResume {
+            key: turn.key.clone(),
+            reply: reply.content.clone(),
+            request: pause.request.clone(),
+            target: pause.target.clone(),
+            provider: pause.provider.clone(),
+        };
+        turn.workspace.lock().expect("the workspace lock").resume = Some(pending.clone());
+        window.set_chat_message(
+            format!(
+                "Waiting for {} to allow {} · this answer resumes by itself",
+                pause.target, pause.provider
+            )
+            .into(),
+        );
+        watch_collaboration(
+            turn.weak.clone(),
+            Arc::clone(&turn.slot),
+            Arc::clone(&turn.workspace),
+            pending,
+        );
+    }
     paint_chat(window, &turn.workspace);
     paint_context(window, &turn.workspace);
     // The queue is drained one message at a time, in order, so a person who sent three things sees
@@ -10231,6 +10361,7 @@ mod conversation_tests {
         let answered = Ok(hub::Reply {
             content: "done".to_owned(),
             calls: Vec::new(),
+            collaboration: None,
         });
         assert_eq!(turn_end(&answered), TurnEnd::Replied);
     }

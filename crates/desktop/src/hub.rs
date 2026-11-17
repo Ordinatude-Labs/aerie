@@ -704,7 +704,35 @@ pub async fn chat_with(
             "the hub answered with no reply".to_owned(),
         ));
     }
-    Ok(Reply { content, calls })
+    Ok(Reply {
+        content,
+        calls,
+        collaboration: collaboration_in(&parsed),
+    })
+}
+
+/// Reads the access request a paused reply names, if it names one.
+fn collaboration_in(parsed: &serde_json::Value) -> Option<CollaborationWait> {
+    parsed
+        .get("aerie")
+        .and_then(|aerie| aerie.get("collaboration"))
+        .and_then(serde_json::Value::as_object)
+        .map(|value| CollaborationWait {
+            request: text_in(value, "request"),
+            target: text_in(value, "target"),
+            provider: text_in(value, "provider"),
+            model: text_in(value, "model"),
+        })
+        .filter(|wait| !wait.request.is_empty())
+}
+
+/// One string field of a JSON object, or empty.
+fn text_in(value: &serde_json::Map<String, serde_json::Value>, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Folds the attached files into the last user message.
@@ -2716,6 +2744,21 @@ pub struct Reply {
     pub content: String,
     /// The calls, in order.
     pub calls: Vec<CallInfo>,
+    /// The access request this reply is waiting on, when the turn paused for a missing grant.
+    pub collaboration: Option<CollaborationWait>,
+}
+
+/// The access request a paused turn waits on.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CollaborationWait {
+    /// The request the owner answers.
+    pub request: String,
+    /// The account asked, by name.
+    pub target: String,
+    /// The provider that was refused.
+    pub provider: String,
+    /// The model that was refused.
+    pub model: String,
 }
 
 /// One bot's computer, as the right column draws it.
@@ -5398,6 +5441,37 @@ mod provider_grant_tests {
         assert_eq!(rows[1].decision, "allow-task");
         assert_eq!(rows[1].tokens_per_day, Some(5));
         assert_eq!(rows[1].micros_per_month, Some(1000));
+    }
+
+    #[test]
+    fn a_paused_reply_names_the_request_it_waits_on() {
+        let body = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "asked" },
+                "finish_reason": "stop"
+            }],
+            "aerie": {
+                "collaboration": {
+                    "request": "r1",
+                    "target": "owner",
+                    "provider": "local",
+                    "model": "small"
+                }
+            }
+        });
+        let wait = collaboration_in(&body).expect("a request");
+        assert_eq!(wait.request, "r1");
+        assert_eq!(wait.target, "owner");
+        assert_eq!(wait.provider, "local");
+        // An ordinary reply has no block, and an empty request is not a pause.
+        assert!(collaboration_in(&serde_json::json!({})).is_none());
+        assert!(
+            collaboration_in(&serde_json::json!({
+                "aerie": {"collaboration": {"request": ""}}
+            }))
+            .is_none()
+        );
     }
 
     #[test]

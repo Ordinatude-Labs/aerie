@@ -278,6 +278,21 @@ pub struct Answered {
     pub usage: aerie_llm::TokenUsage,
     /// The model that answered.
     pub model: String,
+    /// The access request a paused turn is waiting on, when this reply is a pause.
+    pub collaboration: Option<CollaborationPause>,
+}
+
+/// The access request a turn paused on.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct CollaborationPause {
+    /// The request the owner answers.
+    pub request: String,
+    /// The account asked.
+    pub target: String,
+    /// The provider that was refused.
+    pub provider: String,
+    /// The model that was refused.
+    pub model: String,
 }
 
 /// The reply source that the listener calls after it checks a caller.
@@ -467,7 +482,7 @@ impl Hub {
     /// and spends nothing. A refusal that is not about a grant keeps its own sentence.
     async fn paused_answer(&self, user_id: &str, error: AerieError) -> Result<Answered> {
         if matches!(error, AerieError::PolicyDenied(_))
-            && let Ok(Some(_request)) = crate::collaboration::request_missing_grant(
+            && let Ok(Some(asked)) = crate::collaboration::request_missing_grant(
                 &self.pool,
                 user_id,
                 aerie_store::grants::Purpose::General,
@@ -475,13 +490,20 @@ impl Hub {
             .await
         {
             return Ok(Answered {
-                reply:
-                    "This call needs a provider that belongs to another account, and there is no \
-                        grant for it yet. I have asked its owner for access; the request is in \
-                        Settings → Teams. When it is allowed, Retry this answer."
-                        .to_owned(),
+                reply: format!(
+                    "This call needs {}'s {} provider, and there is no grant for it yet. I have \
+                     asked {} for access; the request is in Settings → Teams. This answer resumes \
+                     by itself when it is allowed.",
+                    asked.target, asked.provider, asked.target
+                ),
                 usage: aerie_llm::TokenUsage::default(),
                 model: "none".to_owned(),
+                collaboration: Some(CollaborationPause {
+                    request: asked.request,
+                    target: asked.target,
+                    provider: asked.provider,
+                    model: asked.model,
+                }),
             });
         }
         Err(error)
@@ -675,6 +697,7 @@ impl Hub {
                 reply,
                 usage,
                 model,
+                collaboration: None,
             });
         }
         Err(last_error
@@ -769,6 +792,7 @@ impl Hub {
             reply,
             usage,
             model: config_model,
+            collaboration: None,
         })
     }
 }
@@ -5682,11 +5706,20 @@ async fn turn<A: Api>(state: &A, user_id: &str, project: Option<&str>, body: &[u
                 reply,
                 usage,
                 model,
+                collaboration,
             } = answered;
             if request.requests_tools()
                 && let Some(response) = tool_reply(&model, &reply, state.pool()).await
             {
                 return response;
+            }
+            if let Some(paused) = collaboration {
+                // A paused turn is a normal completion with our own block naming the request it
+                // waits on; the window resumes it by itself when the answer arrives.
+                let mut body =
+                    serde_json::to_value(completion(&model, reply, usage)).unwrap_or_default();
+                body["aerie"] = serde_json::json!({ "collaboration": paused });
+                return json_response(200, &body);
             }
             if request.stream {
                 // A streamed reply carries no usage object: the OpenAI shape puts
@@ -6790,6 +6823,7 @@ mod tests {
                     reply: self.reply.clone(),
                     usage: self.usage,
                     model: "test-model".to_owned(),
+                    collaboration: None,
                 });
             };
             let context = crate::provider::Context {
@@ -6813,6 +6847,7 @@ mod tests {
                 reply,
                 usage,
                 model: "test-model".to_owned(),
+                collaboration: None,
             })
         }
 
@@ -11836,10 +11871,16 @@ mod tests {
         // says so, and the question is not sent to a provider.
         let paused = hub.ask(&member.id, "hello", Some("auto")).await.unwrap();
         assert!(
-            paused.reply.contains("Retry this answer"),
+            paused.reply.contains("resumes by itself"),
             "{}",
             paused.reply
         );
+        let pause = paused
+            .collaboration
+            .clone()
+            .expect("the pause names a request");
+        assert_eq!(pause.target, "owner");
+        assert_eq!(pause.provider, "local");
         let requests = aerie_store::collaboration::recent_for(store.pool(), &member.id, 10)
             .await
             .unwrap();
@@ -11847,6 +11888,7 @@ mod tests {
         assert_eq!(requests[0].state, "open");
         assert_eq!(requests[0].target_user_id, owner);
         assert_eq!(requests[0].provider, "local");
+        assert_eq!(requests[0].id, pause.request);
 
         // The owner allows it standing; the next turn is routed rather than paused. The provider
         // at 127.0.0.1:11434 is not listening, so the call itself fails, which is a different

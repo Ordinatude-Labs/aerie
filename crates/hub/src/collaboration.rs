@@ -255,7 +255,7 @@ pub async fn request_missing_grant(
     pool: &AnyPool,
     requester: &str,
     purpose: Purpose,
-) -> aerie_core::Result<Option<String>> {
+) -> aerie_core::Result<Option<Asked>> {
     let day = crate::cli::utc_day(aerie_core::now_unix());
     let admitted = aerie_store::routing::admitted(pool, requester, purpose, &day).await?;
     for blocked in admitted.blocked {
@@ -275,7 +275,12 @@ pub async fn request_missing_grant(
         )
         .await?
         {
-            return Ok(Some(id));
+            return Ok(Some(Asked {
+                request: id,
+                target: owner_name(pool, owner).await,
+                provider: blocked.provider,
+                model: blocked.model,
+            }));
         }
         let models = [blocked.model.clone()];
         let purposes = [purpose];
@@ -323,9 +328,27 @@ pub async fn request_missing_grant(
             ),
         )
         .await;
-        return Ok(Some(id));
+        return Ok(Some(Asked {
+            request: id,
+            target: owner_name(pool, owner).await,
+            provider: blocked.provider,
+            model: blocked.model,
+        }));
     }
     Ok(None)
+}
+
+/// The request a paused turn waits on, as the reply names it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Asked {
+    /// The request the owner answers.
+    pub request: String,
+    /// The account asked, by the name a person knows.
+    pub target: String,
+    /// The provider that was refused.
+    pub provider: String,
+    /// The model that was refused.
+    pub model: String,
 }
 
 /// Reads the requests an account asked for or was asked.
@@ -590,7 +613,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let id = request_missing_grant(
+        let ask_asked = request_missing_grant(
             fixture.store.pool(),
             &member.id,
             aerie_store::grants::Purpose::General,
@@ -598,6 +621,7 @@ mod tests {
         .await
         .unwrap()
         .expect("a request was made");
+        let id = ask_asked.request.clone();
         let read = ask(&fixture.store, "GET", "").await;
         assert_eq!(read.status, 200, "{:?}", read.body);
         let request = &read.body["requests"][0];
@@ -617,7 +641,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(again, id);
+        assert_eq!(again.request, id);
         let read = ask(&fixture.store, "GET", "").await;
         assert_eq!(read.body["requests"].as_array().unwrap().len(), 1);
         fixture.store.close().await;
