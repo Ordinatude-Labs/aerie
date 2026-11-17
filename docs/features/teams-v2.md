@@ -23,10 +23,12 @@ delivered as a notification. The request row hashes the question, so a federated
 bound to it later.
 
 A chat turn now pauses by itself: when the router refuses because no grant admits the provider, the
-hub writes the access request (one open request per provider) and answers the turn in one sentence —
-it asked the owner, and **Retry** this answer when it is allowed. No provider call is made. The
-next turn routes once the allowance exists, so the resume is the window's Retry rather than a
-hidden loop; resuming without a click, and the cross-hub transport, are still to come.
+hub writes the access request (one open request per provider) and answers the turn in one sentence
+naming the owner, with the request in the completion's `aerie.collaboration` block. No provider
+call is made. The window watches that request every ten seconds and retries the same question as
+soon as it is allowed — the paused answer is replaced by the real one, and if the conversation
+moved on or the request is denied or expired, the window says so and does nothing else. The
+cross-hub transport for requests is still to come.
 
 Still to build: a member adding their own provider credential on a shared hub (the window signs in
 as the owner today), a resume that runs without a click and the federated transport for requests,
