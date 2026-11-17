@@ -1512,6 +1512,7 @@ pub async fn teams(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
     }
     let overview = aerie_store::teams::overview(pool).await?;
     let mut teams = Vec::with_capacity(overview.len());
+    let projects = aerie_store::projects::list(pool).await.unwrap_or_default();
     for team in overview {
         let mut members = Vec::new();
         for member in &team.members {
@@ -1569,6 +1570,8 @@ pub async fn teams(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
                     "role": binding.role,
                     "scope_type": binding.scope_type,
                     "scope_id": binding.scope_id,
+                    // A person binds a project by name; the row keeps the identifier.
+                    "scope_name": scope_name(&projects, &team.team.name, &binding.scope_type, &binding.scope_id),
                 }))
                 .collect::<Vec<_>>(),
         }));
@@ -1788,17 +1791,9 @@ async fn grant_team_role(pool: &AnyPool, request: &TeamRequest, actor: &str) -> 
     } else {
         request.role.trim()
     };
-    let scope = if request.scope.trim().is_empty() {
-        "team"
-    } else {
-        request.scope.trim()
-    };
-    let scope_id = if request.scope_id.trim().is_empty() {
-        team.as_str()
-    } else {
-        request.scope_id.trim()
-    };
-    aerie_store::teams::bind(pool, &team, &member.id, role, scope, scope_id, actor).await?;
+    let (scope, scope_id) =
+        binding_scope(pool, &team, request.scope.trim(), request.scope_id.trim()).await?;
+    aerie_store::teams::bind(pool, &team, &member.id, role, &scope, &scope_id, actor).await?;
     audit_team(
         pool,
         actor,
@@ -1806,10 +1801,67 @@ async fn grant_team_role(pool: &AnyPool, request: &TeamRequest, actor: &str) -> 
         &team,
         &user.username,
         role,
-        scope,
+        &scope,
     )
     .await;
     Ok(())
+}
+
+/// The scope a binding names, resolved to the identifier the row keeps.
+///
+/// A team scope is the team itself. A project is named by a person and kept by identifier, so a
+/// rename does not move the permission. A machine must name an enrolled machine.
+async fn binding_scope(
+    pool: &AnyPool,
+    team: &str,
+    scope: &str,
+    scope_id: &str,
+) -> Result<(String, String)> {
+    match scope {
+        "" | "team" => Ok(("team".to_owned(), team.to_owned())),
+        "project" => {
+            if scope_id.is_empty() {
+                return Err(AerieError::Invalid(
+                    "a project binding names the project".to_owned(),
+                ));
+            }
+            let project = aerie_store::projects::list(pool)
+                .await?
+                .into_iter()
+                .find(|project| project.name == scope_id || project.id == scope_id)
+                .ok_or_else(|| AerieError::NotFound(format!("project {scope_id:?}")))?;
+            Ok(("project".to_owned(), project.id))
+        }
+        "machine" => {
+            if scope_id.is_empty() {
+                return Err(AerieError::Invalid(
+                    "a machine binding names the machine".to_owned(),
+                ));
+            }
+            Ok(("machine".to_owned(), scope_id.to_owned()))
+        }
+        other => Err(AerieError::Invalid(format!(
+            "a binding scope is team, project, or machine, not {other:?}"
+        ))),
+    }
+}
+
+/// The name a binding's scope is drawn with.
+fn scope_name(
+    projects: &[aerie_store::projects::Project],
+    team: &str,
+    scope_type: &str,
+    scope_id: &str,
+) -> String {
+    match scope_type {
+        "project" => projects
+            .iter()
+            .find(|project| project.id == scope_id)
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| scope_id.to_owned()),
+        "team" => team.to_owned(),
+        _ => scope_id.to_owned(),
+    }
 }
 
 /// Revokes one binding and audits the change.
@@ -2017,7 +2069,7 @@ mod tests {
         sessions
     }
 
-    async fn store() -> (aerie_store::Store, tempfile::TempDir) {
+    pub(super) async fn store() -> (aerie_store::Store, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let store = aerie_store::Store::open(&dir.path().join("hub.db"))
             .await
@@ -3429,5 +3481,67 @@ mod tests {
         );
         store.close().await;
         drop(dir);
+    }
+}
+
+#[cfg(test)]
+mod binding_scope_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_role_binds_to_a_project_by_name_and_the_page_shows_that_name() {
+        let (store, _dir) = super::tests::store().await;
+        let owner = aerie_store::bootstrap::current_owner(store.pool())
+            .await
+            .unwrap()
+            .user_id
+            .to_string();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &owner)
+            .await
+            .unwrap();
+        let member = aerie_store::users::create(
+            store.pool(),
+            "ada",
+            "another long password",
+            aerie_store::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        aerie_store::teams::add_member(store.pool(), &team, &member.id, "active")
+            .await
+            .unwrap();
+        let project = aerie_store::projects::create(store.pool(), "release")
+            .await
+            .unwrap();
+
+        let grant = serde_json::to_vec(&serde_json::json!({
+            "action": "grant-role",
+            "team": "Lab",
+            "username": "ada",
+            "role": "reviewer",
+            "scope": "project",
+            "scope_id": "release",
+        }))
+        .unwrap();
+        teams(store.pool(), Some(&grant)).await.unwrap();
+        let read = teams(store.pool(), None).await.unwrap();
+        let binding = &read.body["teams"][0]["bindings"][0];
+        assert_eq!(binding["scope_type"], "project");
+        assert_eq!(binding["scope_id"], project.id);
+        assert_eq!(binding["scope_name"], "release");
+        assert_eq!(binding["role"], "reviewer");
+
+        // A project that does not exist is refused, and the name is resolved, not stored raw.
+        let missing = serde_json::to_vec(&serde_json::json!({
+            "action": "grant-role",
+            "team": "Lab",
+            "username": "ada",
+            "role": "reviewer",
+            "scope": "project",
+            "scope_id": "nope",
+        }))
+        .unwrap();
+        assert!(teams(store.pool(), Some(&missing)).await.is_err());
+        store.close().await;
     }
 }

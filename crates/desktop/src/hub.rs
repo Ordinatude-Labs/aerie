@@ -4293,6 +4293,10 @@ pub struct TeamBinding {
     pub role: String,
     /// `project`, `team`, or `machine`.
     pub scope_type: String,
+    /// The scope's identifier.
+    pub scope_id: String,
+    /// The scope's name, as a person reads it.
+    pub scope_name: String,
 }
 
 impl TeamInfo {
@@ -4520,6 +4524,14 @@ fn teams_in(body: &serde_json::Value) -> Vec<TeamInfo> {
                                         .as_str()
                                         .unwrap_or_default()
                                         .to_owned(),
+                                    scope_id: binding["scope_id"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    scope_name: binding["scope_name"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
                                 })
                                 .collect()
                         })
@@ -4567,6 +4579,8 @@ pub async fn grant_team_role(
     team: &str,
     member: &str,
     role: &str,
+    scope: &str,
+    scope_id: &str,
 ) -> Result<Vec<TeamInfo>> {
     post_team_change(
         address,
@@ -4575,6 +4589,8 @@ pub async fn grant_team_role(
             "team": team,
             "username": member,
             "role": role,
+            "scope": scope,
+            "scope_id": scope_id,
         }),
     )
     .await

@@ -284,7 +284,7 @@ four routes exist for it:
 | `/providers/grants` | `GET`, `POST` | Loopback only | The owner's provider grants with their caps, expiry, and usage, and one change: `grant` (provider, team or member, models, purposes, caps, days) or `revoke` |
 | `/collaboration/requests` | `GET`, `POST` | Loopback only | The access requests an account asked for or was asked, and one change: `request` (kind, scope, summary, reason, provider/models for a provider) or `answer` (one of six decisions, with the caps and lifetime an allowance needs) |
 | `/bots` | `GET`, `POST` | Loopback only | The personas: name, model (empty means the router chooses), instructions, and the switch. The first read creates the installation's own assistant |
-| `/teams` | `GET`, `POST` | Loopback only | The teams and who is in them, and one change: `create` (the slug comes from the name), `add-member` (by account name), or `remove-member`. An invitation stays on the command line, because it is an email |
+| `/teams` | `GET`, `POST` | Loopback only | The teams and who is in them, and one change: `create` (the slug comes from the name), `add-member` (by account name), `remove-member`, `grant-role` (a role on the team, a project by name, or a machine), or `revoke-role`. An invitation stays on the command line, because it is an email |
 | `/vault` | `GET`, `POST` | Loopback only | What one bot may reach — its own vault, the installation's, and its teams' — and one change: `put` (sealed with the master key), `share` (a move that keeps the ciphertext), or `remove`. **No answer carries a value** (ADR 0038) |
 
 `/providers` is the one write. The credential it takes is sealed with this installation's master key
