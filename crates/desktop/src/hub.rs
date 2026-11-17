@@ -4542,6 +4542,24 @@ fn teams_in(body: &serde_json::Value) -> Vec<TeamInfo> {
         .unwrap_or_default()
 }
 
+/// Reads one team's audit export: the team and project rows, with their chain fields.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn team_audit(address: &str, team: &str) -> Result<serde_json::Value> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/team-audit?team={}", encode_query(team));
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the audit export: {e}")))
+}
+
 /// One change to a team, and the list as it now stands.
 ///
 /// `action` is `create`, `add-member`, or `remove-member`. A create names the team in `name`; the

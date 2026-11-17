@@ -87,19 +87,7 @@ pub async fn rows_after(pool: &AnyPool, after: i64, limit: i64) -> Result<Vec<Au
     .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(AuditRow {
-            id: row.try_get("id")?,
-            ts: row.try_get("ts")?,
-            actor_user_id: row.try_get("actor_user_id")?,
-            machine_id: row.try_get("machine_id")?,
-            action: row.try_get("action")?,
-            hub_id: row.try_get("hub_id")?,
-            epoch: row.try_get("epoch")?,
-            format: row.try_get("format")?,
-            detail_json: row.try_get("detail_json")?,
-            prev_hash: row.try_get("prev_hash")?,
-            hash: row.try_get("hash")?,
-        });
+        out.push(row_to_audit(row)?);
     }
     Ok(out)
 }
@@ -740,6 +728,187 @@ mod tests {
                 .await
                 .is_err()
         );
+        store.close().await;
+    }
+}
+
+/// One audit row in a team's export, with the visibility that admitted it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamAuditRow {
+    /// The row itself, with the chain fields an export keeps.
+    pub row: AuditRow,
+    /// `team` for a team action, `project` for a project action.
+    pub visibility: String,
+}
+
+/// Exports the audit rows that belong to one team and its shared projects.
+///
+/// The filter is the design's own rule for a team export (§7.45.10): only `team` and `project`
+/// records. A row is included when it is a team action that names this team, or a project action
+/// that names one of the team's projects. Private rows and every other action stay out, however
+/// they were asked for.
+///
+/// The chain fields travel with each row, so the reader can verify what the export contains.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] for an unknown team, [`AerieError::Invalid`] for a limit
+/// outside `1..=100_000`, and [`AerieError::Storage`] when a query fails.
+pub async fn export_for_team(
+    pool: &AnyPool,
+    team: &str,
+    limit: i64,
+) -> Result<(String, Vec<TeamAuditRow>)> {
+    if !(1..=100_000).contains(&limit) {
+        return Err(AerieError::Invalid(format!(
+            "an export of {limit} audit rows is outside 1..=100000"
+        )));
+    }
+    let team_id = crate::teams::resolve(pool, team).await?;
+    let name: Option<String> = sqlx::query_scalar("SELECT name FROM teams WHERE id = $1")
+        .bind(&team_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(name) = name else {
+        return Err(AerieError::NotFound(format!("team {team:?}")));
+    };
+    let projects = sqlx::query("SELECT id, name FROM projects WHERE team_id = $1")
+        .bind(&team_id)
+        .fetch_all(pool)
+        .await?;
+    let mut keys: Vec<String> = vec![team_id.clone(), name.clone()];
+    for project in &projects {
+        keys.push(project.try_get::<String, _>("id")?);
+        keys.push(project.try_get::<String, _>("name")?);
+    }
+    let rows = sqlx::query(
+        "SELECT id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash, \
+         hub_id, epoch, format FROM audit_events \
+         WHERE action LIKE 'team.%' OR action LIKE 'project.%' \
+         ORDER BY id ASC LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let visibility = if row.try_get::<String, _>("action")?.starts_with("team.") {
+            "team"
+        } else {
+            "project"
+        };
+        let detail: Value =
+            serde_json::from_str(&row.try_get::<String, _>("detail_json")?).unwrap_or(Value::Null);
+        if !mentions(&detail, &keys) {
+            continue;
+        }
+        out.push(TeamAuditRow {
+            row: row_to_audit(row)?,
+            visibility: visibility.to_owned(),
+        });
+    }
+    Ok((name, out))
+}
+
+/// True when any string in the value equals one of the keys.
+///
+/// The detail is written by the action and its shape varies; looking at the values rather than a
+/// fixed path is what lets one export cover team actions and project actions without a second
+/// schema of what each action carries.
+fn mentions(value: &Value, keys: &[String]) -> bool {
+    match value {
+        Value::String(text) => keys.iter().any(|key| key == text),
+        Value::Array(items) => items.iter().any(|item| mentions(item, keys)),
+        Value::Object(fields) => fields.values().any(|field| mentions(field, keys)),
+        _ => false,
+    }
+}
+
+/// Reads one audit row from a query row.
+fn row_to_audit(row: &sqlx::any::AnyRow) -> Result<AuditRow> {
+    Ok(AuditRow {
+        id: row.try_get("id")?,
+        ts: row.try_get("ts")?,
+        actor_user_id: row.try_get("actor_user_id")?,
+        machine_id: row.try_get("machine_id")?,
+        action: row.try_get("action")?,
+        hub_id: row.try_get("hub_id")?,
+        epoch: row.try_get("epoch")?,
+        format: row.try_get("format")?,
+        detail_json: row.try_get("detail_json")?,
+        prev_hash: row.try_get("prev_hash")?,
+        hash: row.try_get("hash")?,
+    })
+}
+
+#[cfg(test)]
+mod team_export_tests {
+    use super::*;
+    use crate::pool::Store;
+
+    #[tokio::test]
+    async fn a_team_export_carries_only_its_team_and_project_rows() {
+        let store = Store::open_memory().await.unwrap();
+        let owner = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let owner = owner.user_id.to_string();
+        let team = crate::teams::create(store.pool(), "Lab", "lab", &owner)
+            .await
+            .unwrap();
+        let other = crate::teams::create(store.pool(), "Other", "other", &owner)
+            .await
+            .unwrap();
+        let project = crate::projects::create(store.pool(), "release")
+            .await
+            .unwrap();
+        let elsewhere = crate::projects::create(store.pool(), "private")
+            .await
+            .unwrap();
+        crate::teams::share_project(store.pool(), &project.id, &team)
+            .await
+            .unwrap();
+        crate::teams::share_project(store.pool(), &elsewhere.id, &other)
+            .await
+            .unwrap();
+
+        for (action, detail) in [
+            (
+                "team.role.granted",
+                json!({"team": "Lab", "role": "reviewer"}),
+            ),
+            (
+                "project.shared",
+                json!({"project": project.name, "project_id": project.id, "team_id": team}),
+            ),
+            (
+                "team.role.granted",
+                json!({"team": "Other", "role": "reviewer"}),
+            ),
+            (
+                "project.visibility",
+                json!({"project": elsewhere.name, "project_id": elsewhere.id}),
+            ),
+            ("job.run", json!({"team": "Lab"})),
+        ] {
+            append_audit(store.pool(), Some(&owner), None, action, &detail)
+                .await
+                .unwrap();
+        }
+
+        let (name, rows) = export_for_team(store.pool(), "Lab", 100).await.unwrap();
+        assert_eq!(name, "Lab");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].row.action, "team.role.granted");
+        assert_eq!(rows[0].visibility, "team");
+        assert_eq!(rows[1].row.action, "project.shared");
+        assert_eq!(rows[1].visibility, "project");
+        // The chain fields travel, so the export can be verified.
+        assert!(!rows[0].row.hash.is_empty());
+        assert!(!rows[0].row.prev_hash.is_empty());
+
+        assert!(export_for_team(store.pool(), "nope", 100).await.is_err());
+        assert!(export_for_team(store.pool(), "Lab", 0).await.is_err());
         store.close().await;
     }
 }

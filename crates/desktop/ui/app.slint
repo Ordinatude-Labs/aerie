@@ -1993,6 +1993,11 @@ export component AppWindow inherits Window {
         cost-month: string,
         days: string,
     );
+    // The team's audit export: a file path and the last sentence about it. Only team and project
+    // records are in the file, with the hash chain that lets a reader verify them.
+    in-out property <string> team-audit-path: "aerie-team-audit.json";
+    in-out property <string> team-audit-message: "";
+    callback team-audit-export(team: string, path: string);
     in-out property <string> form-team-name: "";
     in-out property <string> form-team-member: "";
     in-out property <string> teams-message: "";
@@ -3620,6 +3625,36 @@ export component AppWindow inherits Window {
                                     }
                                     if root.access-requests-message != "" : Text {
                                         text: root.access-requests-message;
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                SettingsCard {
+                                    title: "Audit export";
+                                    detail: "Write this team's audit rows to a file: team and project records only, with the hash chain, and nothing private. A reader can verify the chain with the file alone.";
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        LineEdit {
+                                            text <=> root.team-audit-path;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "aerie-team-audit.json";
+                                        }
+                                        Button {
+                                            text: "Export";
+                                            enabled: root.teams.length > 0 && root.team-audit-path != "";
+                                            clicked => {
+                                                root.team-audit-export(
+                                                    root.teams[root.team-index].name,
+                                                    root.team-audit-path,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if root.team-audit-message != "" : Text {
+                                        text: root.team-audit-message;
                                         color: #a3adbb;
                                         font-size: 12px;
                                         wrap: word-wrap;

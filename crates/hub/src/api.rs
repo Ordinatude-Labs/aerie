@@ -2721,7 +2721,41 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
     if name == "checklist" {
         return window_checklist(pool, state).await;
     }
+    if name == "team-audit" {
+        return window_team_audit(pool, target).await;
+    }
     window_admin(pool, name, state).await
+}
+
+/// The team's audit export: only team and project records, with their chain fields.
+///
+/// The filter is the store's, not the caller's: a team name in the query is the only thing this
+/// route accepts, and a private row is not in the answer however the export is asked for.
+async fn window_team_audit(pool: &sqlx::AnyPool, target: &str) -> Response {
+    let query = query_of(target);
+    let Some(team) = query_value(query, "team").filter(|team| !team.trim().is_empty()) else {
+        return error_response(ApiErrorCode::InvalidRequest, "the export names a team");
+    };
+    let limit = query_value(query, "limit")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(5_000)
+        .clamp(1, 100_000);
+    match aerie_store::audit::export_for_team(pool, team.trim(), limit).await {
+        Ok((name, rows)) => json_response(
+            200,
+            &serde_json::json!({
+                "team": name,
+                "rows": rows,
+                "exported_at": aerie_core::now_unix(),
+            }),
+        ),
+        Err(AerieError::NotFound(what)) => error_response(ApiErrorCode::NotFound, &what),
+        Err(AerieError::Invalid(message)) => error_response(ApiErrorCode::InvalidRequest, &message),
+        Err(error) => {
+            tracing::error!(%error, "the team audit export failed");
+            error_response(ApiErrorCode::Internal, "the export failed")
+        }
+    }
 }
 
 /// The read-only scene the broadcast and the orbit share: bots, and recent traffic without bodies.
@@ -11917,6 +11951,43 @@ mod tests {
                 .is_some_and(|error| !error.message().contains("grant")),
             "{resumed:?}"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_team_audit_export_holds_its_rows_and_names_a_team() {
+        let (store, _hub, owner) = routing_hub(None).await;
+        aerie_store::teams::create(store.pool(), "Lab", "lab", &owner)
+            .await
+            .unwrap();
+        aerie_store::append_audit(
+            store.pool(),
+            Some(&owner),
+            None,
+            "team.role.granted",
+            &serde_json::json!({"team": "Lab", "role": "reviewer"}),
+        )
+        .await
+        .unwrap();
+        aerie_store::append_audit(
+            store.pool(),
+            Some(&owner),
+            None,
+            "job.run",
+            &serde_json::json!({"team": "Lab"}),
+        )
+        .await
+        .unwrap();
+        let response = window_team_audit(store.pool(), "?team=Lab").await;
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["team"], "Lab");
+        assert_eq!(body["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(body["rows"][0]["visibility"], "team");
+        assert_eq!(body["rows"][0]["row"]["action"], "team.role.granted");
+        // The query must name a team; an empty one is not "everything".
+        let refused = window_team_audit(store.pool(), "").await;
+        assert_eq!(refused.status, 400);
         store.close().await;
     }
 
