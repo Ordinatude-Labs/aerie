@@ -2855,6 +2855,7 @@ fn wire_workspace(
     wire_workspace_team_revoke_role(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_provider_grants(window, slot);
     wire_workspace_access_requests(window, slot);
+    wire_workspace_team_audit(window, slot);
 }
 
 /// Draws access requests: the ones this account answered or asked, and the ones it can answer.
@@ -2934,6 +2935,54 @@ fn access_request_terms(request: &hub::AccessRequestInfo) -> String {
         parts.push(format!("allowance {days}d left"));
     }
     parts.join(" · ")
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_team_audit(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_team_audit_export({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |team, path| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let team = team.to_string();
+            let path = path.to_string().trim().to_owned();
+            if path.is_empty() {
+                window.set_team_audit_message("Name a file to write the export to.".into());
+                return;
+            }
+            window.set_team_audit_message("Exporting…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::team_audit(&address, &team)).and_then(|value| {
+                    let rows = value["rows"].as_array().map_or(0, Vec::len);
+                    let bytes = serde_json::to_vec_pretty(&value).map_err(|error| {
+                        aerie_core::AerieError::Storage(format!("the export: {error}"))
+                    })?;
+                    std::fs::write(&path, bytes).map_err(|error| {
+                        aerie_core::AerieError::Invalid(format!("cannot write {path}: {error}"))
+                    })?;
+                    Ok::<_, aerie_core::AerieError>((rows, path.clone()))
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok((rows, path)) => window.set_team_audit_message(
+                            format!("Exported {rows} row(s) to {path}").into(),
+                        ),
+                        Err(error) => window.set_team_audit_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
 }
 
 #[allow(unused_variables)]

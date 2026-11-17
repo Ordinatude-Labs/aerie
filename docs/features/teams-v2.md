@@ -33,8 +33,14 @@ moved on or the request is denied or expired, the window says so and does nothin
 cross-hub transport for requests is still to come.
 
 Still to build: a member adding their own provider credential on a shared hub (the window signs in
-as the owner today), the federated transport for requests, federated hubs, review workflows, and a team
-audit export. The source is §7.45.
+as the owner today), the federated transport for requests, federated hubs, and review workflows.
+
+The team page can now write its audit export: **Settings → Teams → Export** fetches
+`/window/team-audit?team=…` and writes a JSON file containing only the team's `team.*` and
+`project.*` rows that name the team or one of its projects, with the hash chain so a reader can
+verify them. Nothing private or unrelated is in the file.
+
+The source is §7.45.
 
 Version 2 adds invites, roles, and cross-user collaboration. No user spends tokens on another user's request without a bound approval. A provider grant can allow one model and deny another.
 

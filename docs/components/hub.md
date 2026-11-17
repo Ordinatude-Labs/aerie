@@ -276,7 +276,7 @@ four routes exist for it:
 |---|---|---|---|
 | `/setup` | `GET`, `POST` | Any peer; `POST` needs the token the hub printed at startup | The first run: whether the wizard is open, and completing it (ADR 0022) |
 | `/rename` | `POST` | Loopback only | Names the installation |
-| `/window/{surface}` | `GET` | Loopback only | `status`, `secrets`, `teams`, `approvals`, `persist`, `notifications` — reads, and only reads (ADR 0032) |
+| `/window/{surface}` | `GET` | Loopback only | `status`, `secrets`, `teams`, `approvals`, `persist`, `notifications`, `team-audit` (the team's export; `?team=`) — reads, and only reads (ADR 0032) |
 | `/window/conversations` | `GET`, `POST` | Loopback only | The owner's stored conversations: a bounded list for one `bot`, or a new conversation |
 | `/window/conversations/{id}` | `GET`, `POST` | Loopback only | One conversation's messages, or a title update |
 | `/window/conversations/{id}/messages` | `POST` | Loopback only | Append one `user` or `assistant` turn, or replace the newest answer with `"replace": true`; a failed turn is not stored |
