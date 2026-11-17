@@ -71,6 +71,7 @@ pub mod notification_channels;
 pub mod notification_rules;
 pub mod packs;
 pub mod passkey;
+pub mod peer_grants;
 pub mod persist_approvals;
 pub mod pki;
 pub mod plugins;

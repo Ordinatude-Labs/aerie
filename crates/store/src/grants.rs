@@ -492,73 +492,16 @@ pub struct Call {
 /// usage unchanged, and [`AerieError::NotFound`] when the grant is not there.
 pub async fn charge(pool: &AnyPool, grant_id: &str, call: &Call) -> Result<()> {
     let day = call.day.as_str();
-    let tokens = call.tokens;
-    let micros = call.cost_micros;
-    let month = month_start(day);
     let mut tx = pool.begin().await?;
-    let row = sqlx::query(
-        "SELECT token_cap_day, token_cap_month, cost_cap_month_micros \
-         FROM provider_grants WHERE id = $1",
+    charge_usage(
+        &mut tx,
+        "provider_grants",
+        "grant_usage",
+        grant_id,
+        day,
+        call.tokens,
+        call.cost_micros,
     )
-    .bind(grant_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AerieError::NotFound(format!("provider grant {grant_id}")))?;
-    let cap_day: Option<i64> = row.try_get("token_cap_day")?;
-    let cap_month: Option<i64> = row.try_get("token_cap_month")?;
-    let cap_micros: Option<i64> = row.try_get("cost_cap_month_micros")?;
-    let today: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(tokens), 0) FROM grant_usage WHERE grant_id = $1 AND day = $2",
-    )
-    .bind(grant_id)
-    .bind(day)
-    .fetch_one(&mut *tx)
-    .await?;
-    let month: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(tokens), 0) FROM grant_usage WHERE grant_id = $1 AND day >= $2",
-    )
-    .bind(grant_id)
-    .bind(month)
-    .fetch_one(&mut *tx)
-    .await?;
-    let month_micros: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(cost_micros), 0) FROM grant_usage WHERE grant_id = $1 AND day >= $2",
-    )
-    .bind(grant_id)
-    .bind(month)
-    .fetch_one(&mut *tx)
-    .await?;
-    if let Some(cap) = cap_day
-        && today.saturating_add(tokens) > cap
-    {
-        return Err(AerieError::PolicyDenied(format!(
-            "this call would pass the daily cap of {cap} tokens"
-        )));
-    }
-    if let Some(cap) = cap_month
-        && month.saturating_add(tokens) > cap
-    {
-        return Err(AerieError::PolicyDenied(format!(
-            "this call would pass the monthly cap of {cap} tokens"
-        )));
-    }
-    if let Some(cap) = cap_micros
-        && month_micros.saturating_add(micros) > cap
-    {
-        return Err(AerieError::PolicyDenied(
-            "this call would pass the monthly cost cap".to_owned(),
-        ));
-    }
-    sqlx::query(
-        "INSERT INTO grant_usage (grant_id, day, tokens, cost_micros) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (grant_id, day) DO UPDATE SET tokens = tokens + $3, \
-         cost_micros = cost_micros + $4",
-    )
-    .bind(grant_id)
-    .bind(day)
-    .bind(tokens)
-    .bind(micros)
-    .execute(&mut *tx)
     .await?;
     // The ledger row is written in the same transaction as the total it belongs to, so a call
     // that was refused for passing a cap leaves neither behind, and a call that was charged always
@@ -576,11 +519,91 @@ pub async fn charge(pool: &AnyPool, grant_id: &str, call: &Call) -> Result<()> {
     .bind(&call.model)
     .bind(day)
     .bind(call.called_at)
-    .bind(tokens)
-    .bind(micros)
+    .bind(call.tokens)
+    .bind(call.cost_micros)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Checks a grant's hard caps and adds one call to its usage, inside the caller's transaction.
+///
+/// The two grant kinds have the same rules and different tables. The names are constants at both
+/// call sites and never come from a request, so the identifiers are safe to interpolate.
+pub(crate) async fn charge_usage(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    grants: &str,
+    usage: &str,
+    grant_id: &str,
+    day: &str,
+    tokens: i64,
+    micros: i64,
+) -> Result<()> {
+    let month = month_start(day);
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT token_cap_day, token_cap_month, cost_cap_month_micros FROM {grants} WHERE id = $1"
+    )))
+    .bind(grant_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| AerieError::NotFound(format!("grant {grant_id}")))?;
+    let cap_day: Option<i64> = row.try_get("token_cap_day")?;
+    let cap_month: Option<i64> = row.try_get("token_cap_month")?;
+    let cap_micros: Option<i64> = row.try_get("cost_cap_month_micros")?;
+    let today: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE(SUM(tokens), 0) FROM {usage} WHERE grant_id = $1 AND day = $2"
+    )))
+    .bind(grant_id)
+    .bind(day)
+    .fetch_one(&mut **tx)
+    .await?;
+    let spent_tokens: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE(SUM(tokens), 0) FROM {usage} WHERE grant_id = $1 AND day >= $2"
+    )))
+    .bind(grant_id)
+    .bind(&month)
+    .fetch_one(&mut **tx)
+    .await?;
+    let spent_micros: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE(SUM(cost_micros), 0) FROM {usage} WHERE grant_id = $1 AND day >= $2"
+    )))
+    .bind(grant_id)
+    .bind(&month)
+    .fetch_one(&mut **tx)
+    .await?;
+    if let Some(cap) = cap_day
+        && today.saturating_add(tokens) > cap
+    {
+        return Err(AerieError::PolicyDenied(format!(
+            "this call would pass the daily cap of {cap} tokens"
+        )));
+    }
+    if let Some(cap) = cap_month
+        && spent_tokens.saturating_add(tokens) > cap
+    {
+        return Err(AerieError::PolicyDenied(format!(
+            "this call would pass the monthly cap of {cap} tokens"
+        )));
+    }
+    if let Some(cap) = cap_micros
+        && spent_micros.saturating_add(micros) > cap
+    {
+        return Err(AerieError::PolicyDenied(
+            "this call would pass the monthly cost cap".to_owned(),
+        ));
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {usage} (grant_id, day, tokens, cost_micros) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (grant_id, day) DO UPDATE SET tokens = {usage}.tokens + $3, \
+         cost_micros = {usage}.cost_micros + $4"
+    )))
+    .bind(grant_id)
+    .bind(day)
+    .bind(tokens)
+    .bind(micros)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -679,24 +702,34 @@ pub async fn usage(pool: &AnyPool, grant_id: &str, day: &str) -> Result<Usage> {
 }
 
 async fn usage_of(pool: &AnyPool, grant_id: &str, day: &str) -> Result<Usage> {
+    usage_of_table(pool, "grant_usage", grant_id, day).await
+}
+
+/// Reads the usage a cap check reads from one usage table.
+pub(crate) async fn usage_of_table(
+    pool: &AnyPool,
+    table: &str,
+    grant_id: &str,
+    day: &str,
+) -> Result<Usage> {
     let month = month_start(day);
-    let tokens_today: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(tokens), 0) FROM grant_usage WHERE grant_id = $1 AND day = $2",
-    )
+    let tokens_today: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE(SUM(tokens), 0) FROM {table} WHERE grant_id = $1 AND day = $2"
+    )))
     .bind(grant_id)
     .bind(day)
     .fetch_one(pool)
     .await?;
-    let tokens_this_month: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(tokens), 0) FROM grant_usage WHERE grant_id = $1 AND day >= $2",
-    )
+    let tokens_this_month: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE(SUM(tokens), 0) FROM {table} WHERE grant_id = $1 AND day >= $2"
+    )))
     .bind(grant_id)
     .bind(&month)
     .fetch_one(pool)
     .await?;
-    let micros_this_month: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(cost_micros), 0) FROM grant_usage WHERE grant_id = $1 AND day >= $2",
-    )
+    let micros_this_month: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE(SUM(cost_micros), 0) FROM {table} WHERE grant_id = $1 AND day >= $2"
+    )))
     .bind(grant_id)
     .bind(&month)
     .fetch_one(pool)
@@ -713,7 +746,7 @@ async fn usage_of(pool: &AnyPool, grant_id: &str, day: &str) -> Result<Usage> {
 /// The caller supplies the day, because the store does no calendar arithmetic
 /// anywhere else and a second copy of the civil-from-days conversion is a second
 /// place for it to be wrong.
-fn month_start(day: &str) -> String {
+pub(crate) fn month_start(day: &str) -> String {
     match day.split_once('-') {
         Some((year, rest)) => match rest.split_once('-') {
             Some((month, _)) => format!("{year}-{month}-01"),

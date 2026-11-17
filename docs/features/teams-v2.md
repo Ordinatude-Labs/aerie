@@ -36,8 +36,9 @@ Still to build: a member adding their own provider credential on a shared hub (t
 as the owner today), the federated transport, and review workflows. The transport's shape is decided
 in [ADR 0050](../decisions/0050-a-federated-provider-call-is-forwarded-to-the-paying-hub.md): the
 paying hub makes the call, a remote grantee and a one-time grant token are what let the requesting
-hub ask for it, and `/federation/provider` is the one peer operation version 1 refused. It is not
-built.
+hub ask for it, and `/federation/provider` is the one peer operation version 1 refused. The paying half is built: a peer grant mints a one-time token (stored as its hash), and
+`/federation/provider` serves one forwarded call under it with the caps charged at the paying hub.
+The request/decision peer messages and the requesting hub's forwarding are the next slice.
 
 The team page can now write its audit export: **Settings → Teams → Export** fetches
 `/window/team-audit?team=…` and writes a JSON file containing only the team's `team.*` and

@@ -68,9 +68,10 @@ caller is the member a grant admits.
 
 ## Consequences
 
-- **Schema:** `provider_grants` gains remote-grantee columns and a token hash;
-  `access_requests` gains remote-requester columns (peer id and fingerprint); the peer message
-  kinds grow by two. Every addition is nullable, so the local team flow is unchanged.
+- **Schema:** the first slice adds a sibling `peer_grants` table and its `peer_grant_usage`
+  rather than columns on `provider_grants`: SQLite cannot relax the local-grantee check that a
+  sibling table does not need. `access_requests` still gains remote-requester columns (peer id and
+  fingerprint), and the peer message kinds grow by two.
 - **The router's gate:** `grants::permits` accepts either a local user id or a peer identity; the
   call path at the paying hub charges the grant as it already charges a local member's.
 - **Cost attribution:** the paying user's grant and usage row carry the call; the requesting hub's
