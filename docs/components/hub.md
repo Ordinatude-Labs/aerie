@@ -280,6 +280,7 @@ four routes exist for it:
 | `/window/conversations` | `GET`, `POST` | Loopback only | The owner's stored conversations: a bounded list for one `bot`, or a new conversation |
 | `/window/conversations/{id}` | `GET`, `POST` | Loopback only | One conversation's messages, or a title update |
 | `/window/conversations/{id}/messages` | `POST` | Loopback only | Append one `user` or `assistant` turn, or replace the newest answer with `"replace": true`; a failed turn is not stored |
+| `/federation/provider` | `POST` | A paired peer, with a grant token | One forwarded model call under a peer grant (ADR 0050); no tools, no streaming, and the provider's credential never leaves this hub |
 | `/providers` | `GET`, `POST` | Loopback only | The installation's model providers: what is stored, and one save that seals a key, moves an endpoint, fixes a model list, or turns a provider off (ADR 0037) |
 | `/providers/grants` | `GET`, `POST` | Loopback only | The owner's provider grants with their caps, expiry, and usage, and one change: `grant` (provider, team or member, models, purposes, caps, days) or `revoke` |
 | `/collaboration/requests` | `GET`, `POST` | Loopback only | The access requests an account asked for or was asked, and one change: `request` (kind, scope, summary, reason, provider/models for a provider) or `answer` (one of six decisions, with the caps and lifetime an allowance needs) |

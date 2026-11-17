@@ -90,6 +90,9 @@ const MODEL_PATH_PREFIX: &str = "/v1/models/";
 /// but the listener.
 pub const FEDERATION_PATH: &str = "/federation/message";
 
+/// The one peer operation version 1 refused: a forwarded model call (ADR 0050).
+pub const PEER_PROVIDER_PATH: &str = "/federation/provider";
+
 /// The health path. It takes no key.
 pub const HEALTH_PATH: &str = "/healthz";
 
@@ -1277,8 +1280,260 @@ struct Incoming<'a> {
     origin: Option<String>,
 }
 
+/// Serves one forwarded model call from a paired peer, under a peer grant token.
+///
+/// ADR 0050. The bearer value is the token the paying hub minted when it allowed the request; the
+/// token names one grant, and the grant names one provider, a model list, purposes, and caps. The
+/// provider's credential never leaves this hub, and a refusal carries a sentence but never the
+/// provider's body. The call is charged before the reply is returned, so a cap cannot be passed by
+/// a call whose reply the peer already has.
+async fn peer_provider<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+    match forwarded_call(state, request).await {
+        Ok(response) => response,
+        Err((code, message)) => error_response(code, &message),
+    }
+}
+
+/// One model call a peer forwarded.
+#[derive(Debug, serde::Deserialize)]
+struct ForwardedCall {
+    /// The model it asks for.
+    model: String,
+    /// The conversation.
+    messages: Vec<aerie_llm::ChatMessage>,
+}
+
+/// The body of a forwarded call, or the refusal it earned.
+fn forwarded_body(
+    raw: &[u8],
+    end: usize,
+) -> std::result::Result<ForwardedCall, (ApiErrorCode, String)> {
+    let call = serde_json::from_slice::<ForwardedCall>(raw.get(end..).unwrap_or_default())
+        .map_err(|_| {
+            (
+                ApiErrorCode::InvalidRequest,
+                "the body is not a model call: it needs a model and messages".to_owned(),
+            )
+        })?;
+    if call.model.trim().is_empty() || call.messages.is_empty() {
+        return Err((
+            ApiErrorCode::InvalidRequest,
+            "a forwarded call names a model and at least one message".to_owned(),
+        ));
+    }
+    Ok(call)
+}
+
+/// Refuses a call the grant does not admit.
+fn admit_forwarded(
+    grant: &aerie_store::peer_grants::Grant,
+    model: &str,
+) -> std::result::Result<(), (ApiErrorCode, String)> {
+    if !grant.models.iter().any(|allowed| allowed == model) {
+        return Err((
+            ApiErrorCode::PolicyDenied,
+            format!("this grant does not allow {model:?}"),
+        ));
+    }
+    if !grant.purposes.is_empty()
+        && !grant
+            .purposes
+            .iter()
+            .any(|purpose| purpose == aerie_store::grants::Purpose::General.as_str())
+    {
+        return Err((
+            ApiErrorCode::PolicyDenied,
+            "this grant does not allow an ordinary call".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Opens the credential and builds the client config for the granted provider.
+///
+/// The value exists in plaintext only for the length of this call, and a failure is this hub's,
+/// not the peer's, so the sentence does not say which part could not be read.
+async fn forwarded_config(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    grant: &aerie_store::peer_grants::Grant,
+    model: &str,
+) -> std::result::Result<aerie_llm::Config, (ApiErrorCode, String)> {
+    let Ok(provider) = aerie_store::providers::by_id(pool, &grant.provider_id).await else {
+        return Err((
+            ApiErrorCode::PolicyDenied,
+            "the provider this grant names is unavailable".to_owned(),
+        ));
+    };
+    if !provider.enabled {
+        return Err((
+            ApiErrorCode::PolicyDenied,
+            "the provider this grant names is unavailable".to_owned(),
+        ));
+    }
+    let key = match aerie_store::providers::sealed_credential_of(pool, &provider.id).await {
+        Ok(Some(sealed)) => {
+            let sealer = crate::secrets::sealer_for(pool, data_dir)
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, "the master key could not be read");
+                    (
+                        ApiErrorCode::Internal,
+                        "the provider credential could not be opened".to_owned(),
+                    )
+                })?;
+            sealer
+                .open(&sealed)
+                .map_err(|error| {
+                    tracing::error!(%error, "a peer grant's provider credential could not be opened");
+                    (
+                        ApiErrorCode::Internal,
+                        "the provider credential could not be opened".to_owned(),
+                    )
+                })?
+                .expose()
+                .to_owned()
+        }
+        Ok(None) => String::new(),
+        Err(error) => {
+            tracing::error!(%error, "a provider credential could not be read");
+            return Err((
+                ApiErrorCode::Internal,
+                "the provider credential could not be opened".to_owned(),
+            ));
+        }
+    };
+    let headers = crate::secrets::open_headers(pool, data_dir, &provider.id)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "provider headers could not be read");
+            (
+                ApiErrorCode::Internal,
+                "the provider headers could not be read".to_owned(),
+            )
+        })?;
+    let config = aerie_llm::Config {
+        base_url: provider.base_url,
+        api_key: aerie_llm::SecretKey::new(key),
+        model: model.to_owned(),
+        tools: Vec::new(),
+        headers,
+    };
+    config
+        .validate()
+        .map_err(|error| (ApiErrorCode::PolicyDenied, error.message().to_owned()))?;
+    Ok(config)
+}
+
+/// The work behind [`peer_provider`], with every refusal as a value.
+async fn forwarded_call<A: Api>(
+    state: &A,
+    request: &Incoming<'_>,
+) -> std::result::Result<Response, (ApiErrorCode, String)> {
+    let pool = state.pool().ok_or((
+        ApiErrorCode::NotFound,
+        "this hub has no providers".to_owned(),
+    ))?;
+    let data_dir = request.options.data_dir.as_deref().ok_or((
+        ApiErrorCode::NotFound,
+        "this hub has no data directory, so it cannot open a credential".to_owned(),
+    ))?;
+    let token = bearer_token(request.headers).ok_or((
+        ApiErrorCode::PolicyDenied,
+        "a forwarded call presents the grant token it was given".to_owned(),
+    ))?;
+    let grant = aerie_store::peer_grants::verify(pool, &token)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "a peer grant could not be read");
+            (
+                ApiErrorCode::Internal,
+                "the grant could not be read".to_owned(),
+            )
+        })?
+        .ok_or((
+            ApiErrorCode::PolicyDenied,
+            "this grant token is unknown, expired, or revoked".to_owned(),
+        ))?;
+    let call = forwarded_body(request.raw, request.end)?;
+    let model = call.model.trim().to_owned();
+    admit_forwarded(&grant, &model)?;
+    let config = forwarded_config(pool, data_dir, &grant, &model).await?;
+    let broker = crate::broker::Broker::new();
+    let context = crate::provider::Context {
+        broker: &broker,
+        key: crate::broker::InstanceKey::new("peer", "provider"),
+        pace: crate::broker::Pace::default(),
+        gate: None,
+        config,
+    };
+    let (reply, usage) = crate::provider::call_with_usage(&context, &call.messages)
+        .await
+        .map_err(|error| {
+            // The provider's body is not passed on; the peer learns that the call failed.
+            tracing::warn!(%error, "a forwarded provider call failed");
+            (
+                ApiErrorCode::Internal,
+                "the provider call failed".to_owned(),
+            )
+        })?;
+    let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+    let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+    let tokens = input.saturating_add(output);
+    let day = crate::cli::utc_day(aerie_core::now_unix());
+    let cost = aerie_store::prices::cost_micros(pool, &grant.provider_id, &model, input, output)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    aerie_store::peer_grants::charge(pool, &grant.id, &day, tokens, cost)
+        .await
+        .map_err(|error| (ApiErrorCode::PolicyDenied, error.message().to_owned()))?;
+    if let Err(error) = aerie_store::append_audit(
+        pool,
+        Some(&grant.grantor_user_id),
+        None,
+        "peer.provider.call",
+        &serde_json::json!({
+            "grant": grant.id,
+            "peer": grant.peer_hub_id,
+            "fingerprint": grant.peer_fingerprint,
+            "member": grant.peer_member,
+            "model": model,
+            "tokens": tokens,
+            "cost_micros": cost,
+        }),
+    )
+    .await
+    {
+        tracing::warn!(%error, "a forwarded call could not be audited");
+    }
+    Ok(json_response(
+        200,
+        &serde_json::json!({
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": reply },
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": usage.input_tokens,
+                "completion_tokens": usage.output_tokens,
+            },
+            "aerie": { "grant": grant.id },
+        }),
+    ))
+}
+
 /// The setup, provider, pack, and policy routes.
 async fn setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path == PEER_PROVIDER_PATH {
+        if request.method != "POST" {
+            return Some(method_not_allowed("use POST for a forwarded call"));
+        }
+        return Some(peer_provider(state, request).await);
+    }
     if request.path == FEDERATION_PATH {
         if request.method != "POST" {
             return Some(method_not_allowed("use POST for a peer message"));
@@ -7963,6 +8218,100 @@ mod tests {
         let request = head("POST", FEDERATION_PATH, None, envelope.len());
         let (_, answer) = send(address, &request, envelope.as_bytes()).await;
         answer
+    }
+
+    #[tokio::test]
+    async fn a_peer_grant_forwards_one_call_and_is_charged() {
+        let base = start_provider_with_usage("forwarded", 3, 4).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _hub, owner) = routing_hub(None).await;
+        aerie_store::providers::add(
+            store.pool(),
+            Some(&owner),
+            "local",
+            aerie_store::providers::Kind::OpenAICompatible,
+            &base,
+            "",
+            &["small".to_owned()],
+        )
+        .await
+        .unwrap();
+        let (grant, token) = aerie_store::peer_grants::mint(
+            store.pool(),
+            &aerie_store::peer_grants::NewGrant {
+                grantor: &owner,
+                peer_hub_id: "peer-a",
+                peer_fingerprint: "fp-a",
+                peer_member: "ada",
+                provider_name: "local",
+                models: &["small".to_owned()],
+                purposes: &[aerie_store::grants::Purpose::General],
+                caps: aerie_store::grants::Caps {
+                    tokens_per_day: Some(1_000),
+                    tokens_per_month: None,
+                    micros_per_month: None,
+                },
+                expires_at: aerie_core::now_unix() + 3_600,
+            },
+        )
+        .await
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("unused");
+        fake.pool = Some(store.pool().clone());
+        let state = std::sync::Arc::new(fake);
+        let options = std::sync::Arc::new(
+            canonical_options(Options {
+                data_dir: Some(dir.path().to_path_buf()),
+                ..Options::default()
+            })
+            .await
+            .unwrap(),
+        );
+        tokio::spawn(serve_listener(listener, state, None, options));
+
+        let body = br#"{"model":"small","messages":[{"role":"user","content":"hi"}]}"#;
+        let (status, answer) = send(
+            address,
+            &head("POST", PEER_PROVIDER_PATH, Some(&token), body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["choices"][0]["message"]["content"], "forwarded");
+        assert_eq!(answer["usage"]["prompt_tokens"], 3);
+        assert_eq!(answer["aerie"]["grant"], grant);
+        let day = crate::cli::utc_day(aerie_core::now_unix());
+        let usage = aerie_store::peer_grants::usage(store.pool(), &grant, &day)
+            .await
+            .unwrap();
+        assert_eq!(usage.tokens_today, 7, "the forwarded call was not charged");
+
+        // A model outside the grant, and an unknown token, never reach the provider.
+        let wrong_model = br#"{"model":"large","messages":[{"role":"user","content":"hi"}]}"#;
+        let (status, _) = send(
+            address,
+            &head("POST", PEER_PROVIDER_PATH, Some(&token), wrong_model.len()),
+            wrong_model,
+        )
+        .await;
+        assert_eq!(status, 403);
+        let (status, _) = send(
+            address,
+            &head(
+                "POST",
+                PEER_PROVIDER_PATH,
+                Some("aerie-peer-wrong"),
+                body.len(),
+            ),
+            body,
+        )
+        .await;
+        assert_eq!(status, 403);
+        store.close().await;
+        drop(dir);
     }
 
     #[tokio::test]
