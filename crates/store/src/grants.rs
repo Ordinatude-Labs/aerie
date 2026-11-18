@@ -151,6 +151,70 @@ pub struct NewGrant<'a> {
     pub expires_at: i64,
 }
 
+/// Validates a new grant's bounds and returns the provider it names.
+///
+/// A local grant and a peer grant share these rules; only the grantee differs. The provider must
+/// belong to the grantor, be enabled, serve every model, carry at least one cap, and expire in the
+/// future.
+pub(crate) async fn new_grant_provider(
+    pool: &AnyPool,
+    grantor: &str,
+    provider_name: &str,
+    models: &[String],
+    caps: Caps,
+    expires_at: i64,
+) -> Result<crate::providers::Provider> {
+    if !caps.any() {
+        return Err(AerieError::Invalid(
+            "a grant needs at least one cap; an uncapped grant is a decision nobody revisits"
+                .to_owned(),
+        ));
+    }
+    if expires_at <= now_unix() {
+        return Err(AerieError::Invalid(
+            "a grant needs an expiry in the future".to_owned(),
+        ));
+    }
+    if models.is_empty() {
+        return Err(AerieError::Invalid(
+            "a grant names at least one model".to_owned(),
+        ));
+    }
+    let provider = match crate::providers::resolve(pool, Some(grantor), provider_name).await {
+        Ok(provider) => provider,
+        Err(error) => {
+            if crate::providers::all(pool)
+                .await?
+                .iter()
+                .any(|provider| provider.name == provider_name)
+            {
+                return Err(AerieError::Invalid(format!(
+                    "the provider {provider_name:?} belongs to another account, or to the installation"
+                )));
+            }
+            return Err(error);
+        }
+    };
+    if provider.owner_user_id.as_deref() != Some(grantor) {
+        return Err(AerieError::Invalid(format!(
+            "the provider {provider_name:?} belongs to another account, or to the installation"
+        )));
+    }
+    if !provider.enabled {
+        return Err(AerieError::Invalid(format!(
+            "the provider {provider_name:?} is disabled"
+        )));
+    }
+    for model in models {
+        if !provider.models.contains(model) {
+            return Err(AerieError::Invalid(format!(
+                "the provider {provider_name:?} does not serve {model:?}"
+            )));
+        }
+    }
+    Ok(provider)
+}
+
 /// Adds one grant and returns its identifier.
 ///
 /// # Errors
@@ -169,40 +233,8 @@ pub async fn grant(pool: &AnyPool, new: &NewGrant<'_>) -> Result<String> {
         caps,
         expires_at,
     } = *new;
-    if !caps.any() {
-        return Err(AerieError::Invalid(
-            "a grant needs at least one cap; an uncapped grant is a decision nobody revisits"
-                .to_owned(),
-        ));
-    }
-    if expires_at <= now_unix() {
-        return Err(AerieError::Invalid(
-            "a grant needs an expiry in the future".to_owned(),
-        ));
-    }
-    if models.is_empty() {
-        return Err(AerieError::Invalid(
-            "a grant names at least one model".to_owned(),
-        ));
-    }
-    let provider = crate::providers::resolve(pool, Some(grantor), provider_name).await?;
-    if provider.owner_user_id.as_deref() != Some(grantor) {
-        return Err(AerieError::Invalid(format!(
-            "the provider {provider_name:?} belongs to another account, or to the installation"
-        )));
-    }
-    if !provider.enabled {
-        return Err(AerieError::Invalid(format!(
-            "the provider {provider_name:?} is disabled"
-        )));
-    }
-    for model in models {
-        if !provider.models.contains(model) {
-            return Err(AerieError::Invalid(format!(
-                "the provider {provider_name:?} does not serve {model:?}"
-            )));
-        }
-    }
+    let provider =
+        new_grant_provider(pool, grantor, provider_name, models, caps, expires_at).await?;
     let (team, member) = match grantee {
         Grantee::Team(team) => (Some(team), None),
         Grantee::Member(member) => (None, Some(member)),

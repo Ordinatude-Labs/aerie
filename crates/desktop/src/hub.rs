@@ -4718,6 +4718,34 @@ pub async fn provider_grants(address: &str) -> Result<ProviderGrantBoard> {
     Ok(grant_board_in(&parsed))
 }
 
+/// The fields a grant form holds, as one value.
+///
+/// A provider grant and a peer grant ask the same questions; this is the one shape both writers
+/// take, so the two call sites cannot drift in which field is which.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GrantForm<'a> {
+    /// The paired peer, for a peer grant.
+    pub peer: &'a str,
+    /// The provider's name.
+    pub provider: &'a str,
+    /// `team` or `member`, for a provider grant.
+    pub kind: &'a str,
+    /// The team or member name.
+    pub grantee: &'a str,
+    /// The models, comma separated.
+    pub models: &'a str,
+    /// The purposes, comma separated.
+    pub purposes: &'a str,
+    /// Tokens per day.
+    pub tokens_per_day: &'a str,
+    /// Tokens per month.
+    pub tokens_per_month: &'a str,
+    /// Cost per month, in dollars.
+    pub cost_month: &'a str,
+    /// The lifetime in days.
+    pub days: &'a str,
+}
+
 /// Adds one grant from the window's form, and returns the board as it now stands.
 ///
 /// The caps arrive as text because that is what a field holds. A value that is not a whole number
@@ -4729,40 +4757,34 @@ pub async fn provider_grants(address: &str) -> Result<ProviderGrantBoard> {
 #[allow(clippy::too_many_arguments)]
 pub async fn create_provider_grant(
     address: &str,
-    provider: &str,
-    grantee_kind: &str,
-    grantee: &str,
-    models: &str,
-    purposes: &str,
-    tokens_per_day: &str,
-    tokens_per_month: &str,
-    micros_per_month: &str,
-    days: &str,
+    form: &GrantForm<'_>,
 ) -> Result<ProviderGrantBoard> {
-    let models: Vec<&str> = models
+    let models: Vec<&str> = form
+        .models
         .split(',')
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .collect();
-    let purposes: Vec<&str> = purposes
+    let purposes: Vec<&str> = form
+        .purposes
         .split(',')
         .map(str::trim)
         .filter(|purpose| !purpose.is_empty())
         .collect();
     let body = serde_json::json!({
         "action": "grant",
-        "provider": provider.trim(),
-        "grantee_kind": grantee_kind.trim(),
-        "grantee": grantee.trim(),
+        "provider": form.provider.trim(),
+        "grantee_kind": form.kind.trim(),
+        "grantee": form.grantee.trim(),
         "models": models,
         "purposes": purposes,
-        "tokens_per_day": cap(tokens_per_day, "tokens per day")?,
-        "tokens_per_month": cap(tokens_per_month, "tokens per month")?,
-        "micros_per_month": cost_cap(micros_per_month)?,
-        "days": days.trim().parse::<i64>().map_err(|_| {
+        "tokens_per_day": cap(form.tokens_per_day, "tokens per day")?,
+        "tokens_per_month": cap(form.tokens_per_month, "tokens per month")?,
+        "micros_per_month": cost_cap(form.cost_month)?,
+        "days": form.days.trim().parse::<i64>().map_err(|_| {
             aerie_core::AerieError::Invalid(format!(
                 "{:?} is not a number of days for the grant",
-                days.trim()
+                form.days.trim()
             ))
         })?,
     });
@@ -4781,23 +4803,7 @@ pub async fn revoke_provider_grant(address: &str, id: &str) -> Result<ProviderGr
 
 /// Sends one change and reads the board from its answer.
 async fn post_grant_board(address: &str, body: &serde_json::Value) -> Result<ProviderGrantBoard> {
-    let bytes = serde_json::to_vec(body)
-        .map_err(|e| aerie_core::AerieError::Invalid(format!("the grant: {e}")))?;
-    let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
-        &target,
-        aerie_hub::provider_grants::PATH,
-        &[],
-        "application/json",
-        &bytes,
-    )?;
-    let answer =
-        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
-    if answer.status != 200 {
-        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
-    }
-    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
-        .map_err(|e| aerie_core::AerieError::Storage(format!("the grant board: {e}")))?;
+    let parsed = post_grant_value(address, aerie_hub::provider_grants::PATH, body).await?;
     Ok(grant_board_in(&parsed))
 }
 
@@ -4847,21 +4853,21 @@ fn grant_board_in(body: &serde_json::Value) -> ProviderGrantBoard {
             .map(|rows| {
                 rows.iter()
                     .map(|row| ProviderGrantInfo {
-                        id: row["id"].as_str().unwrap_or_default().to_owned(),
-                        provider: row["provider"].as_str().unwrap_or_default().to_owned(),
-                        grantee_kind: row["grantee_kind"].as_str().unwrap_or_default().to_owned(),
-                        grantee: row["grantee"].as_str().unwrap_or_default().to_owned(),
+                        id: text(row, "id"),
+                        provider: text(row, "provider"),
+                        grantee_kind: text(row, "grantee_kind"),
+                        grantee: text(row, "grantee"),
                         models: strings(&row["models"]),
                         purposes: strings(&row["purposes"]),
-                        tokens_per_day: row["tokens_per_day"].as_i64(),
-                        tokens_per_month: row["tokens_per_month"].as_i64(),
-                        micros_per_month: row["micros_per_month"].as_i64(),
-                        expires_at: row["expires_at"].as_i64().unwrap_or(0),
-                        revoked: row["revoked"].as_bool().unwrap_or(false),
-                        expired: row["expired"].as_bool().unwrap_or(false),
-                        tokens_today: row["usage"]["tokens_today"].as_i64().unwrap_or(0),
-                        tokens_this_month: row["usage"]["tokens_this_month"].as_i64().unwrap_or(0),
-                        micros_this_month: row["usage"]["micros_this_month"].as_i64().unwrap_or(0),
+                        tokens_per_day: whole(row, "tokens_per_day"),
+                        tokens_per_month: whole(row, "tokens_per_month"),
+                        micros_per_month: whole(row, "micros_per_month"),
+                        expires_at: count(row, "expires_at"),
+                        revoked: flag(row, "revoked"),
+                        expired: flag(row, "expired"),
+                        tokens_today: count(&row["usage"], "tokens_today"),
+                        tokens_this_month: count(&row["usage"], "tokens_this_month"),
+                        micros_this_month: count(&row["usage"], "micros_this_month"),
                     })
                     .collect()
             })
@@ -4870,6 +4876,33 @@ fn grant_board_in(body: &serde_json::Value) -> ProviderGrantBoard {
         teams: strings(&body["teams"]),
         members: strings(&body["members"]),
     }
+}
+
+/// One string field of a JSON object, or empty.
+fn text(value: &serde_json::Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// One optional whole number of a JSON object.
+fn whole(value: &serde_json::Value, key: &str) -> Option<i64> {
+    value.get(key).and_then(serde_json::Value::as_i64)
+}
+
+/// One whole number of a JSON object, or zero.
+fn count(value: &serde_json::Value, key: &str) -> i64 {
+    whole(value, key).unwrap_or(0)
+}
+
+/// One flag of a JSON object, or false.
+fn flag(value: &serde_json::Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// One JSON array of names.
@@ -4882,6 +4915,169 @@ fn strings(value: &serde_json::Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// One peer grant as the Teams page draws it: a provider shared with a paired installation.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PeerGrantInfo {
+    /// The identifier a revocation names.
+    pub id: String,
+    /// The paired peer's local identifier.
+    pub peer_hub_id: String,
+    /// Its signing-key fingerprint.
+    pub fingerprint: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The models it allows.
+    pub models: Vec<String>,
+    /// The purposes it allows; empty means every purpose.
+    pub purposes: Vec<String>,
+    /// Tokens per day, when capped.
+    pub tokens_per_day: Option<i64>,
+    /// Tokens per month, when capped.
+    pub tokens_per_month: Option<i64>,
+    /// Micro-dollars per month, when capped.
+    pub micros_per_month: Option<i64>,
+    /// When it stops being usable.
+    pub expires_at: i64,
+    /// True once it is revoked.
+    pub revoked: bool,
+    /// True when its expiry has passed.
+    pub expired: bool,
+}
+
+/// The peer grants, the providers a new one can name, and the token a mint returned once.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PeerGrantBoard {
+    /// The owner's peer grants, newest first.
+    pub grants: Vec<PeerGrantInfo>,
+    /// The enabled providers the owner can share.
+    pub providers: Vec<String>,
+    /// The token a mint returned; empty on a read.
+    pub token: String,
+}
+
+/// Reads the owner's peer grants.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn peer_grants(address: &str) -> Result<PeerGrantBoard> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request =
+        aerie_hub::http::get_request(&target, aerie_hub::provider_grants::PEER_PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the peer grants: {e}")))?;
+    Ok(peer_grant_board_in(&parsed))
+}
+
+/// Mints one peer grant and returns the board with its one-time token.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when a field is not a number or the hub refuses.
+#[allow(clippy::too_many_arguments)]
+pub async fn mint_peer_grant(address: &str, form: &GrantForm<'_>) -> Result<PeerGrantBoard> {
+    let models: Vec<&str> = form
+        .models
+        .split(',')
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .collect();
+    let purposes: Vec<&str> = form
+        .purposes
+        .split(',')
+        .map(str::trim)
+        .filter(|purpose| !purpose.is_empty())
+        .collect();
+    let body = serde_json::json!({
+        "action": "mint",
+        "peer": form.peer.trim(),
+        "provider": form.provider.trim(),
+        "models": models,
+        "purposes": purposes,
+        "tokens_per_day": cap(form.tokens_per_day, "tokens per day")?,
+        "tokens_per_month": cap(form.tokens_per_month, "tokens per month")?,
+        "micros_per_month": cost_cap(form.cost_month)?,
+        "days": form.days.trim().parse::<i64>().map_err(|_| {
+            aerie_core::AerieError::Invalid(format!(
+                "{:?} is not a number of days for the peer grant",
+                form.days.trim()
+            ))
+        })?,
+    });
+    post_peer_grant(address, &body).await
+}
+
+/// Revokes one peer grant.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn revoke_peer_grant(address: &str, id: &str) -> Result<PeerGrantBoard> {
+    post_peer_grant(
+        address,
+        &serde_json::json!({"action": "revoke", "grant": id}),
+    )
+    .await
+}
+
+async fn post_peer_grant(address: &str, body: &serde_json::Value) -> Result<PeerGrantBoard> {
+    let parsed = post_grant_value(address, aerie_hub::provider_grants::PEER_PATH, body).await?;
+    Ok(peer_grant_board_in(&parsed))
+}
+
+/// Posts one grant change and returns the hub's answer body.
+async fn post_grant_value(
+    address: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let bytes = serde_json::to_vec(body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the grant: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(&target, path, &[], "application/json", &bytes)?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the grant answer: {e}")))
+}
+
+/// The peer-grant board one hub answer holds.
+fn peer_grant_board_in(body: &serde_json::Value) -> PeerGrantBoard {
+    PeerGrantBoard {
+        grants: body["grants"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| PeerGrantInfo {
+                        id: text(row, "id"),
+                        peer_hub_id: text(row, "peer_hub_id"),
+                        fingerprint: text(row, "fingerprint"),
+                        provider: text(row, "provider"),
+                        models: strings(&row["models"]),
+                        purposes: strings(&row["purposes"]),
+                        tokens_per_day: whole(row, "tokens_per_day"),
+                        tokens_per_month: whole(row, "tokens_per_month"),
+                        micros_per_month: whole(row, "micros_per_month"),
+                        expires_at: count(row, "expires_at"),
+                        revoked: flag(row, "revoked"),
+                        expired: flag(row, "expired"),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        providers: strings(&body["providers"]),
+        token: text(body, "token"),
+    }
 }
 
 /// One access request as the Teams page draws it.
@@ -5475,6 +5671,38 @@ mod provider_grant_tests {
         assert_eq!(rows[1].decision, "allow-task");
         assert_eq!(rows[1].tokens_per_day, Some(5));
         assert_eq!(rows[1].micros_per_month, Some(1000));
+    }
+
+    #[test]
+    fn a_peer_grant_board_reads_a_grant_and_the_one_time_token() {
+        let body = serde_json::json!({
+            "grants": [{
+                "id": "pg1",
+                "peer_hub_id": "peer-a",
+                "fingerprint": "fp-a",
+                "provider": "local",
+                "models": ["small"],
+                "purposes": ["general"],
+                "tokens_per_day": 1000,
+                "tokens_per_month": null,
+                "micros_per_month": 2000000,
+                "expires_at": 100,
+                "revoked": false,
+                "expired": false
+            }],
+            "providers": ["local"],
+            "token": "aerie-peer-once"
+        });
+        let board = peer_grant_board_in(&body);
+        assert_eq!(board.grants.len(), 1);
+        assert_eq!(board.grants[0].fingerprint, "fp-a");
+        assert_eq!(board.grants[0].provider, "local");
+        assert_eq!(board.grants[0].tokens_per_day, Some(1000));
+        assert_eq!(board.grants[0].tokens_per_month, None);
+        assert_eq!(board.providers, vec!["local".to_owned()]);
+        assert_eq!(board.token, "aerie-peer-once");
+        // A read has no token.
+        assert!(peer_grant_board_in(&serde_json::json!({})).token.is_empty());
     }
 
     #[test]

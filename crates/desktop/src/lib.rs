@@ -2854,8 +2854,153 @@ fn wire_workspace(
     wire_workspace_team_grant_role(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_team_revoke_role(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_provider_grants(window, slot);
+    wire_workspace_peer_grants(window, slot);
     wire_workspace_access_requests(window, slot);
     wire_workspace_team_audit(window, slot);
+}
+
+/// A Slint model of names, for the pickers both grant forms use.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn name_model(names: &[String]) -> slint::ModelRc<slint::SharedString> {
+    slint::ModelRc::new(slint::VecModel::from(
+        names
+            .iter()
+            .map(|name| slint::SharedString::from(name.clone()))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// Draws the peer grants and the choices a new one offers.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_peer_grants(window: &AppWindow, board: &hub::PeerGrantBoard) {
+    let now = aerie_core::now_unix();
+    let rows: Vec<PeerGrantRow> = board
+        .grants
+        .iter()
+        .map(|grant| PeerGrantRow {
+            id: grant.id.clone().into(),
+            peer: grant.fingerprint.clone().into(),
+            terms: peer_grant_terms(grant, now).into(),
+            state: if grant.revoked {
+                "revoked"
+            } else if grant.expired {
+                "expired"
+            } else {
+                "active"
+            }
+            .into(),
+            active: !grant.revoked && !grant.expired,
+        })
+        .collect();
+    window.set_peer_grant_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_peer_grant_providers(name_model(&board.providers));
+    window.set_peer_grant_token(board.token.clone().into());
+    window.set_peer_grant_message(slint::SharedString::default());
+}
+
+/// The terms under one peer grant.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn peer_grant_terms(grant: &hub::PeerGrantInfo, now: i64) -> String {
+    grant_terms(
+        Some(&grant.provider),
+        &grant.models,
+        &grant.purposes,
+        grant.tokens_per_day,
+        grant.tokens_per_month,
+        grant.micros_per_month,
+        grant.expires_at,
+        now,
+    )
+}
+
+/// The one line under a grant: provider, models, purposes, caps, and the days left.
+#[allow(clippy::too_many_arguments)]
+fn grant_terms(
+    provider: Option<&str>,
+    models: &[String],
+    purposes_list: &[String],
+    tokens_per_day: Option<i64>,
+    tokens_per_month: Option<i64>,
+    micros_per_month: Option<i64>,
+    expires_at: i64,
+    now: i64,
+) -> String {
+    let purposes = if purposes_list.is_empty() {
+        "any purpose".to_owned()
+    } else {
+        purposes_list.join(", ")
+    };
+    let mut caps: Vec<String> = Vec::new();
+    if let Some(tokens) = tokens_per_day {
+        caps.push(format!("{}/day", fmt_tokens(tokens)));
+    }
+    if let Some(tokens) = tokens_per_month {
+        caps.push(format!("{}/month", fmt_tokens(tokens)));
+    }
+    if let Some(micros) = micros_per_month {
+        caps.push(format!("{}/month", fmt_money(micros)));
+    }
+    let caps = if caps.is_empty() {
+        "no cap".to_owned()
+    } else {
+        caps.join(" · ")
+    };
+    let days = ((expires_at - now).max(0) + 86_399) / 86_400;
+    let models = models.join(", ");
+    let days_suffix = if days == 1 { "" } else { "s" };
+    match provider {
+        Some(provider) => {
+            format!("{provider} · {models} · {purposes} · {caps} · {days} day{days_suffix} left")
+        }
+        None => format!("{models} · {purposes} · {caps} · {days} day{days_suffix} left"),
+    }
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_peer_grants(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_peer_grant_mint({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        #[allow(clippy::too_many_arguments)]
+        move |peer, provider, models, purposes, tokens_day, tokens_month, cost_month, days| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let request = GrantRequest {
+                peer: peer.to_string(),
+                provider: provider.to_string(),
+                ..GrantRequest::new(models, purposes, tokens_day, tokens_month, cost_month, days)
+            };
+            grants_change(
+                &window,
+                &slot,
+                AppWindow::set_peer_grant_message,
+                "Minting…",
+                "Token minted. It is shown once; the hub keeps only its hash.",
+                move |address| block_on(hub::mint_peer_grant(address, &request.form())),
+                paint_peer_grants,
+            );
+        }
+    });
+    window.on_peer_grant_revoke({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let id = id.to_string();
+            grants_change(
+                &window,
+                &slot,
+                AppWindow::set_peer_grant_message,
+                "Revoking…",
+                "Revoked. New forwarded calls are refused.",
+                move |address| block_on(hub::revoke_peer_grant(address, &id)),
+                paint_peer_grants,
+            );
+        }
+    });
 }
 
 /// Draws access requests: the ones this account answered or asked, and the ones it can answer.
@@ -3033,6 +3178,97 @@ fn wire_workspace_access_requests(window: &AppWindow, slot: &Arc<Mutex<Embedded>
 }
 
 #[allow(unused_variables)]
+/// The fields both grant forms share, owned so they can cross into the worker.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Debug, Default)]
+struct GrantRequest {
+    peer: String,
+    provider: String,
+    kind: String,
+    grantee: String,
+    models: String,
+    purposes: String,
+    tokens_day: String,
+    tokens_month: String,
+    cost_month: String,
+    days: String,
+}
+
+impl GrantRequest {
+    fn new(
+        models: slint::SharedString,
+        purposes: slint::SharedString,
+        tokens_day: slint::SharedString,
+        tokens_month: slint::SharedString,
+        cost_month: slint::SharedString,
+        days: slint::SharedString,
+    ) -> Self {
+        Self {
+            models: models.to_string(),
+            purposes: purposes.to_string(),
+            tokens_day: tokens_day.to_string(),
+            tokens_month: tokens_month.to_string(),
+            cost_month: cost_month.to_string(),
+            days: days.to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// The same fields in the shape the hub's grant writers take.
+    fn form(&self) -> hub::GrantForm<'_> {
+        hub::GrantForm {
+            peer: &self.peer,
+            provider: &self.provider,
+            kind: &self.kind,
+            grantee: &self.grantee,
+            models: &self.models,
+            purposes: &self.purposes,
+            tokens_per_day: &self.tokens_day,
+            tokens_per_month: &self.tokens_month,
+            cost_month: &self.cost_month,
+            days: &self.days,
+        }
+    }
+}
+
+/// Runs one grant change on a worker and paints the board it returns.
+///
+/// Both grant forms are the same rhythm: a sentence, one hub call, a repaint or the refusal. Keeping
+/// it in one place is what keeps the two callbacks from drifting apart.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn grants_change<T: Send + 'static>(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    set_message: fn(&AppWindow, slint::SharedString),
+    pending: &str,
+    success: &str,
+    task: impl FnOnce(&str) -> aerie_core::Result<T> + Send + 'static,
+    paint: fn(&AppWindow, &T),
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    set_message(window, pending.to_owned().into());
+    let weak = window.as_weak();
+    let success = success.to_owned();
+    std::thread::spawn(move || {
+        let outcome = task(&address);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(board) => {
+                    paint(&window, &board);
+                    set_message(&window, success.to_owned().into());
+                }
+                Err(error) => set_message(&window, error.message().into()),
+            }
+        });
+    });
+}
+
 fn wire_workspace_provider_grants(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_provider_grant_create({
         let weak = window.as_weak();
@@ -3050,42 +3286,21 @@ fn wire_workspace_provider_grants(window: &AppWindow, slot: &Arc<Mutex<Embedded>
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            window.set_provider_grants_message("Granting…".into());
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::create_provider_grant(
-                    &address,
-                    provider.as_str(),
-                    kind.as_str(),
-                    grantee.as_str(),
-                    models.as_str(),
-                    purposes.as_str(),
-                    tokens_day.as_str(),
-                    tokens_month.as_str(),
-                    cost_month.as_str(),
-                    days.as_str(),
-                ));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(board) => {
-                            paint_provider_grants(&window, &board);
-                            window.set_provider_grants_message(
-                                "Grant saved. The router checks it before the next call.".into(),
-                            );
-                        }
-                        Err(error) => {
-                            window.set_provider_grants_message(error.message().into());
-                        }
-                    }
-                });
-            });
+            let request = GrantRequest {
+                provider: provider.to_string(),
+                kind: kind.to_string(),
+                grantee: grantee.to_string(),
+                ..GrantRequest::new(models, purposes, tokens_day, tokens_month, cost_month, days)
+            };
+            grants_change(
+                &window,
+                &slot,
+                AppWindow::set_provider_grants_message,
+                "Granting…",
+                "Grant saved. The router checks it before the next call.",
+                move |address| block_on(hub::create_provider_grant(address, &request.form())),
+                paint_provider_grants,
+            );
         }
     });
     window.on_provider_grant_revoke({
@@ -3095,33 +3310,16 @@ fn wire_workspace_provider_grants(window: &AppWindow, slot: &Arc<Mutex<Embedded>
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
             let id = id.to_string();
-            window.set_provider_grants_message("Revoking…".into());
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::revoke_provider_grant(&address, &id));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(board) => {
-                            paint_provider_grants(&window, &board);
-                            window.set_provider_grants_message(
-                                "Grant revoked. New calls are refused; calls already running are not killed."
-                                    .into(),
-                            );
-                        }
-                        Err(error) => {
-                            window.set_provider_grants_message(error.message().into());
-                        }
-                    }
-                });
-            });
+            grants_change(
+                &window,
+                &slot,
+                AppWindow::set_provider_grants_message,
+                "Revoking…",
+                "Revoked. New calls are refused; calls already running are not killed.",
+                move |address| block_on(hub::revoke_provider_grant(address, &id)),
+                paint_provider_grants,
+            );
         }
     });
 }
@@ -3202,6 +3400,7 @@ struct SettingsReads {
     checklist: std::result::Result<serde_json::Value, aerie_core::AerieError>,
     teams: std::result::Result<Vec<hub::TeamInfo>, aerie_core::AerieError>,
     provider_grants: std::result::Result<hub::ProviderGrantBoard, aerie_core::AerieError>,
+    peer_grants: std::result::Result<hub::PeerGrantBoard, aerie_core::AerieError>,
     access_requests: std::result::Result<Vec<hub::AccessRequestInfo>, aerie_core::AerieError>,
     grants: std::result::Result<Vec<hub::GrantInfo>, aerie_core::AerieError>,
     meta:
@@ -3227,6 +3426,8 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
     // The provider grants are their own read: the team page is where they are drawn, and one
     // failing read must not blank the members beside it.
     let provider_grants = block_on(hub::provider_grants(address));
+    // What this account shared with paired installations: a different grant, with a token.
+    let peer_grants = block_on(hub::peer_grants(address));
     // The requests this account asked for or was asked: the window answers the ones made to it.
     let access_requests = block_on(hub::access_requests(address));
     // The checklist is its own read because it names the key method and the chain, and one failing
@@ -3263,6 +3464,7 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
         checklist,
         teams,
         provider_grants,
+        peer_grants,
         access_requests,
         grants,
         meta,
@@ -3320,6 +3522,10 @@ fn apply_settings_reads(
     match reads.provider_grants {
         Ok(board) => paint_provider_grants(window, &board),
         Err(error) => window.set_provider_grants_message(error.message().into()),
+    }
+    match reads.peer_grants {
+        Ok(board) => paint_peer_grants(window, &board),
+        Err(error) => window.set_peer_grant_message(error.message().into()),
     }
     match reads.access_requests {
         Ok(rows) => paint_access_requests(window, &rows),
@@ -5114,61 +5320,24 @@ fn paint_provider_grants(window: &AppWindow, board: &hub::ProviderGrantBoard) {
         })
         .collect();
     window.set_provider_grant_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
-    window.set_grant_providers(slint::ModelRc::new(slint::VecModel::from(
-        board
-            .providers
-            .iter()
-            .map(|name| slint::SharedString::from(name.clone()))
-            .collect::<Vec<_>>(),
-    )));
-    window.set_grant_teams(slint::ModelRc::new(slint::VecModel::from(
-        board
-            .teams
-            .iter()
-            .map(|name| slint::SharedString::from(name.clone()))
-            .collect::<Vec<_>>(),
-    )));
-    window.set_grant_members(slint::ModelRc::new(slint::VecModel::from(
-        board
-            .members
-            .iter()
-            .map(|name| slint::SharedString::from(name.clone()))
-            .collect::<Vec<_>>(),
-    )));
+    window.set_grant_providers(name_model(&board.providers));
+    window.set_grant_teams(name_model(&board.teams));
+    window.set_grant_members(name_model(&board.members));
     window.set_provider_grants_message(slint::SharedString::default());
 }
 
 /// The one line under a grant: what it may be used for, what it costs, and how long it lasts.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn provider_grant_terms(grant: &hub::ProviderGrantInfo, now: i64) -> String {
-    let purposes = if grant.purposes.is_empty() {
-        "any purpose".to_owned()
-    } else {
-        grant.purposes.join(", ")
-    };
-    let mut caps: Vec<String> = Vec::new();
-    if let Some(tokens) = grant.tokens_per_day {
-        caps.push(format!("{}/day", fmt_tokens(tokens)));
-    }
-    if let Some(tokens) = grant.tokens_per_month {
-        caps.push(format!("{}/month", fmt_tokens(tokens)));
-    }
-    if let Some(micros) = grant.micros_per_month {
-        caps.push(format!("{}/month", fmt_money(micros)));
-    }
-    let caps = if caps.is_empty() {
-        "no cap".to_owned()
-    } else {
-        caps.join(" · ")
-    };
-    let days = ((grant.expires_at - now).max(0) + 86_399) / 86_400;
-    format!(
-        "{} · {} · {} · {} day{} left",
-        grant.models.join(", "),
-        purposes,
-        caps,
-        days,
-        if days == 1 { "" } else { "s" }
+    grant_terms(
+        None,
+        &grant.models,
+        &grant.purposes,
+        grant.tokens_per_day,
+        grant.tokens_per_month,
+        grant.micros_per_month,
+        grant.expires_at,
+        now,
     )
 }
 

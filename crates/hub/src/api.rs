@@ -1636,17 +1636,11 @@ async fn provider_setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Opti
             .await,
         );
     }
+    if request.path == crate::provider_grants::PEER_PATH {
+        return Some(grants_route(state, request, true).await);
+    }
     if request.path == crate::provider_grants::PATH {
-        return Some(
-            provider_grants_route(
-                state,
-                request.method,
-                request.raw,
-                request.end,
-                request.peer,
-            )
-            .await,
-        );
+        return Some(grants_route(state, request, false).await);
     }
     if request.path == crate::provider_config::KEYS_PATH {
         return Some(
@@ -3577,23 +3571,21 @@ async fn providers_route<A: Api>(
     }
 }
 
-/// Answers the provider-grant route: what an owner has shared, and the changes to it.
+/// Answers both grant routes: what an owner shared, with a team or with a paired installation.
 ///
 /// Loopback only, like the provider page it extends: a grant is the owner allowing somebody to
-/// spend their provider, and a bot holding a key may not give itself one.
-async fn provider_grants_route<A: Api>(
-    state: &A,
-    method: &str,
-    raw: &[u8],
-    end: usize,
-    peer: SocketAddr,
-) -> Response {
+/// spend their provider, and a bot holding a key may not give itself one. A peer mint's answer is
+/// the one place that token appears; the read shape has no field for it.
+async fn grants_route<A: Api>(state: &A, request: &Incoming<'_>, peer_path: bool) -> Response {
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no providers");
     };
-    let answer =
-        crate::provider_grants::answer(pool, method, raw.get(end..).unwrap_or_default(), peer)
-            .await;
+    let body = request.raw.get(request.end..).unwrap_or_default();
+    let answer = if peer_path {
+        crate::provider_grants::peer_answer(pool, request.method, body, request.peer).await
+    } else {
+        crate::provider_grants::answer(pool, request.method, body, request.peer).await
+    };
     json_response(answer.status, &answer.body)
 }
 

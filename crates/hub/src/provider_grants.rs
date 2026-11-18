@@ -25,6 +25,9 @@ use crate::admin_api::Answer;
 /// The path that reads and changes provider grants.
 pub const PATH: &str = "/providers/grants";
 
+/// The path that reads and changes grants shared with paired installations (ADR 0050).
+pub const PEER_PATH: &str = "/providers/peer-grants";
+
 /// The shortest and longest lifetime the window may ask for, in days.
 const MIN_DAYS: i64 = 1;
 /// A grant nobody revisits is the thing the store refuses; this is the window's own ceiling so a
@@ -38,18 +41,9 @@ const MAX_DAYS: i64 = 3650;
 /// Refusals are [`Answer`] values rather than Rust errors: the caller writes one HTTP response
 /// either way.
 pub async fn answer(pool: &AnyPool, method: &str, body: &[u8], peer: SocketAddr) -> Answer {
-    if !peer.ip().is_loopback() {
-        return refusal(
-            ApiErrorCode::PolicyDenied,
-            "provider grants are read and changed at the machine the hub runs on",
-        );
-    }
-    let owner = match aerie_store::bootstrap::current_owner(pool).await {
-        Ok(owner) => owner.user_id.to_string(),
-        Err(error) => {
-            tracing::warn!(%error, "the provider-grant route has no owner");
-            return refusal(ApiErrorCode::NotFound, "this hub has no owner yet");
-        }
+    let owner = match owner_for(pool, peer, "provider grants").await {
+        Ok(owner) => owner,
+        Err(answer) => return answer,
     };
     match method {
         "GET" => match board(pool, &owner).await {
@@ -65,6 +59,234 @@ pub async fn answer(pool: &AnyPool, method: &str, body: &[u8], peer: SocketAddr)
             format!("use GET or POST for provider grants, not {other}"),
         ),
     }
+}
+
+/// Answers a peer-grant read or change.
+///
+/// The token a mint returns is the one value in this module that is a credential; it is in the
+/// answer exactly once, and the listing shape has no field for it.
+pub async fn peer_answer(pool: &AnyPool, method: &str, body: &[u8], peer: SocketAddr) -> Answer {
+    let owner = match owner_for(pool, peer, "peer grants").await {
+        Ok(owner) => owner,
+        Err(answer) => return answer,
+    };
+    match method {
+        "GET" => match peer_board(pool, &owner, None).await {
+            Ok(answer) => answer,
+            Err(error) => store_refusal(&error),
+        },
+        "POST" => match peer_change(pool, &owner, body).await {
+            Ok(answer) => answer,
+            Err(error) => store_refusal(&error),
+        },
+        other => refusal(
+            ApiErrorCode::MethodNotAllowed,
+            format!("use GET or POST for peer grants, not {other}"),
+        ),
+    }
+}
+
+/// The owner a grant route acts as, or the refusal it earned.
+async fn owner_for(
+    pool: &AnyPool,
+    peer: SocketAddr,
+    what: &str,
+) -> std::result::Result<String, Answer> {
+    if !peer.ip().is_loopback() {
+        return Err(refusal(
+            ApiErrorCode::PolicyDenied,
+            format!("{what} are read and changed at the machine the hub runs on"),
+        ));
+    }
+    match aerie_store::bootstrap::current_owner(pool).await {
+        Ok(owner) => Ok(owner.user_id.to_string()),
+        Err(error) => {
+            tracing::warn!(%error, "a grant route has no owner");
+            Err(refusal(ApiErrorCode::NotFound, "this hub has no owner yet"))
+        }
+    }
+}
+
+/// One requested peer-grant change.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct PeerChange {
+    /// `mint` or `revoke`.
+    action: String,
+    /// The paired peer, by identifier or signing-key fingerprint.
+    peer: String,
+    /// The provider's name.
+    provider: String,
+    /// The models it allows.
+    models: Vec<String>,
+    /// The purposes it allows; empty allows every purpose.
+    purposes: Vec<String>,
+    /// Tokens per UTC day.
+    tokens_per_day: Option<i64>,
+    /// Tokens per month.
+    tokens_per_month: Option<i64>,
+    /// Micro-dollars per month.
+    micros_per_month: Option<i64>,
+    /// The lifetime in days.
+    days: Option<i64>,
+    /// The grant a revoke names.
+    grant: String,
+}
+
+async fn peer_change(pool: &AnyPool, owner: &str, body: &[u8]) -> aerie_core::Result<Answer> {
+    let Ok(request) = serde_json::from_slice::<PeerChange>(body) else {
+        return Ok(refusal(
+            ApiErrorCode::InvalidRequest,
+            "the body is not a peer-grant change",
+        ));
+    };
+    match request.action.as_str() {
+        "mint" => {
+            let peer = resolve_peer(pool, request.peer.trim()).await?;
+            let purposes: Option<Vec<Purpose>> = request
+                .purposes
+                .iter()
+                .map(|purpose| Purpose::parse(purpose.trim()))
+                .collect();
+            let purposes = purposes.ok_or_else(|| {
+                AerieError::Invalid(
+                    "a purpose is verification, cheap-subtask, summarization, or general"
+                        .to_owned(),
+                )
+            })?;
+            let days = request.days.unwrap_or(30).clamp(MIN_DAYS, MAX_DAYS);
+            let (id, token) = aerie_store::peer_grants::mint(
+                pool,
+                &aerie_store::peer_grants::NewGrant {
+                    grantor: owner,
+                    peer_hub_id: &peer.id,
+                    peer_fingerprint: &peer.fingerprint,
+                    peer_member: "",
+                    provider_name: request.provider.trim(),
+                    models: &request.models,
+                    purposes: &purposes,
+                    caps: Caps {
+                        tokens_per_day: positive(request.tokens_per_day),
+                        tokens_per_month: positive(request.tokens_per_month),
+                        micros_per_month: positive(request.micros_per_month),
+                    },
+                    expires_at: aerie_core::now_unix() + days * 86_400,
+                },
+            )
+            .await?;
+            let _ = aerie_store::append_audit(
+                pool,
+                Some(owner),
+                None,
+                "provider.peer_granted",
+                &serde_json::json!({
+                    "grant": id,
+                    "peer": peer.id,
+                    "fingerprint": peer.fingerprint,
+                    "provider": request.provider.trim(),
+                    "models": request.models,
+                    "days": days,
+                }),
+            )
+            .await;
+            return peer_board(pool, owner, Some(token)).await;
+        }
+        "revoke" => {
+            let grant = request.grant.trim();
+            if grant.is_empty() {
+                return Ok(refusal(
+                    ApiErrorCode::InvalidRequest,
+                    "a revocation names the peer grant it takes back",
+                ));
+            }
+            aerie_store::peer_grants::revoke(pool, owner, grant).await?;
+            let _ = aerie_store::append_audit(
+                pool,
+                Some(owner),
+                None,
+                "provider.peer_grant.revoked",
+                &serde_json::json!({ "grant": grant }),
+            )
+            .await;
+            return peer_board(pool, owner, None).await;
+        }
+        other => Ok(refusal(
+            ApiErrorCode::InvalidRequest,
+            format!("the peer-grant action {other:?} is not mint or revoke"),
+        )),
+    }
+}
+
+/// The owner's providers by identifier, and the enabled names a form can offer.
+async fn provider_names(
+    pool: &AnyPool,
+    owner: &str,
+) -> aerie_core::Result<(std::collections::BTreeMap<String, String>, Vec<String>)> {
+    let providers = aerie_store::providers::list(pool, Some(owner)).await?;
+    let names = providers
+        .iter()
+        .map(|provider| (provider.id.clone(), provider.name.clone()))
+        .collect();
+    let options = providers
+        .iter()
+        .filter(|provider| provider.enabled)
+        .map(|provider| provider.name.clone())
+        .collect();
+    Ok((names, options))
+}
+
+/// Reads the owner's peer grants; a token is present only in a mint's answer.
+async fn peer_board(
+    pool: &AnyPool,
+    owner: &str,
+    token: Option<String>,
+) -> aerie_core::Result<Answer> {
+    let (names, providers) = provider_names(pool, owner).await?;
+    let now = aerie_core::now_unix();
+    let grants = aerie_store::peer_grants::granted(pool, owner).await?;
+    let rows: Vec<serde_json::Value> = grants
+        .iter()
+        .map(|grant| {
+            serde_json::json!({
+                "id": grant.id,
+                "peer_hub_id": grant.peer_hub_id,
+                "fingerprint": grant.peer_fingerprint,
+                "provider": names.get(&grant.provider_id).map(String::as_str).unwrap_or(""),
+                "models": grant.models,
+                "purposes": grant.purposes,
+                "tokens_per_day": grant.caps.tokens_per_day,
+                "tokens_per_month": grant.caps.tokens_per_month,
+                "micros_per_month": grant.caps.micros_per_month,
+                "expires_at": grant.expires_at,
+                "revoked": grant.revoked,
+                "expired": grant.expires_at <= now,
+            })
+        })
+        .collect();
+    let mut body = serde_json::json!({
+        "grants": rows,
+        "providers": providers,
+    });
+    if let Some(token) = token {
+        body["token"] = serde_json::Value::String(token);
+    }
+    Ok(Answer { status: 200, body })
+}
+
+/// Resolves a paired peer by identifier or fingerprint.
+async fn resolve_peer(
+    pool: &AnyPool,
+    peer_or_fingerprint: &str,
+) -> aerie_core::Result<aerie_store::federation::Peer> {
+    if peer_or_fingerprint.is_empty() {
+        return Err(AerieError::Invalid(
+            "a peer grant names the installation it was paired with".to_owned(),
+        ));
+    }
+    if let Ok(peer) = aerie_store::federation::peer(pool, peer_or_fingerprint).await {
+        return Ok(peer);
+    }
+    aerie_store::federation::peer_by_fingerprint(pool, peer_or_fingerprint).await
 }
 
 /// One requested change.
@@ -251,11 +473,7 @@ async fn active_member(pool: &AnyPool, name_or_id: &str) -> aerie_core::Result<S
 async fn board(pool: &AnyPool, owner: &str) -> aerie_core::Result<Answer> {
     let day = crate::cli::utc_day(aerie_core::now_unix());
     let now = aerie_core::now_unix();
-    let providers = aerie_store::providers::list(pool, Some(owner)).await?;
-    let names: std::collections::BTreeMap<&str, &str> = providers
-        .iter()
-        .map(|provider| (provider.id.as_str(), provider.name.as_str()))
-        .collect();
+    let (names, providers) = provider_names(pool, owner).await?;
     let grants = aerie_store::grants::granted(pool, owner).await?;
     let mut rows = Vec::with_capacity(grants.len());
     for grant in &grants {
@@ -263,7 +481,7 @@ async fn board(pool: &AnyPool, owner: &str) -> aerie_core::Result<Answer> {
         let (grantee_kind, grantee) = grantee_name(pool, grant).await?;
         rows.push(serde_json::json!({
             "id": grant.id,
-            "provider": names.get(grant.provider_id.as_str()).copied().unwrap_or(""),
+            "provider": names.get(&grant.provider_id).map(String::as_str).unwrap_or(""),
             "grantee_kind": grantee_kind,
             "grantee": grantee,
             "models": grant.models,
@@ -304,11 +522,7 @@ async fn board(pool: &AnyPool, owner: &str) -> aerie_core::Result<Answer> {
         status: 200,
         body: serde_json::json!({
             "grants": rows,
-            "providers": providers
-                .iter()
-                .filter(|provider| provider.enabled)
-                .map(|provider| provider.name.clone())
-                .collect::<Vec<_>>(),
+            "providers": providers,
             "teams": team_names,
             "members": members,
         }),

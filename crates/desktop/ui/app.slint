@@ -152,6 +152,15 @@ export struct AccessRequestRow {
     answerable: bool,
 }
 
+// One peer grant: a provider shared with a paired installation, and the token it was given.
+export struct PeerGrantRow {
+    id: string,
+    peer: string,
+    terms: string,
+    state: string,
+    active: bool,
+}
+
 // One provider grant: what an owner shared, with whom, on what terms, and how much is left. The
 // key behind it never reaches this struct.
 export struct ProviderGrantRow {
@@ -525,6 +534,120 @@ component SettingsCard inherits Rectangle {
             wrap: word-wrap;
         }
         @children
+    }
+}
+
+// The model, purpose, cap, and lifetime fields both grant forms share. The caller names the
+// action and supplies the submit; the fields are the same question either way.
+component GrantFields inherits VerticalLayout {
+    in-out property <string> models;
+    in-out property <string> purposes;
+    in-out property <string> tokens-day;
+    in-out property <string> tokens-month;
+    in-out property <string> cost-month;
+    in-out property <string> days;
+    in property <string> action-label;
+    in property <bool> can-submit;
+    callback submit();
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 6px;
+        LineEdit {
+            text <=> root.models;
+            min-height: 36px;
+            horizontal-stretch: 2;
+            placeholder-text: "models, comma separated";
+        }
+        LineEdit {
+            text <=> root.purposes;
+            min-height: 36px;
+            horizontal-stretch: 2;
+            placeholder-text: "purposes (empty allows all)";
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        LineEdit {
+            text <=> root.tokens-day;
+            min-height: 36px;
+            horizontal-stretch: 1;
+            placeholder-text: "tokens/day";
+        }
+        LineEdit {
+            text <=> root.tokens-month;
+            min-height: 36px;
+            horizontal-stretch: 1;
+            placeholder-text: "tokens/month";
+        }
+        LineEdit {
+            text <=> root.cost-month;
+            min-height: 36px;
+            horizontal-stretch: 1;
+            placeholder-text: "USD/month";
+        }
+        LineEdit {
+            text <=> root.days;
+            min-height: 36px;
+            width: 80px;
+            placeholder-text: "days";
+        }
+        PrimaryButton {
+            text: root.action-label;
+            enabled: root.can-submit;
+            clicked => { root.submit(); }
+        }
+    }
+}
+
+// One grant as a card: the provider (or peer), the terms, optional usage, and the revoke.
+component GrantCard inherits Rectangle {
+    in property <string> title;
+    in property <string> terms;
+    in property <string> note: "";
+    in property <string> state;
+    in property <bool> active;
+    callback revoke();
+    border-radius: 8px;
+    background: #111722;
+    border-width: 1px;
+    border-color: root.active ? #26303d : #3a2a2a;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 3px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.title;
+                color: #eef3fb;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.state;
+                color: root.active ? #6ee7a8 : #e8b4b4;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+            if root.active : Button {
+                text: "Revoke";
+                clicked => { root.revoke(); }
+            }
+        }
+        Text {
+            text: root.terms;
+            color: #a3adbb;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        if root.note != "" : Text {
+            text: root.note;
+            color: #7d8a9c;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
     }
 }
 
@@ -1959,6 +2082,30 @@ export component AppWindow inherits Window {
         days: string,
     );
     callback provider-grant-revoke(id: string);
+    // Peer grants (ADR 0050): the paying hub's side of a forwarded call. The token is shown once.
+    in-out property <[PeerGrantRow]> peer-grant-rows: [];
+    in-out property <[string]> peer-grant-providers: [];
+    in-out property <int> peer-grant-provider-index: 0;
+    in-out property <string> form-peer-fingerprint: "";
+    in-out property <string> peer-models: "";
+    in-out property <string> peer-purposes: "";
+    in-out property <string> peer-tokens-day: "";
+    in-out property <string> peer-tokens-month: "";
+    in-out property <string> peer-cost-month: "";
+    in-out property <string> peer-days: "30";
+    in-out property <string> peer-grant-token: "";
+    in-out property <string> peer-grant-message: "";
+    callback peer-grant-mint(
+        peer: string,
+        provider: string,
+        models: string,
+        purposes: string,
+        tokens-day: string,
+        tokens-month: string,
+        cost-month: string,
+        days: string,
+    );
+    callback peer-grant-revoke(id: string);
     // Access requests: asked by an account that lacks something, answered by the account that has
     // it. Only the target can answer; the options and ids are parallel lists.
     in-out property <[AccessRequestRow]> access-request-rows: [];
@@ -3374,49 +3521,13 @@ export component AppWindow inherits Window {
                                 SettingsCard {
                                     title: "Provider grants";
                                     detail: "Sharing a provider grants use of it, never a copy of the key. The router checks the grant before every call: a model outside it is refused, a purpose outside it is refused, and a cap is hard, not advisory.";
-                                    for grant in root.provider-grant-rows : Rectangle {
-                                        border-radius: 8px;
-                                        background: #111722;
-                                        border-width: 1px;
-                                        border-color: grant.active ? #26303d : #3a2a2a;
-                                        VerticalLayout {
-                                            padding: 10px;
-                                            spacing: 3px;
-                                            HorizontalLayout {
-                                                spacing: 8px;
-                                                Text {
-                                                    text: grant.provider + " → " + grant.grantee;
-                                                    color: #eef3fb;
-                                                    font-size: 13px;
-                                                    font-weight: 600;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                    horizontal-stretch: 1;
-                                                }
-                                                Text {
-                                                    text: grant.state;
-                                                    color: grant.active ? #6ee7a8 : #e8b4b4;
-                                                    font-size: 11px;
-                                                    vertical-alignment: center;
-                                                }
-                                                if grant.active : Button {
-                                                    text: "Revoke";
-                                                    clicked => { root.provider-grant-revoke(grant.id); }
-                                                }
-                                            }
-                                            Text {
-                                                text: grant.terms;
-                                                color: #a3adbb;
-                                                font-size: 11px;
-                                                wrap: word-wrap;
-                                            }
-                                            Text {
-                                                text: grant.usage;
-                                                color: #7d8a9c;
-                                                font-size: 11px;
-                                                wrap: word-wrap;
-                                            }
-                                        }
+                                    for grant in root.provider-grant-rows : GrantCard {
+                                        title: grant.provider + " → " + grant.grantee;
+                                        terms: grant.terms;
+                                        note: grant.usage;
+                                        state: grant.state;
+                                        active: grant.active;
+                                        revoke => { root.provider-grant-revoke(grant.id); }
                                     }
                                     if root.provider-grant-rows.length == 0 : Text {
                                         text: "No provider is shared yet. A grant is how somebody else's work may spend this account's provider, within a cap and an expiry.";
@@ -3445,66 +3556,30 @@ export component AppWindow inherits Window {
                                             }
                                             Rectangle { horizontal-stretch: 1; }
                                         }
-                                        HorizontalLayout {
-                                            spacing: 6px;
-                                            LineEdit {
-                                                text <=> root.grant-models;
-                                                min-height: root.field-height;
-                                                horizontal-stretch: 2;
-                                                placeholder-text: "models, comma separated: qwen3-coder";
-                                            }
-                                            LineEdit {
-                                                text <=> root.grant-purposes;
-                                                min-height: root.field-height;
-                                                horizontal-stretch: 2;
-                                                placeholder-text: "purposes (empty allows all)";
-                                            }
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 6px;
-                                            LineEdit {
-                                                text <=> root.grant-tokens-day;
-                                                min-height: root.field-height;
-                                                horizontal-stretch: 1;
-                                                placeholder-text: "tokens/day";
-                                            }
-                                            LineEdit {
-                                                text <=> root.grant-tokens-month;
-                                                min-height: root.field-height;
-                                                horizontal-stretch: 1;
-                                                placeholder-text: "tokens/month";
-                                            }
-                                            LineEdit {
-                                                text <=> root.grant-cost-month;
-                                                min-height: root.field-height;
-                                                horizontal-stretch: 1;
-                                                placeholder-text: "USD/month";
-                                            }
-                                            LineEdit {
-                                                text <=> root.grant-days;
-                                                min-height: root.field-height;
-                                                width: 80px;
-                                                placeholder-text: "days";
-                                            }
-                                            PrimaryButton {
-                                                text: "Grant";
-                                                enabled: root.grant-models != ""
-                                                    && root.grant-provider-index < root.grant-providers.length
-                                                    && root.grant-grantee-index
-                                                        < (root.grant-kind-index == 0 ? root.grant-teams.length : root.grant-members.length);
-                                                clicked => {
-                                                    root.provider-grant-create(
-                                                        root.grant-providers[root.grant-provider-index],
-                                                        root.grant-kind-index == 0 ? "team" : "member",
-                                                        (root.grant-kind-index == 0 ? root.grant-teams : root.grant-members)[root.grant-grantee-index],
-                                                        root.grant-models,
-                                                        root.grant-purposes,
-                                                        root.grant-tokens-day,
-                                                        root.grant-tokens-month,
-                                                        root.grant-cost-month,
-                                                        root.grant-days,
-                                                    );
-                                                }
+                                        GrantFields {
+                                            models <=> root.grant-models;
+                                            purposes <=> root.grant-purposes;
+                                            tokens-day <=> root.grant-tokens-day;
+                                            tokens-month <=> root.grant-tokens-month;
+                                            cost-month <=> root.grant-cost-month;
+                                            days <=> root.grant-days;
+                                            action-label: "Grant";
+                                            can-submit: root.grant-models != ""
+                                                && root.grant-provider-index < root.grant-providers.length
+                                                && root.grant-grantee-index
+                                                    < (root.grant-kind-index == 0 ? root.grant-teams.length : root.grant-members.length);
+                                            submit => {
+                                                root.provider-grant-create(
+                                                    root.grant-providers[root.grant-provider-index],
+                                                    root.grant-kind-index == 0 ? "team" : "member",
+                                                    (root.grant-kind-index == 0 ? root.grant-teams : root.grant-members)[root.grant-grantee-index],
+                                                    root.grant-models,
+                                                    root.grant-purposes,
+                                                    root.grant-tokens-day,
+                                                    root.grant-tokens-month,
+                                                    root.grant-cost-month,
+                                                    root.grant-days,
+                                                );
                                             }
                                         }
                                         Text {
@@ -3516,6 +3591,84 @@ export component AppWindow inherits Window {
                                     }
                                     if root.provider-grants-message != "" : Text {
                                         text: root.provider-grants-message;
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                SettingsCard {
+                                    title: "Shared with another hub";
+                                    detail: "A peer grant lets one paired installation make model calls on this account's provider. The credential and the money stay here: the peer presents a token, and the caps and expiry are enforced on this hub before the provider is called.";
+                                    for grant in root.peer-grant-rows : GrantCard {
+                                        title: grant.peer;
+                                        terms: grant.terms;
+                                        state: grant.state;
+                                        active: grant.active;
+                                        revoke => { root.peer-grant-revoke(grant.id); }
+                                    }
+                                    if root.peer-grant-rows.length == 0 : Text {
+                                        text: "No provider is shared with another installation yet.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.peer-grant-providers.length > 0 : VerticalLayout {
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            LineEdit {
+                                                text <=> root.form-peer-fingerprint;
+                                                min-height: root.field-height;
+                                                horizontal-stretch: 2;
+                                                placeholder-text: "the paired peer's fingerprint";
+                                            }
+                                            ComboBox {
+                                                model: root.peer-grant-providers;
+                                                current-index <=> root.peer-grant-provider-index;
+                                                width: 170px;
+                                            }
+                                        }
+                                        GrantFields {
+                                            models <=> root.peer-models;
+                                            purposes <=> root.peer-purposes;
+                                            tokens-day <=> root.peer-tokens-day;
+                                            tokens-month <=> root.peer-tokens-month;
+                                            cost-month <=> root.peer-cost-month;
+                                            days <=> root.peer-days;
+                                            action-label: "Mint";
+                                            can-submit: root.form-peer-fingerprint != ""
+                                                && root.peer-models != ""
+                                                && root.peer-grant-provider-index < root.peer-grant-providers.length;
+                                            submit => {
+                                                root.peer-grant-mint(
+                                                    root.form-peer-fingerprint,
+                                                    root.peer-grant-providers[root.peer-grant-provider-index],
+                                                    root.peer-models,
+                                                    root.peer-purposes,
+                                                    root.peer-tokens-day,
+                                                    root.peer-tokens-month,
+                                                    root.peer-cost-month,
+                                                    root.peer-days,
+                                                );
+                                            }
+                                        }
+                                        if root.peer-grant-token != "" : VerticalLayout {
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Token (shown once; give it to the peer):";
+                                                color: #a3adbb;
+                                                font-size: 12px;
+                                            }
+                                            LineEdit {
+                                                text: root.peer-grant-token;
+                                                read-only: true;
+                                                min-height: root.field-height;
+                                            }
+                                        }
+                                    }
+                                    if root.peer-grant-message != "" : Text {
+                                        text: root.peer-grant-message;
                                         color: #a3adbb;
                                         font-size: 12px;
                                         wrap: word-wrap;

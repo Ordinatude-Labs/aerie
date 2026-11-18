@@ -282,6 +282,7 @@ four routes exist for it:
 | `/window/conversations/{id}/messages` | `POST` | Loopback only | Append one `user` or `assistant` turn, or replace the newest answer with `"replace": true`; a failed turn is not stored |
 | `/federation/provider` | `POST` | A paired peer, with a grant token | One forwarded model call under a peer grant (ADR 0050); no tools, no streaming, and the provider's credential never leaves this hub |
 | `/providers` | `GET`, `POST` | Loopback only | The installation's model providers: what is stored, and one save that seals a key, moves an endpoint, fixes a model list, or turns a provider off (ADR 0037) |
+| `/providers/peer-grants` | `GET`, `POST` | Loopback only | Grants shared with a paired installation (ADR 0050): the list, and one change: `mint` (peer, provider, models, purposes, caps, days) — the token is in the answer once — or `revoke` |
 | `/providers/grants` | `GET`, `POST` | Loopback only | The owner's provider grants with their caps, expiry, and usage, and one change: `grant` (provider, team or member, models, purposes, caps, days) or `revoke` |
 | `/collaboration/requests` | `GET`, `POST` | Loopback only | The access requests an account asked for or was asked, and one change: `request` (kind, scope, summary, reason, provider/models for a provider) or `answer` (one of six decisions, with the caps and lifetime an allowance needs) |
 | `/bots` | `GET`, `POST` | Loopback only | The personas: name, model (empty means the router chooses), instructions, and the switch. The first read creates the installation's own assistant |

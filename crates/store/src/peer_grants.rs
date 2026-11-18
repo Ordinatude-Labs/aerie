@@ -73,66 +73,20 @@ pub struct NewGrant<'a> {
 /// provider that another account owns or that is disabled, or a model the provider does not serve,
 /// and [`AerieError::Storage`] when the insert fails.
 pub async fn mint(pool: &AnyPool, new: &NewGrant<'_>) -> Result<(String, String)> {
-    if !new.caps.any() {
-        return Err(AerieError::Invalid(
-            "a peer grant needs at least one cap; an uncapped grant is a decision nobody revisits"
-                .to_owned(),
-        ));
-    }
-    if new.expires_at <= now_unix() {
-        return Err(AerieError::Invalid(
-            "a peer grant needs an expiry in the future".to_owned(),
-        ));
-    }
-    if new.models.is_empty() {
-        return Err(AerieError::Invalid(
-            "a peer grant names at least one model".to_owned(),
-        ));
-    }
     if new.peer_fingerprint.trim().is_empty() || new.peer_hub_id.trim().is_empty() {
         return Err(AerieError::Invalid(
             "a peer grant names the installation and the fingerprint it was paired with".to_owned(),
         ));
     }
-    let provider = match crate::providers::resolve(pool, Some(new.grantor), new.provider_name).await
-    {
-        Ok(provider) => provider,
-        Err(error) => {
-            // Tell an owner apart from a stranger: the sentence a person can act on is that the
-            // provider exists and belongs to somebody else.
-            if crate::providers::all(pool)
-                .await?
-                .iter()
-                .any(|provider| provider.name == new.provider_name)
-            {
-                return Err(AerieError::Invalid(format!(
-                    "the provider {:?} belongs to another account, or to the installation",
-                    new.provider_name
-                )));
-            }
-            return Err(error);
-        }
-    };
-    if provider.owner_user_id.as_deref() != Some(new.grantor) {
-        return Err(AerieError::Invalid(format!(
-            "the provider {:?} belongs to another account, or to the installation",
-            new.provider_name
-        )));
-    }
-    if !provider.enabled {
-        return Err(AerieError::Invalid(format!(
-            "the provider {:?} is disabled",
-            new.provider_name
-        )));
-    }
-    for model in new.models {
-        if !provider.models.contains(model) {
-            return Err(AerieError::Invalid(format!(
-                "the provider {:?} does not serve {model:?}",
-                new.provider_name
-            )));
-        }
-    }
+    let provider = crate::grants::new_grant_provider(
+        pool,
+        new.grantor,
+        new.provider_name,
+        new.models,
+        new.caps,
+        new.expires_at,
+    )
+    .await?;
     let token = format!("aerie-peer-{}", crate::api_keys::random_value());
     let hash = crate::api_keys::hash_token(&token);
     let id = uuid::Uuid::new_v4().to_string();
@@ -201,6 +155,26 @@ pub async fn verify(pool: &AnyPool, token: &str) -> Result<Option<Grant>> {
         return Ok(None);
     }
     Ok(Some(grant))
+}
+
+/// Returns the peer grants a grantor made, newest first.
+///
+/// The token hash is not in this shape, so a listing can never print a usable credential.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a row cannot be read.
+pub async fn granted(pool: &AnyPool, grantor: &str) -> Result<Vec<Grant>> {
+    let rows = sqlx::query(
+        "SELECT id, grantor_user_id, peer_hub_id, peer_fingerprint, peer_member, provider_id, \
+         allowed_models_json, purposes_json, token_cap_day, token_cap_month, \
+         cost_cap_month_micros, expires_at, state FROM peer_grants \
+         WHERE grantor_user_id = $1 ORDER BY created_at DESC, id",
+    )
+    .bind(grantor)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(row_to_grant).collect()
 }
 
 /// Revokes one peer grant.
