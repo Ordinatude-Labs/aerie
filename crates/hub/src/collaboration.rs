@@ -30,7 +30,13 @@ const LIST_LIMIT: i64 = 50;
 /// # Errors
 ///
 /// Refusals are [`HttpAnswer`] values rather than Rust errors.
-pub async fn answer(pool: &AnyPool, method: &str, body: &[u8], peer: SocketAddr) -> HttpAnswer {
+pub async fn answer(
+    pool: &AnyPool,
+    method: &str,
+    body: &[u8],
+    peer: SocketAddr,
+    data_dir: Option<&std::path::Path>,
+) -> HttpAnswer {
     if !peer.ip().is_loopback() {
         return refusal(
             ApiErrorCode::PolicyDenied,
@@ -46,7 +52,7 @@ pub async fn answer(pool: &AnyPool, method: &str, body: &[u8], peer: SocketAddr)
     };
     match method {
         "GET" => board(pool, &owner).await,
-        "POST" => match change(pool, &owner, body).await {
+        "POST" => match change(pool, &owner, body, data_dir).await {
             Ok(answer) => answer,
             Err(error) => store_refusal(&error),
         },
@@ -98,7 +104,12 @@ struct Change {
 }
 
 /// Applies one change and answers with the board as it now stands.
-async fn change(pool: &AnyPool, owner: &str, body: &[u8]) -> aerie_core::Result<HttpAnswer> {
+async fn change(
+    pool: &AnyPool,
+    owner: &str,
+    body: &[u8],
+    data_dir: Option<&std::path::Path>,
+) -> aerie_core::Result<HttpAnswer> {
     let Ok(request) = serde_json::from_slice::<Change>(body) else {
         return Ok(refusal(
             ApiErrorCode::InvalidRequest,
@@ -198,17 +209,23 @@ async fn change(pool: &AnyPool, owner: &str, body: &[u8]) -> aerie_core::Result<
                 tokens_per_month: None,
                 micros_per_month: request.micros_per_month.filter(|value| *value > 0),
             };
-            aerie_store::collaboration::answer(
-                pool,
-                owner,
-                id,
-                &Answer {
-                    decision,
-                    caps,
-                    days: request.days,
-                },
-            )
-            .await?;
+            let answer = Answer {
+                decision,
+                caps,
+                days: request.days,
+            };
+            // A peer request is answered here and its decision is signed and sent back, because the
+            // requester is not on this hub. The local table is tried only when the identifier is not
+            // a peer's.
+            let is_peer: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM peer_access_requests WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await?;
+            if is_peer.is_some() {
+                return answer_peer(pool, owner, id, &answer, data_dir).await;
+            }
+            aerie_store::collaboration::answer(pool, owner, id, &answer).await?;
             let _ = aerie_store::append_audit(
                 pool,
                 Some(owner),
@@ -388,12 +405,110 @@ async fn board(pool: &AnyPool, owner: &str) -> HttpAnswer {
                 "created_at": request.created_at,
                 "asked_of_me": request.target_user_id == owner,
                 "expired": request.state == "expired" || request.expires_at <= now,
+                "peer": false,
             })
         })
         .collect();
+    let mut requests = requests;
+    if let Err(error) = aerie_store::peer_requests::expire(pool, now).await {
+        tracing::warn!(%error, "peer access requests could not be expired");
+    }
+    if let Ok(peers) = aerie_store::peer_requests::recent_for(pool, owner, LIST_LIMIT).await {
+        for request in peers {
+            let fingerprint: String = request.peer_fingerprint.chars().take(12).collect();
+            requests.push(serde_json::json!({
+                "id": request.id,
+                "requester": format!("{} (peer {fingerprint})", request.peer_member),
+                "target": owner_name(pool, owner).await,
+                "kind": request.kind,
+                "scope_type": request.scope_type,
+                "scope_id": request.scope_id,
+                "summary": request.summary,
+                "reason": request.reason,
+                "task": request.task,
+                "provider": request.provider,
+                "models": request.models,
+                "purposes": request.purposes,
+                "state": request.state,
+                "decision": request.decision,
+                "decision_scope": request.decision_scope,
+                "tokens_per_day": request.caps.tokens_per_day,
+                "micros_per_month": request.caps.micros_per_month,
+                "decision_expires_at": request.decision_expires_at,
+                "grant_id": request.grant_id,
+                "expires_at": request.expires_at,
+                "created_at": request.created_at,
+                "asked_of_me": true,
+                "expired": request.state == "expired" || request.expires_at <= now,
+                "peer": true,
+            }));
+        }
+    }
     HttpAnswer {
         status: 200,
         body: serde_json::json!({ "requests": requests }),
+    }
+}
+
+/// Answers a peer request, sends the decision, and records whether it arrived.
+async fn answer_peer(
+    pool: &AnyPool,
+    owner: &str,
+    id: &str,
+    answer: &Answer,
+    data_dir: Option<&std::path::Path>,
+) -> aerie_core::Result<HttpAnswer> {
+    let decided = aerie_store::peer_requests::answer(pool, owner, id, answer).await?;
+    let Some(data_dir) = data_dir else {
+        return Ok(refusal(
+            ApiErrorCode::NotFound,
+            "this hub has no data directory, so it cannot sign the decision",
+        ));
+    };
+    let master = aerie_store::MasterKey::load_or_create(&data_dir.join("master.key"))?;
+    match crate::federation::send(
+        pool,
+        &master,
+        &decided.peer_hub_id,
+        &decided.body.to_string(),
+    )
+    .await
+    {
+        Ok(_) => {
+            let _ = aerie_store::peer_requests::mark_delivered(pool, &decided.id).await;
+            let _ = aerie_store::append_audit(
+                pool,
+                Some(owner),
+                None,
+                "collaboration.peer_answered",
+                &serde_json::json!({
+                    "request": decided.id,
+                    "peer_request": decided.peer_request_id,
+                    "decision": answer.decision.as_str(),
+                }),
+            )
+            .await;
+            Ok(board(pool, owner).await)
+        }
+        Err(error) => {
+            let _ = aerie_store::append_audit(
+                pool,
+                Some(owner),
+                None,
+                "collaboration.peer_undelivered",
+                &serde_json::json!({
+                    "request": decided.id,
+                    "peer_request": decided.peer_request_id,
+                    "decision": answer.decision.as_str(),
+                    "reason": error.message(),
+                }),
+            )
+            .await;
+            Ok(refusal(
+                ApiErrorCode::Internal,
+                format!("the decision could not be delivered: {}", error.message()),
+            ))
+        }
     }
 }
 
@@ -506,7 +621,7 @@ mod tests {
     }
 
     async fn ask(store: &Store, method: &str, body: &str) -> HttpAnswer {
-        answer(store.pool(), method, body.as_bytes(), loopback()).await
+        answer(store.pool(), method, body.as_bytes(), loopback(), None).await
     }
 
     #[tokio::test]
@@ -592,13 +707,13 @@ mod tests {
 
         let remote: SocketAddr = "192.0.2.8:4000".parse().unwrap();
         assert_eq!(
-            answer(fixture.store.pool(), "GET", b"", remote)
+            answer(fixture.store.pool(), "GET", b"", remote, None)
                 .await
                 .status,
             403
         );
         assert_eq!(
-            answer(fixture.store.pool(), "POST", b"{}", remote)
+            answer(fixture.store.pool(), "POST", b"{}", remote, None)
                 .await
                 .status,
             403

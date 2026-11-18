@@ -1560,16 +1560,7 @@ async fn setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respon
         return Some(rename(state, request.raw, request.end, request.peer).await);
     }
     if request.path == crate::collaboration::PATH {
-        return Some(
-            collaboration_route(
-                state,
-                request.method,
-                request.raw,
-                request.end,
-                request.peer,
-            )
-            .await,
-        );
+        return Some(collaboration_route(state, request).await);
     }
     if request.path == crate::management::PATH {
         return Some(management_route(state, request).await);
@@ -1581,18 +1572,18 @@ async fn setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respon
 ///
 /// Loopback only, like the window's other surfaces. A request names two accounts and nobody else
 /// may read it; the answer carries no credential, and a provider allowance is a bounded grant.
-async fn collaboration_route<A: Api>(
-    state: &A,
-    method: &str,
-    raw: &[u8],
-    end: usize,
-    peer: SocketAddr,
-) -> Response {
+async fn collaboration_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no owner");
     };
-    let answer =
-        crate::collaboration::answer(pool, method, raw.get(end..).unwrap_or_default(), peer).await;
+    let answer = crate::collaboration::answer(
+        pool,
+        request.method,
+        request.raw.get(request.end..).unwrap_or_default(),
+        request.peer,
+        request.options.data_dir.as_deref(),
+    )
+    .await;
     json_response(answer.status, &answer.body)
 }
 
@@ -3011,6 +3002,158 @@ async fn window_team_audit(pool: &sqlx::AnyPool, target: &str) -> Response {
             error_response(ApiErrorCode::Internal, "the export failed")
         }
     }
+}
+
+/// The refusal a message kind earns before any handler runs, or `None`.
+fn peer_refusal(kind: &str) -> Option<Response> {
+    if let Some(reason) = crate::federation::not_implied(kind) {
+        return Some(json_response(
+            200,
+            &json!({ "refused": format!("{kind} is not shared with a paired installation: {reason}") }),
+        ));
+    }
+    if let Some(reason) = crate::federation::not_delegated(kind) {
+        return Some(json_response(
+            200,
+            &json!({
+                "refused": format!(
+                    "{kind} is not an operation a paired installation may ask for: {reason}"
+                ),
+            }),
+        ));
+    }
+    None
+}
+
+/// A peer operation's answer: a refusal is an HTTP 200 with the reason inside, because the message
+/// was authentic and the answer is "no".
+fn peer_outcome(result: aerie_core::Result<serde_json::Value>) -> Response {
+    match result {
+        Ok(answer) => json_response(200, &answer),
+        Err(error) => json_response(200, &json!({ "refused": error.message() })),
+    }
+}
+
+/// Stores one access request a peer sent, for the owner here to answer.
+///
+/// The peer is resolved from the fingerprint the signature verified, so the request cannot name
+/// another installation. The owner is the target: a federated request is made to the person who
+/// owns the provider, and this hub's owner is the only account a peer can ask. The request carries
+/// no credential and no response body, and the answer travels back as `access.decision`.
+async fn accept_access_request(
+    pool: &sqlx::AnyPool,
+    fingerprint: &str,
+    body: &str,
+) -> aerie_core::Result<serde_json::Value> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        request: Request,
+    }
+    #[derive(serde::Deserialize)]
+    struct Request {
+        id: String,
+        member: String,
+        kind: String,
+        #[serde(default)]
+        scope_type: String,
+        #[serde(default)]
+        scope_id: String,
+        summary: String,
+        reason: String,
+        #[serde(default)]
+        task: String,
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        models: Vec<String>,
+        #[serde(default)]
+        purposes: Vec<String>,
+        #[serde(default)]
+        expires_in: Option<i64>,
+    }
+    let Envelope { request } = serde_json::from_str::<Envelope>(body).map_err(|_| {
+        AerieError::Invalid("the body is not an access request with its fields".to_owned())
+    })?;
+    let peer = aerie_store::federation::peer_by_fingerprint(pool, fingerprint).await?;
+    if peer.revoked {
+        return Err(AerieError::PolicyDenied(
+            "this peer is revoked, so it may not ask for anything".to_owned(),
+        ));
+    }
+    let owner = aerie_store::bootstrap::current_owner(pool).await?;
+    let Some(kind) = aerie_store::collaboration::Kind::parse(&request.kind) else {
+        return Err(AerieError::Invalid(
+            "a request kind is provider, machine, project, or resource".to_owned(),
+        ));
+    };
+    let purposes: Option<Vec<aerie_store::grants::Purpose>> = request
+        .purposes
+        .iter()
+        .map(|purpose| aerie_store::grants::Purpose::parse(purpose.trim()))
+        .collect();
+    let purposes = purposes.ok_or_else(|| {
+        AerieError::Invalid(
+            "a purpose is verification, cheap-subtask, summarization, or general".to_owned(),
+        )
+    })?;
+    let expires_in = request
+        .expires_in
+        .unwrap_or(aerie_store::collaboration::REQUEST_TTL_SECS)
+        .clamp(60, 7 * 86_400);
+    let provider =
+        (kind == aerie_store::collaboration::Kind::Provider).then_some(request.provider.as_str());
+    let id = aerie_store::peer_requests::receive(
+        pool,
+        &aerie_store::peer_requests::Received {
+            peer_hub_id: &peer.id,
+            peer_fingerprint: fingerprint,
+            peer_member: &request.member,
+            peer_request_id: &request.id,
+            target: &owner.user_id.to_string(),
+            kind,
+            scope_type: &request.scope_type,
+            scope_id: &request.scope_id,
+            summary: &request.summary,
+            reason: &request.reason,
+            task: &request.task,
+            provider,
+            models: &request.models,
+            purposes: &purposes,
+            expires_at: aerie_core::now_unix() + expires_in,
+        },
+    )
+    .await?;
+    let _ = aerie_store::append_audit(
+        pool,
+        Some(&owner.user_id.to_string()),
+        None,
+        "collaboration.peer_requested",
+        &serde_json::json!({
+            "request": id,
+            "peer": peer.id,
+            "fingerprint": fingerprint,
+            "member": request.member,
+            "kind": request.kind,
+            "provider": request.provider,
+        }),
+    )
+    .await;
+    let _ = aerie_store::desktop_notifications::push(
+        pool,
+        &aerie_store::desktop_notifications::New {
+            event: "collaboration.requested",
+            severity: "info",
+            summary: &format!(
+                "{} on a paired hub asks for {}: {}",
+                request.member, request.kind, request.summary
+            ),
+            ts: aerie_core::now_unix(),
+            link: None,
+            rule: None,
+        },
+    )
+    .await;
+    Ok(serde_json::json!({ "request": id, "state": "open" }))
 }
 
 /// The read-only scene the broadcast and the orbit share: bots, and recent traffic without bodies.
@@ -5462,29 +5605,8 @@ async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> R
             "the signed body is not a JSON object with a kind",
         );
     };
-    // A pairing does not hand over these, and the answer says which one and why rather than
-    // "not accepted": a peer that asked has a name to stop asking with, and the reason is the
-    // decision a person made when they paired the two installations.
-    if let Some(reason) = crate::federation::not_implied(&kind.kind) {
-        return json_response(
-            200,
-            &json!({
-                "refused": format!("{} is not shared with a paired installation: {reason}", kind.kind),
-            }),
-        );
-    }
-    // An operation is refused for a different reason than an artifact: a peer may not change state
-    // here at all, because every change is attributable to a person and a peer is not one.
-    if let Some(reason) = crate::federation::not_delegated(&kind.kind) {
-        return json_response(
-            200,
-            &json!({
-                "refused": format!(
-                    "{} is not an operation a paired installation may ask for: {reason}",
-                    kind.kind
-                ),
-            }),
-        );
+    if let Some(response) = peer_refusal(&kind.kind) {
+        return response;
     }
     match kind.kind.as_str() {
         "ping" => json_response(
@@ -5495,16 +5617,13 @@ async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> R
             Ok(answer) => json_response(200, &answer),
             Err(error) => error_response(ApiErrorCode::Internal, error.message()),
         },
-        "job.run" => match delegate(pool, &envelope.fingerprint, &envelope.body).await {
-            Ok(answer) => json_response(200, &answer),
-            // A refused delegation is a 200 with a refusal inside it: the message was
-            // authentic and the answer is "no", which is not an HTTP error.
-            Err(error) => json_response(200, &json!({"refused": error.message()})),
-        },
-        "job.result" => match accept_result(pool, &envelope.fingerprint, &envelope.body).await {
-            Ok(answer) => json_response(200, &answer),
-            Err(error) => json_response(200, &json!({"refused": error.message()})),
-        },
+        "job.run" => peer_outcome(delegate(pool, &envelope.fingerprint, &envelope.body).await),
+        "job.result" => {
+            peer_outcome(accept_result(pool, &envelope.fingerprint, &envelope.body).await)
+        }
+        "access.request" => {
+            peer_outcome(accept_access_request(pool, &envelope.fingerprint, &envelope.body).await)
+        }
         "team.reviews" => match peer_reviews(pool, &envelope.fingerprint).await {
             Ok(answer) => json_response(200, &answer),
             Err(error) => json_response(200, &json!({"refused": error.message()})),
@@ -8312,6 +8431,65 @@ mod tests {
         assert_eq!(status, 403);
         store.close().await;
         drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_peer_access_request_is_stored_for_the_owner_and_a_resend_joins_it() {
+        let (store, _signing, peer) = paired_peer().await;
+        let owner = aerie_store::bootstrap::current_owner(store.pool())
+            .await
+            .unwrap()
+            .user_id
+            .to_string();
+        let fingerprint: String =
+            sqlx::query_scalar("SELECT fingerprint FROM peer_hubs WHERE id = $1")
+                .bind(&peer)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            Some(&owner),
+            "local",
+            aerie_store::providers::Kind::OpenAICompatible,
+            "http://127.0.0.1:11434",
+            "",
+            &["small".to_owned()],
+        )
+        .await
+        .unwrap();
+        let body = serde_json::json!({
+            "kind": "access.request",
+            "request": {
+                "id": "peer-req-1",
+                "member": "ada",
+                "kind": "provider",
+                "scope_type": "team",
+                "scope_id": "lab",
+                "summary": "small for review",
+                "reason": "a second family",
+                "provider": "local",
+                "models": ["small"],
+                "purposes": ["general"],
+            }
+        })
+        .to_string();
+        let answer = accept_access_request(store.pool(), &fingerprint, &body)
+            .await
+            .unwrap();
+        assert_eq!(answer["state"], "open");
+        let again = accept_access_request(store.pool(), &fingerprint, &body)
+            .await
+            .unwrap();
+        assert_eq!(again["request"], answer["request"]);
+        let rows = aerie_store::peer_requests::recent_for(store.pool(), &owner, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].peer_member, "ada");
+        assert_eq!(rows[0].provider, "local");
+        assert_eq!(rows[0].state, "open");
+        store.close().await;
     }
 
     #[tokio::test]
