@@ -263,7 +263,7 @@ pub async fn request(pool: &AnyPool, new: &NewRequest<'_>) -> Result<String> {
         ));
     }
     let (provider_id, provider_name) = match new.kind {
-        Kind::Provider => provider_for(pool, &target.id, new).await?,
+        Kind::Provider => provider_for(pool, &target.id, new.provider, new.models).await?,
         Kind::Machine | Kind::Project | Kind::Resource => (None, String::new()),
     };
     let expires_at = new
@@ -399,11 +399,7 @@ pub async fn answer(
     let scope_type: String = row.try_get("scope_type")?;
     let scope_id: String = row.try_get("scope_id")?;
     validate_answer(answer, &scope_type, &scope_id)?;
-    let lifetime = answer
-        .days
-        .filter(|days| *days > 0)
-        .map_or_else(|| answer.decision.default_lifetime(), |days| days * 86_400);
-    let decision_expires = (answer.decision.allows() && lifetime > 0).then_some(now + lifetime);
+    let decision_expires = decision_expiry(answer, now);
     let kind: String = row.try_get("kind")?;
     let grant_id = if kind == "provider" && answer.decision.allows() {
         Some(allow_provider(pool, decided_by, &row, answer, decision_expires, now).await?)
@@ -447,8 +443,17 @@ pub async fn answer(
     Ok(())
 }
 
+/// When an allowance stops, given the decision and the day it was answered.
+pub(crate) fn decision_expiry(answer: &Answer, now: i64) -> Option<i64> {
+    let lifetime = answer
+        .days
+        .filter(|days| *days > 0)
+        .map_or_else(|| answer.decision.default_lifetime(), |days| days * 86_400);
+    (answer.decision.allows() && lifetime > 0).then_some(now + lifetime)
+}
+
 /// Applies the two rules an answer has to satisfy before anything is written.
-fn validate_answer(answer: &Answer, scope_type: &str, scope_id: &str) -> Result<()> {
+pub(crate) fn validate_answer(answer: &Answer, scope_type: &str, scope_id: &str) -> Result<()> {
     if answer.decision == Decision::DenyAlways && scope_type.is_empty() && scope_id.is_empty() {
         return Err(AerieError::PolicyDenied(
             "deny-always is remembered per requester, kind, and scope; this request names no scope"
@@ -464,7 +469,7 @@ fn validate_answer(answer: &Answer, scope_type: &str, scope_id: &str) -> Result<
 }
 
 /// Closes one request whose waiting period has passed.
-async fn expire_one(pool: &AnyPool, request_id: &str) -> Result<()> {
+pub(crate) async fn expire_one(pool: &AnyPool, request_id: &str) -> Result<()> {
     sqlx::query("UPDATE access_requests SET state = 'expired' WHERE id = $1 AND state = 'open'")
         .bind(request_id)
         .execute(pool)
@@ -569,9 +574,14 @@ pub async fn open_for(
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
 pub async fn expire(pool: &AnyPool, now: i64) -> Result<u64> {
-    let changed = sqlx::query(
-        "UPDATE access_requests SET state = 'expired' WHERE state = 'open' AND expires_at <= $1",
-    )
+    expire_table(pool, "access_requests", now).await
+}
+
+/// Marks expired rows of one request table and returns how many moved.
+pub(crate) async fn expire_table(pool: &AnyPool, table: &str, now: i64) -> Result<u64> {
+    let changed = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {table} SET state = 'expired' WHERE state = 'open' AND expires_at <= $1"
+    )))
     .bind(now)
     .execute(pool)
     .await?;
@@ -616,17 +626,18 @@ async fn enabled_user(pool: &AnyPool, name_or_id: &str) -> Result<crate::users::
 }
 
 /// Resolves the provider a request names, checking that the target owns it and serves the models.
-async fn provider_for(
+pub(crate) async fn provider_for(
     pool: &AnyPool,
     target: &str,
-    new: &NewRequest<'_>,
+    provider: Option<&str>,
+    models: &[String],
 ) -> Result<(Option<String>, String)> {
-    let Some(name) = new.provider.filter(|name| !name.trim().is_empty()) else {
+    let Some(name) = provider.filter(|name| !name.trim().is_empty()) else {
         return Err(AerieError::Invalid(
             "a provider request names the provider it needs".to_owned(),
         ));
     };
-    if new.models.is_empty() {
+    if models.is_empty() {
         return Err(AerieError::Invalid(
             "a provider request names at least one model".to_owned(),
         ));
@@ -637,7 +648,7 @@ async fn provider_for(
             "the provider {name:?} belongs to another account, or to the installation"
         )));
     }
-    for model in new.models {
+    for model in models {
         if !provider.models.contains(model) {
             return Err(AerieError::Invalid(format!(
                 "the provider {name:?} does not serve {model:?}"
@@ -690,14 +701,62 @@ fn request_hash(
 
 /// Reads one row into a request.
 fn row_to_request(row: &sqlx::any::AnyRow) -> Result<Request> {
-    let purposes: Vec<String> =
-        serde_json::from_str(&row.try_get::<String, _>("purposes_json")?).unwrap_or_default();
+    let common = common_from_row(row, "grant_id")?;
     Ok(Request {
-        id: row.try_get("id")?,
+        id: common.id,
         requester_user_id: row.try_get("requester_user_id")?,
         requester: row.try_get("requester_name")?,
         target_user_id: row.try_get("target_user_id")?,
         target: row.try_get("target_name")?,
+        kind: common.kind,
+        scope_type: common.scope_type,
+        scope_id: common.scope_id,
+        summary: common.summary,
+        reason: common.reason,
+        task: common.task,
+        provider: common.provider,
+        models: common.models,
+        purposes: common.purposes,
+        state: common.state,
+        decision: common.decision,
+        decision_scope: common.decision_scope,
+        caps: common.caps,
+        decision_expires_at: common.decision_expires_at,
+        grant_id: common.grant_id,
+        expires_at: common.expires_at,
+        created_at: common.created_at,
+    })
+}
+
+/// The fields both request kinds hold, read from one row.
+pub(crate) struct RequestCommon {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) scope_type: String,
+    pub(crate) scope_id: String,
+    pub(crate) summary: String,
+    pub(crate) reason: String,
+    pub(crate) task: String,
+    pub(crate) provider: String,
+    pub(crate) models: Vec<String>,
+    pub(crate) purposes: Vec<String>,
+    pub(crate) state: String,
+    pub(crate) decision: String,
+    pub(crate) decision_scope: String,
+    pub(crate) caps: Caps,
+    pub(crate) decision_expires_at: Option<i64>,
+    pub(crate) grant_id: String,
+    pub(crate) expires_at: i64,
+    pub(crate) created_at: i64,
+}
+
+/// Reads the fields a local and a peer request share; `grant_column` names the grant column.
+pub(crate) fn common_from_row(
+    row: &sqlx::any::AnyRow,
+    grant_column: &str,
+) -> Result<RequestCommon> {
+    Ok(RequestCommon {
+        id: row.try_get("id")?,
         kind: row.try_get("kind")?,
         scope_type: row.try_get("scope_type")?,
         scope_id: row.try_get("scope_id")?,
@@ -708,7 +767,8 @@ fn row_to_request(row: &sqlx::any::AnyRow) -> Result<Request> {
             .try_get::<Option<String>, _>("provider_name")?
             .unwrap_or_default(),
         models: serde_json::from_str(&row.try_get::<String, _>("models_json")?).unwrap_or_default(),
-        purposes,
+        purposes: serde_json::from_str(&row.try_get::<String, _>("purposes_json")?)
+            .unwrap_or_default(),
         state: row.try_get("state")?,
         decision: row.try_get("decision")?,
         decision_scope: row.try_get("decision_scope")?,
@@ -719,7 +779,7 @@ fn row_to_request(row: &sqlx::any::AnyRow) -> Result<Request> {
         },
         decision_expires_at: row.try_get("decision_expires_at")?,
         grant_id: row
-            .try_get::<Option<String>, _>("grant_id")?
+            .try_get::<Option<String>, _>(grant_column)?
             .unwrap_or_default(),
         expires_at: row.try_get("expires_at")?,
         created_at: row.try_get("created_at")?,
@@ -727,7 +787,7 @@ fn row_to_request(row: &sqlx::any::AnyRow) -> Result<Request> {
 }
 
 /// The purposes a stored request asked for, ignoring names this build no longer knows.
-fn purposes_in(json: &str) -> Vec<Purpose> {
+pub(crate) fn purposes_in(json: &str) -> Vec<Purpose> {
     serde_json::from_str::<Vec<String>>(json)
         .unwrap_or_default()
         .iter()
@@ -736,19 +796,21 @@ fn purposes_in(json: &str) -> Vec<Purpose> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pool::Store;
 
-    struct Fixture {
-        store: Store,
-        owner: crate::users::User,
-        member: crate::users::User,
-        team: String,
-        models: Vec<String>,
+    pub(crate) struct Fixture {
+        pub(crate) store: Store,
+        pub(crate) owner: crate::users::User,
+        pub(crate) member: crate::users::User,
+        pub(crate) team: String,
+        pub(crate) models: Vec<String>,
+        pub(crate) peer: String,
+        pub(crate) fingerprint: String,
     }
 
-    async fn fixture() -> Fixture {
+    pub(crate) async fn fixture() -> Fixture {
         let store = Store::open_memory().await.unwrap();
         let bootstrap = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
             .await
@@ -782,12 +844,23 @@ mod tests {
         )
         .await
         .unwrap();
+        let peer = crate::federation::pair(
+            store.pool(),
+            &team,
+            "https://peer.example",
+            &"22".repeat(32),
+            &owner.id,
+        )
+        .await
+        .unwrap();
         Fixture {
             store,
             owner,
             member,
             team,
             models: vec!["small".to_owned()],
+            peer: peer.id,
+            fingerprint: peer.fingerprint,
         }
     }
 
