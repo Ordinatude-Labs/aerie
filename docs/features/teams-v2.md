@@ -38,7 +38,10 @@ in [ADR 0050](../decisions/0050-a-federated-provider-call-is-forwarded-to-the-pa
 paying hub makes the call, a remote grantee and a one-time grant token are what let the requesting
 hub ask for it, and `/federation/provider` is the one peer operation version 1 refused. The paying half is built: a peer grant mints a one-time token (stored as its hash), and
 `/federation/provider` serves one forwarded call under it with the caps charged at the paying hub.
-The request/decision peer messages and the requesting hub's forwarding are the next slice.
+Until the request/decision messages land, an owner mints one from the command line:
+`aerie-hub provider peer-grant --peer <fingerprint> local --model small --tokens-day 1000000`.
+`peer-grants` lists them and `peer-revoke` takes one back. The request/decision peer messages and
+the requesting hub's forwarding are the next slice.
 
 The team page can now write its audit export: **Settings → Teams → Export** fetches
 `/window/team-audit?team=…` and writes a JSON file containing only the team's `team.*` and

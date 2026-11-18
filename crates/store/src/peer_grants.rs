@@ -203,6 +203,26 @@ pub async fn verify(pool: &AnyPool, token: &str) -> Result<Option<Grant>> {
     Ok(Some(grant))
 }
 
+/// Returns the peer grants a grantor made, newest first.
+///
+/// The token hash is not in this shape, so a listing can never print a usable credential.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a row cannot be read.
+pub async fn granted(pool: &AnyPool, grantor: &str) -> Result<Vec<Grant>> {
+    let rows = sqlx::query(
+        "SELECT id, grantor_user_id, peer_hub_id, peer_fingerprint, peer_member, provider_id, \
+         allowed_models_json, purposes_json, token_cap_day, token_cap_month, \
+         cost_cap_month_micros, expires_at, state FROM peer_grants \
+         WHERE grantor_user_id = $1 ORDER BY created_at DESC, id",
+    )
+    .bind(grantor)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(row_to_grant).collect()
+}
+
 /// Revokes one peer grant.
 ///
 /// # Errors
@@ -336,6 +356,9 @@ mod tests {
         assert!(token.starts_with("aerie-peer-"));
         let grant = verify(store.pool(), &token).await.unwrap().unwrap();
         assert_eq!(grant.id, id);
+        let listed = granted(store.pool(), &owner).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
         assert_eq!(grant.peer_member, "ada");
         assert_eq!(grant.models, vec!["small".to_owned()]);
         assert!(verify(store.pool(), "wrong").await.unwrap().is_none());

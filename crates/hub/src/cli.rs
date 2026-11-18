@@ -811,6 +811,42 @@ pub enum ProviderAction {
         #[arg(long, default_value_t = 7 * 24 * 3600)]
         lifetime: i64,
     },
+    /// Share one provider with a paired installation. The token is printed once.
+    ///
+    /// This is the paying half of ADR 0050: the peer presents the token on a forwarded call, and
+    /// the caps and the expiry are enforced here, where the credential and the money are.
+    PeerGrant {
+        /// The paired peer, by identifier or by signing-key fingerprint.
+        #[arg(long)]
+        peer: String,
+        /// The provider name.
+        name: String,
+        /// A model the grant allows. Repeat for each model.
+        #[arg(long = "model")]
+        models: Vec<String>,
+        /// A purpose it allows. Repeat for each. Empty allows every purpose.
+        #[arg(long = "purpose")]
+        purposes: Vec<String>,
+        /// The tokens per UTC day. At least one cap is required.
+        #[arg(long)]
+        tokens_per_day: Option<i64>,
+        /// The tokens per calendar month.
+        #[arg(long)]
+        tokens_per_month: Option<i64>,
+        /// The cost per calendar month, in millionths of a dollar.
+        #[arg(long)]
+        micros_per_month: Option<i64>,
+        /// The lifetime in seconds. An expiry is required.
+        #[arg(long, default_value_t = 7 * 24 * 3600)]
+        lifetime: i64,
+    },
+    /// List the peer grants this account made. No token is printed.
+    PeerGrants,
+    /// Revoke one peer grant. New forwarded calls stop.
+    PeerRevoke {
+        /// The grant identifier.
+        grant: String,
+    },
     /// List the grants this account made. No credential is printed.
     Grants,
     /// Show who spent another person's tokens in a month, on what, and how much.
@@ -5633,6 +5669,17 @@ async fn run_peer(
 }
 
 /// Resolves a member by membership identifier or account name, in any team.
+/// Resolves a paired peer by its identifier or its signing-key fingerprint.
+async fn resolve_peer(
+    pool: &sqlx::AnyPool,
+    peer_or_fingerprint: &str,
+) -> Result<aerie_store::federation::Peer> {
+    if let Ok(peer) = aerie_store::federation::peer(pool, peer_or_fingerprint).await {
+        return Ok(peer);
+    }
+    aerie_store::federation::peer_by_fingerprint(pool, peer_or_fingerprint).await
+}
+
 async fn resolve_any_member(pool: &sqlx::AnyPool, member_or_name: &str) -> Result<String> {
     let found: Option<String> = sqlx::query_scalar(
         "SELECT m.id FROM team_members m JOIN users u ON u.id = m.user_id \
@@ -5830,6 +5877,94 @@ async fn run_provider_rows(
                     row.caller, row.provider, row.model, row.calls, row.tokens, row.cost_micros
                 );
             }
+            Ok(())
+        }
+        ProviderAction::PeerGrant {
+            peer,
+            name,
+            models,
+            purposes,
+            tokens_per_day,
+            tokens_per_month,
+            micros_per_month,
+            lifetime,
+        } => {
+            let peer = resolve_peer(pool, &peer).await?;
+            let mut parsed_purposes = Vec::new();
+            for purpose in &purposes {
+                parsed_purposes.push(aerie_store::grants::Purpose::parse(purpose).ok_or_else(
+                    || {
+                        AerieError::Invalid(format!(
+                            "{purpose:?} is not a purpose; use verification, cheap-subtask, \
+                             summarization, or general"
+                        ))
+                    },
+                )?);
+            }
+            let (id, token) = aerie_store::peer_grants::mint(
+                pool,
+                &aerie_store::peer_grants::NewGrant {
+                    grantor: actor,
+                    peer_hub_id: &peer.id,
+                    peer_fingerprint: &peer.fingerprint,
+                    peer_member: "",
+                    provider_name: &name,
+                    models: &models,
+                    purposes: &parsed_purposes,
+                    caps: aerie_store::grants::Caps {
+                        tokens_per_day,
+                        tokens_per_month,
+                        micros_per_month,
+                    },
+                    expires_at: aerie_core::now_unix() + lifetime,
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "provider.peer_granted",
+                &json!({
+                    "grant": id,
+                    "peer": peer.id,
+                    "fingerprint": peer.fingerprint,
+                    "provider": name,
+                    "models": models,
+                    "purposes": purposes,
+                }),
+            )
+            .await?;
+            // The token is the one value this command prints that is a credential; it is shown
+            // once, and the store has only its hash after this line.
+            println!("{id}\t{token}");
+            Ok(())
+        }
+        ProviderAction::PeerGrants => {
+            for grant in aerie_store::peer_grants::granted(pool, actor).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    grant.id,
+                    grant.peer_fingerprint,
+                    grant.provider_id,
+                    grant.models.join(","),
+                    grant.expires_at,
+                    if grant.revoked { "revoked" } else { "active" }
+                );
+            }
+            Ok(())
+        }
+        ProviderAction::PeerRevoke { grant } => {
+            aerie_store::peer_grants::revoke(pool, actor, &grant).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "provider.peer_grant.revoked",
+                &json!({"grant": grant}),
+            )
+            .await?;
+            println!("{grant} revoked");
             Ok(())
         }
         ProviderAction::Grants => {
