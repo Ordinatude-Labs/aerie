@@ -1028,6 +1028,70 @@ pub async fn status(pool: &AnyPool, process_id: &str, job_id: &str) -> Result<St
     })
 }
 
+/// One waiting assignment, with the project and job a person recognises it by.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Waiting {
+    /// The assignment to decide.
+    pub assignment: Assignment,
+    /// The project's name, which is what a person sees.
+    pub project: String,
+    /// True when its due time has passed.
+    pub overdue: bool,
+}
+
+/// Returns the assignments waiting for one account, soonest due first.
+///
+/// The filter is the account's active memberships: a window that signed in as one person cannot
+/// decide another person's review, and `decide` would refuse the attempt anyway. An undated
+/// assignment sorts after a dated one, because a deadline is the thing a list is ordered by.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query or a row fails.
+pub async fn waiting_for(
+    pool: &AnyPool,
+    user_id: &str,
+    now: i64,
+    limit: i64,
+) -> Result<Vec<Waiting>> {
+    let rows = sqlx::query(
+        "SELECT a.id, a.review_process_id, a.job_id, a.assignee_member_id, a.required_role, \
+                a.due_at, a.state, a.signed_evidence_hash, COALESCE(pr.name, p.project_id) AS \
+                project FROM review_assignments a \
+         JOIN review_processes p ON p.id = a.review_process_id \
+         LEFT JOIN projects pr ON pr.id = p.project_id \
+         JOIN team_members m ON m.id = a.assignee_member_id \
+         WHERE m.user_id = $1 AND m.status = 'active' AND a.state = 'assigned' \
+         ORDER BY a.due_at IS NULL, a.due_at, a.created_at, a.id LIMIT $2",
+    )
+    .bind(user_id)
+    .bind(limit.clamp(1, 1_000))
+    .fetch_all(pool)
+    .await?;
+    let mut waiting = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let state: String = row.try_get("state")?;
+        let state = Decision::parse(&state)
+            .ok_or_else(|| AerieError::Storage(format!("{state:?} is not a review state")))?;
+        let due_at: Option<i64> = row.try_get("due_at")?;
+        waiting.push(Waiting {
+            assignment: Assignment {
+                id: row.try_get("id")?,
+                review_process_id: row.try_get("review_process_id")?,
+                job_id: row.try_get("job_id")?,
+                assignee_member_id: row.try_get("assignee_member_id")?,
+                required_role: row.try_get("required_role")?,
+                due_at,
+                state,
+                signed_evidence_hash: row.try_get("signed_evidence_hash")?,
+            },
+            project: row.try_get("project")?,
+            overdue: due_at.is_some_and(|due| due < now),
+        });
+    }
+    Ok(waiting)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,6 +1106,7 @@ mod tests {
         author_member: String,
         author_user: String,
         reviewer: String,
+        reviewer_user: String,
         stakeholder: String,
     }
 
@@ -1115,6 +1180,7 @@ mod tests {
             author_member,
             author_user,
             reviewer,
+            reviewer_user: reviewer_user.id.to_string(),
             stakeholder,
         }
     }
@@ -2466,6 +2532,69 @@ mod tests {
             "a role outside the required list was named"
         );
         assert!(step.summary.contains("project owner"));
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_waiting_review_is_listed_for_its_assignee_and_leaves_after_a_decision() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let due = now_unix() - 60;
+        assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "",
+            Some(due),
+        )
+        .await
+        .unwrap();
+        let now = now_unix();
+        let waiting = waiting_for(f.store.pool(), &f.reviewer_user, now, 10)
+            .await
+            .unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].assignment.job_id, job);
+        assert_eq!(waiting[0].assignment.due_at, Some(due));
+        assert_eq!(waiting[0].project, "shared");
+        assert!(waiting[0].overdue);
+        // The author's own list does not carry somebody else's assignment.
+        assert!(
+            waiting_for(f.store.pool(), &f.author_user, now, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        decide(
+            f.store.pool(),
+            &waiting[0].assignment.id,
+            Decision::ChangesRequested,
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(
+            waiting_for(f.store.pool(), &f.reviewer_user, now, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         f.store.close().await;
     }
 

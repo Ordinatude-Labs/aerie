@@ -2856,6 +2856,7 @@ fn wire_workspace(
     wire_workspace_provider_grants(window, slot);
     wire_workspace_access_requests(window, slot);
     wire_workspace_peer_requests(window, slot);
+    wire_workspace_reviews(window, slot);
     wire_workspace_team_audit(window, slot);
 }
 
@@ -3025,6 +3026,105 @@ fn wire_workspace_access_requests(window: &AppWindow, slot: &Arc<Mutex<Embedded>
                         }
                         Err(error) => {
                             window.set_access_requests_message(error.message().into());
+                        }
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// Draws the reviews waiting for this account.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_reviews(window: &AppWindow, rows: &[hub::ReviewAssignmentInfo]) {
+    let now = aerie_core::now_unix();
+    let drawn: Vec<ReviewRow> = rows
+        .iter()
+        .map(|review| ReviewRow {
+            id: review.id.clone().into(),
+            title: format!("{} · {}", review.project, review.job).into(),
+            terms: format!("role {} · {}", review.role, review.state).into(),
+            due: review_due(review.due_at, now, review.overdue).into(),
+            overdue: review.overdue,
+        })
+        .collect();
+    let labels: Vec<slint::SharedString> = rows
+        .iter()
+        .map(|review| slint::SharedString::from(format!("{} · {}", review.project, review.job)))
+        .collect();
+    let ids: Vec<slint::SharedString> = rows
+        .iter()
+        .map(|review| slint::SharedString::from(review.id.clone()))
+        .collect();
+    window.set_review_rows(slint::ModelRc::new(slint::VecModel::from(drawn)));
+    window.set_review_options(slint::ModelRc::new(slint::VecModel::from(labels)));
+    window.set_review_ids(slint::ModelRc::new(slint::VecModel::from(ids)));
+    if window.get_review_index() as usize >= rows.len() {
+        window.set_review_index(0);
+    }
+    window.set_reviews_message(slint::SharedString::default());
+}
+
+/// When one review is due, in the words a person reads: overdue, hours, days, or undated.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn review_due(due_at: Option<i64>, now: i64, overdue: bool) -> String {
+    let Some(due_at) = due_at else {
+        return "no deadline".to_owned();
+    };
+    if overdue {
+        return "overdue".to_owned();
+    }
+    let secs = due_at.saturating_sub(now).max(0);
+    if secs >= 86_400 {
+        format!("due in {} days", secs / 86_400)
+    } else {
+        format!("due in {} hours", (secs / 3_600).max(1))
+    }
+}
+
+/// Wires the review decisions: approve with an evidence hash, or ask for changes.
+#[allow(unused_variables)]
+fn wire_workspace_reviews(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_review_decide({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, decision, evidence| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let id = id.to_string();
+            let decision = decision.to_string();
+            window.set_reviews_message("Deciding…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::decide_review(
+                    &address,
+                    &id,
+                    &decision,
+                    evidence.as_str(),
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(rows) => {
+                            paint_reviews(&window, &rows);
+                            window.set_reviews_message(
+                                if decision == "approve" {
+                                    "Approved. The quorum is read from the assignments, so a satisfied process needs no further step."
+                                } else {
+                                    "Changes requested. The job's author sees it on the review's status."
+                                }
+                                .into(),
+                            );
+                        }
+                        Err(error) => {
+                            window.set_reviews_message(error.message().into());
                         }
                     }
                 });
@@ -3316,6 +3416,7 @@ struct SettingsReads {
     provider_grants: std::result::Result<hub::ProviderGrantBoard, aerie_core::AerieError>,
     access_requests: std::result::Result<Vec<hub::AccessRequestInfo>, aerie_core::AerieError>,
     peer_tokens: std::result::Result<hub::PeerTokenBoard, aerie_core::AerieError>,
+    reviews: std::result::Result<Vec<hub::ReviewAssignmentInfo>, aerie_core::AerieError>,
     grants: std::result::Result<Vec<hub::GrantInfo>, aerie_core::AerieError>,
     meta:
         std::result::Result<(Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>), aerie_core::AerieError>,
@@ -3344,6 +3445,8 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
     let access_requests = block_on(hub::access_requests(address));
     // The tokens this hub holds for peers, and the peers the ask form offers.
     let peer_tokens = block_on(hub::peer_tokens(address));
+    // The reviews waiting for this account: the assignments it can decide here.
+    let reviews = block_on(hub::reviews(address));
     // The checklist is its own read because it names the key method and the chain, and one failing
     // check must not blank the fleet facts beside it.
     let checklist = block_on(hub::window_view(address, "checklist"));
@@ -3380,6 +3483,7 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
         provider_grants,
         access_requests,
         peer_tokens,
+        reviews,
         grants,
         meta,
         packs,
@@ -3444,6 +3548,10 @@ fn apply_settings_reads(
     match reads.peer_tokens {
         Ok(board) => paint_peer_requests(window, &board),
         Err(error) => window.set_peer_requests_message(error.message().into()),
+    }
+    match reads.reviews {
+        Ok(rows) => paint_reviews(window, &rows),
+        Err(error) => window.set_reviews_message(error.message().into()),
     }
     match reads.teams {
         Ok(list) => {

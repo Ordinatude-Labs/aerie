@@ -152,6 +152,16 @@ export struct AccessRequestRow {
     answerable: bool,
 }
 
+// One review waiting for this account: the project and job, the role it was made under, and when
+// it is due. The evidence hash is what an approval cites, and it is typed in the card's field.
+export struct ReviewRow {
+    id: string,
+    title: string,
+    terms: string,
+    due: string,
+    overdue: bool,
+}
+
 // One provider token this hub holds for a peer: what it opens, who issued it, and when it lapses.
 // The sealed token itself never reaches this struct.
 export struct PeerTokenRow {
@@ -2002,6 +2012,16 @@ export component AppWindow inherits Window {
         cost-month: string,
         days: string,
     );
+    // Reviews: the assignments waiting for this account. An approval cites the hash of the evidence
+    // that was read; asking for changes needs no hash. The options and ids are parallel lists.
+    in-out property <[ReviewRow]> review-rows: [];
+    in-out property <[string]> review-options: [];
+    in-out property <[string]> review-ids: [];
+    in-out property <int> review-index: 0;
+    in-out property <string> review-evidence: "";
+    in-out property <string> reviews-message: "";
+    callback review-decide(id: string, decision: string, evidence: string);
+
     // Peer requests (ADR 0050): the provider tokens this hub holds, and the ask that starts the
     // exchange. The peer is chosen by fingerprint from the peers this hub paired; the answer comes
     // back later over the signed channel, so the list is read again on the next open.
@@ -3660,6 +3680,95 @@ export component AppWindow inherits Window {
                                     }
                                     if root.access-requests-message != "" : Text {
                                         text: root.access-requests-message;
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                SettingsCard {
+                                    title: "Reviews";
+                                    detail: "A review waits for the member it was assigned to, under the role the process names. An approval cites the hash of the evidence that was read; asking for changes does not. A reviewer who no longer holds the role is refused by the hub, not by this page.";
+                                    for review in root.review-rows : Rectangle {
+                                        border-radius: 8px;
+                                        background: #111722;
+                                        border-width: 1px;
+                                        border-color: review.overdue ? #3a2a2a : #26303d;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: review.title;
+                                                    color: #eef3fb;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                Text {
+                                                    text: review.due;
+                                                    color: review.overdue ? #e8b4b4 : #8fb7e8;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Text {
+                                                text: review.terms;
+                                                color: #a3adbb;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    if root.review-rows.length == 0 : Text {
+                                        text: "Nothing is waiting for you. A review appears here when a project's process assigns a job to your membership.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.review-options.length > 0 : VerticalLayout {
+                                        spacing: 6px;
+                                        ComboBox {
+                                            model: root.review-options;
+                                            current-index <=> root.review-index;
+                                        }
+                                        LineEdit {
+                                            text <=> root.review-evidence;
+                                            min-height: root.field-height;
+                                            placeholder-text: "the evidence bundle's hash (needed to approve)";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            PrimaryButton {
+                                                text: "Approve";
+                                                enabled: root.review-index < root.review-ids.length
+                                                    && root.review-evidence != "";
+                                                clicked => {
+                                                    root.review-decide(
+                                                        root.review-ids[root.review-index],
+                                                        "approve",
+                                                        root.review-evidence,
+                                                    );
+                                                }
+                                            }
+                                            Button {
+                                                text: "Request changes";
+                                                enabled: root.review-index < root.review-ids.length;
+                                                clicked => {
+                                                    root.review-decide(
+                                                        root.review-ids[root.review-index],
+                                                        "changes",
+                                                        "",
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.reviews-message != "" : Text {
+                                        text: root.reviews-message;
                                         color: #a3adbb;
                                         font-size: 12px;
                                         wrap: word-wrap;

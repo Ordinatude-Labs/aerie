@@ -1857,6 +1857,20 @@ async fn peer_requests_route<A: Api>(state: &A, request: &Incoming<'_>) -> Respo
     json_response(answer.status, &answer.body)
 }
 
+async fn reviews_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no owner");
+    };
+    let answer = crate::reviews::answer(
+        pool,
+        request.method,
+        request.raw.get(request.end..).unwrap_or_default(),
+        request.peer,
+    )
+    .await;
+    json_response(answer.status, &answer.body)
+}
+
 async fn collaboration_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no owner");
@@ -2026,6 +2040,9 @@ async fn window_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respo
             )
             .await,
         );
+    }
+    if request.path == crate::reviews::PATH {
+        return Some(reviews_route(state, request).await);
     }
     if request.path == crate::conversations::PATH
         || request.path.starts_with(crate::conversations::ITEM_PREFIX)
