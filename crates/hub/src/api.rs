@@ -1857,17 +1857,24 @@ async fn peer_requests_route<A: Api>(state: &A, request: &Incoming<'_>) -> Respo
     json_response(answer.status, &answer.body)
 }
 
-async fn reviews_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+async fn board_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no owner");
     };
-    let answer = crate::reviews::answer(
-        pool,
-        request.method,
-        request.raw.get(request.end..).unwrap_or_default(),
-        request.peer,
-    )
-    .await;
+    let body = request.raw.get(request.end..).unwrap_or_default();
+    let answer = if request.path == crate::reviews::PATH {
+        crate::reviews::answer(pool, request.method, body, request.peer).await
+    } else {
+        crate::memory_panel::answer(
+            pool,
+            request.method,
+            request.target,
+            request.raw,
+            request.end,
+            request.peer,
+        )
+        .await
+    };
     json_response(answer.status, &answer.body)
 }
 
@@ -2041,8 +2048,8 @@ async fn window_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respo
             .await,
         );
     }
-    if request.path == crate::reviews::PATH {
-        return Some(reviews_route(state, request).await);
+    if request.path == crate::memory_panel::PATH || request.path == crate::reviews::PATH {
+        return Some(board_route(state, request).await);
     }
     if request.path == crate::conversations::PATH
         || request.path.starts_with(crate::conversations::ITEM_PREFIX)
@@ -4301,7 +4308,7 @@ async fn model_choice_route<A: Api>(
 /// The identifiers this build issues never need it, which is why [`query_value`] does not decode;
 /// this is the one surface where the value is a name a provider chose rather than one this build
 /// wrote.
-fn decode_query(value: &str) -> String {
+pub(crate) fn decode_query(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

@@ -4781,23 +4781,7 @@ pub async fn revoke_provider_grant(address: &str, id: &str) -> Result<ProviderGr
 
 /// Sends one change and reads the board from its answer.
 async fn post_grant_board(address: &str, body: &serde_json::Value) -> Result<ProviderGrantBoard> {
-    let bytes = serde_json::to_vec(body)
-        .map_err(|e| aerie_core::AerieError::Invalid(format!("the grant: {e}")))?;
-    let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
-        &target,
-        aerie_hub::provider_grants::PATH,
-        &[],
-        "application/json",
-        &bytes,
-    )?;
-    let answer =
-        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
-    if answer.status != 200 {
-        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
-    }
-    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
-        .map_err(|e| aerie_core::AerieError::Storage(format!("the grant board: {e}")))?;
+    let parsed = post_json(address, aerie_hub::provider_grants::PATH, body).await?;
     Ok(grant_board_in(&parsed))
 }
 
@@ -4984,23 +4968,7 @@ pub async fn answer_access_request(
             })?)
         },
     });
-    let bytes = serde_json::to_vec(&body)
-        .map_err(|e| aerie_core::AerieError::Invalid(format!("the answer: {e}")))?;
-    let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
-        &target,
-        aerie_hub::collaboration::PATH,
-        &[],
-        "application/json",
-        &bytes,
-    )?;
-    let answer =
-        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
-    if answer.status != 200 {
-        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
-    }
-    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
-        .map_err(|e| aerie_core::AerieError::Storage(format!("the access requests: {e}")))?;
+    let parsed = post_json(address, aerie_hub::collaboration::PATH, &body).await?;
     Ok(access_requests_in(&parsed))
 }
 
@@ -5041,6 +5009,192 @@ fn access_requests_in(body: &serde_json::Value) -> Vec<AccessRequestInfo> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// One memory entry as the window draws it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemoryEntryInfo {
+    /// The identifier a change names.
+    pub id: String,
+    /// What is remembered.
+    pub text: String,
+    /// `fact`, `preference`, `procedure`, `decision`, or `lesson`.
+    pub kind: String,
+    /// `user`, `workspace`, `squad`, `machine`, or `conversation`.
+    pub scope: String,
+    /// What the scope names; a change sends it back with the id.
+    pub scope_key: String,
+    /// Where the claim came from, or empty.
+    pub source: String,
+    /// Who wrote it.
+    pub author: String,
+    /// Zero to one.
+    pub confidence: f64,
+    /// When it was written.
+    pub created_at: i64,
+    /// When it stops being true, if it does.
+    pub expires_at: Option<i64>,
+    /// True when it is shown first.
+    pub pinned: bool,
+    /// The model that embedded it, or empty.
+    pub embedding_model: String,
+}
+
+/// The memory entries, and the kinds and scopes a form offers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemoryBoard {
+    /// The live entries, pinned first.
+    pub entries: Vec<MemoryEntryInfo>,
+    /// Every kind an entry may have.
+    pub kinds: Vec<String>,
+    /// Every scope an entry may belong to.
+    pub scopes: Vec<String>,
+}
+
+/// Reads the memory entries matching the query's words.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn memories(address: &str, query: &str) -> Result<MemoryBoard> {
+    let query = query.trim();
+    let path = if query.is_empty() {
+        aerie_hub::memory_panel::PATH.to_owned()
+    } else {
+        format!(
+            "{}?text={}",
+            aerie_hub::memory_panel::PATH,
+            encode_query(query)
+        )
+    };
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the memory: {e}")))?;
+    Ok(memory_board_in(&parsed))
+}
+
+/// Adds one memory entry, and returns the board as it then stands.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when a field is missing or the hub refuses.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_memory(
+    address: &str,
+    text: &str,
+    kind: &str,
+    scope: &str,
+    scope_key: &str,
+    source: &str,
+    days: &str,
+) -> Result<MemoryBoard> {
+    let days = days.trim();
+    let body = serde_json::json!({
+        "action": "add",
+        "text": text,
+        "kind": kind,
+        "scope": scope,
+        "scope_key": scope_key,
+        "source": source,
+        "days": if days.is_empty() {
+            None
+        } else {
+            Some(days.parse::<i64>().map_err(|_| {
+                aerie_core::AerieError::Invalid(format!(
+                    "{days:?} is not a number of days for the memory"
+                ))
+            })?)
+        },
+    });
+    post_memory(address, &body).await
+}
+
+/// Pins, unpins, edits, or forgets one entry, and returns the board as it then stands.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses.
+pub async fn change_memory(
+    address: &str,
+    action: &str,
+    id: &str,
+    scope_key: &str,
+    text: &str,
+) -> Result<MemoryBoard> {
+    let body = serde_json::json!({
+        "action": action,
+        "id": id,
+        "scope_key": scope_key,
+        "text": text,
+    });
+    post_memory(address, &body).await
+}
+
+/// Sends one memory change and reads the board from its answer.
+async fn post_memory(address: &str, body: &serde_json::Value) -> Result<MemoryBoard> {
+    let parsed = post_json(address, aerie_hub::memory_panel::PATH, body).await?;
+    Ok(memory_board_in(&parsed))
+}
+
+/// Posts one JSON body to a hub path and returns the parsed answer.
+///
+/// Every team and memory form sends the same way: a JSON body, no key, the hub's refusal read by
+/// name. One helper is what keeps those paths from each having their own copy of the request.
+async fn post_json(
+    address: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let bytes = serde_json::to_vec(body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the body: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(&target, path, &[], "application/json", &bytes)?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the answer: {e}")))
+}
+
+/// The entries and the form's choices one memory answer holds.
+fn memory_board_in(body: &serde_json::Value) -> MemoryBoard {
+    let entries = body["entries"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| MemoryEntryInfo {
+                    id: row["id"].as_str().unwrap_or_default().to_owned(),
+                    text: row["text"].as_str().unwrap_or_default().to_owned(),
+                    kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+                    scope: row["scope"].as_str().unwrap_or_default().to_owned(),
+                    scope_key: row["scope_key"].as_str().unwrap_or_default().to_owned(),
+                    source: row["source"].as_str().unwrap_or_default().to_owned(),
+                    author: row["author"].as_str().unwrap_or_default().to_owned(),
+                    confidence: row["confidence"].as_f64().unwrap_or(0.0),
+                    created_at: row["created_at"].as_i64().unwrap_or(0),
+                    expires_at: row["expires_at"].as_i64(),
+                    pinned: row["pinned"].as_bool().unwrap_or(false),
+                    embedding_model: row["embedding_model"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    MemoryBoard {
+        entries,
+        kinds: strings(&body["kinds"]),
+        scopes: strings(&body["scopes"]),
+    }
 }
 
 /// One review assignment waiting for this account.
@@ -5241,21 +5395,7 @@ pub async fn ask_peer(
             })?
             .saturating_mul(86_400),
     });
-    let bytes = serde_json::to_vec(&body)
-        .map_err(|e| aerie_core::AerieError::Invalid(format!("the ask: {e}")))?;
-    let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
-        &target,
-        aerie_hub::collaboration::PEER_PATH,
-        &[],
-        "application/json",
-        &bytes,
-    )?;
-    let answer =
-        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
-    if answer.status != 200 {
-        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
-    }
+    post_json(address, aerie_hub::collaboration::PEER_PATH, &body).await?;
     peer_tokens(address).await
 }
 
@@ -5754,6 +5894,43 @@ mod provider_grant_tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn memory_reads_its_entries_and_the_choices_a_form_offers() {
+        let body = serde_json::json!({
+            "entries": [{
+                "id": "m1",
+                "text": "the deploy key lives in 1Password",
+                "kind": "fact",
+                "scope": "workspace",
+                "scope_key": "aerie",
+                "source": "docs/deploy.md",
+                "author": "owner",
+                "confidence": 0.8,
+                "created_at": 10,
+                "expires_at": null,
+                "pinned": true,
+                "embedding_model": ""
+            }],
+            "kinds": ["fact", "preference"],
+            "scopes": ["user", "workspace"]
+        });
+        let board = memory_board_in(&body);
+        assert_eq!(board.entries.len(), 1);
+        assert_eq!(board.entries[0].scope_key, "aerie");
+        assert_eq!(board.entries[0].confidence, 0.8);
+        assert!(board.entries[0].pinned);
+        assert_eq!(
+            board.kinds,
+            vec!["fact".to_owned(), "preference".to_owned()]
+        );
+        assert_eq!(
+            board.scopes,
+            vec!["user".to_owned(), "workspace".to_owned()]
+        );
+        assert_eq!(encode_query("deploy key"), "deploy%20key");
+        assert_eq!(encode_query("a&b"), "a%26b");
     }
 
     #[test]

@@ -152,6 +152,15 @@ export struct AccessRequestRow {
     answerable: bool,
 }
 
+// One memory entry: the claim, its kind and scope, and whether it is pinned or cited.
+export struct MemoryRow {
+    id: string,
+    text: string,
+    meta: string,
+    scope_key: string,
+    pinned: bool,
+}
+
 // One review waiting for this account: the project and job, the role it was made under, and when
 // it is due. The evidence hash is what an approval cites, and it is typed in the card's field.
 export struct ReviewRow {
@@ -2012,6 +2021,37 @@ export component AppWindow inherits Window {
         cost-month: string,
         days: string,
     );
+    // Memory: what this installation remembers. A person pins a claim to show it first, corrects a
+    // sentence, or forgets one; the scope is sent back with the id, because it is part of the name.
+    in-out property <[MemoryRow]> memory-rows: [];
+    in-out property <[string]> memory-kinds: [];
+    in-out property <[string]> memory-scopes: [];
+    in-out property <int> memory-kind-index: 0;
+    in-out property <int> memory-scope-index: 1;
+    in-out property <string> memory-scope-key: "";
+    in-out property <string> memory-source: "";
+    in-out property <string> memory-days: "";
+    in-out property <string> memory-text: "";
+    in-out property <string> memory-search: "";
+    in-out property <[string]> memory-options: [];
+    in-out property <[string]> memory-ids: [];
+    in-out property <[string]> memory-scope-keys: [];
+    in-out property <int> memory-index: 0;
+    in-out property <string> memory-edit-text: "";
+    in-out property <string> memory-message: "";
+    callback memory-search-requested(query: string);
+    callback memory-add(
+        text: string,
+        kind: string,
+        scope: string,
+        scope-key: string,
+        source: string,
+        days: string,
+    );
+    callback memory-toggle-pin(id: string, scope-key: string, pin: bool);
+    callback memory-forget(id: string, scope-key: string);
+    callback memory-edit(id: string, scope-key: string, text: string);
+
     // Reviews: the assignments waiting for this account. An approval cites the hash of the evidence
     // that was read; asking for changes needs no hash. The options and ids are parallel lists.
     in-out property <[ReviewRow]> review-rows: [];
@@ -2773,6 +2813,159 @@ export component AppWindow inherits Window {
                                         wrap: word-wrap;
                                     }
                                 }
+                                SettingsCard {
+                                    title: "Memory";
+                                    detail: "What the assistant keeps between conversations: facts, preferences, procedures, decisions, and lessons, each with its scope and its source. Pinned entries are shown first. Forget hides an entry from every search and every future prompt but keeps the row for the audit.";
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        LineEdit {
+                                            text <=> root.memory-search;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "words to find";
+                                        }
+                                        Button {
+                                            text: "Search";
+                                            clicked => { root.memory-search-requested(root.memory-search); }
+                                        }
+                                    }
+                                    for memory in root.memory-rows : Rectangle {
+                                        border-radius: 8px;
+                                        background: #111722;
+                                        border-width: 1px;
+                                        border-color: memory.pinned ? #2f5d99 : #26303d;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 3px;
+                                            Text {
+                                                text: memory.text;
+                                                color: #eef3fb;
+                                                font-size: 13px;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: memory.meta;
+                                                color: #7d8a9c;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                Button {
+                                                    text: memory.pinned ? "Unpin" : "Pin";
+                                                    clicked => {
+                                                        root.memory-toggle-pin(
+                                                            memory.id,
+                                                            memory.scope_key,
+                                                            !memory.pinned,
+                                                        );
+                                                    }
+                                                }
+                                                Button {
+                                                    text: "Forget";
+                                                    clicked => { root.memory-forget(memory.id, memory.scope_key); }
+                                                }
+                                                Rectangle { horizontal-stretch: 1; }
+                                            }
+                                        }
+                                    }
+                                    if root.memory-rows.length == 0 : Text {
+                                        text: "Nothing is remembered yet, or nothing matches those words.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.memory-options.length > 0 : VerticalLayout {
+                                        spacing: 6px;
+                                        ComboBox {
+                                            model: root.memory-options;
+                                            current-index <=> root.memory-index;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            LineEdit {
+                                                text <=> root.memory-edit-text;
+                                                min-height: root.field-height;
+                                                horizontal-stretch: 1;
+                                                placeholder-text: "correct the selected entry";
+                                            }
+                                            Button {
+                                                text: "Save";
+                                                enabled: root.memory-edit-text != ""
+                                                    && root.memory-index < root.memory-ids.length;
+                                                clicked => {
+                                                    root.memory-edit(
+                                                        root.memory-ids[root.memory-index],
+                                                        root.memory-scope-keys[root.memory-index],
+                                                        root.memory-edit-text,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    LineEdit {
+                                        text <=> root.memory-text;
+                                        min-height: root.field-height;
+                                        placeholder-text: "something to remember";
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        ComboBox {
+                                            model: root.memory-kinds;
+                                            current-index <=> root.memory-kind-index;
+                                            width: 130px;
+                                        }
+                                        ComboBox {
+                                            model: root.memory-scopes;
+                                            current-index <=> root.memory-scope-index;
+                                            width: 130px;
+                                        }
+                                        LineEdit {
+                                            text <=> root.memory-scope-key;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "what it belongs to (a user entry uses you)";
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.memory-source;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "source: a path, a person, a URL";
+                                        }
+                                        LineEdit {
+                                            text <=> root.memory-days;
+                                            min-height: root.field-height;
+                                            width: 90px;
+                                            placeholder-text: "days";
+                                        }
+                                        PrimaryButton {
+                                            text: "Remember";
+                                            enabled: root.memory-text != ""
+                                                && root.memory-kind-index < root.memory-kinds.length
+                                                && root.memory-scope-index < root.memory-scopes.length;
+                                            clicked => {
+                                                root.memory-add(
+                                                    root.memory-text,
+                                                    root.memory-kinds[root.memory-kind-index],
+                                                    root.memory-scopes[root.memory-scope-index],
+                                                    root.memory-scope-key,
+                                                    root.memory-source,
+                                                    root.memory-days,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if root.memory-message != "" : Text {
+                                        text: root.memory-message;
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
                                 SettingsCard {
                                     title: "Domain packs";
                                     detail: "A pack proposes roles, task types and their evidence, workspace files, prompts, and checklists. It grants nothing, and a shipped pack still has to be approved before it is enabled.";

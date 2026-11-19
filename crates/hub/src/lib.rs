@@ -49,6 +49,7 @@ pub mod keepass;
 pub mod lab;
 pub mod management;
 pub mod memory_index;
+pub mod memory_panel;
 pub mod model_choice;
 pub mod notify;
 pub mod notify_rules;
