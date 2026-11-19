@@ -269,6 +269,8 @@ pub async fn answer(
     let kind: String = row.try_get("kind")?;
     let mut grant_id: Option<String> = None;
     let mut token: Option<String> = None;
+    let mut allowed_provider: Option<String> = None;
+    let mut allowed_models: Vec<String> = Vec::new();
     if kind == "provider" && answer.decision.allows() {
         let peer_hub_id: String = row.try_get("peer_hub_id")?;
         let peer_fingerprint: Option<String> =
@@ -316,6 +318,8 @@ pub async fn answer(
         .await?;
         grant_id = Some(id);
         token = Some(minted);
+        allowed_provider = Some(provider_name);
+        allowed_models = models;
     }
     let changed = sqlx::query(
         "UPDATE peer_access_requests SET state = $2, decision = $3, decision_scope = $4, \
@@ -355,6 +359,12 @@ pub async fn answer(
     });
     if let Some(token) = token {
         body["token"] = serde_json::Value::String(token);
+    }
+    if let Some(provider) = allowed_provider {
+        body["provider"] = serde_json::Value::String(provider);
+    }
+    if !allowed_models.is_empty() {
+        body["models"] = serde_json::json!(allowed_models);
     }
     if let Some(grant) = &grant_id {
         body["grant"] = serde_json::Value::String(grant.clone());

@@ -73,6 +73,7 @@ pub mod packs;
 pub mod passkey;
 pub mod peer_grants;
 pub mod peer_requests;
+pub mod peer_tokens;
 pub mod persist_approvals;
 pub mod pki;
 pub mod plugins;
