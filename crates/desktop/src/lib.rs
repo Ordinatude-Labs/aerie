@@ -2857,6 +2857,7 @@ fn wire_workspace(
     wire_workspace_access_requests(window, slot);
     wire_workspace_peer_requests(window, slot);
     wire_workspace_reviews(window, slot);
+    wire_workspace_memory(window, slot);
     wire_workspace_team_audit(window, slot);
 }
 
@@ -3031,6 +3032,246 @@ fn wire_workspace_access_requests(window: &AppWindow, slot: &Arc<Mutex<Embedded>
                 });
             });
         }
+    });
+}
+
+/// Draws the memory entries and the choices the form offers.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_memories(window: &AppWindow, board: &hub::MemoryBoard) {
+    let drawn: Vec<MemoryRow> = board
+        .entries
+        .iter()
+        .map(|entry| MemoryRow {
+            id: entry.id.clone().into(),
+            text: entry.text.clone().into(),
+            meta: memory_terms(entry).into(),
+            scope_key: entry.scope_key.clone().into(),
+            pinned: entry.pinned,
+        })
+        .collect();
+    let labels: Vec<slint::SharedString> = board
+        .entries
+        .iter()
+        .map(|entry| {
+            let text: String = entry.text.chars().take(70).collect();
+            slint::SharedString::from(format!("{} · {}", entry.kind, text))
+        })
+        .collect();
+    let ids: Vec<slint::SharedString> = board
+        .entries
+        .iter()
+        .map(|entry| slint::SharedString::from(entry.id.clone()))
+        .collect();
+    let scope_keys: Vec<slint::SharedString> = board
+        .entries
+        .iter()
+        .map(|entry| slint::SharedString::from(entry.scope_key.clone()))
+        .collect();
+    window.set_memory_rows(slint::ModelRc::new(slint::VecModel::from(drawn)));
+    window.set_memory_options(slint::ModelRc::new(slint::VecModel::from(labels)));
+    window.set_memory_ids(slint::ModelRc::new(slint::VecModel::from(ids)));
+    window.set_memory_scope_keys(slint::ModelRc::new(slint::VecModel::from(scope_keys)));
+    window.set_memory_kinds(slint::ModelRc::new(slint::VecModel::from(
+        board
+            .kinds
+            .iter()
+            .map(|kind| slint::SharedString::from(kind.clone()))
+            .collect::<Vec<_>>(),
+    )));
+    window.set_memory_scopes(slint::ModelRc::new(slint::VecModel::from(
+        board
+            .scopes
+            .iter()
+            .map(|scope| slint::SharedString::from(scope.clone()))
+            .collect::<Vec<_>>(),
+    )));
+    if window.get_memory_index() as usize >= board.entries.len() {
+        window.set_memory_index(0);
+    }
+    window.set_memory_message(slint::SharedString::default());
+}
+
+/// One entry's kind, scope, citation, and state, in the words the card shows.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn memory_terms(entry: &hub::MemoryEntryInfo) -> String {
+    let mut parts = vec![format!(
+        "{} · {} {}",
+        entry.kind, entry.scope, entry.scope_key
+    )];
+    if entry.source.trim().is_empty() {
+        parts.push("no source: unverified".to_owned());
+    } else {
+        parts.push(format!("source: {}", entry.source));
+    }
+    if entry.pinned {
+        parts.push("pinned".to_owned());
+    }
+    if entry.expires_at.is_some() {
+        parts.push("expires".to_owned());
+    }
+    parts.push(format!("{:.2} confidence", entry.confidence));
+    parts.join(" · ")
+}
+
+/// Wires the memory card: a search, an add, and the three changes.
+#[allow(unused_variables)]
+fn wire_workspace_memory(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_memory_search_requested({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |query| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let query = query.to_string();
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::memories(&address, &query));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(board) => paint_memories(&window, &board),
+                        Err(error) => window.set_memory_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+    window.on_memory_add({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |text, kind, scope, scope_key, source, days| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let text = text.to_string();
+            let kind = kind.to_string();
+            let scope = scope.to_string();
+            let scope_key = scope_key.to_string();
+            let source = source.to_string();
+            let days = days.to_string();
+            window.set_memory_message("Remembering…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::add_memory(
+                    &address, &text, &kind, &scope, &scope_key, &source, &days,
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(board) => {
+                            paint_memories(&window, &board);
+                            window.set_memory_text(slint::SharedString::default());
+                            window.set_memory_message(
+                                "Remembered. The next prompt in that scope carries it.".into(),
+                            );
+                        }
+                        Err(error) => window.set_memory_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+    wire_memory_change(window, slot);
+}
+
+/// Wires the pin, forget, and edit callbacks, which all read the board back.
+#[allow(unused_variables)]
+fn wire_memory_change(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_memory_toggle_pin({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, scope_key, pin| {
+            let action = if pin { "pin" } else { "unpin" };
+            run_memory_change(&weak, &slot, action, id.as_str(), scope_key.as_str(), "");
+        }
+    });
+    window.on_memory_forget({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, scope_key| {
+            run_memory_change(&weak, &slot, "forget", id.as_str(), scope_key.as_str(), "");
+        }
+    });
+    window.on_memory_edit({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, scope_key, text| {
+            run_memory_change(
+                &weak,
+                &slot,
+                "edit",
+                id.as_str(),
+                scope_key.as_str(),
+                text.as_str(),
+            );
+        }
+    });
+}
+
+/// Runs one memory change on a worker thread and paints the answer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn run_memory_change(
+    weak: &slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    action: &str,
+    id: &str,
+    scope_key: &str,
+    text: &str,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let action = action.to_owned();
+    let id = id.to_owned();
+    let scope_key = scope_key.to_owned();
+    let text = text.to_owned();
+    window.set_memory_message("Changing…".into());
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::change_memory(
+            &address, &action, &id, &scope_key, &text,
+        ));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(board) => {
+                    paint_memories(&window, &board);
+                    window.set_memory_edit_text(slint::SharedString::default());
+                    window.set_memory_message(
+                        match action.as_str() {
+                            "forget" => {
+                                "Forgotten. The row stays for the audit but no search shows it."
+                            }
+                            "edit" => {
+                                "Corrected. The next prompt in that scope carries the new sentence."
+                            }
+                            _ => "Pinned. It is shown first in that scope.",
+                        }
+                        .into(),
+                    );
+                }
+                Err(error) => window.set_memory_message(error.message().into()),
+            }
+        });
     });
 }
 
@@ -3417,6 +3658,7 @@ struct SettingsReads {
     access_requests: std::result::Result<Vec<hub::AccessRequestInfo>, aerie_core::AerieError>,
     peer_tokens: std::result::Result<hub::PeerTokenBoard, aerie_core::AerieError>,
     reviews: std::result::Result<Vec<hub::ReviewAssignmentInfo>, aerie_core::AerieError>,
+    memory: std::result::Result<hub::MemoryBoard, aerie_core::AerieError>,
     grants: std::result::Result<Vec<hub::GrantInfo>, aerie_core::AerieError>,
     meta:
         std::result::Result<(Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>), aerie_core::AerieError>,
@@ -3447,6 +3689,8 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
     let peer_tokens = block_on(hub::peer_tokens(address));
     // The reviews waiting for this account: the assignments it can decide here.
     let reviews = block_on(hub::reviews(address));
+    // The memory entries: the Work section lists them, and a person edits them there.
+    let memory = block_on(hub::memories(address, ""));
     // The checklist is its own read because it names the key method and the chain, and one failing
     // check must not blank the fleet facts beside it.
     let checklist = block_on(hub::window_view(address, "checklist"));
@@ -3484,6 +3728,7 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
         access_requests,
         peer_tokens,
         reviews,
+        memory,
         grants,
         meta,
         packs,
@@ -3552,6 +3797,10 @@ fn apply_settings_reads(
     match reads.reviews {
         Ok(rows) => paint_reviews(window, &rows),
         Err(error) => window.set_reviews_message(error.message().into()),
+    }
+    match reads.memory {
+        Ok(board) => paint_memories(window, &board),
+        Err(error) => window.set_memory_message(error.message().into()),
     }
     match reads.teams {
         Ok(list) => {
