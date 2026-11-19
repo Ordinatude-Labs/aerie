@@ -44,7 +44,8 @@ ask (`access.request`) and be answered (`access.decision`) over the signed chann
 requester seals the returned token with its own master key; `GET /collaboration/peer-requests`
 lists what it may present, and a denial or a newer decision revokes an older token. `aerie-hub peer
 ask` sends that request for one provider and prints what the peer answered, and `aerie-hub peer
-tokens` prints the tokens this hub holds. The router now
+tokens` prints the tokens this hub holds; Settings → Teams has the same ask as a form and lists the
+held tokens with their models, purposes, and remaining time. The router now
 uses them: when no local route admits an ordinary call, it opens the newest token, presents it to
 the peer's `/federation/provider`, and stores the reply and the provider's usage as this
 installation's turn. A refused forwarded call falls back to the pause/ask path. On the paying hub,
