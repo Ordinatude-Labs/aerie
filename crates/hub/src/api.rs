@@ -1485,60 +1485,88 @@ fn admit_forwarded(
     Ok(())
 }
 
-/// Opens the credential and builds the client config for the granted provider.
+/// Where one forwarded call goes: the client config, and the pool key that makes it when the
+/// provider has a pool.
+struct ForwardedTarget {
+    config: aerie_llm::Config,
+    key_id: Option<String>,
+    call_id: Option<String>,
+}
+
+/// Builds the destination for a forwarded call, reserving a pool key when the provider has one.
 ///
-/// The value exists in plaintext only for the length of this call, and a failure is this hub's,
-/// not the peer's, so the sentence does not say which part could not be read.
-async fn forwarded_config(
+/// The credential value exists in plaintext only for the length of this call, and a failure is this
+/// hub's, not the peer's, so the sentence does not say which part could not be read. A provider with
+/// key rows uses a healthy one under the same caps as a local call; only a provider with no pool
+/// falls back to its own credential.
+async fn forwarded_target(
     pool: &AnyPool,
     data_dir: &std::path::Path,
     grant: &aerie_store::peer_grants::Grant,
     model: &str,
-) -> std::result::Result<aerie_llm::Config, (ApiErrorCode, String)> {
-    let Ok(provider) = aerie_store::providers::by_id(pool, &grant.provider_id).await else {
-        return Err((
+) -> std::result::Result<ForwardedTarget, (ApiErrorCode, String)> {
+    let provider = aerie_store::providers::by_id(pool, &grant.provider_id)
+        .await
+        .ok()
+        .filter(|provider| provider.enabled)
+        .ok_or((
             ApiErrorCode::PolicyDenied,
             "the provider this grant names is unavailable".to_owned(),
-        ));
-    };
-    if !provider.enabled {
-        return Err((
-            ApiErrorCode::PolicyDenied,
-            "the provider this grant names is unavailable".to_owned(),
-        ));
-    }
-    let key = match aerie_store::providers::sealed_credential_of(pool, &provider.id).await {
-        Ok(Some(sealed)) => {
-            let sealer = crate::secrets::sealer_for(pool, data_dir)
-                .await
-                .map_err(|error| {
-                    tracing::error!(%error, "the master key could not be read");
-                    (
-                        ApiErrorCode::Internal,
-                        "the provider credential could not be opened".to_owned(),
-                    )
-                })?;
-            sealer
-                .open(&sealed)
-                .map_err(|error| {
-                    tracing::error!(%error, "a peer grant's provider credential could not be opened");
-                    (
-                        ApiErrorCode::Internal,
-                        "the provider credential could not be opened".to_owned(),
-                    )
-                })?
-                .expose()
-                .to_owned()
-        }
-        Ok(None) => String::new(),
-        Err(error) => {
-            tracing::error!(%error, "a provider credential could not be read");
-            return Err((
+        ))?;
+    let day = crate::cli::utc_day(aerie_core::now_unix());
+    let keys = aerie_store::provider_keys::list(pool, &provider.id)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "a provider's key pool could not be read");
+            (
                 ApiErrorCode::Internal,
-                "the provider credential could not be opened".to_owned(),
-            ));
-        }
+                "the provider's keys could not be read".to_owned(),
+            )
+        })?;
+    let (sealed, key_id, call_id) = if keys.is_empty() {
+        let sealed = aerie_store::providers::sealed_credential_of(pool, &provider.id)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "a provider credential could not be read");
+                (
+                    ApiErrorCode::Internal,
+                    "the provider credential could not be opened".to_owned(),
+                )
+            })?;
+        (sealed, None, None)
+    } else {
+        let reserved = aerie_store::provider_keys::reserve(
+            pool,
+            &provider.id,
+            &day,
+            aerie_core::now_unix(),
+            &[],
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "a provider key could not be reserved");
+            (
+                ApiErrorCode::Internal,
+                "the provider's keys could not be read".to_owned(),
+            )
+        })?
+        .ok_or((
+            ApiErrorCode::PolicyDenied,
+            "every key on the granted provider is quarantined, at its rate, or over its cap"
+                .to_owned(),
+        ))?;
+        let sealed = aerie_store::provider_keys::sealed_credential(pool, &reserved.key.id)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "a provider key could not be read");
+                (
+                    ApiErrorCode::Internal,
+                    "the provider credential could not be opened".to_owned(),
+                )
+            })?;
+        (Some(sealed), Some(reserved.key.id), Some(reserved.call_id))
     };
+    let key = open_forwarded_credential(pool, data_dir, sealed.as_deref()).await?;
     let headers = crate::secrets::open_headers(pool, data_dir, &provider.id)
         .await
         .map_err(|error| {
@@ -1558,7 +1586,83 @@ async fn forwarded_config(
     config
         .validate()
         .map_err(|error| (ApiErrorCode::PolicyDenied, error.message().to_owned()))?;
-    Ok(config)
+    Ok(ForwardedTarget {
+        config,
+        key_id,
+        call_id,
+    })
+}
+
+/// Opens a forwarded call's credential, or the empty one a loopback provider needs.
+async fn open_forwarded_credential(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    sealed: Option<&str>,
+) -> std::result::Result<String, (ApiErrorCode, String)> {
+    let Some(sealed) = sealed else {
+        return Ok(String::new());
+    };
+    let sealer = crate::secrets::sealer_for(pool, data_dir)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "the master key could not be read");
+            (
+                ApiErrorCode::Internal,
+                "the provider credential could not be opened".to_owned(),
+            )
+        })?;
+    sealer
+        .open(sealed)
+        .map(|secret| secret.expose().to_owned())
+        .map_err(|error| {
+            tracing::error!(%error, "a peer grant's provider credential could not be opened");
+            (
+                ApiErrorCode::Internal,
+                "the provider credential could not be opened".to_owned(),
+            )
+        })
+}
+
+/// Records what a forwarded call spent on the pool key that made it.
+///
+/// A failed write is a warning: the reply is not lost because the ledger is busy, and the peer grant
+/// is charged separately.
+async fn record_forwarded_spend(
+    pool: &AnyPool,
+    key_id: Option<&str>,
+    call_id: Option<&str>,
+    provider_id: &str,
+    model: &str,
+    usage: aerie_llm::TokenUsage,
+) {
+    let Some(key_id) = key_id else {
+        return;
+    };
+    let day = crate::cli::utc_day(aerie_core::now_unix());
+    let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+    let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+    let cost = aerie_store::prices::cost_micros(pool, provider_id, model, input, output)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    if let Err(error) = aerie_store::provider_keys::record(
+        pool,
+        key_id,
+        call_id,
+        &aerie_store::provider_keys::Spend {
+            provider_id,
+            model,
+            day: &day,
+            input_tokens: input,
+            output_tokens: output,
+            cost_micros: cost,
+        },
+    )
+    .await
+    {
+        tracing::warn!(%error, "cannot record a forwarded call's key usage");
+    }
 }
 
 /// The work behind [`peer_provider`], with every refusal as a value.
@@ -1594,25 +1698,44 @@ async fn forwarded_call<A: Api>(
     let call = forwarded_body(request.raw, request.end)?;
     let model = call.model.trim().to_owned();
     admit_forwarded(&grant, &model)?;
-    let config = forwarded_config(pool, data_dir, &grant, &model).await?;
+    let target = forwarded_target(pool, data_dir, &grant, &model).await?;
+    let key_id = target.key_id.clone();
+    let call_id = target.call_id.clone();
     let broker = crate::broker::Broker::new();
     let context = crate::provider::Context {
         broker: &broker,
         key: crate::broker::InstanceKey::new("peer", "provider"),
         pace: crate::broker::Pace::default(),
         gate: None,
-        config,
+        config: target.config,
     };
-    let (reply, usage) = crate::provider::call_with_usage(&context, &call.messages)
-        .await
-        .map_err(|error| {
-            // The provider's body is not passed on; the peer learns that the call failed.
+    let (reply, usage) = match crate::provider::call_with_usage(&context, &call.messages).await {
+        Ok(answer) => answer,
+        Err(error) => {
+            // The provider's body is not passed on; the peer learns that the call failed. A refused
+            // key is this hub's problem, so it is quarantined rather than handed the next peer call.
             tracing::warn!(%error, "a forwarded provider call failed");
-            (
+            if crate::route::key_refused(&error)
+                && let Some(key_id) = &key_id
+            {
+                let mut skip = Vec::new();
+                crate::route::retire_key(pool, key_id, error.message(), &mut skip).await;
+            }
+            return Err((
                 ApiErrorCode::Internal,
                 "the provider call failed".to_owned(),
-            )
-        })?;
+            ));
+        }
+    };
+    record_forwarded_spend(
+        pool,
+        key_id.as_deref(),
+        call_id.as_deref(),
+        &grant.provider_id,
+        &model,
+        usage,
+    )
+    .await;
     let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
     let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
     let tokens = input.saturating_add(output);
@@ -8684,6 +8807,110 @@ mod tests {
         )
         .await;
         assert_eq!(status, 403);
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_call_uses_the_granted_providers_key_pool_and_its_caps() {
+        let base = start_provider_with_usage("pooled", 2, 3).await;
+        let dir = tempfile::tempdir().unwrap();
+        aerie_store::MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
+        let (store, _hub, owner) = routing_hub(None).await;
+        let provider_id = aerie_store::providers::add(
+            store.pool(),
+            Some(&owner),
+            "local",
+            aerie_store::providers::Kind::OpenAICompatible,
+            &base,
+            "",
+            &["small".to_owned()],
+        )
+        .await
+        .unwrap();
+        let sealer = crate::secrets::sealer_for(store.pool(), dir.path())
+            .await
+            .unwrap();
+        let key = aerie_store::provider_keys::add(
+            store.pool(),
+            &provider_id,
+            "one",
+            &sealer.seal("pooled-key").unwrap(),
+            1_000,
+            0,
+        )
+        .await
+        .unwrap();
+        let (grant, token) = aerie_store::peer_grants::mint(
+            store.pool(),
+            &aerie_store::peer_grants::NewGrant {
+                grantor: &owner,
+                peer_hub_id: "peer-a",
+                peer_fingerprint: "fp-a",
+                peer_member: "ada",
+                provider_name: "local",
+                models: &["small".to_owned()],
+                purposes: &[aerie_store::grants::Purpose::General],
+                caps: aerie_store::grants::Caps {
+                    tokens_per_day: Some(1_000),
+                    tokens_per_month: None,
+                    micros_per_month: None,
+                },
+                expires_at: aerie_core::now_unix() + 3_600,
+            },
+        )
+        .await
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("unused");
+        fake.pool = Some(store.pool().clone());
+        let state = std::sync::Arc::new(fake);
+        let options = std::sync::Arc::new(
+            canonical_options(Options {
+                data_dir: Some(dir.path().to_path_buf()),
+                ..Options::default()
+            })
+            .await
+            .unwrap(),
+        );
+        tokio::spawn(serve_listener(listener, state, None, options));
+
+        let body = br#"{"model":"small","messages":[{"role":"user","content":"hi"}]}"#;
+        let (status, answer) = send(
+            address,
+            &head("POST", PEER_PROVIDER_PATH, Some(&token), body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 200, "{answer}");
+        let day = crate::cli::utc_day(aerie_core::now_unix());
+        let used = aerie_store::provider_keys::used(store.pool(), &key.id, &day)
+            .await
+            .unwrap();
+        assert_eq!(used.calls, 1, "the forwarded call did not use the pool key");
+        assert_eq!(used.tokens(), 5);
+
+        // The key's own cap now refuses the next forwarded call, before the provider is asked.
+        aerie_store::provider_keys::set_caps(store.pool(), &key.id, 1, 0)
+            .await
+            .unwrap();
+        let (status, answer) = send(
+            address,
+            &head("POST", PEER_PROVIDER_PATH, Some(&token), body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 403, "{answer}");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("quarantined"),
+            "{answer}"
+        );
+        let _ = grant;
         store.close().await;
         drop(dir);
     }

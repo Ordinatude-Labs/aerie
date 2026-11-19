@@ -45,8 +45,9 @@ requester seals the returned token with its own master key; `GET /collaboration/
 lists what it may present, and a denial or a newer decision revokes an older token. The router now
 uses them: when no local route admits an ordinary call, it opens the newest token, presents it to
 the peer's `/federation/provider`, and stores the reply and the provider's usage as this
-installation's turn. A refused forwarded call falls back to the pause/ask path. The forwarded call
-uses the provider's own credential on the paying hub for now; the key pool there is the next slice.
+installation's turn. A refused forwarded call falls back to the pause/ask path. On the paying hub,
+a provider with a key pool uses a healthy pool key under that key's caps, records the spend against
+it, and quarantines a key the provider refuses; only a provider with no pool uses its own credential.
 
 The team page can now write its audit export: **Settings → Teams → Export** fetches
 `/window/team-audit?team=…` and writes a JSON file containing only the team's `team.*` and
