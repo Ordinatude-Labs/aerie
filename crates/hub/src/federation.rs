@@ -43,7 +43,7 @@ use crate::http::{self, Limits, Target};
 ///
 /// Returns [`AerieError::Config`] when the endpoint is not a URL this installation may
 /// send to.
-fn split_endpoint(endpoint: &str) -> Result<(Target, String)> {
+pub(crate) fn split_endpoint(endpoint: &str) -> Result<(Target, String)> {
     let endpoint = endpoint.trim().trim_end_matches('/');
     let (scheme, rest) = endpoint.split_once("://").ok_or_else(|| {
         AerieError::Config(format!("the peer endpoint {endpoint:?} names no scheme"))

@@ -150,6 +150,46 @@ pub async fn find(
     Ok(None)
 }
 
+/// Returns the newest active token that allows a purpose, with its sealed value.
+///
+/// The router uses this when the call names no model: a forwarded call needs one, and the token's
+/// own allowlist is the smallest claim it can make. The first model in the token's list is used.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a row cannot be read.
+pub async fn first_active(
+    pool: &AnyPool,
+    purpose: Purpose,
+    now: i64,
+) -> Result<Option<(Token, String)>> {
+    let rows = sqlx::query(
+        "SELECT id, peer_hub_id, peer_fingerprint, grant_id, provider, models_json, \
+                purposes_json, sealed_token, expires_at FROM peer_tokens \
+         WHERE state = 'active' AND expires_at > $1 ORDER BY created_at DESC, id",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    for row in &rows {
+        let token = row_to_token(row)?;
+        if !token.purposes.is_empty()
+            && !token
+                .purposes
+                .iter()
+                .any(|allowed| allowed == purpose.as_str())
+        {
+            continue;
+        }
+        if token.models.is_empty() {
+            continue;
+        }
+        let sealed: String = row.try_get("sealed_token")?;
+        return Ok(Some((token, sealed)));
+    }
+    Ok(None)
+}
+
 /// Returns every active token, for a read that tells a person what this hub may use.
 ///
 /// # Errors

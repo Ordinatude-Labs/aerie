@@ -479,6 +479,145 @@ struct Hub {
 }
 
 impl Hub {
+    /// Answers a refused local route: forward it to a token-holding peer, or pause and ask.
+    async fn route_refused(
+        &self,
+        user_id: &str,
+        prompt: &str,
+        error: AerieError,
+    ) -> Result<Answered> {
+        if let Ok(Some(answered)) = self.forward_to_peer(user_id, prompt).await {
+            return Ok(answered);
+        }
+        self.paused_answer(user_id, error).await
+    }
+
+    /// Retires a key the provider refused and says whether the call should try another.
+    async fn retire_refused_key(
+        &self,
+        error: &AerieError,
+        key_id: Option<&str>,
+        skip: &mut Vec<String>,
+        last_error: &mut Option<AerieError>,
+    ) -> bool {
+        // A provider refusing the key is the pool's question, not the person's: quarantine this key
+        // for a quarter of an hour and try another. Any other failure is the caller's.
+        if !crate::route::key_refused(error) {
+            return false;
+        }
+        let Some(key_id) = key_id else {
+            return false;
+        };
+        crate::route::retire_key(&self.pool, key_id, error.message(), skip).await;
+        *last_error = Some(AerieError::PolicyDenied(error.message().to_owned()));
+        true
+    }
+
+    /// Forwards one ordinary call to a paired installation that granted this hub a token.
+    ///
+    /// The token is opened here and presented in the request's Authorization header; the paying hub
+    /// checks it, calls its provider with its own credential, and charges its grant. The reply and
+    /// the provider's usage are stored here as a turn, because from the caller's side this is a
+    /// normal answer that happened elsewhere. `None` means no token covers the call, or the peer
+    /// refused: the caller then pauses or reports the original refusal.
+    async fn forward_to_peer(&self, user_id: &str, prompt: &str) -> Result<Option<Answered>> {
+        let Some(data_dir) = self.data_dir.as_ref() else {
+            return Ok(None);
+        };
+        let now = aerie_core::now_unix();
+        let Some((token, sealed)) = aerie_store::peer_tokens::first_active(
+            &self.pool,
+            aerie_store::grants::Purpose::General,
+            now,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let peer = aerie_store::federation::peer(&self.pool, &token.peer_hub_id).await?;
+        if peer.revoked {
+            return Ok(None);
+        }
+        let sealer = crate::secrets::sealer_for(&self.pool, data_dir).await?;
+        let presentable = sealer.open(&sealed)?.expose().to_owned();
+        let model = token.models.first().cloned().unwrap_or_default();
+        if model.is_empty() {
+            return Ok(None);
+        }
+        let (target, base_path) = crate::federation::split_endpoint(&peer.endpoint)?;
+        let path = format!("{}{PEER_PROVIDER_PATH}", base_path.trim_end_matches('/'));
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": prompt }],
+        });
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|e| AerieError::Invalid(format!("the forwarded call: {e}")))?;
+        let authorization = format!("Authorization: Bearer {presentable}");
+        let request = crate::http::post_request(
+            &target,
+            &path,
+            &[("Authorization", authorization.as_str())],
+            "application/json",
+            &bytes,
+        )?;
+        let answer =
+            crate::http::exchange(&target, &crate::http::Limits::default(), &request).await?;
+        if answer.status != 200 {
+            return Ok(None);
+        }
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&answer.body) else {
+            return Ok(None);
+        };
+        let reply = parsed["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if reply.is_empty() {
+            return Ok(None);
+        }
+        let usage = aerie_llm::TokenUsage {
+            input_tokens: parsed["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+            output_tokens: parsed["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+        };
+        // Store the question and the answer as this installation's turn: the transcript a person
+        // reads is theirs, even when the model ran on a peer.
+        if let Ok(conversation) = crate::ask::resolve(&self.pool, user_id, None, prompt).await {
+            let _ =
+                aerie_store::conversations::append(&self.pool, &conversation, "user", prompt, 0)
+                    .await;
+            let _ = aerie_store::conversations::append(
+                &self.pool,
+                &conversation,
+                "assistant",
+                &reply,
+                i64::try_from(usage.output_tokens).unwrap_or(i64::MAX),
+            )
+            .await;
+        }
+        let _ = aerie_store::append_audit(
+            &self.pool,
+            Some(user_id),
+            None,
+            "routing.peer_forwarded",
+            &serde_json::json!({
+                "peer": peer.id,
+                "fingerprint": peer.fingerprint,
+                "grant": token.grant_id,
+                "provider": token.provider,
+                "model": model,
+                "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens,
+            }),
+        )
+        .await;
+        Ok(Some(Answered {
+            reply,
+            usage,
+            model,
+            collaboration: None,
+        }))
+    }
+
     /// Turns a refused route into a paused turn when a missing grant is the reason.
     ///
     /// The request the router writes is what the owner answers; the reply says so in one sentence
@@ -568,7 +707,9 @@ impl Hub {
             .await
             {
                 Ok(routed) => routed,
-                Err(error) => return self.paused_answer(user_id, error).await,
+                // No local route: if this hub holds a peer's grant token for an ordinary call, the
+                // call goes there. Otherwise the turn pauses and asks, as before.
+                Err(error) => return self.route_refused(user_id, prompt, error).await,
             };
             // The gate is the same rule the configured path uses: a credential that belongs to
             // another account is charged to a grant. Here the chosen provider is usually somebody
@@ -627,15 +768,10 @@ impl Hub {
                 Err(error) => {
                     call.finish_without_report(&self.pool, failure_status(&error))
                         .await;
-                    // A provider refusing the key is the pool's question, not the person's: quarantine
-                    // this key for a quarter of an hour and try another. Any other failure is the
-                    // caller's, and is returned with the sentence the provider gave.
-                    if crate::route::key_refused(&error)
-                        && let Some(key_id) = &key_id
+                    if self
+                        .retire_refused_key(&error, key_id.as_deref(), &mut skip, &mut last_error)
+                        .await
                     {
-                        crate::route::retire_key(&self.pool, key_id, error.message(), &mut skip)
-                            .await;
-                        last_error = Some(error);
                         continue;
                     }
                     return Err(error);
@@ -8607,6 +8743,66 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_held_peer_token_forwards_the_call_and_stores_the_turn() {
+        let base = start_provider_with_usage("forwarded", 2, 3).await;
+        let dir = tempfile::tempdir().unwrap();
+        aerie_store::MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
+        let (store, _signing, peer) = paired_peer().await;
+        sqlx::query("UPDATE peer_hubs SET endpoint = $2 WHERE id = $1")
+            .bind(&peer)
+            .bind(&base)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let fingerprint: String =
+            sqlx::query_scalar("SELECT fingerprint FROM peer_hubs WHERE id = $1")
+                .bind(&peer)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        let owner = aerie_store::bootstrap::current_owner(store.pool())
+            .await
+            .unwrap()
+            .user_id
+            .to_string();
+        let sealer = crate::secrets::sealer_for(store.pool(), dir.path())
+            .await
+            .unwrap();
+        aerie_store::peer_tokens::store(
+            store.pool(),
+            &aerie_store::peer_tokens::NewToken {
+                peer_hub_id: &peer,
+                peer_fingerprint: &fingerprint,
+                grant_id: "grant-1",
+                provider: "local",
+                models: &["small".to_owned()],
+                purposes: &[aerie_store::grants::Purpose::General],
+                sealed: &sealer.seal("aerie-peer-secret").unwrap(),
+                expires_at: aerie_core::now_unix() + 3_600,
+            },
+        )
+        .await
+        .unwrap();
+        let hub = std::sync::Arc::new(Hub::new(
+            store.pool().clone(),
+            None,
+            0,
+            Some(dir.path().to_path_buf()),
+        ));
+        let answer = hub.ask(&owner, "hello", Some("auto")).await.unwrap();
+        assert_eq!(answer.reply, "forwarded");
+        assert_eq!(answer.usage.input_tokens, 2);
+        assert_eq!(answer.usage.output_tokens, 3);
+        assert_eq!(answer.model, "small");
+        let conversations = aerie_store::conversations::list(store.pool(), &owner, 10)
+            .await
+            .unwrap();
+        assert_eq!(conversations.len(), 1);
         store.close().await;
         drop(dir);
     }
