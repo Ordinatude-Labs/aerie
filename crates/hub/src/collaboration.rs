@@ -728,7 +728,7 @@ async fn notify(pool: &AnyPool, event: &str, summary: &str) {
 }
 
 /// Turns a storage or validation error into the API's error shape.
-fn store_refusal(error: &AerieError) -> HttpAnswer {
+pub(crate) fn store_refusal(error: &AerieError) -> HttpAnswer {
     let code = match error.code() {
         "invalid" => ApiErrorCode::InvalidRequest,
         "policy_denied" => ApiErrorCode::PolicyDenied,
@@ -742,7 +742,7 @@ fn store_refusal(error: &AerieError) -> HttpAnswer {
 }
 
 /// Builds one refusal.
-fn refusal(code: ApiErrorCode, message: impl Into<String>) -> HttpAnswer {
+pub(crate) fn refusal(code: ApiErrorCode, message: impl Into<String>) -> HttpAnswer {
     let body = serde_json::to_value(ApiError::new(code, message))
         .unwrap_or_else(|_| serde_json::json!({"error": {"message": "the request failed"}}));
     HttpAnswer {

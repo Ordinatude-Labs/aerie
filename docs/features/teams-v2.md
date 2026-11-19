@@ -32,8 +32,14 @@ soon as it is allowed — the paused answer is replaced by the real one, and if 
 moved on or the request is denied or expired, the window says so and does nothing else. The
 cross-hub transport for requests is still to come.
 
-Still to build: a member adding their own provider credential on a shared hub (the window signs in
-as the owner today) and review workflows. The federated transport follows
+Reviews have a window surface: Settings → Teams lists the assignments waiting for this account with
+the project, job, role, and deadline, and decides one; an approval cites the hash of the evidence
+that was read, asking for changes needs none, and the hub still refuses a reviewer who no longer
+holds the role. A review another member holds is theirs to decide on their own hub.
+
+A shared hub, where a member would add their own provider credential under a session other than the
+owner's, is the later deployment variant [ADR 0005](../decisions/0005-federated-teams-v2.md) names,
+not the federated default this page describes. The federated transport follows
 [ADR 0050](../decisions/0050-a-federated-provider-call-is-forwarded-to-the-paying-hub.md): the
 paying hub makes the call, a remote grantee and a one-time grant token let the requesting hub ask
 for it, and `/federation/provider` is the one peer operation version 1 refused.

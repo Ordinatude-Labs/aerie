@@ -5043,6 +5043,102 @@ fn access_requests_in(body: &serde_json::Value) -> Vec<AccessRequestInfo> {
         .unwrap_or_default()
 }
 
+/// One review assignment waiting for this account.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReviewAssignmentInfo {
+    /// The assignment an answer names.
+    pub id: String,
+    /// The project's name.
+    pub project: String,
+    /// The job under review.
+    pub job: String,
+    /// The role the assignment was made under.
+    pub role: String,
+    /// When it is due, if it is.
+    pub due_at: Option<i64>,
+    /// True when its due time has passed.
+    pub overdue: bool,
+    /// `assigned`, `approved`, or `changes_requested`.
+    pub state: String,
+}
+
+/// Reads the review assignments waiting for this account.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn reviews(address: &str) -> Result<Vec<ReviewAssignmentInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::reviews::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the reviews: {e}")))?;
+    Ok(review_assignments_in(&parsed))
+}
+
+/// Decides one assignment, and returns the waiting list as it then stands.
+///
+/// An approval cites the hash of the evidence that was read; the hub refuses one that names none,
+/// which is why the field is not optional here.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses the decision.
+pub async fn decide_review(
+    address: &str,
+    assignment: &str,
+    decision: &str,
+    evidence: &str,
+) -> Result<Vec<ReviewAssignmentInfo>> {
+    let body = serde_json::json!({
+        "assignment": assignment,
+        "decision": decision,
+        "evidence": evidence.trim(),
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the decision: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::reviews::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the reviews: {e}")))?;
+    Ok(review_assignments_in(&parsed))
+}
+
+/// The assignments one review answer holds.
+fn review_assignments_in(body: &serde_json::Value) -> Vec<ReviewAssignmentInfo> {
+    body["assignments"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| ReviewAssignmentInfo {
+                    id: row["id"].as_str().unwrap_or_default().to_owned(),
+                    project: row["project"].as_str().unwrap_or_default().to_owned(),
+                    job: row["job"].as_str().unwrap_or_default().to_owned(),
+                    role: row["role"].as_str().unwrap_or_default().to_owned(),
+                    due_at: row["due_at"].as_i64(),
+                    overdue: row["overdue"].as_bool().unwrap_or(false),
+                    state: row["state"].as_str().unwrap_or_default().to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// One provider token this hub holds for a paired installation.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PeerTokenInfo {
@@ -5658,6 +5754,29 @@ mod provider_grant_tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn reviews_read_the_project_the_job_and_whether_the_due_time_passed() {
+        let body = serde_json::json!({
+            "assignments": [{
+                "id": "a1",
+                "project": "shared",
+                "job": "job-1",
+                "role": "reviewer",
+                "due_at": 100,
+                "overdue": true,
+                "state": "assigned"
+            }]
+        });
+        let rows = review_assignments_in(&body);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].project, "shared");
+        assert_eq!(rows[0].job, "job-1");
+        assert_eq!(rows[0].role, "reviewer");
+        assert_eq!(rows[0].due_at, Some(100));
+        assert!(rows[0].overdue);
+        assert!(review_assignments_in(&serde_json::json!({})).is_empty());
     }
 
     #[test]
