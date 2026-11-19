@@ -42,7 +42,9 @@ The paying half is built: a peer grant mints a one-time token (the hub keeps its
 `/federation/provider` serves one forwarded call under it with the caps charged there. A peer can
 ask (`access.request`) and be answered (`access.decision`) over the signed channel, and the
 requester seals the returned token with its own master key; `GET /collaboration/peer-requests`
-lists what it may present, and a denial or a newer decision revokes an older token. The router now
+lists what it may present, and a denial or a newer decision revokes an older token. `aerie-hub peer
+ask` sends that request for one provider and prints what the peer answered, and `aerie-hub peer
+tokens` prints the tokens this hub holds. The router now
 uses them: when no local route admits an ordinary call, it opens the newest token, presents it to
 the peer's `/federation/provider`, and stores the reply and the provider's usage as this
 installation's turn. A refused forwarded call falls back to the pause/ask path. On the paying hub,
