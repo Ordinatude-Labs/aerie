@@ -749,6 +749,38 @@ pub enum PeerAction {
     /// A job that ends while the asking hub is offline leaves an answer that went nowhere.
     /// This sends those answers again, from the job's own row, and prints what it managed.
     Resend,
+    /// Ask one peer for the use of one of its providers.
+    ///
+    /// The request is signed and sent; the peer's owner answers it there, and the token comes back
+    /// later over the signed channel. A token this hub already holds for the same provider is
+    /// replaced by the answer.
+    Ask {
+        /// The peer identifier or its signing-key fingerprint.
+        peer: String,
+        /// The provider's name on the peer.
+        provider: String,
+        /// A model the request asks for. Repeat for each. Empty asks for any model.
+        #[arg(long = "model")]
+        models: Vec<String>,
+        /// A purpose the request asks for: verification, cheap-subtask, summarization, or general.
+        /// Repeat for each. Empty asks for every purpose.
+        #[arg(long = "purpose")]
+        purposes: Vec<String>,
+        /// One sentence for the peer's owner: what this is for.
+        #[arg(long)]
+        summary: String,
+        /// Why this hub cannot make the call itself.
+        #[arg(long)]
+        reason: String,
+        /// The task that would use it, when there is one.
+        #[arg(long, default_value = "")]
+        task: String,
+        /// How long the peer's owner has to answer, in seconds.
+        #[arg(long, default_value_t = 7 * 24 * 3600)]
+        lifetime: i64,
+    },
+    /// List the provider tokens this hub holds for its peers. No sealed value is printed.
+    Tokens,
 }
 
 /// Provider actions.
@@ -5304,60 +5336,7 @@ async fn run_peer(
             endpoint,
             public_key,
             deadline,
-        } => {
-            let team_id = aerie_store::teams::resolve(pool, &team).await?;
-            // A peer is named and never addressed (ADR 0039): an address on a tailnet changes under
-            // a machine, so a peer paired by one silently stops answering after a re-image.
-            let endpoint = aerie_store::tailnet::require_magic_dns(&endpoint)?;
-            // When the team has a tailnet, the name must be inside it: a peer outside the team's
-            // network is a peer that cannot be reached, and saying so now is better than a timeout.
-            if let Some(tailnet) =
-                aerie_store::tailnet::get(pool, aerie_store::tailnet::Scope::Team, &team_id).await?
-            {
-                let host = endpoint
-                    .trim_start_matches("https://")
-                    .split(':')
-                    .next()
-                    .unwrap_or_default();
-                if !aerie_store::tailnet::within(host, &tailnet.dns_name) {
-                    return Err(AerieError::Invalid(format!(
-                        "{host:?} is not inside this team's network, {}; a peer of the team is \
-                         named in that suffix",
-                        tailnet.dns_name
-                    )));
-                }
-            }
-            let peer = aerie_store::federation::pair_with_deadline(
-                pool,
-                &team_id,
-                &endpoint,
-                &public_key,
-                actor,
-                deadline,
-            )
-            .await?;
-            append_audit(
-                pool,
-                Some(actor),
-                None,
-                "peer.paired",
-                &json!({
-                    "peer": peer.id,
-                    "team_id": team_id,
-                    "endpoint": peer.endpoint,
-                    // The fingerprint and never the key: a fingerprint is what a person
-                    // reads out loud to confirm a pairing, and the key is long.
-                    "fingerprint": peer.fingerprint,
-                    "deadline_secs": peer.deadline_secs,
-                }),
-            )
-            .await?;
-            println!(
-                "{}\t{}\t{}\t{} seconds",
-                peer.id, peer.endpoint, peer.fingerprint, peer.deadline_secs
-            );
-            Ok(())
-        }
+        } => peer_pair(pool, actor, &team, &endpoint, &public_key, deadline).await,
         PeerAction::Deadline { peer, seconds } => {
             let peer = aerie_store::federation::set_deadline(pool, &peer, seconds).await?;
             append_audit(
@@ -5397,34 +5376,7 @@ async fn run_peer(
             println!("{peer} revoked");
             Ok(())
         }
-        PeerAction::Artifacts => {
-            for (artifact, mime) in [
-                ("ping", "whether the peer is there"),
-                ("status", "a count of its active machines and open jobs"),
-                (
-                    "team.projects",
-                    "the names of the projects its paired team shares",
-                ),
-                (
-                    "team.reviews",
-                    "how the reviews of those projects stand, as counts",
-                ),
-                (
-                    "job.run",
-                    "a command it asks this installation to run, under policy",
-                ),
-                ("job.result", "the answer to that command"),
-            ] {
-                println!("carried\t{artifact}\t{mime}");
-            }
-            for (artifact, reason) in crate::federation::NOT_IMPLIED {
-                println!("refused\t{artifact}\t{reason}");
-            }
-            for (operation, reason) in crate::federation::NOT_DELEGATED {
-                println!("delegated\t{operation}\t{reason}");
-            }
-            Ok(())
-        }
+        PeerAction::Artifacts => peer_artifacts(),
         PeerAction::Identity => {
             let master = open_master_key(data_dir)?;
             let key = aerie_store::hub_keys::ensure_for(
@@ -5482,46 +5434,7 @@ async fn run_peer(
             machine,
             cwd,
             argv,
-        } => {
-            let master = open_master_key(data_dir)?;
-            // The identifier this side mints. It is not a job row: the work runs on the
-            // peer, and a local row would be a job that never starts. It is what the
-            // peer echoes back and what joins the two audit chains.
-            let origin_job = uuid::Uuid::new_v4().to_string();
-            let body = crate::federation::run_body(&machine, &cwd, &argv, &origin_job)?;
-            let answer = crate::federation::send(pool, &master, &peer, &body).await?;
-            let outbound = aerie_store::federation::record_outbound(
-                pool,
-                &peer,
-                &origin_job,
-                "job.run",
-                &body,
-                &answer.body,
-            )
-            .await?;
-            append_audit(
-                pool,
-                Some(actor),
-                None,
-                "peer.job_run",
-                &json!({
-                    "peer": peer,
-                    "origin_job": origin_job,
-                    "remote_job": outbound.remote_job,
-                    "accepted": outbound.accepted,
-                    "refusal": outbound.detail,
-                }),
-            )
-            .await?;
-            match (&outbound.remote_job, &outbound.detail) {
-                (Some(remote), _) => println!("{origin_job}\t{remote}"),
-                (None, Some(refusal)) => println!("{origin_job}\trefused\t{refusal}"),
-                // record_outbound refuses an answer that is neither, so this cannot be
-                // reached; printing the identifier is still better than saying nothing.
-                (None, None) => println!("{origin_job}"),
-            }
-            Ok(())
-        }
+        } => peer_run(data_dir, pool, actor, &peer, &machine, &cwd, &argv).await,
         PeerAction::Projects { peer } => {
             let master = open_master_key(data_dir)?;
             let answer =
@@ -5554,51 +5467,25 @@ async fn run_peer(
             println!("{}", answer.body);
             Ok(())
         }
-        PeerAction::Overdue => {
-            let now = aerie_core::now_unix();
-            // The list comes first. The sweep marks what it reports as reported, so asking for
-            // overdue requests after it would print nothing — which is what this command did until
-            // a run printed "0 reported" over an empty list.
-            let late = aerie_store::federation::overdue(pool, now).await?;
-            let reported = crate::federation::sweep(pool, now).await?;
-            append_audit(
-                pool,
-                Some(actor),
-                None,
-                "peer.overdue_checked",
-                &json!({"reported": reported, "listed": late.len()}),
+        PeerAction::Overdue => peer_overdue(pool, actor).await,
+        PeerAction::Resend => peer_resend(data_dir, pool, actor).await,
+        PeerAction::Ask {
+            peer,
+            provider,
+            models,
+            purposes,
+            summary,
+            reason,
+            task,
+            lifetime,
+        } => {
+            peer_ask(
+                data_dir, pool, actor, &peer, &provider, &models, &purposes, &summary, &reason,
+                &task, lifetime,
             )
-            .await?;
-            for request in late {
-                println!(
-                    "{}\t{}\t{}\t{} seconds of {}",
-                    request.origin_job,
-                    request.peer_hub_id,
-                    request.remote_job.unwrap_or_else(|| "-".to_owned()),
-                    now.saturating_sub(request.created_at),
-                    request.deadline_secs
-                );
-            }
-            println!("{reported} reported");
-            Ok(())
+            .await
         }
-        PeerAction::Resend => {
-            let master = open_master_key(data_dir)?;
-            let (sent, refused, failures) = crate::federation::resend(pool, &master).await?;
-            append_audit(
-                pool,
-                Some(actor),
-                None,
-                "peer.resend",
-                &json!({"sent": sent, "refused": refused, "failures": failures}),
-            )
-            .await?;
-            for failure in &failures {
-                println!("{failure}");
-            }
-            println!("{sent} sent, {refused} refused, {} failed", failures.len());
-            Ok(())
-        }
+        PeerAction::Tokens => peer_tokens(pool).await,
         PeerAction::Results { peer } => {
             for row in aerie_store::federation::results(pool, &peer).await? {
                 println!(
@@ -5630,6 +5517,258 @@ async fn run_peer(
             Ok(())
         }
     }
+}
+
+/// Pairs one peer for a team, after checking the endpoint is a name this team reaches.
+async fn peer_pair(
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    team: &str,
+    endpoint: &str,
+    public_key: &str,
+    deadline: i64,
+) -> Result<()> {
+    let team_id = aerie_store::teams::resolve(pool, team).await?;
+    // A peer is named and never addressed (ADR 0039): an address on a tailnet changes under
+    // a machine, so a peer paired by one silently stops answering after a re-image.
+    let endpoint = aerie_store::tailnet::require_magic_dns(endpoint)?;
+    // When the team has a tailnet, the name must be inside it: a peer outside the team's
+    // network is a peer that cannot be reached, and saying so now is better than a timeout.
+    if let Some(tailnet) =
+        aerie_store::tailnet::get(pool, aerie_store::tailnet::Scope::Team, &team_id).await?
+    {
+        let host = endpoint
+            .trim_start_matches("https://")
+            .split(':')
+            .next()
+            .unwrap_or_default();
+        if !aerie_store::tailnet::within(host, &tailnet.dns_name) {
+            return Err(AerieError::Invalid(format!(
+                "{host:?} is not inside this team's network, {}; a peer of the team is \
+                 named in that suffix",
+                tailnet.dns_name
+            )));
+        }
+    }
+    let peer = aerie_store::federation::pair_with_deadline(
+        pool, &team_id, &endpoint, public_key, actor, deadline,
+    )
+    .await?;
+    append_audit(
+        pool,
+        Some(actor),
+        None,
+        "peer.paired",
+        &json!({
+            "peer": peer.id,
+            "team_id": team_id,
+            "endpoint": peer.endpoint,
+            // The fingerprint and never the key: a fingerprint is what a person
+            // reads out loud to confirm a pairing, and the key is long.
+            "fingerprint": peer.fingerprint,
+            "deadline_secs": peer.deadline_secs,
+        }),
+    )
+    .await?;
+    println!(
+        "{}\t{}\t{}\t{} seconds",
+        peer.id, peer.endpoint, peer.fingerprint, peer.deadline_secs
+    );
+    Ok(())
+}
+
+/// Prints what a pairing carries, refuses, and delegates.
+fn peer_artifacts() -> Result<()> {
+    for (artifact, mime) in [
+        ("ping", "whether the peer is there"),
+        ("status", "a count of its active machines and open jobs"),
+        (
+            "team.projects",
+            "the names of the projects its paired team shares",
+        ),
+        (
+            "team.reviews",
+            "how the reviews of those projects stand, as counts",
+        ),
+        (
+            "job.run",
+            "a command it asks this installation to run, under policy",
+        ),
+        ("job.result", "the answer to that command"),
+    ] {
+        println!("carried\t{artifact}\t{mime}");
+    }
+    for (artifact, reason) in crate::federation::NOT_IMPLIED {
+        println!("refused\t{artifact}\t{reason}");
+    }
+    for (operation, reason) in crate::federation::NOT_DELEGATED {
+        println!("delegated\t{operation}\t{reason}");
+    }
+    Ok(())
+}
+
+/// Asks one peer to run a command, and records the answer.
+async fn peer_run(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    peer: &str,
+    machine: &str,
+    cwd: &str,
+    argv: &[String],
+) -> Result<()> {
+    let master = open_master_key(data_dir)?;
+    // The identifier this side mints. It is not a job row: the work runs on the
+    // peer, and a local row would be a job that never starts. It is what the
+    // peer echoes back and what joins the two audit chains.
+    let origin_job = uuid::Uuid::new_v4().to_string();
+    let body = crate::federation::run_body(machine, cwd, argv, &origin_job)?;
+    let answer = crate::federation::send(pool, &master, peer, &body).await?;
+    let outbound = aerie_store::federation::record_outbound(
+        pool,
+        peer,
+        &origin_job,
+        "job.run",
+        &body,
+        &answer.body,
+    )
+    .await?;
+    append_audit(
+        pool,
+        Some(actor),
+        None,
+        "peer.job_run",
+        &json!({
+            "peer": peer,
+            "origin_job": origin_job,
+            "remote_job": outbound.remote_job,
+            "accepted": outbound.accepted,
+            "refusal": outbound.detail,
+        }),
+    )
+    .await?;
+    match (&outbound.remote_job, &outbound.detail) {
+        (Some(remote), _) => println!("{origin_job}\t{remote}"),
+        (None, Some(refusal)) => println!("{origin_job}\trefused\t{refusal}"),
+        // record_outbound refuses an answer that is neither, so this cannot be
+        // reached; printing the identifier is still better than saying nothing.
+        (None, None) => println!("{origin_job}"),
+    }
+    Ok(())
+}
+
+/// Reports the requests a peer has not answered, then sweeps them.
+async fn peer_overdue(pool: &sqlx::AnyPool, actor: &str) -> Result<()> {
+    let now = aerie_core::now_unix();
+    // The list comes first. The sweep marks what it reports as reported, so asking for
+    // overdue requests after it would print nothing — which is what this command did until
+    // a run printed "0 reported" over an empty list.
+    let late = aerie_store::federation::overdue(pool, now).await?;
+    let reported = crate::federation::sweep(pool, now).await?;
+    append_audit(
+        pool,
+        Some(actor),
+        None,
+        "peer.overdue_checked",
+        &json!({"reported": reported, "listed": late.len()}),
+    )
+    .await?;
+    for request in late {
+        println!(
+            "{}\t{}\t{}\t{} seconds of {}",
+            request.origin_job,
+            request.peer_hub_id,
+            request.remote_job.unwrap_or_else(|| "-".to_owned()),
+            now.saturating_sub(request.created_at),
+            request.deadline_secs
+        );
+    }
+    println!("{reported} reported");
+    Ok(())
+}
+
+/// Sends the answers to delegated jobs that were never delivered.
+async fn peer_resend(data_dir: &Path, pool: &sqlx::AnyPool, actor: &str) -> Result<()> {
+    let master = open_master_key(data_dir)?;
+    let (sent, refused, failures) = crate::federation::resend(pool, &master).await?;
+    append_audit(
+        pool,
+        Some(actor),
+        None,
+        "peer.resend",
+        &json!({"sent": sent, "refused": refused, "failures": failures}),
+    )
+    .await?;
+    for failure in &failures {
+        println!("{failure}");
+    }
+    println!("{sent} sent, {refused} refused, {} failed", failures.len());
+    Ok(())
+}
+
+/// Asks one peer for a provider, and prints its answer.
+#[allow(clippy::too_many_arguments)]
+async fn peer_ask(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    peer: &str,
+    provider: &str,
+    models: &[String],
+    purposes: &[String],
+    summary: &str,
+    reason: &str,
+    task: &str,
+    lifetime: i64,
+) -> Result<()> {
+    let ask = json!({
+        "peer": peer,
+        "provider": provider,
+        "models": models,
+        "purposes": purposes,
+        "summary": summary,
+        "reason": reason,
+        "task": task,
+        "expires_in": lifetime,
+    });
+    let answer = crate::collaboration::ask_peer(
+        pool,
+        actor,
+        &serde_json::to_vec(&ask)
+            .map_err(|error| AerieError::Invalid(format!("the ask: {error}")))?,
+        Some(data_dir),
+    )
+    .await?;
+    if answer.status != 200 {
+        return Err(AerieError::Invalid(
+            answer.body["error"]["message"]
+                .as_str()
+                .unwrap_or("the peer request was refused")
+                .to_owned(),
+        ));
+    }
+    println!("{}", answer.body);
+    Ok(())
+}
+
+/// Prints the provider tokens this hub holds for its peers.
+async fn peer_tokens(pool: &sqlx::AnyPool) -> Result<()> {
+    for token in aerie_store::peer_tokens::active(pool, aerie_core::now_unix()).await? {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            token.provider,
+            token.peer_fingerprint,
+            token.models.join(","),
+            if token.purposes.is_empty() {
+                "every".to_owned()
+            } else {
+                token.purposes.join(",")
+            },
+            token.expires_at,
+            token.grant_id
+        );
+    }
+    Ok(())
 }
 
 /// Resolves a member by membership identifier or account name, in any team.

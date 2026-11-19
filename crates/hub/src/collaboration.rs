@@ -98,7 +98,7 @@ pub async fn peer_answer(
 }
 
 /// Sends one signed access request to a paired installation.
-async fn ask_peer(
+pub(crate) async fn ask_peer(
     pool: &AnyPool,
     owner: &str,
     body: &[u8],
@@ -783,6 +783,104 @@ mod tests {
 
     async fn ask(store: &Store, method: &str, body: &str) -> HttpAnswer {
         answer(store.pool(), method, body.as_bytes(), loopback(), None).await
+    }
+
+    #[tokio::test]
+    async fn an_ask_signs_a_request_to_the_named_peer_and_returns_its_answer() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let fixture = fixture().await;
+        let owner = aerie_store::bootstrap::current_owner(fixture.store.pool())
+            .await
+            .unwrap()
+            .user_id
+            .to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+        let seen = std::sync::Arc::clone(&captured);
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buffer[..end]);
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if buffer.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            *seen.lock().await = buffer.clone();
+            let body = br#"{"ok":true,"request":"peer-req-1"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                String::from_utf8_lossy(body)
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let team = aerie_store::teams::resolve(fixture.store.pool(), "lab")
+            .await
+            .unwrap();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let public = aerie_core::hash::hex_encode(signing.verifying_key().as_bytes());
+        let peer = aerie_store::federation::pair(
+            fixture.store.pool(),
+            &team,
+            &format!("http://{address}"),
+            &public,
+            &owner,
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        aerie_store::MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
+        let body = serde_json::json!({
+            "peer": peer.fingerprint,
+            "provider": "local",
+            "models": ["small"],
+            "purposes": ["general"],
+            "summary": "small for review",
+            "reason": "a second family",
+            "expires_in": 3_600,
+        });
+        let answer = ask_peer(
+            fixture.store.pool(),
+            &owner,
+            &serde_json::to_vec(&body).unwrap(),
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(
+            answer.body["request"].as_str().unwrap_or_default().len(),
+            36
+        );
+        let request = String::from_utf8(captured.lock().await.clone()).unwrap();
+        let envelope = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let envelope: serde_json::Value = serde_json::from_str(envelope).unwrap();
+        let sent = envelope["body"].as_str().unwrap_or_default();
+        assert!(sent.contains("\"kind\":\"access.request\""), "{sent}");
+        assert!(sent.contains("\"scope_id\":\"local\""), "{sent}");
+        assert!(sent.contains("\"provider\":\"local\""), "{sent}");
+        fixture.store.close().await;
+        drop(dir);
     }
 
     #[tokio::test]
