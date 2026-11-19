@@ -1538,7 +1538,15 @@ async fn setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respon
         if request.method != "POST" {
             return Some(method_not_allowed("use POST for a peer message"));
         }
-        return Some(federation_message(state.pool(), request.raw, request.end).await);
+        return Some(
+            federation_message(
+                state.pool(),
+                request.options.data_dir.as_deref(),
+                request.raw,
+                request.end,
+            )
+            .await,
+        );
     }
     if request.path == crate::setup::PATH {
         return Some(
@@ -1559,6 +1567,9 @@ async fn setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respon
         }
         return Some(rename(state, request.raw, request.end, request.peer).await);
     }
+    if request.path == crate::collaboration::PEER_PATH {
+        return Some(peer_requests_route(state, request).await);
+    }
     if request.path == crate::collaboration::PATH {
         return Some(collaboration_route(state, request).await);
     }
@@ -1572,6 +1583,21 @@ async fn setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respon
 ///
 /// Loopback only, like the window's other surfaces. A request names two accounts and nobody else
 /// may read it; the answer carries no credential, and a provider allowance is a bounded grant.
+async fn peer_requests_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no owner");
+    };
+    let answer = crate::collaboration::peer_answer(
+        pool,
+        request.method,
+        request.raw.get(request.end..).unwrap_or_default(),
+        request.peer,
+        request.options.data_dir.as_deref(),
+    )
+    .await;
+    json_response(answer.status, &answer.body)
+}
+
 async fn collaboration_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no owner");
@@ -3032,6 +3058,91 @@ fn peer_outcome(result: aerie_core::Result<serde_json::Value>) -> Response {
         Ok(answer) => json_response(200, &answer),
         Err(error) => json_response(200, &json!({ "refused": error.message() })),
     }
+}
+
+/// Stores the token an `access.decision` carried, or revokes the one a denial ends.
+///
+/// The token is the one credential in this message, so it is sealed before the row exists and the
+/// plaintext exists only for the length of the call. A decision that is not "allowed" revokes any
+/// token for the grant it names, because the paying hub has just said the allowance is gone.
+async fn accept_access_decision(
+    pool: &sqlx::AnyPool,
+    data_dir: Option<&std::path::Path>,
+    fingerprint: &str,
+    body: &str,
+) -> aerie_core::Result<serde_json::Value> {
+    #[derive(serde::Deserialize)]
+    struct Decision {
+        #[serde(default)]
+        request: String,
+        decision: String,
+        #[serde(default)]
+        token: String,
+        #[serde(default)]
+        grant: String,
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        models: Vec<String>,
+        #[serde(default)]
+        expires_at: Option<i64>,
+    }
+    let decision = serde_json::from_str::<Decision>(body)
+        .map_err(|_| AerieError::Invalid("the body is not an access decision".to_owned()))?;
+    let peer = aerie_store::federation::peer_by_fingerprint(pool, fingerprint).await?;
+    if decision.decision.starts_with("allow") {
+        if decision.token.is_empty() || decision.provider.trim().is_empty() {
+            return Err(AerieError::Invalid(
+                "an allowed decision carries a token and the provider it opens".to_owned(),
+            ));
+        }
+        let Some(data_dir) = data_dir else {
+            return Err(AerieError::Config(
+                "this hub has no master key, so it cannot seal the token".to_owned(),
+            ));
+        };
+        let sealer = crate::secrets::sealer_for(pool, data_dir).await?;
+        let sealed = sealer.seal(&decision.token)?;
+        let expires_at = decision
+            .expires_at
+            .unwrap_or_else(|| aerie_core::now_unix() + 86_400);
+        aerie_store::peer_tokens::store(
+            pool,
+            &aerie_store::peer_tokens::NewToken {
+                peer_hub_id: &peer.id,
+                peer_fingerprint: fingerprint,
+                grant_id: &decision.grant,
+                provider: decision.provider.trim(),
+                models: &decision.models,
+                purposes: &[],
+                sealed: &sealed,
+                expires_at,
+            },
+        )
+        .await?;
+        let _ = aerie_store::append_audit(
+            pool,
+            None,
+            None,
+            "collaboration.peer_token",
+            &serde_json::json!({
+                "peer": peer.id,
+                "fingerprint": fingerprint,
+                "grant": decision.grant,
+                "provider": decision.provider.trim(),
+                "models": decision.models,
+                "expires_at": expires_at,
+            }),
+        )
+        .await;
+    } else if !decision.grant.is_empty() {
+        let _ = aerie_store::peer_tokens::revoke_grant(pool, &decision.grant).await;
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "request": decision.request,
+        "decision": decision.decision,
+    }))
 }
 
 /// Stores one access request a peer sent, for the owner here to answer.
@@ -5566,7 +5677,12 @@ fn model_allowed(caller: &Caller, requested: &str) -> std::result::Result<(), Re
 /// Nothing here reads a body that has not verified. The peer is resolved, the time is
 /// checked, and the signature is verified before the `kind` is even parsed, so an
 /// unknown message kind never reaches a dispatcher.
-async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> Response {
+async fn federation_message(
+    pool: Option<&AnyPool>,
+    data_dir: Option<&std::path::Path>,
+    raw: &[u8],
+    end: usize,
+) -> Response {
     let body = &raw[end..];
     if body.len() > MAX_BODY_BYTES {
         return too_large_response();
@@ -5624,6 +5740,9 @@ async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> R
         "access.request" => {
             peer_outcome(accept_access_request(pool, &envelope.fingerprint, &envelope.body).await)
         }
+        "access.decision" => peer_outcome(
+            accept_access_decision(pool, data_dir, &envelope.fingerprint, &envelope.body).await,
+        ),
         "team.reviews" => match peer_reviews(pool, &envelope.fingerprint).await {
             Ok(answer) => json_response(200, &answer),
             Err(error) => json_response(200, &json!({"refused": error.message()})),
@@ -8434,6 +8553,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_peer_access_decision_stores_the_token_it_carried_and_a_denial_revokes_it() {
+        let (store, _signing, peer) = paired_peer().await;
+        let dir = tempfile::tempdir().unwrap();
+        aerie_store::MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
+        let fingerprint: String =
+            sqlx::query_scalar("SELECT fingerprint FROM peer_hubs WHERE id = $1")
+                .bind(&peer)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        let body = serde_json::json!({
+            "kind": "access.decision",
+            "request": "peer-req-1",
+            "decision": "allow-once",
+            "token": "aerie-peer-secret",
+            "grant": "grant-1",
+            "provider": "local",
+            "models": ["small"],
+            "expires_at": aerie_core::now_unix() + 3_600,
+        })
+        .to_string();
+        let answer = accept_access_decision(store.pool(), Some(dir.path()), &fingerprint, &body)
+            .await
+            .unwrap();
+        assert_eq!(answer["ok"], true);
+        let tokens = aerie_store::peer_tokens::active(store.pool(), aerie_core::now_unix())
+            .await
+            .unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].provider, "local");
+        assert_eq!(tokens[0].models, vec!["small".to_owned()]);
+        // The sealed value is not the token.
+        let sealed: String = sqlx::query_scalar("SELECT sealed_token FROM peer_tokens LIMIT 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_ne!(sealed, "aerie-peer-secret");
+
+        let denied = serde_json::json!({
+            "kind": "access.decision",
+            "request": "peer-req-1",
+            "decision": "deny",
+            "grant": "grant-1",
+        })
+        .to_string();
+        accept_access_decision(store.pool(), Some(dir.path()), &fingerprint, &denied)
+            .await
+            .unwrap();
+        assert!(
+            aerie_store::peer_tokens::active(store.pool(), aerie_core::now_unix())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
     async fn a_peer_access_request_is_stored_for_the_owner_and_a_resend_joins_it() {
         let (store, _signing, peer) = paired_peer().await;
         let owner = aerie_store::bootstrap::current_owner(store.pool())
@@ -8883,7 +9061,8 @@ mod tests {
         for (index, (artifact, reason)) in crate::federation::NOT_IMPLIED.iter().enumerate() {
             let request = signed(artifact, &format!("nonce-artifact-{index}"));
             let end = head_end(request.as_bytes()).unwrap();
-            let answer = federation_message(Some(store.pool()), request.as_bytes(), end).await;
+            let answer =
+                federation_message(Some(store.pool()), None, request.as_bytes(), end).await;
             assert_eq!(
                 answer.status,
                 200,
@@ -8906,7 +9085,8 @@ mod tests {
         for (index, (operation, reason)) in crate::federation::NOT_DELEGATED.iter().enumerate() {
             let request = signed(operation, &format!("nonce-operation-{index}"));
             let end = head_end(request.as_bytes()).unwrap();
-            let answer = federation_message(Some(store.pool()), request.as_bytes(), end).await;
+            let answer =
+                federation_message(Some(store.pool()), None, request.as_bytes(), end).await;
             assert_eq!(
                 answer.status,
                 200,
@@ -8927,7 +9107,7 @@ mod tests {
         // A carried kind still works, so the refusal list is not answering for everything.
         let request = signed("ping", "nonce-ping");
         let end = head_end(request.as_bytes()).unwrap();
-        let answer = federation_message(Some(store.pool()), request.as_bytes(), end).await;
+        let answer = federation_message(Some(store.pool()), None, request.as_bytes(), end).await;
         assert_eq!(answer.status, 200);
         assert!(
             String::from_utf8_lossy(&answer.body).contains("\"ok\":true"),
@@ -8939,7 +9119,7 @@ mod tests {
         // decision this installation made.
         let request = signed("nonsense", "nonce-nonsense");
         let end = head_end(request.as_bytes()).unwrap();
-        let answer = federation_message(Some(store.pool()), request.as_bytes(), end).await;
+        let answer = federation_message(Some(store.pool()), None, request.as_bytes(), end).await;
         assert_eq!(answer.status, 400);
         store.close().await;
     }

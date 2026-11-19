@@ -22,8 +22,169 @@ use crate::admin_api::Answer as HttpAnswer;
 /// The path that reads and answers access requests.
 pub const PATH: &str = "/collaboration/requests";
 
+/// The path that asks a paired installation for a provider, and lists the tokens this hub holds.
+pub const PEER_PATH: &str = "/collaboration/peer-requests";
+
 /// How many requests one read returns.
 const LIST_LIMIT: i64 = 50;
+
+/// Resolves a paired peer by identifier or signing-key fingerprint.
+async fn resolve_peer(
+    pool: &AnyPool,
+    peer_or_fingerprint: &str,
+) -> aerie_core::Result<aerie_store::federation::Peer> {
+    if peer_or_fingerprint.is_empty() {
+        return Err(AerieError::Invalid(
+            "an ask names the installation it asks".to_owned(),
+        ));
+    }
+    if let Ok(peer) = aerie_store::federation::peer(pool, peer_or_fingerprint).await {
+        return Ok(peer);
+    }
+    aerie_store::federation::peer_by_fingerprint(pool, peer_or_fingerprint).await
+}
+
+/// Answers a peer-request read or one ask.
+///
+/// A read lists the tokens this hub holds for paired installations, never a sealed value. An ask
+/// signs one `access.request` with this hub's key and sends it to the peer named by fingerprint; the
+/// peer's decision comes back later on `/federation/message` and stores the token.
+pub async fn peer_answer(
+    pool: &AnyPool,
+    method: &str,
+    body: &[u8],
+    peer: SocketAddr,
+    data_dir: Option<&std::path::Path>,
+) -> HttpAnswer {
+    if !peer.ip().is_loopback() {
+        return refusal(
+            ApiErrorCode::PolicyDenied,
+            "a peer request is made from the machine the hub runs on",
+        );
+    }
+    let owner = match aerie_store::bootstrap::current_owner(pool).await {
+        Ok(owner) => owner.user_id.to_string(),
+        Err(error) => {
+            tracing::warn!(%error, "the peer-request route has no owner");
+            return refusal(ApiErrorCode::NotFound, "this hub has no owner yet");
+        }
+    };
+    match method {
+        "GET" => match aerie_store::peer_tokens::active(pool, aerie_core::now_unix()).await {
+            Ok(tokens) => HttpAnswer {
+                status: 200,
+                body: serde_json::json!({
+                    "tokens": tokens.iter().map(|token| serde_json::json!({
+                        "provider": token.provider,
+                        "models": token.models,
+                        "purposes": token.purposes,
+                        "expires_at": token.expires_at,
+                        "peer": token.peer_fingerprint,
+                        "grant": token.grant_id,
+                    })).collect::<Vec<_>>(),
+                }),
+            },
+            Err(error) => store_refusal(&error),
+        },
+        "POST" => match ask_peer(pool, &owner, body, data_dir).await {
+            Ok(answer) => answer,
+            Err(error) => store_refusal(&error),
+        },
+        other => refusal(
+            ApiErrorCode::MethodNotAllowed,
+            format!("use GET or POST for peer requests, not {other}"),
+        ),
+    }
+}
+
+/// Sends one signed access request to a paired installation.
+async fn ask_peer(
+    pool: &AnyPool,
+    owner: &str,
+    body: &[u8],
+    data_dir: Option<&std::path::Path>,
+) -> aerie_core::Result<HttpAnswer> {
+    #[derive(serde::Deserialize)]
+    struct Ask {
+        peer: String,
+        provider: String,
+        #[serde(default)]
+        models: Vec<String>,
+        #[serde(default)]
+        purposes: Vec<String>,
+        summary: String,
+        reason: String,
+        #[serde(default)]
+        task: String,
+        #[serde(default)]
+        expires_in: Option<i64>,
+    }
+    let Ok(ask) = serde_json::from_slice::<Ask>(body) else {
+        return Ok(refusal(
+            ApiErrorCode::InvalidRequest,
+            "the body is not an ask: it needs a peer, a provider, and the reason for them",
+        ));
+    };
+    let peer = resolve_peer(pool, ask.peer.trim()).await?;
+    let Some(data_dir) = data_dir else {
+        return Ok(refusal(
+            ApiErrorCode::NotFound,
+            "this hub has no data directory, so it cannot sign the request",
+        ));
+    };
+    let purposes: Option<Vec<aerie_store::grants::Purpose>> = ask
+        .purposes
+        .iter()
+        .map(|purpose| aerie_store::grants::Purpose::parse(purpose.trim()))
+        .collect();
+    let purposes = purposes.ok_or_else(|| {
+        AerieError::Invalid(
+            "a purpose is verification, cheap-subtask, summarization, or general".to_owned(),
+        )
+    })?;
+    let request = uuid::Uuid::new_v4().to_string();
+    let expires_in = ask
+        .expires_in
+        .unwrap_or(aerie_store::collaboration::REQUEST_TTL_SECS)
+        .clamp(60, 7 * 86_400);
+    let envelope = serde_json::json!({
+        "kind": "access.request",
+        "request": {
+            "id": request,
+            "member": owner_name(pool, owner).await,
+            "kind": "provider",
+            "scope_type": "provider",
+            "scope_id": ask.provider.trim(),
+            "summary": ask.summary.trim(),
+            "reason": ask.reason.trim(),
+            "task": ask.task.trim(),
+            "provider": ask.provider.trim(),
+            "models": ask.models,
+            "purposes": purposes.iter().map(|purpose| purpose.as_str()).collect::<Vec<_>>(),
+            "expires_in": expires_in,
+        }
+    });
+    let master = aerie_store::MasterKey::load_or_create(&data_dir.join("master.key"))?;
+    let answer = crate::federation::send(pool, &master, &peer.id, &envelope.to_string()).await?;
+    let _ = aerie_store::append_audit(
+        pool,
+        Some(owner),
+        None,
+        "collaboration.peer_asked",
+        &serde_json::json!({
+            "request": request,
+            "peer": peer.id,
+            "fingerprint": peer.fingerprint,
+            "provider": ask.provider.trim(),
+            "models": ask.models,
+        }),
+    )
+    .await;
+    Ok(HttpAnswer {
+        status: 200,
+        body: serde_json::json!({ "request": request, "answer": answer.body }),
+    })
+}
 
 /// Answers a read or a change.
 ///

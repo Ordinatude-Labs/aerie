@@ -33,12 +33,17 @@ moved on or the request is denied or expired, the window says so and does nothin
 cross-hub transport for requests is still to come.
 
 Still to build: a member adding their own provider credential on a shared hub (the window signs in
-as the owner today), the federated transport, and review workflows. The transport's shape is decided
-in [ADR 0050](../decisions/0050-a-federated-provider-call-is-forwarded-to-the-paying-hub.md): the
-paying hub makes the call, a remote grantee and a one-time grant token are what let the requesting
-hub ask for it, and `/federation/provider` is the one peer operation version 1 refused. The paying half is built: a peer grant mints a one-time token (stored as its hash), and
-`/federation/provider` serves one forwarded call under it with the caps charged at the paying hub.
-The request/decision peer messages and the requesting hub's forwarding are the next slice.
+as the owner today) and review workflows. The federated transport follows
+[ADR 0050](../decisions/0050-a-federated-provider-call-is-forwarded-to-the-paying-hub.md): the
+paying hub makes the call, a remote grantee and a one-time grant token let the requesting hub ask
+for it, and `/federation/provider` is the one peer operation version 1 refused.
+
+The paying half is built: a peer grant mints a one-time token (the hub keeps its hash), and
+`/federation/provider` serves one forwarded call under it with the caps charged there. A peer can
+ask (`access.request`) and be answered (`access.decision`) over the signed channel, and the
+requester seals the returned token with its own master key; `GET /collaboration/peer-requests`
+lists what it may present, and a denial or a newer decision revokes an older token. The router does
+not present those tokens yet: sending a matching call to the peer's endpoint is the next slice.
 
 The team page can now write its audit export: **Settings → Teams → Export** fetches
 `/window/team-audit?team=…` and writes a JSON file containing only the team's `team.*` and
