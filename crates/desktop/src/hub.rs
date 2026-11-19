@@ -5043,6 +5043,158 @@ fn access_requests_in(body: &serde_json::Value) -> Vec<AccessRequestInfo> {
         .unwrap_or_default()
 }
 
+/// One provider token this hub holds for a paired installation.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PeerTokenInfo {
+    /// The provider's name where it lives.
+    pub provider: String,
+    /// The peer's signing-key fingerprint.
+    pub peer: String,
+    /// The models the token allows.
+    pub models: Vec<String>,
+    /// The purposes it allows; empty allows every purpose.
+    pub purposes: Vec<String>,
+    /// When it stops being usable.
+    pub expires_at: i64,
+    /// The grant on the paying hub.
+    pub grant: String,
+}
+
+/// One paired peer the ask form offers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PairedPeerInfo {
+    /// The peer's local identifier.
+    pub id: String,
+    /// Its signing-key fingerprint, which is what an ask names.
+    pub fingerprint: String,
+    /// Where it is reached.
+    pub endpoint: String,
+}
+
+/// The tokens this hub holds, and the peers it may ask.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PeerTokenBoard {
+    /// The active tokens, newest first.
+    pub tokens: Vec<PeerTokenInfo>,
+    /// The peers still paired.
+    pub peers: Vec<PairedPeerInfo>,
+}
+
+/// Reads the provider tokens this hub holds and the peers it may ask.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn peer_tokens(address: &str) -> Result<PeerTokenBoard> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::collaboration::PEER_PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the peer tokens: {e}")))?;
+    Ok(peer_tokens_in(&parsed))
+}
+
+/// Asks one peer for a provider, and returns the board as it now stands.
+///
+/// The request travels while this thread waits, and the peer's owner answers it there; the token
+/// arrives later over the signed channel, so a board read straight after the ask need not list it.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when a field is missing or the hub refuses.
+#[allow(clippy::too_many_arguments)]
+pub async fn ask_peer(
+    address: &str,
+    peer: &str,
+    provider: &str,
+    models: &str,
+    purposes: &str,
+    summary: &str,
+    why: &str,
+    days: &str,
+) -> Result<PeerTokenBoard> {
+    let models: Vec<&str> = models
+        .split(',')
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .collect();
+    let purposes: Vec<&str> = purposes
+        .split(',')
+        .map(str::trim)
+        .filter(|purpose| !purpose.is_empty())
+        .collect();
+    let body = serde_json::json!({
+        "peer": peer.trim(),
+        "provider": provider.trim(),
+        "models": models,
+        "purposes": purposes,
+        "summary": summary.trim(),
+        "reason": why.trim(),
+        "expires_in": days
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| {
+                aerie_core::AerieError::Invalid(format!(
+                    "{:?} is not a number of days for the request",
+                    days.trim()
+                ))
+            })?
+            .saturating_mul(86_400),
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the ask: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::collaboration::PEER_PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    peer_tokens(address).await
+}
+
+/// The tokens and peers one peer-request answer holds.
+fn peer_tokens_in(body: &serde_json::Value) -> PeerTokenBoard {
+    let tokens = body["tokens"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| PeerTokenInfo {
+                    provider: row["provider"].as_str().unwrap_or_default().to_owned(),
+                    peer: row["peer"].as_str().unwrap_or_default().to_owned(),
+                    models: strings(&row["models"]),
+                    purposes: strings(&row["purposes"]),
+                    expires_at: row["expires_at"].as_i64().unwrap_or(0),
+                    grant: row["grant"].as_str().unwrap_or_default().to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let peers = body["peers"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| PairedPeerInfo {
+                    id: row["id"].as_str().unwrap_or_default().to_owned(),
+                    fingerprint: row["fingerprint"].as_str().unwrap_or_default().to_owned(),
+                    endpoint: row["endpoint"].as_str().unwrap_or_default().to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    PeerTokenBoard { tokens, peers }
+}
+
 #[cfg(test)]
 mod refusal_tests {
     use super::*;
@@ -5506,6 +5658,41 @@ mod provider_grant_tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn peer_tokens_read_what_a_token_opens_and_the_peers_a_form_may_ask() {
+        let body = serde_json::json!({
+            "tokens": [{
+                "provider": "local",
+                "models": ["small", "large"],
+                "purposes": ["general"],
+                "expires_at": 1_000,
+                "peer": "fp-a",
+                "grant": "grant-1"
+            }],
+            "peers": [{
+                "id": "peer-a",
+                "fingerprint": "fp-a",
+                "endpoint": "https://peer.example:7443"
+            }]
+        });
+        let board = peer_tokens_in(&body);
+        assert_eq!(board.tokens.len(), 1);
+        assert_eq!(board.tokens[0].provider, "local");
+        assert_eq!(
+            board.tokens[0].models,
+            vec!["small".to_owned(), "large".to_owned()]
+        );
+        assert_eq!(board.tokens[0].purposes, vec!["general".to_owned()]);
+        assert_eq!(board.tokens[0].peer, "fp-a");
+        assert_eq!(board.tokens[0].expires_at, 1_000);
+        assert_eq!(board.peers.len(), 1);
+        assert_eq!(board.peers[0].fingerprint, "fp-a");
+        // An older hub that does not list peers still answers with its tokens.
+        let tokens_only = peer_tokens_in(&serde_json::json!({"tokens": []}));
+        assert!(tokens_only.tokens.is_empty());
+        assert!(tokens_only.peers.is_empty());
     }
 
     #[test]

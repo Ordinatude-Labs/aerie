@@ -2855,6 +2855,7 @@ fn wire_workspace(
     wire_workspace_team_revoke_role(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_provider_grants(window, slot);
     wire_workspace_access_requests(window, slot);
+    wire_workspace_peer_requests(window, slot);
     wire_workspace_team_audit(window, slot);
 }
 
@@ -3024,6 +3025,117 @@ fn wire_workspace_access_requests(window: &AppWindow, slot: &Arc<Mutex<Embedded>
                         }
                         Err(error) => {
                             window.set_access_requests_message(error.message().into());
+                        }
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// Draws the provider tokens this hub holds, and the peers the ask form offers.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_peer_requests(window: &AppWindow, board: &hub::PeerTokenBoard) {
+    let now = aerie_core::now_unix();
+    let rows: Vec<PeerTokenRow> = board
+        .tokens
+        .iter()
+        .map(|token| PeerTokenRow {
+            provider: token.provider.clone().into(),
+            peer: token.peer.clone().into(),
+            terms: peer_token_terms(token).into(),
+            expires: peer_token_left(token.expires_at, now).into(),
+        })
+        .collect();
+    let labels: Vec<slint::SharedString> = board
+        .peers
+        .iter()
+        .map(|peer| slint::SharedString::from(format!("{} · {}", peer.id, peer.endpoint)))
+        .collect();
+    let values: Vec<slint::SharedString> = board
+        .peers
+        .iter()
+        .map(|peer| slint::SharedString::from(peer.fingerprint.clone()))
+        .collect();
+    window.set_peer_token_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_ask_peer_labels(slint::ModelRc::new(slint::VecModel::from(labels)));
+    window.set_ask_peer_values(slint::ModelRc::new(slint::VecModel::from(values)));
+    if window.get_ask_peer_index() as usize >= board.peers.len() {
+        window.set_ask_peer_index(0);
+    }
+    window.set_peer_requests_message(slint::SharedString::default());
+}
+
+/// How long one token has left, at the coarsest unit that says something.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn peer_token_left(expires_at: i64, now: i64) -> String {
+    let secs = expires_at.saturating_sub(now).max(0);
+    if secs >= 86_400 {
+        format!("{} days left", secs / 86_400)
+    } else if secs >= 3_600 {
+        format!("{} hours left", secs / 3_600)
+    } else {
+        format!("{} minutes left", secs / 60)
+    }
+}
+
+/// The terms under one held token: the models and purposes it opens, and the grant behind it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn peer_token_terms(token: &hub::PeerTokenInfo) -> String {
+    let models = if token.models.is_empty() {
+        "no model".to_owned()
+    } else {
+        token.models.join(", ")
+    };
+    let purposes = if token.purposes.is_empty() {
+        "every purpose".to_owned()
+    } else {
+        token.purposes.join(", ")
+    };
+    format!("{models} · {purposes} · grant {}", token.grant)
+}
+
+/// Wires the ask form: one signed request, then the board as it stands.
+#[allow(unused_variables)]
+fn wire_workspace_peer_requests(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_peer_ask({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |peer, provider, models, purposes, summary, reason, days| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            window.set_peer_requests_message("Asking…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::ask_peer(
+                    &address,
+                    peer.as_str(),
+                    provider.as_str(),
+                    models.as_str(),
+                    purposes.as_str(),
+                    summary.as_str(),
+                    reason.as_str(),
+                    days.as_str(),
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(board) => {
+                            paint_peer_requests(&window, &board);
+                            window.set_peer_requests_message(
+                                "Asked. The peer's owner answers there; the token arrives over the signed channel and appears here after the next open."
+                                    .into(),
+                            );
+                        }
+                        Err(error) => {
+                            window.set_peer_requests_message(error.message().into());
                         }
                     }
                 });
@@ -3203,6 +3315,7 @@ struct SettingsReads {
     teams: std::result::Result<Vec<hub::TeamInfo>, aerie_core::AerieError>,
     provider_grants: std::result::Result<hub::ProviderGrantBoard, aerie_core::AerieError>,
     access_requests: std::result::Result<Vec<hub::AccessRequestInfo>, aerie_core::AerieError>,
+    peer_tokens: std::result::Result<hub::PeerTokenBoard, aerie_core::AerieError>,
     grants: std::result::Result<Vec<hub::GrantInfo>, aerie_core::AerieError>,
     meta:
         std::result::Result<(Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>), aerie_core::AerieError>,
@@ -3229,6 +3342,8 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
     let provider_grants = block_on(hub::provider_grants(address));
     // The requests this account asked for or was asked: the window answers the ones made to it.
     let access_requests = block_on(hub::access_requests(address));
+    // The tokens this hub holds for peers, and the peers the ask form offers.
+    let peer_tokens = block_on(hub::peer_tokens(address));
     // The checklist is its own read because it names the key method and the chain, and one failing
     // check must not blank the fleet facts beside it.
     let checklist = block_on(hub::window_view(address, "checklist"));
@@ -3264,6 +3379,7 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
         teams,
         provider_grants,
         access_requests,
+        peer_tokens,
         grants,
         meta,
         packs,
@@ -3324,6 +3440,10 @@ fn apply_settings_reads(
     match reads.access_requests {
         Ok(rows) => paint_access_requests(window, &rows),
         Err(error) => window.set_access_requests_message(error.message().into()),
+    }
+    match reads.peer_tokens {
+        Ok(board) => paint_peer_requests(window, &board),
+        Err(error) => window.set_peer_requests_message(error.message().into()),
     }
     match reads.teams {
         Ok(list) => {

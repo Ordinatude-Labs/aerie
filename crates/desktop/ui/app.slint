@@ -152,6 +152,15 @@ export struct AccessRequestRow {
     answerable: bool,
 }
 
+// One provider token this hub holds for a peer: what it opens, who issued it, and when it lapses.
+// The sealed token itself never reaches this struct.
+export struct PeerTokenRow {
+    provider: string,
+    peer: string,
+    terms: string,
+    expires: string,
+}
+
 // One provider grant: what an owner shared, with whom, on what terms, and how much is left. The
 // key behind it never reaches this struct.
 export struct ProviderGrantRow {
@@ -1993,6 +2002,32 @@ export component AppWindow inherits Window {
         cost-month: string,
         days: string,
     );
+    // Peer requests (ADR 0050): the provider tokens this hub holds, and the ask that starts the
+    // exchange. The peer is chosen by fingerprint from the peers this hub paired; the answer comes
+    // back later over the signed channel, so the list is read again on the next open.
+    in-out property <[PeerTokenRow]> peer-token-rows: [];
+    in-out property <[string]> ask-peer-labels: [];
+    in-out property <[string]> ask-peer-values: [];
+    in-out property <int> ask-peer-index: 0;
+    in-out property <string> ask-provider: "";
+    in-out property <string> ask-models: "";
+    in-out property <string> ask-purposes: "";
+    in-out property <string> ask-summary: "";
+    in-out property <string> ask-reason: "";
+    property <[string]> ask-day-options: ["7 days", "30 days", "90 days"];
+    property <[string]> ask-day-values: ["7", "30", "90"];
+    in-out property <int> ask-days-index: 1;
+    in-out property <string> peer-requests-message: "";
+    callback peer-ask(
+        peer: string,
+        provider: string,
+        models: string,
+        purposes: string,
+        summary: string,
+        reason: string,
+        days: string,
+    );
+
     // The team's audit export: a file path and the last sentence about it. Only team and project
     // records are in the file, with the hash chain that lets a reader verify them.
     in-out property <string> team-audit-path: "aerie-team-audit.json";
@@ -3625,6 +3660,121 @@ export component AppWindow inherits Window {
                                     }
                                     if root.access-requests-message != "" : Text {
                                         text: root.access-requests-message;
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                SettingsCard {
+                                    title: "Peer requests";
+                                    detail: "Asking a paired installation for its provider is signed and sent. Its owner answers there; the token comes back over the signed channel, and the router presents it when no local route admits a call. The token is sealed here, and this list never shows it.";
+                                    for token in root.peer-token-rows : Rectangle {
+                                        border-radius: 8px;
+                                        background: #111722;
+                                        border-width: 1px;
+                                        border-color: #26303d;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: token.provider + " ← " + token.peer;
+                                                    color: #eef3fb;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                Text {
+                                                    text: token.expires;
+                                                    color: #8fb7e8;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Text {
+                                                text: token.terms;
+                                                color: #a3adbb;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    if root.peer-token-rows.length == 0 : Text {
+                                        text: "No provider token yet. One arrives after a paired installation allows the ask below; until then an unrouteable call pauses and asks you, as before.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.ask-peer-labels.length > 0 : VerticalLayout {
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            ComboBox {
+                                                model: root.ask-peer-labels;
+                                                current-index <=> root.ask-peer-index;
+                                                horizontal-stretch: 1;
+                                            }
+                                            ComboBox {
+                                                model: root.ask-day-options;
+                                                current-index <=> root.ask-days-index;
+                                                width: 110px;
+                                            }
+                                        }
+                                        LineEdit {
+                                            text <=> root.ask-provider;
+                                            min-height: root.field-height;
+                                            placeholder-text: "the provider's name on that peer";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            LineEdit {
+                                                text <=> root.ask-models;
+                                                min-height: root.field-height;
+                                                horizontal-stretch: 1;
+                                                placeholder-text: "models on that peer, comma separated";
+                                            }
+                                            LineEdit {
+                                                text <=> root.ask-purposes;
+                                                min-height: root.field-height;
+                                                horizontal-stretch: 1;
+                                                placeholder-text: "purposes (empty asks for all)";
+                                            }
+                                        }
+                                        LineEdit {
+                                            text <=> root.ask-summary;
+                                            min-height: root.field-height;
+                                            placeholder-text: "one line: what this is for";
+                                        }
+                                        LineEdit {
+                                            text <=> root.ask-reason;
+                                            min-height: root.field-height;
+                                            placeholder-text: "why this hub cannot make the call itself";
+                                        }
+                                        PrimaryButton {
+                                            text: "Ask";
+                                            enabled: root.ask-peer-index < root.ask-peer-values.length
+                                                && root.ask-provider != ""
+                                                && root.ask-summary != ""
+                                                && root.ask-reason != "";
+                                            clicked => {
+                                                root.peer-ask(
+                                                    root.ask-peer-values[root.ask-peer-index],
+                                                    root.ask-provider,
+                                                    root.ask-models,
+                                                    root.ask-purposes,
+                                                    root.ask-summary,
+                                                    root.ask-reason,
+                                                    root.ask-day-values[root.ask-days-index],
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if root.peer-requests-message != "" : Text {
+                                        text: root.peer-requests-message;
                                         color: #a3adbb;
                                         font-size: 12px;
                                         wrap: word-wrap;

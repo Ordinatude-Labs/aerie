@@ -82,6 +82,9 @@ pub async fn peer_answer(
                         "peer": token.peer_fingerprint,
                         "grant": token.grant_id,
                     })).collect::<Vec<_>>(),
+                    // The peers a window can offer as the one to ask, so a fingerprint is
+                    // chosen rather than typed from memory.
+                    "peers": peers_json(pool).await.unwrap_or_default(),
                 }),
             },
             Err(error) => store_refusal(&error),
@@ -95,6 +98,21 @@ pub async fn peer_answer(
             format!("use GET or POST for peer requests, not {other}"),
         ),
     }
+}
+
+/// The paired peers a window may choose from, in identifier order.
+async fn peers_json(pool: &AnyPool) -> aerie_core::Result<Vec<serde_json::Value>> {
+    Ok(aerie_store::federation::paired(pool)
+        .await?
+        .iter()
+        .map(|peer| {
+            serde_json::json!({
+                "id": peer.id,
+                "fingerprint": peer.fingerprint,
+                "endpoint": peer.endpoint,
+            })
+        })
+        .collect())
 }
 
 /// Sends one signed access request to a paired installation.

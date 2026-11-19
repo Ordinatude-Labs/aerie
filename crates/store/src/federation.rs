@@ -238,6 +238,25 @@ pub async fn peers(pool: &AnyPool, team_id: &str) -> Result<Vec<Peer>> {
     rows.iter().map(row_to_peer).collect()
 }
 
+/// Returns every peer that is still paired, across teams, in identifier order.
+///
+/// The window asks this to fill the one field a person should not have to type from memory: a
+/// fingerprint is long, and a typo in it is a request that reaches nobody.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn paired(pool: &AnyPool) -> Result<Vec<Peer>> {
+    let rows = sqlx::query(
+        "SELECT id, team_id, endpoint, public_key, fingerprint, state, last_seen_at, \
+                deadline_secs \
+         FROM peer_hubs WHERE state = 'active' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(row_to_peer).collect()
+}
+
 /// Returns one peer by its identifier, revoked or not.
 ///
 /// The sender needs the endpoint and the state, and it needs them for a peer it is about
@@ -1595,6 +1614,20 @@ mod tests {
         revoke(store.pool(), &paired.id).await.unwrap();
         assert!(peer(store.pool(), &paired.id).await.unwrap().revoked);
         assert!(peer(store.pool(), "no-such-peer").await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn only_an_active_peer_is_offered_for_an_ask() {
+        let (store, _team, _signing, active) = fixture().await;
+        let offered = paired(store.pool()).await.unwrap();
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].id, active.id);
+        revoke(store.pool(), &active.id).await.unwrap();
+        assert!(
+            paired(store.pool()).await.unwrap().is_empty(),
+            "a revoked peer was still offered"
+        );
         store.close().await;
     }
 
