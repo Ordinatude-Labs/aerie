@@ -42,8 +42,11 @@ The paying half is built: a peer grant mints a one-time token (the hub keeps its
 `/federation/provider` serves one forwarded call under it with the caps charged there. A peer can
 ask (`access.request`) and be answered (`access.decision`) over the signed channel, and the
 requester seals the returned token with its own master key; `GET /collaboration/peer-requests`
-lists what it may present, and a denial or a newer decision revokes an older token. The router does
-not present those tokens yet: sending a matching call to the peer's endpoint is the next slice.
+lists what it may present, and a denial or a newer decision revokes an older token. The router now
+uses them: when no local route admits an ordinary call, it opens the newest token, presents it to
+the peer's `/federation/provider`, and stores the reply and the provider's usage as this
+installation's turn. A refused forwarded call falls back to the pause/ask path. The forwarded call
+uses the provider's own credential on the paying hub for now; the key pool there is the next slice.
 
 The team page can now write its audit export: **Settings → Teams → Export** fetches
 `/window/team-audit?team=…` and writes a JSON file containing only the team's `team.*` and
