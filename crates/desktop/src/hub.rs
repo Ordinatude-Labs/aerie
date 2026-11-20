@@ -5038,6 +5038,10 @@ pub struct MemoryEntryInfo {
     pub pinned: bool,
     /// The model that embedded it, or empty.
     pub embedding_model: String,
+    /// True when a person shared it with paired hubs.
+    pub shared: bool,
+    /// The peer's fingerprint when it was imported, or empty when it was written here.
+    pub origin_peer: String,
 }
 
 /// The memory entries, and the kinds and scopes a form offers.
@@ -5186,6 +5190,8 @@ fn memory_board_in(body: &serde_json::Value) -> MemoryBoard {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned(),
+                    shared: row["shared"].as_bool().unwrap_or(false),
+                    origin_peer: row["origin_peer"].as_str().unwrap_or_default().to_owned(),
                 })
                 .collect()
         })

@@ -6026,6 +6026,9 @@ async fn federation_message(
         "access.decision" => peer_outcome(
             accept_access_decision(pool, data_dir, &envelope.fingerprint, &envelope.body).await,
         ),
+        "memory.share" => {
+            peer_outcome(accept_memory_share(pool, &envelope.fingerprint, &envelope.body).await)
+        }
         "team.reviews" => match peer_reviews(pool, &envelope.fingerprint).await {
             Ok(answer) => json_response(200, &answer),
             Err(error) => json_response(200, &json!({"refused": error.message()})),
@@ -6058,6 +6061,87 @@ async fn peer_status(pool: &AnyPool) -> aerie_core::Result<serde_json::Value> {
         "machines": machines,
         "jobs_open": jobs,
         "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// One memory entry a peer shares (ADR 0051).
+#[derive(serde::Deserialize)]
+struct SharedMemory {
+    id: String,
+    text: String,
+    kind: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    confidence: Option<f64>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
+/// Stores the shared entries one peer sent, skipping what is already here.
+///
+/// Only `workspace` and `squad` entries travel, and the sender's own export already filters to
+/// those; this checks again because a peer is not the authority on what this installation stores.
+/// No text is written to the audit: the count and the scope are the fact worth keeping.
+async fn accept_memory_share(
+    pool: &AnyPool,
+    fingerprint: &str,
+    body: &str,
+) -> aerie_core::Result<serde_json::Value> {
+    #[derive(serde::Deserialize)]
+    struct Share {
+        scope: String,
+        scope_key: String,
+        #[serde(default)]
+        entries: Vec<SharedMemory>,
+    }
+    let share = serde_json::from_str::<Share>(body)
+        .map_err(|_| AerieError::Invalid("the body is not a memory share".to_owned()))?;
+    if share.scope_key.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a memory share names the scope it belongs to".to_owned(),
+        ));
+    }
+    let mut imported = 0_u32;
+    let mut skipped = 0_u32;
+    for entry in &share.entries {
+        let new = aerie_store::memory::New {
+            text: &entry.text,
+            kind: entry.kind.trim(),
+            scope: share.scope.trim(),
+            scope_key: share.scope_key.trim(),
+            source: entry.source.trim(),
+            author: entry.author.trim(),
+            confidence: entry.confidence.unwrap_or(1.0),
+            expires_at: entry.expires_at,
+        };
+        match aerie_store::memory::import(pool, fingerprint, entry.id.trim(), &new).await? {
+            Some(_) => imported += 1,
+            None => skipped += 1,
+        }
+    }
+    if let Err(error) = aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "memory.imported",
+        &serde_json::json!({
+            "peer": fingerprint,
+            "scope": share.scope.trim(),
+            "scope_key": share.scope_key.trim(),
+            "imported": imported,
+            "skipped": skipped,
+        }),
+    )
+    .await
+    {
+        tracing::warn!(%error, "an imported memory share could not be audited");
+    }
+    Ok(serde_json::json!({
+        "imported": imported,
+        "skipped": skipped,
     }))
 }
 
@@ -9056,6 +9140,58 @@ mod tests {
         assert_eq!(conversations.len(), 1);
         store.close().await;
         drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_peer_memory_share_is_imported_once_and_names_its_origin() {
+        let (store, signing, address) = federation_listener().await;
+        let body = serde_json::json!({
+            "kind": "memory.share",
+            "scope": "workspace",
+            "scope_key": "aerie",
+            "entries": [{
+                "id": "entry-1",
+                "text": "the release branch is cut on Thursday",
+                "kind": "fact",
+                "source": "peer",
+                "author": "owner",
+                "confidence": 0.9,
+                "expires_at": null
+            }]
+        })
+        .to_string();
+        let answer = post_signed(address, &signing, "share-1", &body).await;
+        assert_eq!(answer["imported"], 1, "{answer}");
+        let entries = aerie_store::memory::list(store.pool(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "the release branch is cut on Thursday");
+        assert!(!entries[0].shared);
+        assert!(!entries[0].origin_peer.is_empty());
+
+        // The same message again is not a second row.
+        let again = post_signed(address, &signing, "share-2", &body).await;
+        assert_eq!(again["skipped"], 1, "{again}");
+        assert_eq!(
+            aerie_store::memory::list(store.pool(), None, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A scope that does not travel is refused in the answer, not stored.
+        let wrong = body.replace("\"workspace\"", "\"machine\"");
+        let refused = post_signed(address, &signing, "share-3", &wrong).await;
+        assert!(
+            refused["refused"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("scope"),
+            "{refused}"
+        );
+        store.close().await;
     }
 
     #[tokio::test]
@@ -13177,6 +13313,8 @@ mod tests {
             expires_at: None,
             pinned: false,
             embedding_model: String::new(),
+            shared: false,
+            origin_peer: String::new(),
         };
         let conversation = vec![aerie_llm::ChatMessage::User {
             content: "what is the code word".to_owned(),

@@ -3047,6 +3047,8 @@ fn paint_memories(window: &AppWindow, board: &hub::MemoryBoard) {
             meta: memory_terms(entry).into(),
             scope_key: entry.scope_key.clone().into(),
             pinned: entry.pinned,
+            shared: entry.shared,
+            imported: !entry.origin_peer.is_empty(),
         })
         .collect();
     let labels: Vec<slint::SharedString> = board
@@ -3105,6 +3107,12 @@ fn memory_terms(entry: &hub::MemoryEntryInfo) -> String {
     }
     if entry.pinned {
         parts.push("pinned".to_owned());
+    }
+    if entry.shared {
+        parts.push("shared with peers".to_owned());
+    }
+    if !entry.origin_peer.is_empty() {
+        parts.push(format!("from peer {}", entry.origin_peer));
     }
     if entry.expires_at.is_some() {
         parts.push("expires".to_owned());
@@ -3195,6 +3203,14 @@ fn wire_memory_change(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         let slot = Arc::clone(slot);
         move |id, scope_key, pin| {
             let action = if pin { "pin" } else { "unpin" };
+            run_memory_change(&weak, &slot, action, id.as_str(), scope_key.as_str(), "");
+        }
+    });
+    window.on_memory_toggle_share({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, scope_key, share| {
+            let action = if share { "share" } else { "unshare" };
             run_memory_change(&weak, &slot, action, id.as_str(), scope_key.as_str(), "");
         }
     });

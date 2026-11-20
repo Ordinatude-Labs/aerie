@@ -1109,6 +1109,32 @@ pub enum MemoryAction {
     SemanticOn,
     /// Use the word search only.
     SemanticOff,
+    /// Mark one memory entry as shared with paired hubs, or take that back.
+    ///
+    /// Only a `workspace` or `squad` entry can be shared, and only a person can set this: a tool
+    /// that remembered something does not decide that it travels (ADR 0051).
+    Publish {
+        /// The entry identifier.
+        entry: String,
+        /// The scope key the entry was filed under.
+        scope_key: String,
+        /// Stop sharing instead of sharing.
+        #[arg(long)]
+        unshare: bool,
+    },
+    /// Send the shared entries of one scope to a paired hub.
+    ///
+    /// This is a push, not a request: the peer receives what was shared and cannot ask for more.
+    Sync {
+        /// The peer identifier or its signing-key fingerprint.
+        peer: String,
+        /// The scope to send: workspace or squad.
+        #[arg(long, default_value = "workspace")]
+        scope: String,
+        /// The thing the scope names.
+        #[arg(long)]
+        scope_key: String,
+    },
 }
 
 /// Deferred work actions.
@@ -4448,7 +4474,10 @@ impl Cli {
             }
             Command::Deferred { action } => run_deferred(&data_dir, store.pool(), action).await,
             Command::Subtask { action } => run_subtask(&data_dir, store.pool(), action).await,
-            Command::Memory { action } => run_memory(&data_dir, store.pool(), action).await,
+            Command::Memory { action } => {
+                let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
+                run_memory(&data_dir, store.pool(), action, &actor.id.to_string()).await
+            }
             Command::Provider { action } => {
                 let actor = local_actor().ok_or_else(|| {
                     AerieError::Config(
@@ -13607,6 +13636,7 @@ async fn run_memory(
     data_dir: &std::path::Path,
     pool: &sqlx::AnyPool,
     action: MemoryAction,
+    actor: &str,
 ) -> Result<()> {
     match action {
         MemoryAction::Embed { limit } => {
@@ -13655,6 +13685,71 @@ async fn run_memory(
         MemoryAction::SemanticOff => {
             aerie_store::settings::set_memory_semantic(pool, false).await?;
             println!("semantic memory is off");
+            Ok(())
+        }
+        MemoryAction::Publish {
+            entry,
+            scope_key,
+            unshare,
+        } => {
+            let shared =
+                aerie_store::memory::set_shared(pool, &entry, &scope_key, !unshare).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "memory.published",
+                &json!({"entry": entry, "scope_key": scope_key, "shared": !unshare}),
+            )
+            .await?;
+            println!(
+                "{entry}\t{}",
+                if shared {
+                    if unshare { "unshared" } else { "shared" }
+                } else {
+                    "no change"
+                }
+            );
+            Ok(())
+        }
+        MemoryAction::Sync {
+            peer,
+            scope,
+            scope_key,
+        } => {
+            let entries = aerie_store::memory::shared(pool, &scope, &scope_key, 500).await?;
+            let body = json!({
+                "kind": "memory.share",
+                "scope": scope,
+                "scope_key": scope_key,
+                "entries": entries.iter().map(|entry| json!({
+                    "id": entry.id,
+                    "text": entry.text,
+                    "kind": entry.kind,
+                    "source": entry.source,
+                    "author": entry.author,
+                    "confidence": entry.confidence,
+                    "expires_at": entry.expires_at,
+                })).collect::<Vec<_>>(),
+            })
+            .to_string();
+            let master = open_master_key(data_dir)?;
+            let answer = crate::federation::send(pool, &master, &peer, &body).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "memory.synced",
+                &json!({
+                    "peer": peer,
+                    "scope": scope,
+                    "scope_key": scope_key,
+                    "entries": entries.len(),
+                    "answer": answer.body,
+                }),
+            )
+            .await?;
+            println!("{} entries\t{}", entries.len(), answer.body);
             Ok(())
         }
     }

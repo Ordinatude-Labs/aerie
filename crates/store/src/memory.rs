@@ -26,7 +26,7 @@ use sqlx::{AnyPool, Row as _};
 /// neighbours — and a column added here and forgotten in one of them does not fail to compile. It
 /// panics with `ColumnNotFound` the first time that read runs, which is the bug this constant is.
 const COLUMNS: &str = "id, entry, kind, scope, scope_key, source, author, confidence, created_at, \
-     expires_at, pinned, forgotten, embedding_model";
+     expires_at, pinned, forgotten, embedding_model, shared, origin_peer";
 
 /// Every kind an entry may have.
 pub const KINDS: [&str; 5] = ["fact", "preference", "procedure", "decision", "lesson"];
@@ -67,6 +67,10 @@ pub struct Entry {
     pub pinned: bool,
     /// The model that produced its embedding, or empty when it has none.
     pub embedding_model: String,
+    /// True when a person shared it with paired hubs (ADR 0051).
+    pub shared: bool,
+    /// The peer's fingerprint when it was imported, or empty when it was written here.
+    pub origin_peer: String,
 }
 
 /// The fields a new entry is written from.
@@ -443,6 +447,157 @@ pub fn cosine(left: &[f32], right: &[f32]) -> f32 {
     dot / (left_norm.sqrt() * right_norm.sqrt())
 }
 
+/// The scopes an entry may be shared on.
+///
+/// A `user`, `machine`, or `conversation` entry names one person, one host, or one conversation, and
+/// a pairing is between installations rather than those subjects (ADR 0051).
+pub const SHAREABLE_SCOPES: [&str; 2] = ["workspace", "squad"];
+
+/// Marks one entry shared or unshared, and returns whether a row changed.
+///
+/// The scope is part of the identifier, and only a shareable scope may be shared. An imported
+/// entry is refused: sharing what a peer sent would pass a copy along a chain of installations the
+/// author never chose.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the scope is not shareable, and [`AerieError::Storage`] when
+/// a row cannot be read or written.
+pub async fn set_shared(pool: &AnyPool, id: &str, scope_key: &str, shared: bool) -> Result<bool> {
+    let row = sqlx::query("SELECT scope, origin_peer FROM memory WHERE id = $1 AND scope_key = $2")
+        .bind(id.trim())
+        .bind(scope_key.trim())
+        .fetch_optional(pool)
+        .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let scope: String = row.try_get("scope")?;
+    let origin: String = row.try_get("origin_peer")?;
+    if !origin.is_empty() {
+        return Err(AerieError::Invalid(
+            "a memory that came from a peer is not shared onward".to_owned(),
+        ));
+    }
+    if shared && !SHAREABLE_SCOPES.contains(&scope.as_str()) {
+        return Err(AerieError::Invalid(format!(
+            "a {scope} memory names one person, host, or conversation, and only {} may be shared",
+            SHAREABLE_SCOPES.join(" or ")
+        )));
+    }
+    let changed = sqlx::query(
+        "UPDATE memory SET shared = $2, updated_at = $3 WHERE id = $1 AND scope_key = $4 \
+         AND forgotten = 0",
+    )
+    .bind(id.trim())
+    .bind(i64::from(shared))
+    .bind(now_unix())
+    .bind(scope_key.trim())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(changed > 0)
+}
+
+/// Returns the live shared entries of one scope, newest first.
+///
+/// An imported entry is not in the answer even if a row was somehow marked: only what a person
+/// wrote here travels.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn shared(
+    pool: &AnyPool,
+    scope: &str,
+    scope_key: &str,
+    limit: i64,
+) -> Result<Vec<Entry>> {
+    if !SHAREABLE_SCOPES.contains(&scope) {
+        return Err(AerieError::Invalid(format!(
+            "{scope:?} is not a shareable memory scope"
+        )));
+    }
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM memory WHERE scope = $1 AND scope_key = $2 AND shared = 1 \
+         AND origin_peer = '' AND forgotten = 0 AND (expires_at IS NULL OR expires_at > $3) \
+         ORDER BY created_at DESC, id LIMIT $4"
+    )))
+    .bind(scope)
+    .bind(scope_key.trim())
+    .bind(now_unix())
+    .bind(limit.clamp(1, 1_000))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(row_to_entry).collect())
+}
+
+/// Imports one entry a peer shared, and returns its new identifier, or `None` when it is already
+/// here.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a scope that cannot travel or empty provenance, and
+/// [`AerieError::Storage`] when the row cannot be written.
+pub async fn import(
+    pool: &AnyPool,
+    peer_fingerprint: &str,
+    origin_id: &str,
+    new: &New<'_>,
+) -> Result<Option<String>> {
+    if peer_fingerprint.trim().is_empty() || origin_id.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "an imported memory names the peer and the entry it came from".to_owned(),
+        ));
+    }
+    if !SHAREABLE_SCOPES.contains(&new.scope) {
+        return Err(AerieError::Invalid(format!(
+            "{:?} is not a scope that travels",
+            new.scope
+        )));
+    }
+    validate(new)?;
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT id FROM memory WHERE origin_peer = $1 AND origin_id = $2")
+            .bind(peer_fingerprint.trim())
+            .bind(origin_id.trim())
+            .fetch_optional(pool)
+            .await?;
+    if existing.is_some() {
+        return Ok(None);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_unix();
+    let text = scan(new.text.trim());
+    let source = scan(new.source.trim());
+    let inserted = sqlx::query(
+        "INSERT INTO memory (id, entry, kind, scope, scope_key, source, author, confidence, \
+         created_at, expires_at, pinned, forgotten, updated_at, shared, origin_peer, origin_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, 0, $9, 0, $11, $12)",
+    )
+    .bind(&id)
+    .bind(&text)
+    .bind(new.kind)
+    .bind(new.scope)
+    .bind(new.scope_key.trim())
+    .bind(&source)
+    .bind(new.author.trim())
+    .bind(new.confidence)
+    .bind(now)
+    .bind(new.expires_at)
+    .bind(peer_fingerprint.trim())
+    .bind(origin_id.trim())
+    .execute(pool)
+    .await;
+    match inserted {
+        Ok(_) => Ok(Some(id)),
+        // Two deliveries at once: the unique index makes one of them the row, and this one is
+        // still not a new entry.
+        Err(error) if error.to_string().to_lowercase().contains("unique") => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Marks one entry forgotten, and returns whether a row changed.
 ///
 /// Forgetting removes the entry from every search and every future prompt. It does not delete the
@@ -596,6 +751,8 @@ fn row_to_entry(row: &sqlx::any::AnyRow) -> Entry {
         expires_at: row.get("expires_at"),
         pinned: row.get::<i64, _>("pinned") != 0,
         embedding_model: row.get("embedding_model"),
+        shared: row.get::<i64, _>("shared") != 0,
+        origin_peer: row.get("origin_peer"),
     }
 }
 
@@ -1138,6 +1295,101 @@ mod memory_tests {
         assert!(list(store.pool(), None, None).await.unwrap().is_empty());
         // It is not forgotten; it is expired, and forgetting still records the removal.
         assert!(forget(store.pool(), &id, "aerie").await.unwrap());
+        store.close().await;
+    }
+    #[tokio::test]
+    async fn only_a_person_written_workspace_or_squad_entry_is_shared_and_an_import_is_idempotent()
+    {
+        let store = crate::Store::open_memory().await.unwrap();
+        let entry = new_entry(&store, "the release branch is cut on Thursday").await;
+        assert!(!entry.shared);
+        // A user-scoped claim names one person, so it is refused by name.
+        let personal = add(
+            store.pool(),
+            &New {
+                text: "prefers short answers",
+                kind: "preference",
+                scope: "user",
+                scope_key: "owner",
+                source: "",
+                author: "owner",
+                confidence: 1.0,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let refused = set_shared(store.pool(), &personal, "owner", true).await;
+        assert!(refused.is_err(), "a user memory was shareable");
+
+        assert!(
+            set_shared(store.pool(), &entry.id, "aerie", true)
+                .await
+                .unwrap()
+        );
+        let shared_rows = shared(store.pool(), "workspace", "aerie", 10)
+            .await
+            .unwrap();
+        assert_eq!(shared_rows.len(), 1);
+        assert!(shared_rows[0].shared);
+        // Unsharing stops the next push.
+        assert!(
+            set_shared(store.pool(), &entry.id, "aerie", false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            shared(store.pool(), "workspace", "aerie", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let incoming = New {
+            text: "the release branch is cut on Thursday",
+            kind: "fact",
+            scope: "workspace",
+            scope_key: "aerie",
+            source: "peer",
+            author: "owner",
+            confidence: 1.0,
+            expires_at: None,
+        };
+        let first = import(store.pool(), "fp-peer", "origin-1", &incoming)
+            .await
+            .unwrap()
+            .expect("the first delivery is a row");
+        assert!(
+            import(store.pool(), "fp-peer", "origin-1", &incoming)
+                .await
+                .unwrap()
+                .is_none(),
+            "a second delivery made a second row"
+        );
+        let imported = list(store.pool(), None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == first)
+            .unwrap();
+        assert_eq!(imported.origin_peer, "fp-peer");
+        assert!(!imported.shared, "an imported memory was re-shareable");
+        assert!(
+            set_shared(store.pool(), &first, "aerie", true)
+                .await
+                .is_err(),
+            "an imported memory was shared onward"
+        );
+        // A scope that does not travel is refused, whatever the sender wrote.
+        let wrong = New {
+            scope: "machine",
+            ..incoming
+        };
+        assert!(
+            import(store.pool(), "fp-peer", "origin-2", &wrong)
+                .await
+                .is_err()
+        );
         store.close().await;
     }
 }
