@@ -2961,21 +2961,44 @@ pub async fn routine_action(
     action: &str,
 ) -> Result<(Vec<RoutineInfo>, String)> {
     let body = serde_json::json!({ "name": name, "action": action });
-    let bytes = serde_json::to_vec(&body)
-        .map_err(|e| aerie_core::AerieError::Invalid(format!("the routine: {e}")))?;
-    let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
-        &target,
-        aerie_hub::routine::PATH,
-        &[],
-        "application/json",
-        &bytes,
-    )?;
-    let answer =
-        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
-    if answer.status != 200 {
-        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
-    }
+    post_json(address, aerie_hub::routine::PATH, &body).await?;
+    routines(address).await
+}
+
+/// Adds one routine from the window's form, and returns the list as it now stands.
+///
+/// The interval arrives in minutes because that is what a person types; the hub takes seconds. The
+/// budget arrives in dollars and is stored in micro-units, the same conversion the grant form uses.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when a field is not a number or the hub refuses.
+pub async fn add_routine(
+    address: &str,
+    name: &str,
+    bot: &str,
+    prompt: &str,
+    every_minutes: &str,
+    budget_dollars: &str,
+) -> Result<(Vec<RoutineInfo>, String)> {
+    let minutes = every_minutes.trim().parse::<i64>().map_err(|_| {
+        aerie_core::AerieError::Invalid(format!(
+            "{:?} is not a number of minutes",
+            every_minutes.trim()
+        ))
+    })?;
+    let budget = cost_cap(budget_dollars)?.unwrap_or(0);
+    let body = serde_json::json!({
+        "action": "add",
+        "name": name.trim(),
+        "bot": bot.trim(),
+        "prompt": prompt.trim(),
+        "scope": "",
+        "write_scope": "",
+        "budget_micros": budget,
+        "interval_secs": minutes.saturating_mul(60),
+    });
+    post_json(address, aerie_hub::routine::PATH, &body).await?;
     routines(address).await
 }
 

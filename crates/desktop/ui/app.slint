@@ -1548,6 +1548,13 @@ export component AppWindow inherits Window {
     // The routines the panel draws, and the sentence the profile leaves when it hides them.
     in-out property <[RoutineRow]> routine-rows: [];
     in-out property <string> routines-message: "";
+    // The add form: a routine is a prompt with a schedule and a cap, never a command. A person
+    // names the bot it runs as and the interval in minutes; the page adds it read-only.
+    in-out property <string> routine-name: "";
+    in-out property <string> routine-bot: "";
+    in-out property <string> routine-prompt: "";
+    in-out property <string> routine-every: "";
+    in-out property <string> routine-budget: "";
     // The answer as the hub stores it, and the Custom toggles Settings shows.
     in-out property <string> profile-name: "solo";
     in-out property <bool> profile-squads: false;
@@ -1563,6 +1570,13 @@ export component AppWindow inherits Window {
     // the same hub calls the command line makes.
     callback routine-toggle(name: string, active: bool);
     callback routine-run(name: string);
+    callback routine-add(
+        name: string,
+        bot: string,
+        prompt: string,
+        every: string,
+        budget: string,
+    );
 
     callback rename(name: string);
 
@@ -5789,7 +5803,7 @@ export component AppWindow inherits Window {
 
                                 // The routines: the assistant's own scheduled prompts. The toggle
                                 // hides the list and stops nothing.
-                                if root.routines-on && (root.routine-rows.length > 0 || root.routines-message != "") : VerticalLayout {
+                                if root.routines-on : VerticalLayout {
                                     spacing: 6px;
                                     Text {
                                         text: "ROUTINES";
@@ -5863,6 +5877,65 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                         }
+                                    }
+                                    Text {
+                                        text: "A routine is a prompt with a schedule and a cap, and it runs read-only. The bot it names must exist.";
+                                        color: #7d8a9c;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.routine-name;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "name";
+                                        }
+                                        LineEdit {
+                                            text <=> root.routine-bot;
+                                            min-height: root.field-height;
+                                            width: 130px;
+                                            placeholder-text: "bot";
+                                        }
+                                        LineEdit {
+                                            text <=> root.routine-every;
+                                            min-height: root.field-height;
+                                            width: 100px;
+                                            placeholder-text: "minutes";
+                                        }
+                                    }
+                                    LineEdit {
+                                        text <=> root.routine-prompt;
+                                        min-height: root.field-height;
+                                        placeholder-text: "what it should do each time";
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.routine-budget;
+                                            min-height: root.field-height;
+                                            width: 120px;
+                                            placeholder-text: "USD/run";
+                                        }
+                                        PrimaryButton {
+                                            text: "Add routine";
+                                            enabled: root.routine-name != ""
+                                                && root.routine-bot != ""
+                                                && root.routine-prompt != ""
+                                                && root.routine-every != ""
+                                                && root.routine-budget != "";
+                                            clicked => {
+                                                root.routine-add(
+                                                    root.routine-name,
+                                                    root.routine-bot,
+                                                    root.routine-prompt,
+                                                    root.routine-every,
+                                                    root.routine-budget,
+                                                );
+                                            }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
                                     }
                                     if root.routines-message != "" : Text {
                                         text: root.routines-message;
