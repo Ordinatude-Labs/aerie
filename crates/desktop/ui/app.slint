@@ -159,6 +159,8 @@ export struct MemoryRow {
     meta: string,
     scope_key: string,
     pinned: bool,
+    shared: bool,
+    imported: bool,
 }
 
 // One review waiting for this account: the project and job, the role it was made under, and when
@@ -2049,6 +2051,7 @@ export component AppWindow inherits Window {
         days: string,
     );
     callback memory-toggle-pin(id: string, scope-key: string, pin: bool);
+    callback memory-toggle-share(id: string, scope-key: string, share: bool);
     callback memory-forget(id: string, scope-key: string);
     callback memory-edit(id: string, scope-key: string, text: string);
 
@@ -2858,6 +2861,16 @@ export component AppWindow inherits Window {
                                                             memory.id,
                                                             memory.scope_key,
                                                             !memory.pinned,
+                                                        );
+                                                    }
+                                                }
+                                                if !memory.imported : Button {
+                                                    text: memory.shared ? "Unshare" : "Share";
+                                                    clicked => {
+                                                        root.memory-toggle-share(
+                                                            memory.id,
+                                                            memory.scope_key,
+                                                            !memory.shared,
                                                         );
                                                     }
                                                 }

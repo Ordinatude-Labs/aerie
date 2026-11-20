@@ -56,6 +56,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0048](0048-one-dependency-is-pinned-to-a-revision.md) | One dependency is pinned to a git revision, to ship a patched SQLite | accepted |
 | [0049](0049-the-slint-licence-is-royalty-free.md) | The Slint licence this tree relies on is the Royalty-free 2.0 licence | accepted |
 | [0050](0050-a-federated-provider-call-is-forwarded-to-the-paying-hub.md) | A federated provider call is forwarded by the paying hub, under a grant token | draft, Version 2 |
+| [0051](0051-a-shared-memory-entry-travels-to-a-paired-hub.md) | A shared memory entry travels to a paired hub, and nothing else does | draft, Version 2 |
 
 ## Format
 

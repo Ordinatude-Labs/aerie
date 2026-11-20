@@ -16,7 +16,16 @@ loopback only and sends the scope key back with every change because the scope i
 entry's identity. Forgetting hides the entry from every read and prompt and keeps the row for the
 audit.
 
-Peer sync is the remaining half.
+Peer sync is built on the rule of [ADR 0051](../decisions/0051-a-shared-memory-entry-travels-to-a-paired-hub.md):
+a person marks an entry shared (`aerie-hub memory publish`, or Share in the window), only
+`workspace` and `squad` entries may be shared, and `aerie-hub memory sync <peer> --scope-key …`
+pushes the shared live entries once over the signed channel. The receiving hub imports each entry
+with the sender's fingerprint as its origin, and a unique origin pair makes a second delivery a
+no-op. There is no pull: a peer cannot ask for what was not pushed, an imported entry is never
+shared onward, and unsharing stops the next push without retracting a copy already delivered.
+
+The window shows whether an entry is shared and whether it came from a peer, and toggles sharing
+only on an entry written here.
 
 Parent: [docs/README.md](../README.md).
 

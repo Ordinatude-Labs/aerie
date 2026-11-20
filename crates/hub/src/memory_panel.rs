@@ -98,6 +98,8 @@ async fn list(pool: &AnyPool, target: &str) -> HttpAnswer {
                     "expires_at": entry.expires_at,
                     "pinned": entry.pinned,
                     "embedding_model": entry.embedding_model,
+                    "shared": entry.shared,
+                    "origin_peer": entry.origin_peer,
                 })).collect::<Vec<_>>(),
                 "kinds": aerie_store::memory::KINDS,
                 "scopes": aerie_store::memory::SCOPES,
@@ -184,9 +186,15 @@ async fn change(pool: &AnyPool, owner: &str, body: &[u8]) -> aerie_core::Result<
         "forget" => {
             aerie_store::memory::forget(pool, &change.id, &change.scope_key).await?;
         }
+        "share" => {
+            aerie_store::memory::set_shared(pool, &change.id, &change.scope_key, true).await?;
+        }
+        "unshare" => {
+            aerie_store::memory::set_shared(pool, &change.id, &change.scope_key, false).await?;
+        }
         other => {
             return Err(AerieError::Invalid(format!(
-                "{other:?} is not add, pin, unpin, edit, or forget"
+                "{other:?} is not add, pin, unpin, edit, forget, share, or unshare"
             )));
         }
     }
