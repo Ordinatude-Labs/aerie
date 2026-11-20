@@ -2838,6 +2838,7 @@ fn wire_workspace(
     wire_workspace_schedule_toggle(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_routine_toggle(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_routine_run(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_routine_add(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_permissions_toggle(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_network_save(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_network_discover(window, data_dir, slot, workspace, providers, &teams_cache);
@@ -4807,6 +4808,49 @@ fn wire_workspace_routine_run(
                 Ok((rows, message)) => {
                     paint_routines(&window, &rows, &message, &workspace);
                     window.set_routines_message("Due at the next scheduler tick.".into());
+                }
+                Err(error) => window.set_routines_message(error.message().into()),
+            }
+        }
+    });
+}
+
+#[allow(unused_variables)]
+fn wire_workspace_routine_add(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
+    teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+) {
+    window.on_routine_add({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name, bot, prompt, every, budget| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match block_on(hub::add_routine(
+                &address,
+                name.as_str(),
+                bot.as_str(),
+                prompt.as_str(),
+                every.as_str(),
+                budget.as_str(),
+            )) {
+                Ok((rows, message)) => {
+                    paint_routines(&window, &rows, &message, &workspace);
+                    window.set_routine_name(slint::SharedString::default());
+                    window.set_routine_prompt(slint::SharedString::default());
+                    window.set_routines_message(
+                        "Added. It runs read-only, and the switch pauses it.".into(),
+                    );
                 }
                 Err(error) => window.set_routines_message(error.message().into()),
             }

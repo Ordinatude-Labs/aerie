@@ -528,9 +528,59 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
             "run-now" => {
                 aerie_store::routines::run_now(pool, name).await?;
             }
+            // A window adds one, and the scheduler computes the first due time the way the command
+            // line does, so two surfaces cannot disagree about when it starts.
+            "add" => {
+                let owner = aerie_store::bootstrap::current_owner(pool).await?;
+                let spec = aerie_store::schedules::Spec::Every {
+                    interval_secs: request.interval_secs,
+                };
+                let window = aerie_store::schedules::Window {
+                    start_minute: None,
+                    end_minute: None,
+                    days: Vec::new(),
+                    jitter_secs: 0,
+                };
+                let next_run_at =
+                    crate::scheduler::next_due(&spec, &window, now_unix()).map_err(|error| {
+                        AerieError::Invalid(format!(
+                            "the routine needs a positive interval in seconds: {}",
+                            error.message()
+                        ))
+                    })?;
+                let routine = aerie_store::routines::add(
+                    pool,
+                    &aerie_store::routines::NewRoutine {
+                        name,
+                        owner: &owner.user_id.to_string(),
+                        bot: request.bot.trim(),
+                        prompt: request.prompt.trim(),
+                        scope: request.scope.trim(),
+                        write_scope: request.write_scope.trim(),
+                        budget_micros: request.budget_micros,
+                        spec,
+                        window,
+                        missed_run: "skip",
+                        next_run_at,
+                    },
+                )
+                .await?;
+                aerie_store::append_audit(
+                    pool,
+                    Some(&owner.user_id.to_string()),
+                    None,
+                    "routine.created",
+                    &serde_json::json!({
+                        "routine": routine.name,
+                        "routine_id": routine.id,
+                        "bot": routine.bot,
+                    }),
+                )
+                .await?;
+            }
             other => {
                 return Err(AerieError::Invalid(format!(
-                    "{other} is not a routine action; use pause, resume, or run-now"
+                    "{other} is not a routine action; use pause, resume, run-now, or add"
                 )));
             }
         }
@@ -593,8 +643,26 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
 struct Request {
     /// The routine's name.
     name: String,
-    /// `pause`, `resume`, or `run-now`.
+    /// `pause`, `resume`, `run-now`, or `add`.
     action: String,
+    /// The bot an `add` runs as.
+    #[serde(default)]
+    bot: String,
+    /// What an `add` tells the assistant to do.
+    #[serde(default)]
+    prompt: String,
+    /// What an `add` is about.
+    #[serde(default)]
+    scope: String,
+    /// The write an `add` declares, or empty for read-only.
+    #[serde(default)]
+    write_scope: String,
+    /// The most one run of an `add` may spend, in micro-units.
+    #[serde(default)]
+    budget_micros: i64,
+    /// How often an `add` fires, in seconds.
+    #[serde(default)]
+    interval_secs: i64,
 }
 
 /// Alerts the person that a routine paused itself, through the existing notification path.
@@ -900,7 +968,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_window_route_is_governed_by_the_profile_toggle_and_serves_the_three_actions() {
+    async fn the_window_route_is_governed_by_the_profile_toggle_and_serves_its_actions() {
         let (_context, store) = context().await;
         let routine = routine(&store, "").await;
         // The default profile is Solo: routines off, so the surface draws nothing and says so.
@@ -973,7 +1041,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            error.message().contains("pause, resume, or run-now"),
+            error.message().contains("pause, resume, run-now, or add"),
             "{}",
             error.message()
         );
@@ -985,5 +1053,40 @@ mod tests {
         let cut = truncate(&text, 5);
         assert!(cut.starts_with("éé"), "{cut}");
         assert!(cut.contains("truncated"), "{cut}");
+    }
+    #[tokio::test]
+    async fn the_window_adds_a_routine_and_a_bad_interval_is_refused() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "planner", "", "")
+            .await
+            .unwrap();
+        let made = answer(
+            store.pool(),
+            Some(
+                br#"{"action":"add","name":"digest","bot":"planner","prompt":"Summarise the branch","scope":"the release branch","budget_micros":1000,"interval_secs":3600}"#,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(made.status, 200, "{:?}", made.body);
+        // The read respects the usage profile's routines toggle, which is off by default, so the
+        // store is what says the row exists.
+        let stored = aerie_store::routines::list(store.pool()).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].name, "digest");
+        assert_eq!(stored[0].bot, "planner");
+
+        let refused = answer(
+            store.pool(),
+            Some(
+                br#"{"action":"add","name":"zero","bot":"planner","prompt":"x","budget_micros":1000,"interval_secs":0}"#,
+            ),
+        )
+        .await;
+        assert!(refused.is_err(), "a zero interval was accepted");
+        store.close().await;
     }
 }
