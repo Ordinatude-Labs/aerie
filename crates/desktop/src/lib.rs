@@ -2859,6 +2859,7 @@ fn wire_workspace(
     wire_workspace_peer_requests(window, slot);
     wire_workspace_reviews(window, slot);
     wire_workspace_memory(window, slot);
+    wire_workspace_deferred(window, slot);
     wire_workspace_team_audit(window, slot);
 }
 
@@ -3029,6 +3030,99 @@ fn wire_workspace_access_requests(window: &AppWindow, slot: &Arc<Mutex<Embedded>
                         Err(error) => {
                             window.set_access_requests_message(error.message().into());
                         }
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// Draws the deferred queue.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_deferred(window: &AppWindow, board: &hub::DeferredBoard) {
+    let rows: Vec<DeferredRow> = board
+        .tasks
+        .iter()
+        .map(|task| {
+            let prompt: String = task.prompt.chars().take(90).collect();
+            let mut terms = vec![task.state.clone()];
+            if let Some(by) = task.by_time {
+                terms.push(format!("due {by}"));
+            }
+            if task.cost_ceiling_micros > 0 {
+                terms.push(format!("ceiling {} µ", task.cost_ceiling_micros));
+            }
+            if task.tokens > 0 {
+                terms.push(format!(
+                    "{} tokens · {} µ spent",
+                    task.tokens, task.cost_micros
+                ));
+            }
+            let outcome = if !task.output.trim().is_empty() {
+                let answer: String = task.output.chars().take(240).collect();
+                format!("“{answer}”")
+            } else {
+                task.error.clone()
+            };
+            DeferredRow {
+                id: task.id.clone().into(),
+                title: format!("{} · {prompt}", task.kind).into(),
+                terms: terms.join(" · ").into(),
+                outcome: outcome.into(),
+                state: task.state.clone().into(),
+                queued: task.state == "queued",
+            }
+        })
+        .collect();
+    window.set_deferred_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_deferred_message(slint::SharedString::default());
+}
+
+/// Wires the deferred queue's one action. A promotion may call a model, so it runs off the
+/// interface thread.
+#[allow(unused_variables)]
+fn wire_workspace_deferred(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_deferred_act({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id, action| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let id = id.to_string();
+            let action = action.to_string();
+            window.set_deferred_message(
+                if action == "promote" {
+                    "Promoting and running…"
+                } else {
+                    "Changing…"
+                }
+                .into(),
+            );
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::deferred_action(&address, &action, &id));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(board) => {
+                            paint_deferred(&window, &board);
+                            window.set_deferred_message(
+                                match action.as_str() {
+                                    "promote" => "Promoted and run. The answer is on its row.",
+                                    "cancel" => "Cancelled. It will not run.",
+                                    _ => "Removed from the queue.",
+                                }
+                                .into(),
+                            );
+                        }
+                        Err(error) => window.set_deferred_message(error.message().into()),
                     }
                 });
             });
@@ -3676,6 +3770,7 @@ struct SettingsReads {
     peer_tokens: std::result::Result<hub::PeerTokenBoard, aerie_core::AerieError>,
     reviews: std::result::Result<Vec<hub::ReviewAssignmentInfo>, aerie_core::AerieError>,
     memory: std::result::Result<hub::MemoryBoard, aerie_core::AerieError>,
+    deferred: std::result::Result<hub::DeferredBoard, aerie_core::AerieError>,
     grants: std::result::Result<Vec<hub::GrantInfo>, aerie_core::AerieError>,
     meta:
         std::result::Result<(Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>), aerie_core::AerieError>,
@@ -3708,6 +3803,8 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
     let reviews = block_on(hub::reviews(address));
     // The memory entries: the Work section lists them, and a person edits them there.
     let memory = block_on(hub::memories(address, ""));
+    // The deferred queue: what light work is waiting, and what it produced.
+    let deferred = block_on(hub::deferred(address));
     // The checklist is its own read because it names the key method and the chain, and one failing
     // check must not blank the fleet facts beside it.
     let checklist = block_on(hub::window_view(address, "checklist"));
@@ -3746,6 +3843,7 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
         peer_tokens,
         reviews,
         memory,
+        deferred,
         grants,
         meta,
         packs,
@@ -3818,6 +3916,10 @@ fn apply_settings_reads(
     match reads.memory {
         Ok(board) => paint_memories(window, &board),
         Err(error) => window.set_memory_message(error.message().into()),
+    }
+    match reads.deferred {
+        Ok(board) => paint_deferred(window, &board),
+        Err(error) => window.set_deferred_message(error.message().into()),
     }
     match reads.teams {
         Ok(list) => {

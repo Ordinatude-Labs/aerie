@@ -152,6 +152,17 @@ export struct AccessRequestRow {
     answerable: bool,
 }
 
+// One deferred task: what was queued, its state, and the answer or the reason it failed. Promote
+// runs it now on the route the queue would otherwise wait for.
+export struct DeferredRow {
+    id: string,
+    title: string,
+    terms: string,
+    outcome: string,
+    state: string,
+    queued: bool,
+}
+
 // One memory entry: the claim, its kind and scope, and whether it is pinned or cited.
 export struct MemoryRow {
     id: string,
@@ -2037,6 +2048,12 @@ export component AppWindow inherits Window {
         cost-month: string,
         days: string,
     );
+    // The deferred queue: light work waiting for a cheap route. Promote is the person saying the
+    // answer is wanted now; the task's own cost ceiling still applies.
+    in-out property <[DeferredRow]> deferred-rows: [];
+    in-out property <string> deferred-message: "";
+    callback deferred-act(id: string, action: string);
+
     // Memory: what this installation remembers. A person pins a claim to show it first, corrects a
     // sentence, or forgets one; the scope is sent back with the id, because it is part of the name.
     in-out property <[MemoryRow]> memory-rows: [];
@@ -2987,6 +3004,67 @@ export component AppWindow inherits Window {
                                     }
                                     if root.memory-message != "" : Text {
                                         text: root.memory-message;
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                SettingsCard {
+                                    title: "Deferred queue";
+                                    detail: "Light, non-urgent work waits here for a free or discounted route. Promote asks for the answer now: the queue's cheap-route rule is skipped for that task, and its own cost ceiling still refuses an expensive route.";
+                                    for task in root.deferred-rows : Rectangle {
+                                        border-radius: 8px;
+                                        background: #111722;
+                                        border-width: 1px;
+                                        border-color: #26303d;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 3px;
+                                            Text {
+                                                text: task.title;
+                                                color: #eef3fb;
+                                                font-size: 13px;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: task.terms;
+                                                color: #7d8a9c;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                            if task.outcome != "" : Text {
+                                                text: task.outcome;
+                                                color: #a3adbb;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                if task.queued : Button {
+                                                    text: "Promote";
+                                                    clicked => { root.deferred-act(task.id, "promote"); }
+                                                }
+                                                if task.queued : Button {
+                                                    text: "Cancel";
+                                                    clicked => { root.deferred-act(task.id, "cancel"); }
+                                                }
+                                                Button {
+                                                    text: "Remove";
+                                                    clicked => { root.deferred-act(task.id, "remove"); }
+                                                }
+                                                Rectangle { horizontal-stretch: 1; }
+                                            }
+                                        }
+                                    }
+                                    if root.deferred-rows.length == 0 : Text {
+                                        text: "The queue is empty. A light task can be queued with `aerie-hub deferred add`.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.deferred-message != "" : Text {
+                                        text: root.deferred-message;
                                         color: #a3adbb;
                                         font-size: 12px;
                                         wrap: word-wrap;

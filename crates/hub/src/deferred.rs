@@ -68,6 +68,68 @@ pub async fn run_once(
     let Some(task) = aerie_store::deferred::claim(pool, now).await? else {
         return Ok(None);
     };
+    run_task(pool, data_dir, task, false).await
+}
+
+/// Claims one promoted task and runs it now, or returns `None` when it is not waiting.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the queue or a route cannot be read. A failure is stored on
+/// the task, as it is for a background run.
+pub async fn run_promoted(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    id: &str,
+) -> Result<Option<aerie_store::deferred::Task>> {
+    let Some(task) = aerie_store::deferred::claim_one(pool, id, now_unix()).await? else {
+        return Ok(None);
+    };
+    run_task(pool, data_dir, task, true).await
+}
+
+/// Whether this route is one the task may run on now.
+///
+/// A free, local, or discounted route is always worth it; a paid one only when the task is due or a
+/// person promoted it. The price read is the store's, so a discount that has expired is not one.
+async fn worth_running(
+    pool: &AnyPool,
+    routed: &crate::route::Routed,
+    task: &aerie_store::deferred::Task,
+    now: i64,
+    forced: bool,
+) -> Result<bool> {
+    let price =
+        aerie_store::prices::price_of(pool, &routed.provider.id, &routed.choice.model).await?;
+    let local = aerie_store::routing::is_loopback(&routed.provider.base_url);
+    let discounted = price.as_ref().is_some_and(|price| {
+        price.free || (price.discount_percent > 0 && !price.discount_expired(now))
+    });
+    let due = forced || task.by_time.is_some_and(|by| by <= now);
+    Ok(local || discounted || due)
+}
+
+/// Whether the cheapest route's estimate exceeds the task's own ceiling.
+fn over_ceiling(routed: &crate::route::Routed, task: &aerie_store::deferred::Task) -> bool {
+    task.cost_ceiling_micros > 0
+        && routed
+            .choice
+            .estimate_micros
+            .is_some_and(|estimate| estimate > task.cost_ceiling_micros)
+}
+
+/// Runs one claimed task, forced when a person promoted it.
+///
+/// A promoted task ignores the cheap-route condition: the person asked for the answer now, and the
+/// queue's whole design is that a paid call waits for a reason. The ceiling still applies, so a
+/// promotion cannot spend more than the task was allowed.
+async fn run_task(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    task: aerie_store::deferred::Task,
+    forced: bool,
+) -> Result<Option<aerie_store::deferred::Task>> {
+    let now = now_unix();
     let owner = match aerie_store::bootstrap::current_owner(pool).await {
         Ok(owner) => owner,
         Err(error) => {
@@ -119,23 +181,11 @@ pub async fn run_once(
             }
         };
         // A task is worth running on a paid route only when its deadline says so.
-        let price =
-            aerie_store::prices::price_of(pool, &routed.provider.id, &routed.choice.model).await?;
-        let local = aerie_store::routing::is_loopback(&routed.provider.base_url);
-        let discounted = price.as_ref().is_some_and(|price| {
-            price.free || (price.discount_percent > 0 && !price.discount_expired(now))
-        });
-        let due = task.by_time.is_some_and(|by| by <= now);
-        if !(local || discounted || due) {
+        if !worth_running(pool, &routed, &task, now, forced).await? {
             aerie_store::deferred::release(pool, &task.id).await?;
             return Ok(None);
         }
-        if task.cost_ceiling_micros > 0
-            && routed
-                .choice
-                .estimate_micros
-                .is_some_and(|estimate| estimate > task.cost_ceiling_micros)
-        {
+        if over_ceiling(&routed, &task) {
             aerie_store::deferred::fail(
                 pool,
                 &task.id,

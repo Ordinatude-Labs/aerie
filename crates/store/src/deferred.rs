@@ -262,6 +262,26 @@ pub async fn claim(pool: &AnyPool, now: i64) -> Result<Option<Task>> {
     Ok(Some(get(pool, &id).await?))
 }
 
+/// Claims one named task that a person promoted, or returns `None` when it is not waiting.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read or written.
+pub async fn claim_one(pool: &AnyPool, id: &str, now: i64) -> Result<Option<Task>> {
+    let claimed = sqlx::query(
+        "UPDATE deferred_tasks SET state = 'running', started_at = $2 \
+         WHERE id = $1 AND state = 'promoted'",
+    )
+    .bind(id.trim())
+    .bind(now)
+    .execute(pool)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        return Ok(None);
+    }
+    get(pool, id.trim()).await.map(Some)
+}
+
 /// Puts a claimed task back in the queue, for a runner that found no model worth using.
 ///
 /// # Errors
