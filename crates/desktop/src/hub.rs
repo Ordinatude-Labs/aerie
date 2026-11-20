@@ -5034,6 +5034,100 @@ fn access_requests_in(body: &serde_json::Value) -> Vec<AccessRequestInfo> {
         .unwrap_or_default()
 }
 
+/// One deferred task as the window draws it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DeferredInfo {
+    /// The identifier an action names.
+    pub id: String,
+    /// The kind of light work.
+    pub kind: String,
+    /// What was queued.
+    pub prompt: String,
+    /// When it is due, for `by_time`.
+    pub by_time: Option<i64>,
+    /// The ceiling in micro-units, or zero.
+    pub cost_ceiling_micros: i64,
+    /// `queued`, `running`, `done`, `failed`, `cancelled`, or `promoted`.
+    pub state: String,
+    /// The answer, when it is done.
+    pub output: String,
+    /// Why it failed.
+    pub error: String,
+    /// The provider that answered.
+    pub provider: String,
+    /// The model that answered.
+    pub model: String,
+    /// Tokens it spent.
+    pub tokens: i64,
+    /// What it cost, in micro-units.
+    pub cost_micros: i64,
+}
+
+/// The deferred queue.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DeferredBoard {
+    /// Every task, newest first.
+    pub tasks: Vec<DeferredInfo>,
+}
+
+/// Reads the deferred queue.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn deferred(address: &str) -> Result<DeferredBoard> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::deferred_panel::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the deferred queue: {e}")))?;
+    Ok(deferred_board_in(&parsed))
+}
+
+/// Promotes, cancels, or removes one task, and returns the queue as it then stands.
+///
+/// A promotion may run the task, so this waits for the model. The caller runs it off the interface
+/// thread for that reason.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses.
+pub async fn deferred_action(address: &str, action: &str, id: &str) -> Result<DeferredBoard> {
+    let body = serde_json::json!({ "action": action, "id": id });
+    let parsed = post_json(address, aerie_hub::deferred_panel::PATH, &body).await?;
+    Ok(deferred_board_in(&parsed))
+}
+
+/// The tasks one deferred answer holds.
+fn deferred_board_in(body: &serde_json::Value) -> DeferredBoard {
+    let tasks = body["tasks"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| DeferredInfo {
+                    id: row["id"].as_str().unwrap_or_default().to_owned(),
+                    kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+                    prompt: row["prompt"].as_str().unwrap_or_default().to_owned(),
+                    by_time: row["by_time"].as_i64(),
+                    cost_ceiling_micros: row["cost_ceiling_micros"].as_i64().unwrap_or(0),
+                    state: row["state"].as_str().unwrap_or_default().to_owned(),
+                    output: row["output"].as_str().unwrap_or_default().to_owned(),
+                    error: row["error"].as_str().unwrap_or_default().to_owned(),
+                    provider: row["provider"].as_str().unwrap_or_default().to_owned(),
+                    model: row["model"].as_str().unwrap_or_default().to_owned(),
+                    tokens: row["tokens"].as_i64().unwrap_or(0),
+                    cost_micros: row["cost_micros"].as_i64().unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    DeferredBoard { tasks }
+}
+
 /// One memory entry as the window draws it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MemoryEntryInfo {
@@ -5923,6 +6017,32 @@ mod provider_grant_tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn deferred_reads_the_queue_and_a_task_s_own_outcome() {
+        let body = serde_json::json!({
+            "tasks": [{
+                "id": "d1",
+                "kind": "summary",
+                "prompt": "summarise the changelog",
+                "by_time": null,
+                "cost_ceiling_micros": 1000,
+                "state": "done",
+                "output": "three fixes",
+                "error": "",
+                "provider": "local",
+                "model": "small",
+                "tokens": 12,
+                "cost_micros": 0
+            }]
+        });
+        let board = deferred_board_in(&body);
+        assert_eq!(board.tasks.len(), 1);
+        assert_eq!(board.tasks[0].state, "done");
+        assert_eq!(board.tasks[0].output, "three fixes");
+        assert_eq!(board.tasks[0].cost_ceiling_micros, 1000);
+        assert!(deferred_board_in(&serde_json::json!({})).tasks.is_empty());
     }
 
     #[test]

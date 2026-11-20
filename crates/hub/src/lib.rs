@@ -34,6 +34,7 @@ pub mod connector;
 pub mod conversations;
 pub mod cron;
 pub mod deferred;
+pub mod deferred_panel;
 pub mod dispatch;
 pub mod escalation;
 pub mod federation;

@@ -1857,6 +1857,21 @@ async fn peer_requests_route<A: Api>(state: &A, request: &Incoming<'_>) -> Respo
     json_response(answer.status, &answer.body)
 }
 
+async fn deferred_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no owner");
+    };
+    let answer = crate::deferred_panel::answer(
+        pool,
+        request.options.data_dir.as_deref(),
+        request.method,
+        request.raw.get(request.end..).unwrap_or_default(),
+        request.peer,
+    )
+    .await;
+    json_response(answer.status, &answer.body)
+}
+
 async fn board_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no owner");
@@ -2047,6 +2062,9 @@ async fn window_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respo
             )
             .await,
         );
+    }
+    if request.path == crate::deferred_panel::PATH {
+        return Some(deferred_route(state, request).await);
     }
     if request.path == crate::memory_panel::PATH || request.path == crate::reviews::PATH {
         return Some(board_route(state, request).await);
