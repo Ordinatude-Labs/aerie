@@ -40,6 +40,7 @@ pub mod escalation;
 pub mod federation;
 pub mod gcp;
 pub mod git_host;
+pub mod handoffs;
 pub mod holdout;
 pub mod hooks;
 pub mod http;

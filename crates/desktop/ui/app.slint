@@ -281,12 +281,20 @@ export struct SquadRow {
 // One task on the squad's board: what it is, its state, who owns it, and the evidence it left. The
 // state is drawn as a label rather than a column width so a long title never hides it.
 export struct BoardRow {
+    id: string,
     title: string,
     state: string,
     owner: string,
     evidence: string,
     // The pack task type the task declares, with its title, or empty.
     kind: string,
+}
+
+// One event in a task's timeline: its making, a move, a handoff, or its state now.
+export struct TimelineRow {
+    when: string,
+    kind: string,
+    detail: string,
 }
 
 // One lab resource: what it is, whether somebody has it, and whether a lock on it refuses a job.
@@ -2050,6 +2058,34 @@ export component AppWindow inherits Window {
         cost-month: string,
         days: string,
     );
+    // Handoffs: a task's timeline, and the one record a receiving bot reads instead of the whole
+    // transcript. A handoff moves the task's owner, so the board redraws from the hub's answer.
+    in-out property <[TimelineRow]> handoff-events: [];
+    in-out property <string> handoff-message: "";
+    in-out property <string> handoff-task: "";
+    in-out property <string> handoff-from: "";
+    in-out property <string> handoff-to: "";
+    in-out property <string> handoff-scope: "";
+    in-out property <string> handoff-next: "";
+    in-out property <string> handoff-transcript: "";
+    in-out property <string> handoff-files: "";
+    in-out property <string> handoff-commands: "";
+    in-out property <string> handoff-questions: "";
+    in-out property <string> handoff-blockers: "";
+    callback board-timeline(task: string);
+    callback board-handoff(
+        task: string,
+        from: string,
+        to: string,
+        scope: string,
+        next: string,
+        transcript: string,
+        files: string,
+        commands: string,
+        questions: string,
+        blockers: string,
+    );
+
     // The deferred queue: light work waiting for a cheap route. Promote is the person saying the
     // answer is wanted now; the task's own cost ceiling still applies.
     in-out property <[DeferredRow]> deferred-rows: [];
@@ -5743,8 +5779,115 @@ export component AppWindow inherits Window {
                                                 color: #a3adbb;
                                                 font-size: 12px;
                                                 overflow: elide;
+                                                horizontal-stretch: 1;
+                                            }
+                                            Button {
+                                                text: "history";
+                                                clicked => {
+                                                    root.handoff-task = task.id;
+                                                    root.board-timeline(task.id);
+                                                }
                                             }
                                         }
+                                    }
+                                    if root.handoff-events.length > 0 : VerticalLayout {
+                                        spacing: 2px;
+                                        Text {
+                                            text: "TIMELINE";
+                                            color: #7d8a9c;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                        }
+                                        for event in root.handoff-events : Text {
+                                            text: event.when + " · " + event.kind + " · " + event.detail;
+                                            color: #a3adbb;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    LineEdit {
+                                        text <=> root.handoff-from;
+                                        min-height: root.field-height;
+                                        placeholder-text: "from bot";
+                                    }
+                                    LineEdit {
+                                        text <=> root.handoff-to;
+                                        min-height: root.field-height;
+                                        placeholder-text: "to bot";
+                                    }
+                                    LineEdit {
+                                        text <=> root.handoff-scope;
+                                        min-height: root.field-height;
+                                        placeholder-text: "what the work is about";
+                                    }
+                                    LineEdit {
+                                        text <=> root.handoff-next;
+                                        min-height: root.field-height;
+                                        placeholder-text: "the one next action";
+                                    }
+                                    LineEdit {
+                                        text <=> root.handoff-transcript;
+                                        min-height: root.field-height;
+                                        placeholder-text: "transcript or conversation reference";
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.handoff-files;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "files, comma separated";
+                                        }
+                                        LineEdit {
+                                            text <=> root.handoff-commands;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "commands run";
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.handoff-questions;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "open questions";
+                                        }
+                                        LineEdit {
+                                            text <=> root.handoff-blockers;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "blockers";
+                                        }
+                                    }
+                                    PrimaryButton {
+                                        text: "Hand off";
+                                        enabled: root.handoff-task != ""
+                                            && root.handoff-from != ""
+                                            && root.handoff-to != ""
+                                            && root.handoff-scope != ""
+                                            && root.handoff-next != ""
+                                            && root.handoff-transcript != "";
+                                        clicked => {
+                                            root.board-handoff(
+                                                root.handoff-task,
+                                                root.handoff-from,
+                                                root.handoff-to,
+                                                root.handoff-scope,
+                                                root.handoff-next,
+                                                root.handoff-transcript,
+                                                root.handoff-files,
+                                                root.handoff-commands,
+                                                root.handoff-questions,
+                                                root.handoff-blockers,
+                                            );
+                                        }
+                                    }
+                                    if root.handoff-message != "" : Text {
+                                        text: root.handoff-message;
+                                        color: #a3adbb;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
                                     }
                                 }
                                 if root.board-on && root.board-rows.length == 0 && root.board-message != "" : Text {

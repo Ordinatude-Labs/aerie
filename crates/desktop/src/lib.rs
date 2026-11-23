@@ -342,6 +342,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_profile(&window, &address, &workspace);
         wire_squad(&window, &address, &workspace);
         wire_lab(&window, &address);
+        wire_board_handoffs(&window, &address, &workspace);
         wire_shared_workspace(&window, &address, &workspace);
         wire_settings(&window, &address, &providers);
         wire_management(&window, &address);
@@ -7256,6 +7257,7 @@ fn paint_board(window: &AppWindow, board: &hub::BoardInfo) {
     let rows: Vec<BoardRow> = tasks
         .into_iter()
         .map(|task| BoardRow {
+            id: task.id.clone().into(),
             title: task.title.clone().into(),
             state: task.state.clone().into(),
             owner: task.owner.clone().into(),
@@ -7273,6 +7275,85 @@ fn paint_board(window: &AppWindow, board: &hub::BoardInfo) {
     window.set_board_on(board.on);
     window.set_board_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_board_message(board.message.clone().into());
+}
+
+/// Draws a task's timeline.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_handoffs(window: &AppWindow, board: &hub::HandoffBoard) {
+    let rows: Vec<TimelineRow> = board
+        .timeline
+        .iter()
+        .map(|event| TimelineRow {
+            when: event.at.to_string().into(),
+            kind: event.kind.clone().into(),
+            detail: event.detail.clone().into(),
+        })
+        .collect();
+    window.set_handoff_events(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_handoff_message(slint::SharedString::default());
+}
+
+/// Wires the board's history button and the handoff form.
+#[allow(unused_variables)]
+fn wire_board_handoffs(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_board_timeline({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |task| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match block_on(hub::handoffs(&address, task.as_str())) {
+                Ok(board) => paint_handoffs(&window, &board),
+                Err(error) => window.set_handoff_message(error.message().into()),
+            }
+        }
+    });
+    window.on_board_handoff({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |task, from, to, scope, next, transcript, files, commands, questions, blockers| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match block_on(hub::record_handoff(
+                &address,
+                task.as_str(),
+                from.as_str(),
+                to.as_str(),
+                scope.as_str(),
+                next.as_str(),
+                transcript.as_str(),
+                files.as_str(),
+                commands.as_str(),
+                questions.as_str(),
+                blockers.as_str(),
+            )) {
+                Ok(board) => {
+                    paint_handoffs(&window, &board);
+                    // The owner moved, so the board is read again rather than guessed at.
+                    load_board(&window, &slot, &workspace);
+                    window.set_handoff_message(
+                        "Recorded. The task moved to the receiving bot.".into(),
+                    );
+                }
+                Err(error) => window.set_handoff_message(error.message().into()),
+            }
+        }
+    });
 }
 
 /// Reads the board and paints it.
