@@ -12099,12 +12099,19 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                             "actions": run.actions,
                             "result": run.result,
                             "error": run.error,
+                            "conversation": run.conversation_id,
                         })
                     );
                 } else {
                     println!(
-                        "{}\t{}\tstarted {}\ttokens {}\tcost {}µ\t{}",
-                        run.id, run.state, run.started_at, run.tokens, run.cost_micros, run.result
+                        "{}\t{}\tstarted {}\ttokens {}\tcost {}µ\tconversation {}\t{}",
+                        run.id,
+                        run.state,
+                        run.started_at,
+                        run.tokens,
+                        run.cost_micros,
+                        run.conversation_id.as_deref().unwrap_or("-"),
+                        run.result
                     );
                 }
             }

@@ -190,6 +190,9 @@ pub async fn fire(
         // The window was claimed by an earlier tick. Nothing is called, nothing is recorded.
         return Ok(None);
     };
+    // Each run has its own conversation, so a person can read what the assistant was told and what
+    // it said without opening the run record.
+    let conversation = open_conversation(pool, routine, &run.id).await;
     let output = match turn(context, routine).await {
         Ok(output) => output,
         Err(error) => Output {
@@ -201,6 +204,7 @@ pub async fn fire(
             error: error.message().to_owned(),
         },
     };
+    close_conversation(pool, routine, conversation.as_deref(), &output).await;
     let done = output.state == "done";
     aerie_store::routines::finish_run(
         pool,
@@ -212,6 +216,7 @@ pub async fn fire(
             actions: &output.actions,
             result: &output.result,
             error: &output.error,
+            conversation_id: conversation.as_deref().unwrap_or_default(),
             now: now_unix(),
         },
     )
@@ -229,6 +234,53 @@ pub async fn fire(
         alert(pool, routine, failures).await?;
     }
     Ok(Some(run.id))
+}
+
+/// Opens the conversation one run writes, or `None` when it could not be created.
+///
+/// A failure here is not a run failure: the run record is the authority, and a readable copy that
+/// could not be started must not turn a successful run into a failed one.
+async fn open_conversation(
+    pool: &AnyPool,
+    routine: &aerie_store::routines::Routine,
+    run_id: &str,
+) -> Option<String> {
+    let conversation = aerie_store::conversations::create(
+        pool,
+        &routine.owner,
+        &format!("Routine · {} · run {run_id}", routine.name),
+    )
+    .await
+    .ok()?;
+    if let Err(error) =
+        aerie_store::conversations::append(pool, &conversation, "user", &routine.prompt, 0).await
+    {
+        tracing::warn!(%error, routine = %routine.name, "the routine's conversation could not be started");
+    }
+    Some(conversation)
+}
+
+/// Writes the run's answer, or the reason it failed, to its conversation.
+async fn close_conversation(
+    pool: &AnyPool,
+    routine: &aerie_store::routines::Routine,
+    conversation: Option<&str>,
+    output: &Output,
+) {
+    let Some(conversation) = conversation else {
+        return;
+    };
+    let answer = if output.result.trim().is_empty() {
+        output.error.clone()
+    } else {
+        output.result.clone()
+    };
+    if let Err(error) =
+        aerie_store::conversations::append(pool, conversation, "assistant", &answer, output.tokens)
+            .await
+    {
+        tracing::warn!(%error, routine = %routine.name, "the routine's answer could not be stored");
+    }
 }
 
 /// Runs the model turn and delivers what it produced.
@@ -877,6 +929,25 @@ mod tests {
         assert!(run.error.contains("no machine"), "{}", run.error);
         assert_eq!(run.tokens, 0);
         assert_eq!(run.cost_micros, 0);
+        // A failed run still has a conversation, saying what was asked and why it failed.
+        let conversation = run.conversation_id.as_deref().expect("a run conversation");
+        let messages =
+            aerie_store::conversations::messages(store.pool(), &routine.owner, conversation, 50)
+                .await
+                .unwrap()
+                .expect("the run's conversation");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        assert!(
+            messages[0]
+                .content
+                .contains("Summarise yesterday's commits")
+        );
+        assert!(
+            messages[1].content.contains("no machine"),
+            "{}",
+            messages[1].content
+        );
     }
 
     #[tokio::test]
