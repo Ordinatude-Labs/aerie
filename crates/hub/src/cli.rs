@@ -495,6 +495,12 @@ pub enum Command {
         #[command(subcommand)]
         action: RoutineAction,
     },
+    /// Handoff commands: the structured record one bot leaves another, and a task's timeline.
+    Handoff {
+        /// The handoff action.
+        #[command(subcommand)]
+        action: HandoffAction,
+    },
     /// Lab commands: the inventory, and the reservation on an exclusive resource.
     ///
     /// A lock is a lease with an owner and an end. It refuses new work for a resource that is a
@@ -2161,6 +2167,66 @@ pub enum RoutineAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Handoff actions.
+#[derive(Debug, Subcommand)]
+pub enum HandoffAction {
+    /// Record one handoff and move the task to the receiving bot.
+    Add(Box<HandoffAdd>),
+    /// Print the handoffs of one task.
+    List {
+        /// The board task identifier.
+        task: String,
+        /// Print one JSON object per handoff, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print one task's timeline: its making, every move, every handoff, and its state.
+    Timeline {
+        /// The board task identifier.
+        task: String,
+        /// Print one JSON object per event, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The fields of `handoff add`.
+#[derive(Debug, clap::Args)]
+pub struct HandoffAdd {
+    /// The board task identifier.
+    task: String,
+    /// The bot handing it over, by name.
+    #[arg(long)]
+    from: String,
+    /// The bot receiving it, by name.
+    #[arg(long)]
+    to: String,
+    /// What the work is about.
+    #[arg(long)]
+    scope: String,
+    /// The one thing the receiver should do first.
+    #[arg(long = "next")]
+    next_action: String,
+    /// The conversation or record that holds the rest.
+    #[arg(long = "transcript")]
+    transcript_ref: String,
+    /// The state the sender leaves, as JSON. Defaults to an empty object.
+    #[arg(long, default_value = "{}")]
+    state: String,
+    /// A file it touched. Repeat for each.
+    #[arg(long = "file")]
+    files: Vec<String>,
+    /// A command it ran. Repeat for each.
+    #[arg(long = "command")]
+    commands: Vec<String>,
+    /// An open question. Repeat for each.
+    #[arg(long = "question")]
+    questions: Vec<String>,
+    /// A blocker. Repeat for each.
+    #[arg(long = "blocker")]
+    blockers: Vec<String>,
 }
 
 /// Lab actions.
@@ -4404,6 +4470,7 @@ impl Cli {
             Command::Trigger { action } => run_trigger(&data_dir, store.pool(), action).await,
             Command::Schedule { action } => run_schedule(store.pool(), action).await,
             Command::Routine { action } => run_routine(store.pool(), action).await,
+            Command::Handoff { action } => run_handoff(store.pool(), action).await,
             Command::Lab { action } => run_lab(store.pool(), action).await,
             Command::User { action } => run_user(store.pool(), action).await,
             Command::Team { action } => run_team(store.pool(), action).await,
@@ -11753,6 +11820,109 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
 /// The timing belongs to the schedule engine, so these commands edit the rows the scheduler already
 /// reads. Nothing here fires anything: `run-now` makes the row due and the next tick runs it through
 /// the assistant's own loop.
+/// Runs one handoff action.
+async fn run_handoff(pool: &sqlx::AnyPool, action: HandoffAction) -> Result<()> {
+    match action {
+        HandoffAction::Add(args) => {
+            let HandoffAdd {
+                task,
+                from,
+                to,
+                scope,
+                next_action,
+                transcript_ref,
+                state,
+                files,
+                commands,
+                questions,
+                blockers,
+            } = *args;
+            let state: serde_json::Value = serde_json::from_str(&state)
+                .map_err(|e| AerieError::Invalid(format!("the handoff state is not JSON: {e}")))?;
+            let id = aerie_store::handoffs::record(
+                pool,
+                &aerie_store::handoffs::NewHandoff {
+                    task: &task,
+                    from: &from,
+                    to: &to,
+                    scope: &scope,
+                    state,
+                    files: &files,
+                    commands: &commands,
+                    questions: &questions,
+                    blockers: &blockers,
+                    next_action: &next_action,
+                    transcript_ref: &transcript_ref,
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "handoff.recorded",
+                &json!({"handoff": id, "task": task, "from": from, "to": to}),
+            )
+            .await?;
+            println!("{id}\t{task}\t{from} → {to}");
+            Ok(())
+        }
+        HandoffAction::List { task, json } => {
+            for handoff in aerie_store::handoffs::list(pool, &task).await? {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&serde_json::json!({
+                            "id": handoff.id,
+                            "from": handoff.from,
+                            "to": handoff.to,
+                            "scope": handoff.scope,
+                            "state": handoff.state,
+                            "files": handoff.files,
+                            "commands": handoff.commands,
+                            "questions": handoff.questions,
+                            "blockers": handoff.blockers,
+                            "next_action": handoff.next_action,
+                            "transcript_ref": handoff.transcript_ref,
+                            "created_at": handoff.created_at,
+                        }))
+                        .map_err(|e| AerieError::Internal(format!("render the handoff: {e}")))?
+                    );
+                } else {
+                    println!(
+                        "{}\t{} → {}\t{}\tnext: {}\t{}",
+                        handoff.created_at,
+                        handoff.from,
+                        handoff.to,
+                        handoff.scope,
+                        handoff.next_action,
+                        handoff.transcript_ref
+                    );
+                }
+            }
+            Ok(())
+        }
+        HandoffAction::Timeline { task, json } => {
+            for event in aerie_store::handoffs::timeline(pool, &task).await? {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&serde_json::json!({
+                            "at": event.at,
+                            "kind": event.kind,
+                            "detail": event.detail,
+                        }))
+                        .map_err(|e| AerieError::Internal(format!("render the timeline: {e}")))?
+                    );
+                } else {
+                    println!("{}\t{}\t{}", event.at, event.kind, event.detail);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
     match action {
         LabAction::Add(args) => {

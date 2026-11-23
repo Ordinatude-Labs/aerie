@@ -5034,6 +5034,141 @@ fn access_requests_in(body: &serde_json::Value) -> Vec<AccessRequestInfo> {
         .unwrap_or_default()
 }
 
+/// One event in a task's timeline.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HandoffEventInfo {
+    /// When it happened, in Unix seconds.
+    pub at: i64,
+    /// `created`, `handoff`, `reassigned`, or `state`.
+    pub kind: String,
+    /// One line a person reads.
+    pub detail: String,
+}
+
+/// One handoff record, as the window reads it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HandoffInfo {
+    /// Who handed it over.
+    pub from: String,
+    /// Who received it.
+    pub to: String,
+    /// What it is about.
+    pub scope: String,
+    /// The one next action.
+    pub next_action: String,
+    /// Where the rest is.
+    pub transcript_ref: String,
+    /// When it was recorded.
+    pub created_at: i64,
+}
+
+/// A task's handoffs and timeline.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HandoffBoard {
+    /// The records, oldest first.
+    pub handoffs: Vec<HandoffInfo>,
+    /// Every event, in time order.
+    pub timeline: Vec<HandoffEventInfo>,
+}
+
+/// Reads one task's handoffs and timeline.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn handoffs(address: &str, task: &str) -> Result<HandoffBoard> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("{}?task={}", aerie_hub::handoffs::PATH, encode_query(task));
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the handoffs: {e}")))?;
+    Ok(handoff_board_in(&parsed))
+}
+
+/// Records one handoff and returns the task's timeline as it then stands.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, which is also how a handoff to a bot
+/// outside the task's squad is reported.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_handoff(
+    address: &str,
+    task: &str,
+    from: &str,
+    to: &str,
+    scope: &str,
+    next_action: &str,
+    transcript_ref: &str,
+    files: &str,
+    commands: &str,
+    questions: &str,
+    blockers: &str,
+) -> Result<HandoffBoard> {
+    let list = |text: &str| -> Vec<String> {
+        text.split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let body = serde_json::json!({
+        "task": task,
+        "from": from.trim(),
+        "to": to.trim(),
+        "scope": scope.trim(),
+        "state": {},
+        "files": list(files),
+        "commands": list(commands),
+        "questions": list(questions),
+        "blockers": list(blockers),
+        "next_action": next_action.trim(),
+        "transcript_ref": transcript_ref.trim(),
+    });
+    post_json(address, aerie_hub::handoffs::PATH, &body).await?;
+    handoffs(address, task).await
+}
+
+/// The records and events one handoff answer holds.
+fn handoff_board_in(body: &serde_json::Value) -> HandoffBoard {
+    let handoffs = body["handoffs"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| HandoffInfo {
+                    from: row["from"].as_str().unwrap_or_default().to_owned(),
+                    to: row["to"].as_str().unwrap_or_default().to_owned(),
+                    scope: row["scope"].as_str().unwrap_or_default().to_owned(),
+                    next_action: row["next_action"].as_str().unwrap_or_default().to_owned(),
+                    transcript_ref: row["transcript_ref"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    created_at: row["created_at"].as_i64().unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let timeline = body["timeline"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| HandoffEventInfo {
+                    at: row["at"].as_i64().unwrap_or(0),
+                    kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+                    detail: row["detail"].as_str().unwrap_or_default().to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    HandoffBoard { handoffs, timeline }
+}
+
 /// One deferred task as the window draws it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DeferredInfo {
@@ -6017,6 +6152,31 @@ mod provider_grant_tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn handoffs_read_the_record_and_the_timeline_in_order() {
+        let body = serde_json::json!({
+            "handoffs": [{
+                "from": "planner",
+                "to": "builder",
+                "scope": "the 1.0 branch",
+                "next_action": "sign the tag",
+                "transcript_ref": "conversation-1",
+                "created_at": 20
+            }],
+            "timeline": [
+                {"at": 10, "kind": "created", "detail": "ship the release [normal]"},
+                {"at": 20, "kind": "handoff", "detail": "planner → builder"},
+                {"at": 30, "kind": "state", "detail": "now assigned · owner builder"}
+            ]
+        });
+        let board = handoff_board_in(&body);
+        assert_eq!(board.handoffs.len(), 1);
+        assert_eq!(board.handoffs[0].next_action, "sign the tag");
+        assert_eq!(board.timeline.len(), 3);
+        assert_eq!(board.timeline[0].kind, "created");
+        assert!(handoff_board_in(&serde_json::json!({})).timeline.is_empty());
     }
 
     #[test]

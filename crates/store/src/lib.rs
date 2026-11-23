@@ -49,6 +49,7 @@ pub mod families;
 pub mod federation;
 pub mod fleet;
 pub mod grants;
+pub mod handoffs;
 pub mod holdout;
 pub mod hub_keys;
 pub mod jobs;
