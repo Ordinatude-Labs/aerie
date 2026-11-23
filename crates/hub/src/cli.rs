@@ -2193,6 +2193,16 @@ pub enum LabAction {
         #[arg(long)]
         owner: String,
     },
+    /// Retire one resource. The row and its evidence stay; the lock refuses nothing more.
+    Retire {
+        /// The resource name.
+        name: String,
+    },
+    /// Bring a retired or maintenance resource back to ready.
+    Restore {
+        /// The resource name.
+        name: String,
+    },
     /// Print one resource, or the whole lab, with each lock's state.
     Status {
         /// The resource name; absent prints every resource.
@@ -11847,6 +11857,42 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
                 tracing::info!(resource = %name, "no lab lock was set");
                 println!("no lock was set on {name}");
             }
+            Ok(())
+        }
+        LabAction::Retire { name } => {
+            let changed = aerie_store::lab::set_status(pool, &name, "retired").await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "lab.retired",
+                &json!({"resource": name, "changed": changed}),
+            )
+            .await?;
+            println!(
+                "{name}\t{}",
+                if changed {
+                    "retired"
+                } else {
+                    "already retired"
+                }
+            );
+            Ok(())
+        }
+        LabAction::Restore { name } => {
+            let changed = aerie_store::lab::set_status(pool, &name, "ready").await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "lab.restored",
+                &json!({"resource": name, "changed": changed}),
+            )
+            .await?;
+            println!(
+                "{name}\t{}",
+                if changed { "ready" } else { "already ready" }
+            );
             Ok(())
         }
         LabAction::Status { name, json } => {

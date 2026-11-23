@@ -61,6 +61,12 @@ holder releases it, and the refusal says so by name.
 `busy`: who is using a resource and until when is the lock, and a second place to say "in use" is a
 second answer that drifts. A resource that is `maintenance` or `retired` is not booked.
 
+**A resource leaves the lab by being retired.** `aerie-hub lab retire <name>`, the panel's retire
+button, or `POST /lab {"action":"retire"}` sets the status; the row and its evidence stay, and the
+lock refuses nothing more. A live lock must be released first, because a resource somebody is using
+is not one a second person can take out from under them. `lab restore` returns it to `ready`. This
+is a status change on the inventory row: it never deletes the machine or its files.
+
 ## The snapshot honesty
 
 §7.15 says "Snapshot and restore are `R3`". This build has no hypervisor, no VM API, and no snapshot
@@ -69,7 +75,8 @@ store, so:
 - `snapshot_baseline` is a **recorded value** — a commit id, an image digest, a config hash a person
   typed. It is there so two people compare the same starting point. **Nothing in Aerie restores it.**
 - no tool in this build **deletes a VM, a snapshot, or another user's files**. The default is not
-  "denied by policy"; it is "there is no such tool to call".
+  "denied by policy"; it is "there is no such tool to call". Retiring a lab resource is a status on
+  the inventory row, not a delete: the hypervisor, if there is one, still holds the machine.
 - R3 is where a snapshot or restore tool would sit when one exists: a tool that can destroy a
   machine's state is exactly the class that needs a card, an approval, and a hash the person saw.
   When such a tool exists it belongs beside the installer tools and behind the same gate, and this

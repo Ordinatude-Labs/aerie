@@ -6373,6 +6373,7 @@ fn paint_lab(window: &AppWindow, lab: &hub::LabInfo) {
             }
             .into(),
             enforced: resource.enforced,
+            retired: resource.status == "retired",
         })
         .collect();
     window.set_lab_on(lab.on);
@@ -6456,12 +6457,21 @@ fn wire_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         }
     });
     window.on_lab_unlock({
-        let report = report;
+        let report = report.clone();
         move |name, owner| {
             report(serde_json::json!({
                 "action": "unlock",
                 "name": name.to_string(),
                 "owner": owner.to_string(),
+            }));
+        }
+    });
+    window.on_lab_set_status({
+        let report = report;
+        move |name, status| {
+            report(serde_json::json!({
+                "action": if status.as_str() == "retired" { "retire" } else { "restore" },
+                "name": name.to_string(),
             }));
         }
     });
