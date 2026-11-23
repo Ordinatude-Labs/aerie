@@ -283,6 +283,7 @@ four routes exist for it:
 | `/federation/provider` | `POST` | A paired peer, with a grant token | One forwarded model call under a peer grant (ADR 0050); no tools, no streaming, and the provider's credential never leaves this hub |
 | `/providers` | `GET`, `POST` | Loopback only | The installation's model providers: what is stored, and one save that seals a key, moves an endpoint, fixes a model list, or turns a provider off (ADR 0037) |
 | `/providers/grants` | `GET`, `POST` | Loopback only | The owner's provider grants with their caps, expiry, and usage, and one change: `grant` (provider, team or member, models, purposes, caps, days) or `revoke` |
+| `/connectors` | `GET`, `POST` | Loopback only | The connectors and the deny list, and one add, assign, or deny |
 | `/handoffs` | `GET`, `POST` | Loopback only | One task's handoff records and timeline (`?task=`), and one record that moves the task to the receiving bot |
 | `/window/deferred` | `GET`, `POST` | Loopback only | The deferred queue, and one enqueue, promote, cancel, or remove; a promotion runs the task now under its own ceiling |
 | `/window/memory` | `GET`, `POST` | Loopback only | The live memory entries (a `text` query filters), and one add, pin, unpin, edit, or forget |
