@@ -52,13 +52,16 @@ command, and offering it there would be a row that cannot run as a schedule.
 
 ## What this slice does not build
 
-- **No add/edit form in the window.** Routines are created with `aerie-hub routine add`; the panel
-  pauses, resumes, and runs them. A form is a later slice, not a claim made here.
+- **No edit form in the window.** A routine is created with the panel's add form or `aerie-hub
+  routine add`; the panel pauses, resumes, and runs it. Changing a routine after it exists is still
+  the command line's job.
 - **No `run` or `run_host` in a read-only routine.** A command is read-only or not per command, and this
   build has no way to show that a particular argv writes. A routine that needs a command declares a
   write, and then goes through the gate like any other turn.
-- **No per-routine conversation transcript.** A run stores its result, its calls, its tokens, and its
-  cost. It does not create a `conversations` row: the run record is the record.
+- **A run has its own conversation.** The prompt and the answer (or the failure) are written to a
+  conversation titled `Routine · <name> · run <id>`, owned by the routine's owner, and the run row
+  carries its identifier. The run record is still the authority on tokens, cost, and calls; the
+  conversation is the readable copy and is listed with the person's other conversations.
 - **No catch-up.** A window passed while the hub was down is skipped by default; `run_once` fires it
   late, once, without backfilling the windows before it.
 - **No automated test for the Slint binding** (see the table above).

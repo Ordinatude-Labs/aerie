@@ -127,11 +127,13 @@ pub struct Run {
     pub result: String,
     /// Why a failed run failed.
     pub error: String,
+    /// The conversation the run wrote, or `None` when it has none.
+    pub conversation_id: Option<String>,
 }
 
 /// The columns a [`Run`] is built from.
 const RUN_COLUMNS: &str = "id, routine_id, idempotency_key, planned_at, started_at, ended_at, \
-     state, tokens, cost_micros, actions, result, error";
+     state, tokens, cost_micros, actions, result, error, conversation_id";
 
 /// The states a run may be in. `skipped` is written when a window was passed over; a run that
 /// started and never ended stays `running`, which is a fact a reader can act on.
@@ -180,6 +182,7 @@ fn row_to_run(row: &sqlx::any::AnyRow) -> Result<Run> {
         actions: row.try_get("actions")?,
         result: row.try_get("result")?,
         error: row.try_get("error")?,
+        conversation_id: row.try_get("conversation_id")?,
     })
 }
 
@@ -550,6 +553,8 @@ pub struct Ending<'a> {
     pub result: &'a str,
     /// Why a failed run failed.
     pub error: &'a str,
+    /// The conversation the run wrote, or empty when it could not create one.
+    pub conversation_id: &'a str,
     /// When it ended, in Unix seconds.
     pub now: i64,
 }
@@ -570,7 +575,7 @@ pub async fn finish_run(pool: &AnyPool, id: &str, ending: &Ending<'_>) -> Result
     }
     sqlx::query(
         "UPDATE routine_runs SET state = $1, tokens = $2, cost_micros = $3, actions = $4, \
-         result = $5, error = $6, ended_at = $7 WHERE id = $8",
+         result = $5, error = $6, ended_at = $7, conversation_id = $8 WHERE id = $9",
     )
     .bind(ending.state)
     .bind(ending.tokens)
@@ -579,6 +584,7 @@ pub async fn finish_run(pool: &AnyPool, id: &str, ending: &Ending<'_>) -> Result
     .bind(ending.result)
     .bind(ending.error)
     .bind(ending.now)
+    .bind(ending.conversation_id)
     .bind(id)
     .execute(pool)
     .await?;
@@ -768,6 +774,7 @@ mod tests {
                 actions: r#"[{"tool":"read_file","decision":"allowed"}]"#,
                 result: "Nothing to report",
                 error: "",
+                conversation_id: "conversation-1",
                 now: 20,
             },
         )
