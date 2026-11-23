@@ -290,6 +290,22 @@ export struct BoardRow {
     kind: string,
 }
 
+// One connector: the one host it may reach, its scope, and whether either credential is set. The
+// credential value never reaches this struct.
+export struct ConnectorRow {
+    name: string,
+    detail: string,
+    terms: string,
+    enabled: bool,
+}
+
+// One denied target: a host, path, organization, project, repository, or mailbox.
+export struct DenyRow {
+    kind: string,
+    value: string,
+    note: string,
+}
+
 // One event in a task's timeline: its making, a move, a handoff, or its state now.
 export struct TimelineRow {
     when: string,
@@ -2086,6 +2102,37 @@ export component AppWindow inherits Window {
         blockers: string,
     );
 
+    // Connectors: the external systems a bot may reach, the deny list, and the one assignment that
+    // is the authority. A role never grants a connector; this page sets the row.
+    in-out property <[ConnectorRow]> connector-rows: [];
+    in-out property <[DenyRow]> connector-deny-rows: [];
+    in-out property <[string]> connector-scopes: [];
+    in-out property <int> connector-scope-index: 1;
+    in-out property <string> connector-name: "";
+    in-out property <string> connector-host: "";
+    in-out property <string> connector-port: "443";
+    in-out property <string> connector-path: "/";
+    in-out property <string> connector-template: "/";
+    in-out property <string> connector-scope-id: "";
+    in-out property <string> connector-assign-name: "";
+    in-out property <string> connector-assign-bot: "";
+    in-out property <bool> connector-assign-write: false;
+    in-out property <string> connector-deny-kind: "host";
+    in-out property <string> connector-deny-value: "";
+    in-out property <string> connector-deny-note: "";
+    in-out property <string> connectors-message: "";
+    callback connector-add(
+        name: string,
+        scope-kind: string,
+        scope-id: string,
+        host: string,
+        port: string,
+        path: string,
+        template: string,
+    );
+    callback connector-assign(connector: string, bot: string, write: bool);
+    callback connector-deny(kind: string, value: string, note: string);
+
     // The deferred queue: light work waiting for a cheap route. Promote is the person saying the
     // answer is wanted now; the task's own cost ceiling still applies.
     in-out property <[DeferredRow]> deferred-rows: [];
@@ -3103,6 +3150,183 @@ export component AppWindow inherits Window {
                                     }
                                     if root.deferred-message != "" : Text {
                                         text: root.deferred-message;
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                SettingsCard {
+                                    title: "Connectors";
+                                    detail: "One host, one port, a path template, and a scope. The deny list is checked before the allowlist, and a write is carded besides. A role is a label; the assignment below is the authority.";
+                                    for connector in root.connector-rows : Rectangle {
+                                        border-radius: 8px;
+                                        background: #111722;
+                                        border-width: 1px;
+                                        border-color: connector.enabled ? #26303d : #3a2a2a;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 3px;
+                                            Text {
+                                                text: connector.name + " · " + connector.detail;
+                                                color: #eef3fb;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: connector.terms;
+                                                color: #7d8a9c;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    if root.connector-rows.length == 0 : Text {
+                                        text: "No connector yet. A bot reaches an external system only through a row added here.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    for denied in root.connector-deny-rows : Text {
+                                        text: "denied · " + denied.kind + " " + denied.value + " · " + denied.note;
+                                        color: #e8b4b4;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.connector-name;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "name";
+                                        }
+                                        LineEdit {
+                                            text <=> root.connector-host;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "host";
+                                        }
+                                        LineEdit {
+                                            text <=> root.connector-port;
+                                            min-height: root.field-height;
+                                            width: 70px;
+                                            placeholder-text: "port";
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        ComboBox {
+                                            model: root.connector-scopes;
+                                            current-index <=> root.connector-scope-index;
+                                            width: 140px;
+                                        }
+                                        LineEdit {
+                                            text <=> root.connector-scope-id;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "scope name";
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.connector-path;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "allowed path prefix";
+                                        }
+                                        LineEdit {
+                                            text <=> root.connector-template;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 2;
+                                            placeholder-text: "path template, {name} placeholders";
+                                        }
+                                    }
+                                    PrimaryButton {
+                                        text: "Add connector";
+                                        enabled: root.connector-name != ""
+                                            && root.connector-host != ""
+                                            && root.connector-scope-id != ""
+                                            && root.connector-scope-index < root.connector-scopes.length;
+                                        clicked => {
+                                            root.connector-add(
+                                                root.connector-name,
+                                                root.connector-scopes[root.connector-scope-index],
+                                                root.connector-scope-id,
+                                                root.connector-host,
+                                                root.connector-port,
+                                                root.connector-path,
+                                                root.connector-template,
+                                            );
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.connector-assign-name;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "connector";
+                                        }
+                                        LineEdit {
+                                            text <=> root.connector-assign-bot;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "bot";
+                                        }
+                                        CheckBox {
+                                            text: "write";
+                                            checked: root.connector-assign-write;
+                                            toggled => { root.connector-assign-write = self.checked; }
+                                        }
+                                        Button {
+                                            text: "Assign";
+                                            enabled: root.connector-assign-name != "" && root.connector-assign-bot != "";
+                                            clicked => {
+                                                root.connector-assign(
+                                                    root.connector-assign-name,
+                                                    root.connector-assign-bot,
+                                                    root.connector-assign-write,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.connector-deny-kind;
+                                            min-height: root.field-height;
+                                            width: 120px;
+                                            placeholder-text: "kind";
+                                        }
+                                        LineEdit {
+                                            text <=> root.connector-deny-value;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "value";
+                                        }
+                                        LineEdit {
+                                            text <=> root.connector-deny-note;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "why";
+                                        }
+                                        Button {
+                                            text: "Deny";
+                                            enabled: root.connector-deny-kind != "" && root.connector-deny-value != "";
+                                            clicked => {
+                                                root.connector-deny(
+                                                    root.connector-deny-kind,
+                                                    root.connector-deny-value,
+                                                    root.connector-deny-note,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if root.connectors-message != "" : Text {
+                                        text: root.connectors-message;
                                         color: #a3adbb;
                                         font-size: 12px;
                                         wrap: word-wrap;
