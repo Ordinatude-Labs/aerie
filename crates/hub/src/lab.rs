@@ -153,7 +153,7 @@ fn evidence_view(evidence: &aerie_store::lab::Evidence) -> serde_json::Value {
 /// One write, as the window sends it.
 #[derive(Debug, Default, serde::Deserialize)]
 struct Request {
-    /// `add`, `lock`, `unlock`, or `evidence`.
+    /// `add`, `lock`, `unlock`, `retire`, `restore`, or `evidence`.
     #[serde(default)]
     action: String,
     #[serde(default)]
@@ -219,6 +219,12 @@ async fn write(pool: &AnyPool, request: &Request) -> Result<()> {
         "unlock" => {
             aerie_store::lab::unlock(pool, &request.name, &request.owner).await?;
         }
+        "retire" => {
+            aerie_store::lab::set_status(pool, &request.name, "retired").await?;
+        }
+        "restore" => {
+            aerie_store::lab::set_status(pool, &request.name, "ready").await?;
+        }
         "evidence" => {
             aerie_store::lab::record_evidence(
                 pool,
@@ -234,7 +240,7 @@ async fn write(pool: &AnyPool, request: &Request) -> Result<()> {
         }
         other => {
             return Err(AerieError::Invalid(format!(
-                "{other:?} is not a lab action; the actions are add, lock, unlock, and evidence"
+                "{other:?} is not a lab action; use add, lock, unlock, retire, restore, or evidence"
             )));
         }
     }

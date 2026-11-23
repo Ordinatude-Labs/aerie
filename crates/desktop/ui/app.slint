@@ -297,6 +297,7 @@ export struct LabRow {
     detail: string,
     lock: string,
     enforced: bool,
+    retired: bool,
 }
 
 // One file in the squad's shared workspace: its path, its newest version, the bot that wrote it, and
@@ -1932,6 +1933,7 @@ export component AppWindow inherits Window {
     callback lab-add(name: string, kind: string, owner: string, access: string);
     callback lab-lock(name: string, owner: string);
     callback lab-unlock(name: string, owner: string);
+    callback lab-set-status(name: string, status: string);
     // The squad's shared workspace, bound by the profile's `workspace` toggle. The window names a
     // file and a version; the hub answers the text, the diff, and every version, newest first.
     in-out property <bool> shared-on: false;
@@ -5643,13 +5645,21 @@ export component AppWindow inherits Window {
                                                     overflow: elide;
                                                 }
                                             }
-                                            if resource.lock == "unlocked" : Button {
+                                            if !resource.retired && resource.lock == "unlocked" : Button {
                                                 text: "lock";
                                                 clicked => { root.lab-lock(resource.name, root.lab-owner); }
                                             }
-                                            if resource.lock != "unlocked" : Button {
+                                            if !resource.retired && resource.lock != "unlocked" : Button {
                                                 text: "release";
                                                 clicked => { root.lab-unlock(resource.name, root.lab-owner); }
+                                            }
+                                            if resource.retired : Button {
+                                                text: "restore";
+                                                clicked => { root.lab-set-status(resource.name, "ready"); }
+                                            }
+                                            if !resource.retired : Button {
+                                                text: "retire";
+                                                clicked => { root.lab-set-status(resource.name, "retired"); }
                                             }
                                         }
                                     }

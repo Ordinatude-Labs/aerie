@@ -708,6 +708,38 @@ pub async fn lock_state(pool: &AnyPool, id: &str, now: i64) -> Result<LockState>
     })
 }
 
+/// Changes one resource's status, and returns whether a row changed.
+///
+/// Retiring is how a resource leaves the lab: the row stays, its evidence stays, and its lock refuses
+/// nothing more. A live lock is refused first, because a resource somebody is using is not one a
+/// second person can take out from under them. `ready` brings a retired or maintenance resource back.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a status the lab does not take or a live lock on retirement,
+/// [`AerieError::NotFound`] when no resource has that name, and [`AerieError::Storage`] when the
+/// write fails.
+pub async fn set_status(pool: &AnyPool, name: &str, status: &str) -> Result<bool> {
+    let status = parse_status(status)?;
+    let resource = get(pool, name).await?;
+    if status == "retired" && lock_state(pool, &resource.id, now_unix()).await?.is_live() {
+        return Err(AerieError::Invalid(format!(
+            "resource {} is locked; release the lock before retiring it",
+            resource.name
+        )));
+    }
+    let changed = sqlx::query(
+        "UPDATE lab_resources SET status = $2, updated_at = $3 WHERE id = $1 AND status <> $2",
+    )
+    .bind(&resource.id)
+    .bind(status)
+    .bind(now_unix())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(changed > 0)
+}
+
 /// Takes the lock on one resource, or says who has it.
 ///
 /// A resource that is `retired` or `maintenance` is not booked. A resource that is a machine but
@@ -1442,5 +1474,39 @@ mod tests {
         );
         // The evidence the operator meant to leave is named, not the value.
         assert!(!error.message().contains("hunter2"));
+    }
+    #[tokio::test]
+    async fn retiring_a_resource_keeps_its_row_and_waits_for_a_live_lock() {
+        let pool = pool().await;
+        machine(&pool, "m1").await;
+        add(
+            &pool,
+            &NewResource {
+                kind: "test_vm",
+                name: "vm-9",
+                owner: "alice",
+                access_path: "ssh vm-9.lab",
+                machine_id: "m1",
+                ..NewResource::default()
+            },
+        )
+        .await
+        .unwrap();
+        lock(&pool, "vm-9", "alice", 600).await.unwrap();
+        let refused = set_status(&pool, "vm-9", "retired").await.unwrap_err();
+        assert!(
+            refused.message().contains("locked"),
+            "{}",
+            refused.message()
+        );
+        unlock(&pool, "vm-9", "alice").await.unwrap();
+        assert!(set_status(&pool, "vm-9", "retired").await.unwrap());
+        assert_eq!(get(&pool, "vm-9").await.unwrap().status, "retired");
+        assert!(!set_status(&pool, "vm-9", "retired").await.unwrap());
+        let refused = lock(&pool, "vm-9", "alice", 600).await.unwrap_err();
+        assert!(refused.message().contains("retired"));
+        // Restoring makes it bookable again, and the row is the same one.
+        assert!(set_status(&pool, "vm-9", "ready").await.unwrap());
+        assert!(lock(&pool, "vm-9", "bob", 60).await.is_ok());
     }
 }
