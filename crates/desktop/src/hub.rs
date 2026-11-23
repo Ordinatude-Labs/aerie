@@ -5034,6 +5034,205 @@ fn access_requests_in(body: &serde_json::Value) -> Vec<AccessRequestInfo> {
         .unwrap_or_default()
 }
 
+/// One connector as the window draws it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ConnectorInfo {
+    /// The name a tool argument uses.
+    pub name: String,
+    /// The adapter kind.
+    pub kind: String,
+    /// What it is scoped to.
+    pub scope_kind: String,
+    /// The name of that scope.
+    pub scope_id: String,
+    /// The one host.
+    pub host: String,
+    /// The one port.
+    pub port: u16,
+    /// The path prefixes it may reach.
+    pub path_prefixes: Vec<String>,
+    /// The path template.
+    pub template: String,
+    /// Whether a read credential is set.
+    pub read_credential: bool,
+    /// Whether a write credential is set.
+    pub write_credential: bool,
+    /// Whether it may reach a private address.
+    pub allow_private: bool,
+    /// Whether a delete may run through it.
+    pub allow_delete: bool,
+    /// Writes allowed per window.
+    pub rate_limit: i64,
+    /// The window, in seconds.
+    pub rate_window: i64,
+    /// Whether it may be used at all.
+    pub enabled: bool,
+}
+
+/// One deny-list row.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DenyInfo {
+    /// `host`, `path`, `organization`, `project`, `repository`, or `mailbox`.
+    pub kind: String,
+    /// The value.
+    pub value: String,
+    /// Why it is denied.
+    pub note: String,
+}
+
+/// The connectors, the deny list, and the scopes a form offers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ConnectorBoard {
+    /// Every connector.
+    pub connectors: Vec<ConnectorInfo>,
+    /// Every denied value.
+    pub denies: Vec<DenyInfo>,
+    /// The scope kinds.
+    pub scopes: Vec<String>,
+}
+
+/// Reads the connectors and the deny list.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn connectors(address: &str) -> Result<ConnectorBoard> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::connectors::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the connectors: {e}")))?;
+    Ok(connector_board_in(&parsed))
+}
+
+/// Adds one connector, and returns the board as it then stands.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when a field is missing or the hub refuses.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_connector(
+    address: &str,
+    name: &str,
+    scope_kind: &str,
+    scope_id: &str,
+    host: &str,
+    port: &str,
+    path: &str,
+    template: &str,
+) -> Result<ConnectorBoard> {
+    let port = port
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| aerie_core::AerieError::Invalid(format!("{:?} is not a port", port.trim())))?;
+    let body = serde_json::json!({
+        "action": "add",
+        "name": name.trim(),
+        "scope_kind": scope_kind.trim(),
+        "scope_id": scope_id.trim(),
+        "host": host.trim(),
+        "port": port,
+        "path_prefixes": [path.trim()],
+        "template": template.trim(),
+        "rate_limit": 30,
+        "rate_window": 60,
+    });
+    post_json(address, aerie_hub::connectors::PATH, &body).await?;
+    connectors(address).await
+}
+
+/// Assigns one bot to one connector, and returns the board as it then stands.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses.
+pub async fn assign_connector(
+    address: &str,
+    connector: &str,
+    bot: &str,
+    write: bool,
+) -> Result<ConnectorBoard> {
+    let body = serde_json::json!({
+        "action": "assign",
+        "connector": connector.trim(),
+        "bot": bot.trim(),
+        "write": write,
+    });
+    post_json(address, aerie_hub::connectors::PATH, &body).await?;
+    connectors(address).await
+}
+
+/// Adds one deny-list value, and returns the board as it then stands.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses the kind or the value.
+pub async fn deny_connector(
+    address: &str,
+    kind: &str,
+    value: &str,
+    note: &str,
+) -> Result<ConnectorBoard> {
+    let body = serde_json::json!({
+        "action": "deny",
+        "kind": kind.trim(),
+        "value": value.trim(),
+        "note": note.trim(),
+    });
+    post_json(address, aerie_hub::connectors::PATH, &body).await?;
+    connectors(address).await
+}
+
+/// The connectors one answer holds.
+fn connector_board_in(body: &serde_json::Value) -> ConnectorBoard {
+    let connectors = body["connectors"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| ConnectorInfo {
+                    name: row["name"].as_str().unwrap_or_default().to_owned(),
+                    kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+                    scope_kind: row["scope_kind"].as_str().unwrap_or_default().to_owned(),
+                    scope_id: row["scope_id"].as_str().unwrap_or_default().to_owned(),
+                    host: row["host"].as_str().unwrap_or_default().to_owned(),
+                    port: u16::try_from(row["port"].as_u64().unwrap_or_default())
+                        .unwrap_or_default(),
+                    path_prefixes: strings(&row["path_prefixes"]),
+                    template: row["template"].as_str().unwrap_or_default().to_owned(),
+                    read_credential: row["read_credential"].as_bool().unwrap_or(false),
+                    write_credential: row["write_credential"].as_bool().unwrap_or(false),
+                    allow_private: row["allow_private"].as_bool().unwrap_or(false),
+                    allow_delete: row["allow_delete"].as_bool().unwrap_or(false),
+                    rate_limit: row["rate_limit"].as_i64().unwrap_or(0),
+                    rate_window: row["rate_window"].as_i64().unwrap_or(0),
+                    enabled: row["enabled"].as_bool().unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let denies = body["denies"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| DenyInfo {
+                    kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+                    value: row["value"].as_str().unwrap_or_default().to_owned(),
+                    note: row["note"].as_str().unwrap_or_default().to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ConnectorBoard {
+        connectors,
+        denies,
+        scopes: strings(&body["scopes"]),
+    }
+}
+
 /// One event in a task's timeline.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HandoffEventInfo {
@@ -6151,6 +6350,45 @@ mod provider_grant_tests {
                 "aerie": {"collaboration": {"request": ""}}
             }))
             .is_none()
+        );
+    }
+
+    #[test]
+    fn connectors_read_their_scope_credentials_and_the_deny_list() {
+        let body = serde_json::json!({
+            "connectors": [{
+                "name": "github",
+                "kind": "rest",
+                "scope_kind": "project",
+                "scope_id": "aerie",
+                "host": "api.github.com",
+                "port": 443,
+                "path_prefixes": ["/repos"],
+                "template": "/repos/{owner}/{repo}/issues",
+                "read_credential": true,
+                "write_credential": false,
+                "allow_private": false,
+                "allow_delete": false,
+                "rate_limit": 30,
+                "rate_window": 60,
+                "enabled": true
+            }],
+            "denies": [{"kind": "host", "value": "evil.example", "note": "out of scope"}],
+            "scopes": ["environment", "project"]
+        });
+        let board = connector_board_in(&body);
+        assert_eq!(board.connectors.len(), 1);
+        assert_eq!(board.connectors[0].port, 443);
+        assert!(board.connectors[0].read_credential);
+        assert_eq!(board.denies[0].value, "evil.example");
+        assert_eq!(
+            board.scopes,
+            vec!["environment".to_owned(), "project".to_owned()]
+        );
+        assert!(
+            connector_board_in(&serde_json::json!({}))
+                .connectors
+                .is_empty()
         );
     }
 

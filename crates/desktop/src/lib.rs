@@ -2861,6 +2861,7 @@ fn wire_workspace(
     wire_workspace_reviews(window, slot);
     wire_workspace_memory(window, slot);
     wire_workspace_deferred(window, slot);
+    wire_workspace_connectors(window, slot);
     wire_workspace_team_audit(window, slot);
 }
 
@@ -3035,6 +3036,209 @@ fn wire_workspace_access_requests(window: &AppWindow, slot: &Arc<Mutex<Embedded>
                 });
             });
         }
+    });
+}
+
+/// Draws the connectors, the deny list, and the scopes the form offers.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_connectors(window: &AppWindow, board: &hub::ConnectorBoard) {
+    let rows: Vec<ConnectorRow> = board
+        .connectors
+        .iter()
+        .map(|connector| ConnectorRow {
+            name: connector.name.clone().into(),
+            detail: format!(
+                "{}:{} · {} {}",
+                connector.host, connector.port, connector.scope_kind, connector.scope_id
+            )
+            .into(),
+            terms: format!(
+                "{} · read credential {} · write credential {} · private {} · delete {} · {} writes/{}s",
+                connector.kind,
+                yes_no(connector.read_credential),
+                yes_no(connector.write_credential),
+                yes_no(connector.allow_private),
+                yes_no(connector.allow_delete),
+                connector.rate_limit,
+                connector.rate_window
+            )
+            .into(),
+            enabled: connector.enabled,
+        })
+        .collect();
+    let denies: Vec<DenyRow> = board
+        .denies
+        .iter()
+        .map(|denied| DenyRow {
+            kind: denied.kind.clone().into(),
+            value: denied.value.clone().into(),
+            note: denied.note.clone().into(),
+        })
+        .collect();
+    window.set_connector_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_connector_deny_rows(slint::ModelRc::new(slint::VecModel::from(denies)));
+    window.set_connector_scopes(slint::ModelRc::new(slint::VecModel::from(
+        board
+            .scopes
+            .iter()
+            .map(|scope| slint::SharedString::from(scope.clone()))
+            .collect::<Vec<_>>(),
+    )));
+    if window.get_connector_scope_index() as usize >= board.scopes.len() {
+        window.set_connector_scope_index(0);
+    }
+    window.set_connectors_message(slint::SharedString::default());
+}
+
+/// "yes" or "no", for a sentence about a flag.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+/// One connector change, owned so it can cross to a worker thread.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+enum ConnectorChange {
+    Add {
+        name: String,
+        scope_kind: String,
+        scope_id: String,
+        host: String,
+        port: String,
+        path: String,
+        template: String,
+    },
+    Assign {
+        connector: String,
+        bot: String,
+        write: bool,
+    },
+    Deny {
+        kind: String,
+        value: String,
+        note: String,
+    },
+}
+
+/// Wires the connector card: one add, one assignment, one denial.
+#[allow(unused_variables)]
+fn wire_workspace_connectors(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_connector_add({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        #[allow(clippy::too_many_arguments)]
+        move |name, scope_kind, scope_id, host, port, path, template| {
+            run_connector_change(
+                &weak,
+                &slot,
+                ConnectorChange::Add {
+                    name: name.to_string(),
+                    scope_kind: scope_kind.to_string(),
+                    scope_id: scope_id.to_string(),
+                    host: host.to_string(),
+                    port: port.to_string(),
+                    path: path.to_string(),
+                    template: template.to_string(),
+                },
+            );
+        }
+    });
+    window.on_connector_assign({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |connector, bot, write| {
+            run_connector_change(
+                &weak,
+                &slot,
+                ConnectorChange::Assign {
+                    connector: connector.to_string(),
+                    bot: bot.to_string(),
+                    write,
+                },
+            );
+        }
+    });
+    window.on_connector_deny({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |kind, value, note| {
+            run_connector_change(
+                &weak,
+                &slot,
+                ConnectorChange::Deny {
+                    kind: kind.to_string(),
+                    value: value.to_string(),
+                    note: note.to_string(),
+                },
+            );
+        }
+    });
+}
+
+/// Runs one connector change on a worker thread and paints the board.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn run_connector_change(
+    weak: &slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    change: ConnectorChange,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    window.set_connectors_message("Saving…".into());
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let outcome = block_on(async {
+            match change {
+                ConnectorChange::Add {
+                    name,
+                    scope_kind,
+                    scope_id,
+                    host,
+                    port,
+                    path,
+                    template,
+                } => {
+                    hub::add_connector(
+                        &address,
+                        &name,
+                        &scope_kind,
+                        &scope_id,
+                        &host,
+                        &port,
+                        &path,
+                        &template,
+                    )
+                    .await
+                }
+                ConnectorChange::Assign {
+                    connector,
+                    bot,
+                    write,
+                } => hub::assign_connector(&address, &connector, &bot, write).await,
+                ConnectorChange::Deny { kind, value, note } => {
+                    hub::deny_connector(&address, &kind, &value, &note).await
+                }
+            }
+        });
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(board) => {
+                    paint_connectors(&window, &board);
+                    window.set_connectors_message(
+                        "Saved. A bot reaches it through its assignment.".into(),
+                    );
+                }
+                Err(error) => window.set_connectors_message(error.message().into()),
+            }
+        });
     });
 }
 
@@ -3772,6 +3976,7 @@ struct SettingsReads {
     reviews: std::result::Result<Vec<hub::ReviewAssignmentInfo>, aerie_core::AerieError>,
     memory: std::result::Result<hub::MemoryBoard, aerie_core::AerieError>,
     deferred: std::result::Result<hub::DeferredBoard, aerie_core::AerieError>,
+    connectors: std::result::Result<hub::ConnectorBoard, aerie_core::AerieError>,
     grants: std::result::Result<Vec<hub::GrantInfo>, aerie_core::AerieError>,
     meta:
         std::result::Result<(Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>), aerie_core::AerieError>,
@@ -3806,6 +4011,8 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
     let memory = block_on(hub::memories(address, ""));
     // The deferred queue: what light work is waiting, and what it produced.
     let deferred = block_on(hub::deferred(address));
+    // The connectors and the deny list: the row a bot reaches an external system through.
+    let connectors = block_on(hub::connectors(address));
     // The checklist is its own read because it names the key method and the chain, and one failing
     // check must not blank the fleet facts beside it.
     let checklist = block_on(hub::window_view(address, "checklist"));
@@ -3845,11 +4052,24 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
         reviews,
         memory,
         deferred,
+        connectors,
         grants,
         meta,
         packs,
         management,
         keys,
+    }
+}
+
+/// Puts the connector read on the window: the rows, or the hub's sentence.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn apply_connectors(
+    window: &AppWindow,
+    connectors: std::result::Result<hub::ConnectorBoard, aerie_core::AerieError>,
+) {
+    match connectors {
+        Ok(board) => paint_connectors(window, &board),
+        Err(error) => window.set_connectors_message(error.message().into()),
     }
 }
 
@@ -3922,6 +4142,7 @@ fn apply_settings_reads(
         Ok(board) => paint_deferred(window, &board),
         Err(error) => window.set_deferred_message(error.message().into()),
     }
+    apply_connectors(window, reads.connectors);
     match reads.teams {
         Ok(list) => {
             // The list is kept, so choosing a team is a redraw and not a second read of the same
