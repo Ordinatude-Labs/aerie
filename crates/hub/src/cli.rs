@@ -11930,6 +11930,8 @@ async fn run_connector(pool: &sqlx::AnyPool, action: ConnectorAction) -> Result<
                 rate_limit,
                 rate_window,
             } = *args;
+            // A schema with a typo is a sentence here, not a failed request later.
+            crate::connector::validate_schema(&schema)?;
             let prefixes = path_prefixes.join("\n");
             let connector = aerie_store::connectors::add(
                 pool,
