@@ -495,6 +495,15 @@ pub enum Command {
         #[command(subcommand)]
         action: RoutineAction,
     },
+    /// Connector commands: the external systems a bot may reach, its assignments, and the deny list.
+    ///
+    /// A connector is one host, one port, a path template, and a scope. Nothing here sends a request:
+    /// the tools do, through the same row, after the allowlist, the scope, and the gate.
+    Connector {
+        /// The connector action.
+        #[command(subcommand)]
+        action: ConnectorAction,
+    },
     /// Handoff commands: the structured record one bot leaves another, and a task's timeline.
     Handoff {
         /// The handoff action.
@@ -2167,6 +2176,86 @@ pub enum RoutineAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Connector actions.
+#[derive(Debug, Subcommand)]
+pub enum ConnectorAction {
+    /// Add one connector. Nothing here sends a request; the tools do, through this row.
+    Add(Box<ConnectorAdd>),
+    /// List the connectors, and the deny list.
+    List {
+        /// Print one JSON object per connector and one per denied value, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Assign a bot read or write access to one connector.
+    Assign {
+        /// The connector name.
+        connector: String,
+        /// The bot name.
+        #[arg(long)]
+        bot: String,
+        /// Allow a write. Without it the assignment is read-only.
+        #[arg(long)]
+        write: bool,
+    },
+    /// Add one value to the deny list. A denied target is refused before any call.
+    Deny {
+        /// `host`, `path`, `organization`, `project`, `repository`, or `mailbox`.
+        kind: String,
+        /// The value, compared case-insensitively.
+        value: String,
+        /// Why, as a sentence a refusal can carry.
+        #[arg(long, default_value = "denied by an operator")]
+        note: String,
+    },
+}
+
+/// The fields of `connector add`.
+#[derive(Debug, clap::Args)]
+pub struct ConnectorAdd {
+    /// The name a tool argument uses: lowercase letters, digits, `-`, and `_`.
+    name: String,
+    /// What the connector is scoped to: environment, project, board, queue, or system.
+    #[arg(long, default_value = "project")]
+    scope_kind: String,
+    /// The name of that scope.
+    #[arg(long)]
+    scope_id: String,
+    /// The one host it may reach.
+    #[arg(long)]
+    host: String,
+    /// The one port.
+    #[arg(long)]
+    port: u16,
+    /// A path prefix it may reach, matched on a boundary. Repeat for each.
+    #[arg(long = "path")]
+    path_prefixes: Vec<String>,
+    /// The path template, with `{name}` placeholders the caller fills.
+    #[arg(long)]
+    template: String,
+    /// A JSON object of required top-level keys in the answer, or empty.
+    #[arg(long, default_value = "")]
+    schema: String,
+    /// The vault entry name for a read.
+    #[arg(long, default_value = "")]
+    credential: String,
+    /// The vault entry name for a write.
+    #[arg(long = "write-credential", default_value = "")]
+    write_credential: String,
+    /// Allow a private or loopback address. Off by default.
+    #[arg(long)]
+    allow_private: bool,
+    /// Allow a DELETE through this connector. Off by default, and a delete is carded besides.
+    #[arg(long)]
+    allow_delete: bool,
+    /// Writes allowed per window.
+    #[arg(long, default_value_t = 30)]
+    rate_limit: i64,
+    /// The window, in seconds.
+    #[arg(long, default_value_t = 60)]
+    rate_window: i64,
 }
 
 /// Handoff actions.
@@ -4470,6 +4559,7 @@ impl Cli {
             Command::Trigger { action } => run_trigger(&data_dir, store.pool(), action).await,
             Command::Schedule { action } => run_schedule(store.pool(), action).await,
             Command::Routine { action } => run_routine(store.pool(), action).await,
+            Command::Connector { action } => run_connector(store.pool(), action).await,
             Command::Handoff { action } => run_handoff(store.pool(), action).await,
             Command::Lab { action } => run_lab(store.pool(), action).await,
             Command::User { action } => run_user(store.pool(), action).await,
@@ -11820,6 +11910,140 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
 /// The timing belongs to the schedule engine, so these commands edit the rows the scheduler already
 /// reads. Nothing here fires anything: `run-now` makes the row due and the next tick runs it through
 /// the assistant's own loop.
+/// Runs one connector action.
+async fn run_connector(pool: &sqlx::AnyPool, action: ConnectorAction) -> Result<()> {
+    match action {
+        ConnectorAction::Add(args) => {
+            let ConnectorAdd {
+                name,
+                scope_kind,
+                scope_id,
+                host,
+                port,
+                path_prefixes,
+                template,
+                schema,
+                credential,
+                write_credential,
+                allow_private,
+                allow_delete,
+                rate_limit,
+                rate_window,
+            } = *args;
+            let prefixes = path_prefixes.join("\n");
+            let connector = aerie_store::connectors::add(
+                pool,
+                &aerie_store::connectors::NewConnector {
+                    name: &name,
+                    scope_kind: &scope_kind,
+                    scope_id: &scope_id,
+                    host: &host,
+                    port,
+                    path_prefixes: &prefixes,
+                    request_template: &template,
+                    response_schema: &schema,
+                    credential: &credential,
+                    write_credential: &write_credential,
+                    allow_private,
+                    allow_delete,
+                    rate_limit,
+                    rate_window,
+                    created_by: None,
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "connector.added",
+                &json!({
+                    "connector": connector.name,
+                    "connector_id": connector.id,
+                    "scope_kind": connector.scope_kind,
+                    "scope_id": connector.scope_id,
+                    "host": connector.host,
+                    "port": connector.port,
+                }),
+            )
+            .await?;
+            println!(
+                "{}\t{}\t{}:{}\t{}",
+                connector.name, connector.scope_id, connector.host, connector.port, connector.kind
+            );
+            Ok(())
+        }
+        ConnectorAction::List { json } => {
+            for connector in aerie_store::connectors::list(pool).await? {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&crate::connectors::connector_json(&connector))
+                            .map_err(|e| AerieError::Internal(format!(
+                                "render the connector: {e}"
+                            )))?
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\t{}:{}\t{}\tdisabled: {}",
+                        connector.name,
+                        connector.scope_id,
+                        connector.host,
+                        connector.port,
+                        connector.kind,
+                        if connector.enabled { "no" } else { "yes" }
+                    );
+                }
+            }
+            for denied in aerie_store::connectors::denies(pool).await? {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&crate::connectors::deny_json(&denied))
+                            .map_err(|e| AerieError::Internal(format!("render the deny: {e}")))?
+                    );
+                } else {
+                    println!("denied\t{}\t{}	{}", denied.kind, denied.value, denied.note);
+                }
+            }
+            Ok(())
+        }
+        ConnectorAction::Assign {
+            connector,
+            bot,
+            write,
+        } => {
+            aerie_store::connectors::assign(pool, &connector, &bot, true, write, None).await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "connector.assigned",
+                &json!({"connector": connector, "bot": bot, "read": true, "write": write}),
+            )
+            .await?;
+            println!(
+                "{bot}\t{connector}\t{}",
+                if write { "read and write" } else { "read only" }
+            );
+            Ok(())
+        }
+        ConnectorAction::Deny { kind, value, note } => {
+            aerie_store::connectors::deny(pool, &kind, &value, &note).await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "connector.denied",
+                &json!({"kind": kind, "value": value, "note": note}),
+            )
+            .await?;
+            println!("{kind}\t{value}\tdenied");
+            Ok(())
+        }
+    }
+}
+
 /// Runs one handoff action.
 async fn run_handoff(pool: &sqlx::AnyPool, action: HandoffAction) -> Result<()> {
     match action {

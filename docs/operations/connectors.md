@@ -7,6 +7,15 @@ and a credential **reference**, and a tool that makes one request through it.
 
 Parent: [docs/README.md](../README.md). Decision: [ADR 0047](../decisions/0047-phase-7-is-resumed.md).
 
+## Setting one up
+
+`aerie-hub connector add <name> --scope-kind project --scope-id <name> --host <host> --port 443 \
+  --path /repos --template '/repos/{owner}/{repo}/issues' --credential <vault-name>` creates the row.
+`connector assign <name> --bot <bot> [--write]` is the authority: the role is a label and this row is
+what the tools read. `connector deny <kind> <value> --note <sentence>` refuses a target before any
+call, and `connector list` prints the connectors and the deny list. Settings' connector panel is not
+built; the route `GET`/`POST /connectors` is what a later panel will read.
+
 ## The specification, bullet by bullet
 
 §7.15, "External integrations (optional adapters)", is the specification. Each bullet is answered
