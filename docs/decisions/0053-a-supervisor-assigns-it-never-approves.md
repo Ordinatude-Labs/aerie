@@ -19,9 +19,15 @@ not the loop.
 
 The supervisor is a deterministic dispatcher first. It is not a second model call in this version.
 
+- **A task carries the role it needs.** Migration `0151` adds `board_tasks.required_role` (empty for
+  a task that names none). The board form and `board_update` may set it when a task is created; an
+  empty required role means any squad member may take it. Without this column "assign by role" has no
+  data to read.
 - **What it does.** Once per minute, in the serving hub, for each squad with a supervisor: read the
-  board, and for each unowned task in `open` whose required role has an eligible member under the WIP
-  limit, assign it with `board::assign_auto` and the reason `supervisor: <strategy>`. Nothing else.
+  board, and for each unowned task in `open` whose required role (when set) has an eligible member
+  under the WIP limit, assign the least-loaded eligible member with `board::assign` and the reason
+  `supervisor: <strategy>`. Nothing else. The store's `assign` is the rule; there is no separate
+  auto-assign helper on the board.
 - **What it never does.** It cannot approve a card or a review, change a role or binding, grant a
   privilege, change a budget, spawn or remove a bot, merge, or complete a task. Those are the person's
   actions, and the supervisor has no code path to them.
