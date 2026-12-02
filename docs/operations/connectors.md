@@ -76,10 +76,23 @@ scope is what narrows it.
 - Webhooks **out**: a webhook is inbound, and this build receives them through
   [`crates/hub/src/hooks.rs`](../../crates/hub/src/hooks.rs). `Op::Webhook` is named and refused by
   the outbound path with a sentence.
-- A full JSON Schema check of a response. `response_schema` is a JSON object and `check_schema`
-  enforces its top-level `required` keys; the guide says that rather than implying a validator.
-- A hub route or a window panel for connectors. The tools exist; adding and assigning a connector is
-  a store call (`connectors::add`, `connectors::assign`, `connectors::deny`), not a CLI subcommand.
+- A full JSON Schema check of a response. `response_schema` is checked against the subset below; it
+  is not a validator, and the ignored keywords are named rather than implied.
+
+### The response-schema subset
+
+| Keyword | Meaning |
+|---|---|
+| `type` | `object`, `array`, `string`, `number`, `integer`, `boolean`, `null`, a word or an array of words. `integer` is a number with no fractional part. |
+| `required` | On an object: each named key must be present. |
+| `properties` | Each present key is checked against its subschema. |
+| `items` | Each array element is checked against the subschema. |
+
+Ignored, and never an error: `$ref`, `enum`, `format`, `allOf`/`oneOf`/`anyOf`,
+`additionalProperties`, numeric bounds, and tuple-form `items`. A malformed schema (an unknown
+`type`, a `required` that is not an array of names, a `properties` or `items` that is not an object)
+is refused when the connector is created, so a typo is a sentence at the desk; a response that does
+not match is a failed request naming the path, such as `$.items[0].id`.
 
 ## Using one
 

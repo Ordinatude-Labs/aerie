@@ -91,6 +91,8 @@ async fn change(pool: &AnyPool, body: &[u8]) -> aerie_core::Result<()> {
         .map_err(|_| AerieError::Invalid("the body is not a connector change".to_owned()))?;
     match change.action.trim() {
         "add" => {
+            // A schema with a typo is a sentence here, not a failed request later.
+            crate::connector::validate_schema(&change.schema)?;
             let prefixes = change.path_prefixes.join("\n");
             let connector = aerie_store::connectors::add(
                 pool,
@@ -288,6 +290,35 @@ mod tests {
         let after = answer(store.pool(), "POST", denied.as_bytes(), loopback()).await;
         assert_eq!(after.body["denies"].as_array().unwrap().len(), 1);
         assert_eq!(after.body["denies"][0]["value"], "evil.example");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_malformed_response_schema_is_refused_before_the_row_exists() {
+        let store = store().await;
+        let body = serde_json::json!({
+            "action": "add",
+            "name": "typo",
+            "scope_kind": "project",
+            "scope_id": "aerie",
+            "host": "example.com",
+            "port": 443,
+            "path_prefixes": ["/"],
+            "template": "/x",
+            "schema": {"type": "rumour"},
+            "rate_limit": 1,
+            "rate_window": 60
+        })
+        .to_string();
+        let refused = answer(store.pool(), "POST", body.as_bytes(), loopback()).await;
+        assert_eq!(refused.status, 400, "{:?}", refused.body);
+        assert!(
+            aerie_store::connectors::list(store.pool())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a refused schema left a connector row"
+        );
         store.close().await;
     }
 
