@@ -57,6 +57,8 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0049](0049-the-slint-licence-is-royalty-free.md) | The Slint licence this tree relies on is the Royalty-free 2.0 licence | accepted |
 | [0050](0050-a-federated-provider-call-is-forwarded-to-the-paying-hub.md) | A federated provider call is forwarded by the paying hub, under a grant token | draft, Version 2 |
 | [0051](0051-a-shared-memory-entry-travels-to-a-paired-hub.md) | A shared memory entry travels to a paired hub, and nothing else does | draft, Version 2 |
+| [0052](0052-a-plugin-tool-is-a-tool-and-every-call-is-carded.md) | A plugin tool is a tool, and every call is carded | draft, Version 2 |
+| [0053](0053-a-supervisor-assigns-it-never-approves.md) | A squad supervisor assigns work, and it never approves | draft, Version 2 |
 
 ## Format
 
