@@ -78,7 +78,7 @@ qrcode = { version = "0.14", default-features = false }
 notify-rust = { version = "4", default-features = false, features = ["d"] }
 ksni = "0.3"
 # The offscreen GL frame for the optional 3D backdrop, behind `gl-orbit`.
-aerie-orbit = { path = "../orbit", optional = true, features = ["gl"] }
+aerie-orbit = { path = "../orbit", version = "0.0.0", optional = true, features = ["gl"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { version = "1.18", default-features = false, features = [

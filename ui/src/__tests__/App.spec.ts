@@ -43,4 +43,29 @@ describe('App', () => {
     const wrapper = await mountApp()
     expect(wrapper.text()).toContain('Single owner')
   })
+
+  it('marks itself a web preview and names the native desktop as the primary client', async () => {
+    const wrapper = await mountApp()
+    const banner = wrapper.find('[data-test="web-preview-banner"]')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).toContain('Web preview')
+    expect(banner.text()).toContain('native desktop app is the primary client')
+    expect(banner.text()).toContain('usage limits')
+    expect(banner.text()).toContain('safety holds')
+    expect(wrapper.find('[data-test="web-preview-desktop-link"]').attributes('href')).toContain(
+      'docs/operations/desktop-app.md',
+    )
+  })
+
+  it('says limits are managed from the desktop app or CLI', async () => {
+    const wrapper = await mountApp()
+    const limits = wrapper.find('[data-test="limits"]')
+    expect(limits.exists()).toBe(true)
+    expect(limits.find('[data-test="limits-managed"]').text()).toContain(
+      'managed from the desktop app or CLI',
+    )
+    expect(limits.find('[data-test="limits-desktop-link"]').attributes('href')).toContain(
+      'docs/operations/desktop-app.md',
+    )
+  })
 })

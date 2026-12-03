@@ -278,6 +278,13 @@ export struct SquadRow {
     supervisor: bool,
 }
 
+// One named set of bots a message can address with `to_group`. The members are names, because a
+// group is changed and addressed by name; the hub's identifiers never reach this struct.
+export struct MessageGroupRow {
+    name: string,
+    members: [string],
+}
+
 // One task on the squad's board: what it is, its state, who owns it, and the evidence it left. The
 // state is drawn as a label rather than a column width so a long title never hides it.
 export struct BoardRow {
@@ -322,6 +329,15 @@ export struct LabRow {
     lock: string,
     enforced: bool,
     retired: bool,
+}
+
+// One recorded snapshot of a lab resource. `baseline` marks the record `restore` last pointed at;
+// nothing on the machine moved when it did.
+export struct LabSnapshotRow {
+    label: string,
+    hash: string,
+    operator: string,
+    baseline: bool,
 }
 
 // One file in the squad's shared workspace: its path, its newest version, the bot that wrote it, and
@@ -1050,6 +1066,11 @@ component Wizard inherits Rectangle {
     in-out property <string> team-invite;
     // "How do you work?" (§7.15). Solo is the default, and the profile the hub applies.
     in-out property <string> profile;
+    // Which profiles the hub offers. Custom is always true; the three named ones can be hidden.
+    in-out property <bool> profile-solo: true;
+    in-out property <bool> profile-small-team: true;
+    in-out property <bool> profile-release-squad: true;
+    in-out property <bool> profile-custom: true;
     // "What kind of work will you do most?" — the pack names and the chosen index. Generic is 0.
     in-out property <[string]> pack-names: [];
     in-out property <int> pack-index: 0;
@@ -1058,6 +1079,9 @@ component Wizard inherits Rectangle {
     callback next();
     callback back();
     callback skip();
+    // The local single-user answer: no network and no team, then the summary. The name, owner, and
+    // model steps keep their own validation; this only fills the two optional steps' own "none".
+    callback quick-start();
     callback wants-models(base-url: string, api-key: string);
     callback preset(name: string);
     callback check-network(mode: string, dns-name: string, credential: string, join-code: string);
@@ -1222,25 +1246,25 @@ component Wizard inherits Rectangle {
                         // off later, and every bot it creates is an ordinary bot.
                         if step == 2 : VerticalLayout {
                             spacing: 8px;
-                            SetupOption {
+                            if root.profile-solo : SetupOption {
                                 title: "Solo";
                                 detail: "One planner bot, and no board, routines, shared workspace, lab, or integrations. The default, and everything it leaves out can be added later.";
                                 selected: root.profile == "solo";
                                 chosen => { root.profile = "solo"; }
                             }
-                            SetupOption {
+                            if root.profile-small-team : SetupOption {
                                 title: "Small team";
                                 detail: "An implementer and a verifier, with squads and a light task board on.";
                                 selected: root.profile == "small_team";
                                 chosen => { root.profile = "small_team"; }
                             }
-                            SetupOption {
+                            if root.profile-release-squad : SetupOption {
                                 title: "Release squad";
                                 detail: "A supervisor, a planner, two implementers, two verifiers, support, security, and an integrator; every surface on.";
                                 selected: root.profile == "release_squad";
                                 chosen => { root.profile = "release_squad"; }
                             }
-                            SetupOption {
+                            if root.profile-custom : SetupOption {
                                 title: "Custom";
                                 detail: "Start from what is set now and choose each surface in Settings.";
                                 selected: root.profile == "custom";
@@ -1361,6 +1385,12 @@ component Wizard inherits Rectangle {
                         // 5. Network.
                         if step == 4 : VerticalLayout {
                             spacing: 8px;
+                            Text {
+                                text: "One machine on its own needs no network. Use local defaults below to record no network and no team and go to the summary, or answer either step.";
+                                color: #6f7885;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
                             SetupOption {
                                 title: "Connect this hub to a Tailscale network";
                                 detail: "Paste a credential for your own Tailscale network, so your devices can reach each other.";
@@ -1525,6 +1555,13 @@ component Wizard inherits Rectangle {
                             text: compact ? "Skip" : "Skip this step";
                             clicked => { root.skip(); }
                         }
+                        // A local, single-user install needs neither of the next two answers. This
+                        // is one button rather than two more skips: it records both as "not now"
+                        // and goes straight to the summary.
+                        if (root.step == 4 || root.step == 5) && !root.busy : Button {
+                            text: "Use local defaults";
+                            clicked => { root.quick-start(); }
+                        }
                         Rectangle { horizontal-stretch: 1; }
                         if root.step > 0 && !root.busy : Button {
                             text: "Back";
@@ -1591,6 +1628,8 @@ export component AppWindow inherits Window {
     in-out property <string> routine-prompt: "";
     in-out property <string> routine-every: "";
     in-out property <string> routine-budget: "";
+    // Whether a routine catches up windows the hub missed, up to the scheduler's bound.
+    in-out property <bool> routine-catch-up: false;
     // The answer as the hub stores it, and the Custom toggles Settings shows.
     in-out property <string> profile-name: "solo";
     in-out property <bool> profile-squads: false;
@@ -1600,8 +1639,21 @@ export component AppWindow inherits Window {
     in-out property <bool> profile-lab: false;
     in-out property <bool> profile-integrations: false;
     in-out property <string> profile-message: "";
-    callback profile-chosen(name: string);
+    // The squad controls beside the profile: the cap an administrator sets, and the two moves
+    // §7.15 allows — promote a solo conversation to a squad, and collapse it once the open work is
+    // the planner's. The number is a string because it is typed.
+    in-out property <string> profile-cap-text: "";
+    in-out property <string> profile-planner: "Planner";    callback profile-chosen(name: string);
     callback profile-toggle(surface: string, on: bool);
+    callback profile-cap-set(value: string);
+    callback profile-promote();
+    callback profile-collapse(planner: string);
+    // The profiles the first run offers, and the ones an administrator hid. Both lists are display
+    // names; the callback sends the canonical name back.
+    in-out property <[string]> profile-offered-names: [];
+    in-out property <[string]> profile-hidden-names: [];
+    callback profile-hide(name: string);
+    callback profile-show(name: string);
     // A routine's switch pauses or resumes it, and Run now makes it due at the next tick. Both are
     // the same hub calls the command line makes.
     callback routine-toggle(name: string, active: bool);
@@ -1612,6 +1664,7 @@ export component AppWindow inherits Window {
         prompt: string,
         every: string,
         budget: string,
+        catch-up: bool,
     );
 
     callback rename(name: string);
@@ -1658,6 +1711,7 @@ export component AppWindow inherits Window {
         "Network",
         "Teams",
         "Security",
+        "Budgets and permissions",
         "Management",
         "Advanced"
     ];
@@ -1668,6 +1722,7 @@ export component AppWindow inherits Window {
         "The Tailscale network this installation joins.",
         "Who shares a vault, and whose machines can reach each other.",
         "The checks, the fleet facts, and the permissions in force.",
+        "Each bot's cap and narrowing lists, and each squad's pool.",
         "The manager dashboard and the live broadcast, both off by default.",
         "The installation's name, address, and master key."
     ];
@@ -1939,17 +1994,42 @@ export component AppWindow inherits Window {
     callback squad-set-role(name: string, role: string);
     callback squad-supervisor(name: string);
     callback squad-remove(name: string);
+    // A new squad's name. Creating one is the way a person gets a squad object at all; the cap and a
+    // duplicate name are the hub's sentences, drawn in `squad-message`.
+    in-out property <string> squad-name: "";
+    callback squad-create(name: string);
+    // The selected squad's message groups: the names `send_message` addresses with `to_group`, and
+    // each one's members. A group grants nothing; it only names the recipients of a broadcast, and
+    // the hub's sentence is drawn when it refuses a change.
+    in-out property <[MessageGroupRow]> message-groups: [];
+    in-out property <[string]> group-names: [];
+    in-out property <int> group-index: 0;
+    in-out property <string> group-name: "";
+    in-out property <string> group-bot: "";
+    in-out property <string> group-message: "";
+    callback group-create(name: string);
+    callback group-add-member(group: string, bot: string);
+    callback group-remove-member(group: string, bot: string);
+    callback group-remove(name: string);
+
     // The squad's board, bound by the profile's `board` toggle. With the toggle off the surface draws
     // one sentence and no rows; the tasks stay in the store.
     in-out property <bool> board-on: false;
     in-out property <[BoardRow]> board-rows: [];
     in-out property <string> board-message: "";
+    // The title of a task the empty state's one action adds. The board's own rules still decide
+    // whether it may be claimed, started, or completed.
+    in-out property <string> board-new-task: "";
+    callback board-add(title: string);
     // The lab, bound by the profile's `lab` toggle: the inventory, each resource's lock, and the
     // fields the add form and the lock buttons use. A lock here is a booking with an owner and an
     // end; it cancels nothing, and the row says so when the resource is not a machine.
     in-out property <bool> lab-on: false;
     in-out property <[LabRow]> lab-rows: [];
     in-out property <string> lab-message: "";
+    in-out property <string> lab-snapshot-resource: "";
+    in-out property <[LabSnapshotRow]> lab-snapshot-rows: [];
+    in-out property <string> lab-snapshot-note: "";
     in-out property <string> lab-name: "";
     in-out property <string> lab-kind: "build_server";
     in-out property <string> lab-owner: "";
@@ -1958,6 +2038,7 @@ export component AppWindow inherits Window {
     callback lab-lock(name: string, owner: string);
     callback lab-unlock(name: string, owner: string);
     callback lab-set-status(name: string, status: string);
+    callback lab-show-snapshots(name: string);
     // The squad's shared workspace, bound by the profile's `workspace` toggle. The window names a
     // file and a version; the hub answers the text, the diff, and every version, newest first.
     in-out property <bool> shared-on: false;
@@ -2108,6 +2189,8 @@ export component AppWindow inherits Window {
     in-out property <[DenyRow]> connector-deny-rows: [];
     in-out property <[string]> connector-scopes: [];
     in-out property <int> connector-scope-index: 1;
+    in-out property <[string]> connector-presets: ["none"];
+    in-out property <int> connector-preset-index: 0;
     in-out property <string> connector-name: "";
     in-out property <string> connector-host: "";
     in-out property <string> connector-port: "443";
@@ -2129,6 +2212,7 @@ export component AppWindow inherits Window {
         port: string,
         path: string,
         template: string,
+        preset: string,
     );
     callback connector-assign(connector: string, bot: string, write: bool);
     callback connector-deny(kind: string, value: string, note: string);
@@ -2290,6 +2374,37 @@ export component AppWindow inherits Window {
     // stops working.
     callback management-broadcast-rotate();
 
+    // Budgets and narrowing permissions. A bot is a cap on tokens per UTC day and micro-units per
+    // UTC month, a project scope, and a tool allowlist. A squad is a pool checked across its bots.
+    // Zero and empty are not "off": zero means no cap, and an empty list means every project or
+    // every offered tool. The fields are text so a person can clear them with one selection, and
+    // Rust parses them as integers before the hub validates the same numbers again.
+    in-out property <bool> limits-available: false;
+    in-out property <string> limits-message: "";
+    in-out property <string> limits-meaning: "";
+    in-out property <[string]> limits-bot-names: [];
+    in-out property <int> limits-bot-index: 0;
+    in-out property <string> limits-daily-tokens: "0";
+    in-out property <string> limits-monthly-micros: "0";
+    in-out property <string> limits-projects: "";
+    in-out property <string> limits-tools: "";
+    in-out property <string> limits-spend: "";
+    in-out property <[string]> limits-squad-names: [];
+    in-out property <int> limits-squad-index: 0;
+    in-out property <string> limits-squad-daily-tokens: "0";
+    in-out property <string> limits-squad-monthly-micros: "0";
+    in-out property <string> limits-squad-spend: "";
+    in-out property <[string]> limits-tool-catalogue: [];
+    in-out property <int> limits-tool-index: 0;
+    callback limits-refresh();
+    callback limits-bot-chosen(index: int);
+    callback limits-squad-chosen(index: int);
+    callback limits-tool-pick(tool: string);
+    callback limits-bot-save(daily-tokens: string, monthly-micros: string);
+    callback limits-projects-save(projects: string);
+    callback limits-tools-save(tools: string);
+    callback limits-squad-save(daily-tokens: string, monthly-micros: string);
+
     // The network, as Settings shows it: what is configured, this machine's name, and the code the
     // hub last issued (shown once, with its QR).
     in-out property <string> network-status: "Reading the network…";
@@ -2328,6 +2443,11 @@ export component AppWindow inherits Window {
     in-out property <string> setup-team-invite: "";
     // The answer to "How do you work?" (§7.15). Solo is the default product: one planner.
     in-out property <string> setup-profile: "solo";
+    // Which profiles the first run offers. An administrator can hide one; Custom is always offered.
+    in-out property <bool> setup-profile-solo: true;
+    in-out property <bool> setup-profile-small-team: true;
+    in-out property <bool> setup-profile-release-squad: true;
+    in-out property <bool> setup-profile-custom: true;
     in-out property <[string]> setup-pack-names: [];
     in-out property <int> setup-pack-index: 0;
     in-out property <[PanelRow]> setup-summary: [];
@@ -2354,6 +2474,7 @@ export component AppWindow inherits Window {
     callback setup-next();
     callback setup-back();
     callback setup-skip();
+    callback setup-quick-start();
     callback setup-discover-models(base-url: string, api-key: string);
     callback setup-preset(name: string);
     callback setup-check-network(mode: string, dns-name: string, credential: string, join-code: string);
@@ -2925,6 +3046,71 @@ export component AppWindow inherits Window {
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
+                                    // The cap and the two squad moves §7.15 names. The store refuses a
+                                    // cap below one and a collapse while open work is not the
+                                    // planner's, and that sentence is what the panel draws.
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: "Squad cap";
+                                            color: #a3adbb;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                        LineEdit {
+                                            text <=> root.profile-cap-text;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "3";
+                                        }
+                                        Button {
+                                            text: "Set cap";
+                                            clicked => { root.profile-cap-set(root.profile-cap-text); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: "First-run profiles";
+                                            color: #a3adbb;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                        for name in root.profile-offered-names : Button {
+                                            text: "Hide " + name;
+                                            clicked => { root.profile-hide(name); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    if root.profile-hidden-names.length > 0 : HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: "Hidden";
+                                            color: #a3adbb;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                        for name in root.profile-hidden-names : Button {
+                                            text: "Show " + name;
+                                            clicked => { root.profile-show(name); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Button {
+                                            text: "Promote to squads";
+                                            clicked => { root.profile-promote(); }
+                                        }
+                                        LineEdit {
+                                            text <=> root.profile-planner;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "the planner's name";
+                                        }
+                                        Button {
+                                            text: "Collapse to one bot";
+                                            clicked => { root.profile-collapse(root.profile-planner); }
+                                        }
+                                    }
                                     if root.profile-message != "" : Text {
                                         text: root.profile-message;
                                         color: #a3adbb;
@@ -3183,7 +3369,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     if root.connector-rows.length == 0 : Text {
-                                        text: "No connector yet. A bot reaches an external system only through a row added here.";
+                                        text: "No connector yet. Add the first one with the form below: a name, host, and path.";
                                         color: #a3adbb;
                                         font-size: 12px;
                                         wrap: word-wrap;
@@ -3193,6 +3379,21 @@ export component AppWindow inherits Window {
                                         color: #e8b4b4;
                                         font-size: 11px;
                                         wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        ComboBox {
+                                            model: root.connector-presets;
+                                            current-index <=> root.connector-preset-index;
+                                            width: 160px;
+                                        }
+                                        Text {
+                                            text: "preset fills the host, paths, and operations";
+                                            color: #7d8a9c;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
                                     }
                                     HorizontalLayout {
                                         spacing: 6px;
@@ -3246,8 +3447,8 @@ export component AppWindow inherits Window {
                                     }
                                     PrimaryButton {
                                         text: "Add connector";
-                                        enabled: root.connector-name != ""
-                                            && root.connector-host != ""
+                                        enabled: (root.connector-preset-index > 0
+                                                || (root.connector-name != "" && root.connector-host != ""))
                                             && root.connector-scope-id != ""
                                             && root.connector-scope-index < root.connector-scopes.length;
                                         clicked => {
@@ -3259,6 +3460,9 @@ export component AppWindow inherits Window {
                                                 root.connector-port,
                                                 root.connector-path,
                                                 root.connector-template,
+                                                root.connector-preset-index > 0
+                                                    ? root.connector-presets[root.connector-preset-index]
+                                                    : "",
                                             );
                                         }
                                     }
@@ -3421,10 +3625,28 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
+                                    if root.pack-installed.length == 0 : Text {
+                                        text: "No packs installed yet. Install one from the list above; approving and enabling it are separate steps.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
                                     if root.packs-message != "" : Text {
                                         text: root.packs-message;
                                         color: #e8b4b4;
                                         font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                // A compact glossary, in the plain words the product uses. The
+                                // full page is docs/operations/glossary.md in the source tree.
+                                SettingsCard {
+                                    title: "Glossary";
+                                    detail: "Plain-language meanings for the words this window uses. The full page is docs/operations/glossary.md.";
+                                    Text {
+                                        text: "Bot — one named assistant with its own instructions, model, workspace, and conversation.\nSquad — a named set of bots that share a task board and a workspace.\nSupervisor — the one member of a squad who assigns work and reports back; a role grants no permission.\nBoard — a squad's list of tasks, each with one owner, a state, and evidence.\nProfile — the answer to “How do you work?”: which bots exist and which surfaces are drawn.\nPack — signed content that proposes roles, task types, prompts, and checklists; it grants nothing.\nRoutine — a prompt with a schedule and a per-run budget cap, run read-only unless it declares a write.\nLab — the machines and exclusive resources a squad books for work.\nConnector — one external host, reached through a named row and never through a role.\nGate — the check that decides whether a tool call may run; a role never changes it.\nBudget — a cap on tokens or money that refuses a call before it is spent.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
                                         wrap: word-wrap;
                                     }
                                 }
@@ -4591,10 +4813,222 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            // Budgets and permissions: the caps and narrowing lists the command
+                            // line already had. The controls are drawn from the hub's answer and
+                            // every save redraws from the board the hub returns, so a field cannot
+                            // look saved when the store refused it.
+                            if root.settings-section == 6 : VerticalLayout {
+                                spacing: 12px;
+                                SettingsCard {
+                                    title: "A bot's budget";
+                                    detail: "Tokens are counted across one UTC day, micro-units across one UTC month. Zero means no cap. The turn that crosses a cap is allowed; the next one is refused.";
+                                    if !root.limits-available : Text {
+                                        text: "The limits route is not connected in this build, so these controls cannot be saved yet.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.limits-bot-names.length == 0 && root.limits-available : Text {
+                                        text: "No bot to budget yet.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.limits-bot-names.length > 0 : VerticalLayout {
+                                        spacing: 8px;
+                                        ComboBox {
+                                            model: root.limits-bot-names;
+                                            current-index <=> root.limits-bot-index;
+                                            selected(value) => { root.limits-bot-chosen(root.limits-bot-index); }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Daily tokens"; color: #a3adbb; font-size: 13px; }
+                                                LineEdit {
+                                                    text <=> root.limits-daily-tokens;
+                                                    min-height: root.field-height;
+                                                    input-type: number;
+                                                    placeholder-text: "0 for no cap";
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Monthly micro-units"; color: #a3adbb; font-size: 13px; }
+                                                LineEdit {
+                                                    text <=> root.limits-monthly-micros;
+                                                    min-height: root.field-height;
+                                                    input-type: number;
+                                                    placeholder-text: "0 for no cap";
+                                                }
+                                            }
+                                        }
+                                        if root.limits-spend != "" : Text {
+                                            text: root.limits-spend;
+                                            color: #c9d6e5;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        PrimaryButton {
+                                            text: "Save budget";
+                                            enabled: root.limits-available;
+                                            clicked => {
+                                                root.limits-bot-save(
+                                                    root.limits-daily-tokens,
+                                                    root.limits-monthly-micros,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                SettingsCard {
+                                    title: "Projects and tools";
+                                    detail: "Comma separated names. An empty project list allows every project; an empty tool list allows every tool the bot was offered. Neither list grants anything: the gate still decides each call.";
+                                    if root.limits-bot-names.length == 0 : Text {
+                                        text: "Select a bot above to narrow it.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.limits-bot-names.length > 0 : VerticalLayout {
+                                        spacing: 8px;
+                                        Text { text: "Projects (empty is every project)"; color: #a3adbb; font-size: 13px; }
+                                        LineEdit {
+                                            text <=> root.limits-projects;
+                                            min-height: root.field-height;
+                                            placeholder-text: "Work, Personal";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            PrimaryButton {
+                                                text: "Save projects";
+                                                enabled: root.limits-available;
+                                                clicked => { root.limits-projects-save(root.limits-projects); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                        }
+                                        Text { text: "Tools (empty is every offered tool)"; color: #a3adbb; font-size: 13px; }
+                                        LineEdit {
+                                            text <=> root.limits-tools;
+                                            min-height: root.field-height;
+                                            placeholder-text: "board_list, read_messages";
+                                        }
+                                        if root.limits-tool-catalogue.length > 0 : HorizontalLayout {
+                                            spacing: 8px;
+                                            ComboBox {
+                                                model: root.limits-tool-catalogue;
+                                                current-index <=> root.limits-tool-index;
+                                                horizontal-stretch: 1;
+                                            }
+                                            Button {
+                                                text: "Add tool";
+                                                enabled: root.limits-available;
+                                                clicked => {
+                                                    if root.limits-tool-index < root.limits-tool-catalogue.length {
+                                                        root.limits-tool-pick(root.limits-tool-catalogue[root.limits-tool-index]);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            PrimaryButton {
+                                                text: "Save tools";
+                                                enabled: root.limits-available;
+                                                clicked => { root.limits-tools-save(root.limits-tools); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                        }
+                                    }
+                                }
+                                SettingsCard {
+                                    title: "A squad's pool";
+                                    detail: "The pool is checked across every bot in the squad, so the per-bot budgets are allocations underneath it. Zero means no cap.";
+                                    if root.limits-squad-names.length == 0 : Text {
+                                        text: "No squad to set a pool for yet.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.limits-squad-names.length > 0 : VerticalLayout {
+                                        spacing: 8px;
+                                        ComboBox {
+                                            model: root.limits-squad-names;
+                                            current-index <=> root.limits-squad-index;
+                                            selected(value) => { root.limits-squad-chosen(root.limits-squad-index); }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Daily tokens"; color: #a3adbb; font-size: 13px; }
+                                                LineEdit {
+                                                    text <=> root.limits-squad-daily-tokens;
+                                                    min-height: root.field-height;
+                                                    input-type: number;
+                                                    placeholder-text: "0 for no cap";
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Monthly micro-units"; color: #a3adbb; font-size: 13px; }
+                                                LineEdit {
+                                                    text <=> root.limits-squad-monthly-micros;
+                                                    min-height: root.field-height;
+                                                    input-type: number;
+                                                    placeholder-text: "0 for no cap";
+                                                }
+                                            }
+                                        }
+                                        if root.limits-squad-spend != "" : Text {
+                                            text: root.limits-squad-spend;
+                                            color: #c9d6e5;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            PrimaryButton {
+                                                text: "Save pool";
+                                                enabled: root.limits-available;
+                                                clicked => {
+                                                    root.limits-squad-save(
+                                                        root.limits-squad-daily-tokens,
+                                                        root.limits-squad-monthly-micros,
+                                                    );
+                                                }
+                                            }
+                                            Button {
+                                                text: "Reload";
+                                                clicked => { root.limits-refresh(); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                        }
+                                    }
+                                }
+                                if root.limits-meaning != "" : Text {
+                                    text: root.limits-meaning;
+                                    color: #a3adbb;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.limits-message != "" : Text {
+                                    text: root.limits-message;
+                                    color: #a3adbb;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+
                             // Management: two independent options, both off by default. The manager is
                             // the owner in v1, and an enable is audited. The window draws the state
                             // from the hub's properties; it does not pretend a switch persisted.
-                            if root.settings-section == 6 : VerticalLayout {
+                            if root.settings-section == 7 : VerticalLayout {
                                 spacing: 12px;
                                 SettingsCard {
                                     title: "Management";
@@ -4687,7 +5121,7 @@ export component AppWindow inherits Window {
                             }
 
                             // Advanced: the installation's own identity. Read once, changed rarely.
-                            if root.settings-section == 7 : VerticalLayout {
+                            if root.settings-section == 8 : VerticalLayout {
                                 spacing: 12px;
                                 SettingsCard {
                                     title: "Installation";
@@ -5792,10 +6226,28 @@ export component AppWindow inherits Window {
                                         font-size: 12px;
                                         font-weight: 600;
                                     }
+                                    if root.squad-members.length == 0 : Text {
+                                        text: "No bots in this squad yet. Add one below, or create another squad.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
                                     if root.squad-names.length > 1 : ComboBox {
                                         model: root.squad-names;
                                         current-index <=> root.squad-index;
                                         selected(value) => { root.squad-chosen(root.squad-index); }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.squad-name;
+                                            placeholder-text: "a new squad's name";
+                                            horizontal-stretch: 1;
+                                        }
+                                        Button {
+                                            text: "Create squad";
+                                            clicked => { root.squad-create(root.squad-name); }
+                                        }
                                     }
                                     for member[idx] in root.squad-members : Rectangle {
                                         min-height: 40px;
@@ -5865,6 +6317,109 @@ export component AppWindow inherits Window {
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
+
+                                    // Message groups: a named set of this squad's bots that
+                                    // `send_message` may address with `to_group`. A group is not a
+                                    // grant — the message still passes the gate — and the hub's
+                                    // refusal is drawn here rather than swallowed.
+                                    Text {
+                                        text: "MESSAGE GROUPS";
+                                        color: #7d8a9c;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                    if root.message-groups.length == 0 : Text {
+                                        text: "No message groups in this squad yet.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    for group[idx] in root.message-groups : Rectangle {
+                                        border-radius: 8px;
+                                        background: #15181d;
+                                        VerticalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 6px;
+                                            padding-top: 4px;
+                                            padding-bottom: 4px;
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                Text {
+                                                    text: group.name;
+                                                    color: #eef3fb;
+                                                    font-size: 12px;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: group.members.length == 1 ? "1 member" : group.members.length + " members";
+                                                    color: #a3adbb;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                }
+                                                Button {
+                                                    text: "remove group";
+                                                    clicked => { root.group-remove(group.name); }
+                                                }
+                                            }
+                                            for member in group.members : HorizontalLayout {
+                                                spacing: 6px;
+                                                Text {
+                                                    text: member;
+                                                    color: #a3adbb;
+                                                    font-size: 12px;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                    vertical-alignment: center;
+                                                }
+                                                Button {
+                                                    text: "remove member";
+                                                    clicked => { root.group-remove-member(group.name, member); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.group-name;
+                                            placeholder-text: "a new group's name";
+                                            horizontal-stretch: 1;
+                                        }
+                                        Button {
+                                            text: "Create group";
+                                            clicked => { root.group-create(root.group-name); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        if root.group-names.length > 0 : ComboBox {
+                                            model: root.group-names;
+                                            current-index <=> root.group-index;
+                                            horizontal-stretch: 1;
+                                        }
+                                        LineEdit {
+                                            text <=> root.group-bot;
+                                            placeholder-text: "a bot's name";
+                                            horizontal-stretch: 1;
+                                        }
+                                        Button {
+                                            text: "Add member";
+                                            clicked => {
+                                                if root.group-names.length > 0 && root.group-index >= 0 {
+                                                    root.group-add-member(root.group-names[root.group-index], root.group-bot);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.group-message != "" : Text {
+                                        text: root.group-message;
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
                                 }
 
                                 // The lab: the resources a squad's work needs, and who has each
@@ -5876,6 +6431,12 @@ export component AppWindow inherits Window {
                                         color: #7d8a9c;
                                         font-size: 12px;
                                         font-weight: 600;
+                                    }
+                                    Text {
+                                        text: "Restore moves the recorded baseline pointer; no VM was restored.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
                                     }
                                     for resource[idx] in root.lab-rows : Rectangle {
                                         min-height: 44px;
@@ -5913,6 +6474,10 @@ export component AppWindow inherits Window {
                                                 text: "release";
                                                 clicked => { root.lab-unlock(resource.name, root.lab-owner); }
                                             }
+                                            Button {
+                                                text: "snapshots";
+                                                clicked => { root.lab-show-snapshots(resource.name); }
+                                            }
                                             if resource.retired : Button {
                                                 text: "restore";
                                                 clicked => { root.lab-set-status(resource.name, "ready"); }
@@ -5921,6 +6486,61 @@ export component AppWindow inherits Window {
                                                 text: "retire";
                                                 clicked => { root.lab-set-status(resource.name, "retired"); }
                                             }
+                                        }
+                                    }
+                                    if root.lab-snapshot-resource != "" : VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "SNAPSHOTS · " + root.lab-snapshot-resource;
+                                            color: #7d8a9c;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                        }
+                                        for snapshot[idx] in root.lab-snapshot-rows : Rectangle {
+                                            min-height: 34px;
+                                            border-radius: 8px;
+                                            background: #15181d;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                padding-top: 4px;
+                                                padding-bottom: 4px;
+                                                spacing: 8px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 1px;
+                                                    Text {
+                                                        text: snapshot.label;
+                                                        color: #eef3fb;
+                                                        font-size: 12px;
+                                                        overflow: elide;
+                                                    }
+                                                    Text {
+                                                        text: snapshot.hash;
+                                                        color: #a3adbb;
+                                                        font-size: 12px;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: snapshot.operator;
+                                                    color: #a3adbb;
+                                                    font-size: 12px;
+                                                    overflow: elide;
+                                                }
+                                                if snapshot.baseline : Text {
+                                                    text: "baseline";
+                                                    color: #7fd7a0;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                }
+                                            }
+                                        }
+                                        if root.lab-snapshot-note != "" : Text {
+                                            text: root.lab-snapshot-note;
+                                            color: #a3adbb;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
                                         }
                                     }
                                     HorizontalLayout {
@@ -5965,6 +6585,48 @@ export component AppWindow inherits Window {
 
                                 // The squad's board. A hidden board is one line with the action
                                 // that brings it back, not a paragraph about the profile.
+                                //
+                                // An empty board has one next action: name a task. Adding it goes
+                                // through the same `/board` route every other board write uses, so
+                                // the board's rules decide what happens to it afterwards.
+                                if root.board-on && root.board-rows.length == 0 : VerticalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: "BOARD";
+                                        color: #7d8a9c;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: "No tasks yet. Add one to give the squad work.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.board-new-task;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "a task's title";
+                                            accepted(text) => {
+                                                if (text != "") { root.board-add(text); }
+                                            }
+                                        }
+                                        PrimaryButton {
+                                            text: "Add task";
+                                            enabled: root.board-new-task != "";
+                                            clicked => { root.board-add(root.board-new-task); }
+                                        }
+                                    }
+                                    if root.board-message != "" : Text {
+                                        text: root.board-message;
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
                                 if root.board-on && root.board-rows.length > 0 : VerticalLayout {
                                     spacing: 6px;
                                     Text {
@@ -6113,12 +6775,12 @@ export component AppWindow inherits Window {
                                         font-size: 11px;
                                         wrap: word-wrap;
                                     }
-                                }
-                                if root.board-on && root.board-rows.length == 0 && root.board-message != "" : Text {
-                                    text: root.board-message;
-                                    color: #a3adbb;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
+                                    if root.board-message != "" : Text {
+                                        text: root.board-message;
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
                                 }
                                 if !root.board-on : HorizontalLayout {
                                     spacing: 6px;
@@ -6239,6 +6901,10 @@ export component AppWindow inherits Window {
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
+                                    if root.shared-files.length == 0 : Button {
+                                        text: "Ask a bot in a new conversation";
+                                        clicked => { root.chat-new(); }
+                                    }
                                 }
                                 if !root.shared-on : HorizontalLayout {
                                     spacing: 6px;
@@ -6265,6 +6931,12 @@ export component AppWindow inherits Window {
                                         color: #7d8a9c;
                                         font-size: 12px;
                                         font-weight: 600;
+                                    }
+                                    if root.routine-rows.length == 0 : Text {
+                                        text: "No routines yet. Add one below: a name, the bot it runs as, how often, a prompt, and a per-run cap.";
+                                        color: #a3adbb;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
                                     }
                                     for routine[idx] in root.routine-rows : Rectangle {
                                         min-height: 48px;
@@ -6373,6 +7045,11 @@ export component AppWindow inherits Window {
                                             width: 120px;
                                             placeholder-text: "USD/run";
                                         }
+                                        catch-up-box := CheckBox {
+                                            text: "Catch up missed windows";
+                                            checked: root.routine-catch-up;
+                                            toggled => { root.routine-catch-up = catch-up-box.checked; }
+                                        }
                                         PrimaryButton {
                                             text: "Add routine";
                                             enabled: root.routine-name != ""
@@ -6387,6 +7064,7 @@ export component AppWindow inherits Window {
                                                     root.routine-prompt,
                                                     root.routine-every,
                                                     root.routine-budget,
+                                                    root.routine-catch-up,
                                                 );
                                             }
                                         }
@@ -7012,6 +7690,10 @@ export component AppWindow inherits Window {
         team-name <=> root.setup-team-name;
         team-invite <=> root.setup-team-invite;
         profile <=> root.setup-profile;
+        profile-solo: root.setup-profile-solo;
+        profile-small-team: root.setup-profile-small-team;
+        profile-release-squad: root.setup-profile-release-squad;
+        profile-custom: root.setup-profile-custom;
         pack-names <=> root.setup-pack-names;
         pack-index <=> root.setup-pack-index;
         summary <=> root.setup-summary;
@@ -7019,6 +7701,7 @@ export component AppWindow inherits Window {
         next => { root.setup-next(); }
         back => { root.setup-back(); }
         skip => { root.setup-skip(); }
+        quick-start => { root.setup-quick-start(); }
         wants-models(base-url, api-key) => { root.setup-discover-models(base-url, api-key); }
         preset(name) => { root.setup-preset(name); }
         check-network(mode, dns-name, credential, join-code) => {

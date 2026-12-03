@@ -2014,6 +2014,59 @@ mod tests {
         assert!(content.contains("<<<END a.rs>>>"), "{content}");
         assert!(content.contains("<<<END b.rs>>>"), "{content}");
     }
+
+    #[test]
+    fn a_groups_answer_keeps_each_group_and_its_member_names() {
+        // The route nests members as `{id, name}` rows. The window changes a group by name, so the
+        // names are the part that must survive; a member with no name is not drawn rather than drawn
+        // as an empty button.
+        let answer = serde_json::json!({
+            "squad": "squad-1",
+            "action": "add-member",
+            "groups": [
+                {
+                    "id": "group-1",
+                    "squad_id": "squad-1",
+                    "name": "reviewers",
+                    "created_at": 1,
+                    "members": [
+                        {"id": "bot-1", "name": "Verifier One"},
+                        {"id": "bot-2", "name": "Builder"},
+                        {"id": "bot-3"}
+                    ]
+                },
+                {
+                    "id": "group-2",
+                    "squad_id": "squad-1",
+                    "name": "empty",
+                    "members": []
+                }
+            ]
+        });
+        let groups = groups_in(&answer);
+        assert_eq!(groups.squad, "squad-1");
+        assert_eq!(groups.action, "add-member");
+        assert_eq!(groups.groups.len(), 2);
+        assert_eq!(groups.groups[0].name, "reviewers");
+        assert_eq!(groups.groups[0].members, ["Verifier One", "Builder"]);
+        assert!(groups.groups[1].members.is_empty());
+    }
+
+    #[test]
+    fn a_groups_answer_with_no_groups_is_empty_and_not_a_failure() {
+        let groups = groups_in(&serde_json::json!({"squad": "s", "groups": []}));
+        assert!(groups.groups.is_empty());
+        assert_eq!(groups.action, "");
+    }
+
+    #[test]
+    fn a_group_change_names_the_action_squad_group_and_bot() {
+        let body = group_action_body("squad-1", "add-member", "reviewers", "Verifier One");
+        assert_eq!(body["action"], "add-member");
+        assert_eq!(body["squad"], "squad-1");
+        assert_eq!(body["name"], "reviewers");
+        assert_eq!(body["bot"], "Verifier One");
+    }
 }
 
 /// One bot, as the window's left column shows it.
@@ -2174,6 +2227,36 @@ pub async fn save_squad(
     Ok(squad_in(&parsed))
 }
 
+/// Creates and names a squad, and returns the squad list with the new one selected.
+///
+/// The hub's cap and its duplicate-name refusal are its own sentences.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the body cannot be built, the hub refuses, or it cannot
+/// be reached.
+pub async fn create_squad(address: &str, name: &str) -> Result<SquadInfo> {
+    let body = serde_json::json!({"action": "create", "name": name});
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the squad action: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::squad::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the squad answer: {e}")))?;
+    Ok(squad_in(&parsed))
+}
+
 /// One squad out of the hub's answer.
 fn squad_in(value: &serde_json::Value) -> SquadInfo {
     SquadInfo {
@@ -2216,6 +2299,136 @@ fn squad_in(value: &serde_json::Value) -> SquadInfo {
             })
             .unwrap_or_default(),
         message: value["message"].as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+/// One named set of bots a message can address with `to_group`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MessageGroup {
+    /// The group's identifier.
+    pub id: String,
+    /// The name `send_message` uses for `to_group`.
+    pub name: String,
+    /// The names of the bots in it, in the order the hub listed them.
+    pub members: Vec<String>,
+}
+
+/// A squad's groups as `/groups` answers them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MessageGroups {
+    /// The squad the answer is about.
+    pub squad: String,
+    /// The action that produced this answer, or empty for a list.
+    pub action: String,
+    /// Every group in that squad, in creation order.
+    pub groups: Vec<MessageGroup>,
+}
+
+/// Reads the selected squad's message groups.
+///
+/// An empty squad asks for the installation's default squad, which is the same answer `send_message`
+/// gets when a bot names none.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn message_groups(address: &str, squad: &str) -> Result<MessageGroups> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = if squad.trim().is_empty() {
+        aerie_hub::workspace::GROUPS.to_owned()
+    } else {
+        format!(
+            "{}?squad={}",
+            aerie_hub::workspace::GROUPS,
+            encode_query(squad)
+        )
+    };
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the groups answer: {e}")))?;
+    Ok(groups_in(&parsed))
+}
+
+/// Creates a group, changes its members, or removes it, and returns the list as it now stands.
+///
+/// `action` is `create`, `add-member`, `remove-member`, or `remove`; `name` names the group and
+/// `bot` names the member to add or remove. The hub's refusal is its own sentence.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the body cannot be built, the hub refuses, or it cannot
+/// be reached.
+pub async fn change_message_group(
+    address: &str,
+    squad: &str,
+    action: &str,
+    name: &str,
+    bot: &str,
+) -> Result<MessageGroups> {
+    let body = group_action_body(squad, action, name, bot);
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the group action: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::GROUPS,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the group answer: {e}")))?;
+    Ok(groups_in(&parsed))
+}
+
+/// The body one group change sends.
+fn group_action_body(squad: &str, action: &str, name: &str, bot: &str) -> serde_json::Value {
+    serde_json::json!({
+        "action": action,
+        "squad": squad,
+        "name": name,
+        "bot": bot,
+    })
+}
+
+/// One `/groups` answer, with absent fields as empty values rather than errors.
+///
+/// The route's member rows carry an identifier and a name; a group is drawn and changed by name, so
+/// only the names are kept.
+fn groups_in(value: &serde_json::Value) -> MessageGroups {
+    MessageGroups {
+        squad: value["squad"].as_str().unwrap_or_default().to_owned(),
+        action: value["action"].as_str().unwrap_or_default().to_owned(),
+        groups: value["groups"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| MessageGroup {
+                        id: row["id"].as_str().unwrap_or_default().to_owned(),
+                        name: row["name"].as_str().unwrap_or_default().to_owned(),
+                        members: row["members"]
+                            .as_array()
+                            .map(|members| {
+                                members
+                                    .iter()
+                                    .filter_map(|member| member["name"].as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -2265,6 +2478,16 @@ pub struct LabInfo {
     pub resources: Vec<LabResource>,
     /// The evidence of the resource the read named, if it named one.
     pub evidence: Vec<LabEvidence>,
+    /// The name of the resource whose snapshots this answer describes, or empty.
+    ///
+    /// The route filters snapshots by `?resource=`, so the client keeps the name it asked for: an
+    /// empty list is then "this resource has no records", not "nobody was selected".
+    pub snapshot_resource: String,
+    /// The recorded snapshots of [`Self::snapshot_resource`].
+    ///
+    /// `None` means the hub's answer did not carry a `snapshots` array at all. That is different
+    /// from `Some([])`, which means the resource has recorded none; the panel says which it is.
+    pub snapshots: Option<Vec<LabSnapshot>>,
     /// What the hub says — a hidden lab's sentence, or an empty one's.
     pub message: String,
 }
@@ -2282,6 +2505,26 @@ pub struct LabEvidence {
     pub artefact: String,
     /// When it was recorded.
     pub at: i64,
+}
+
+/// One recorded snapshot, as `/lab` names it.
+///
+/// This is a record a person wrote down, not a VM image: `restore` moves the baseline marker and
+/// calls no hypervisor.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LabSnapshot {
+    /// The label that names the record.
+    pub label: String,
+    /// The hash the operator recorded.
+    pub hash: String,
+    /// Who recorded it.
+    pub operator: String,
+    /// When it was recorded.
+    pub recorded_at: i64,
+    /// Whether this record is the resource's current baseline.
+    pub baseline: bool,
+    /// When it became the baseline, or `0` when it is not one.
+    pub baseline_at: i64,
 }
 
 /// Reads the lab, and the evidence of one resource when a name is given.
@@ -2308,7 +2551,9 @@ pub async fn lab(address: &str, resource: &str) -> Result<LabInfo> {
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the lab: {e}")))?;
-    Ok(lab_in(&parsed))
+    let mut lab = lab_in(&parsed);
+    lab.snapshot_resource = resource.trim().to_owned();
+    Ok(lab)
 }
 
 /// Reports one lab action and returns the lab as it now stands.
@@ -2386,6 +2631,24 @@ fn lab_in(value: &serde_json::Value) -> LabInfo {
                     .collect()
             })
             .unwrap_or_default(),
+        // Absent is not empty: a route from before the records existed says nothing about
+        // snapshots, and the panel must not draw that as "none recorded".
+        snapshot_resource: String::new(),
+        snapshots: value
+            .get("snapshots")
+            .and_then(|rows| rows.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| LabSnapshot {
+                        label: row["label"].as_str().unwrap_or_default().to_owned(),
+                        hash: row["hash"].as_str().unwrap_or_default().to_owned(),
+                        operator: row["operator"].as_str().unwrap_or_default().to_owned(),
+                        recorded_at: row["recorded_at"].as_i64().unwrap_or(0),
+                        baseline: row["baseline"].as_bool().unwrap_or(false),
+                        baseline_at: row["baseline_at"].as_i64().unwrap_or(0),
+                    })
+                    .collect()
+            }),
         message: value["message"].as_str().unwrap_or_default().to_owned(),
     }
 }
@@ -2980,6 +3243,7 @@ pub async fn add_routine(
     prompt: &str,
     every_minutes: &str,
     budget_dollars: &str,
+    catch_up: bool,
 ) -> Result<(Vec<RoutineInfo>, String)> {
     let minutes = every_minutes.trim().parse::<i64>().map_err(|_| {
         aerie_core::AerieError::Invalid(format!(
@@ -2997,6 +3261,7 @@ pub async fn add_routine(
         "write_scope": "",
         "budget_micros": budget,
         "interval_secs": minutes.saturating_mul(60),
+        "missed_run": if catch_up { "catch_up" } else { "skip" },
     });
     post_json(address, aerie_hub::routine::PATH, &body).await?;
     routines(address).await
@@ -3511,7 +3776,222 @@ async fn post_management(address: &str, body: &serde_json::Value) -> Result<Mana
     Ok(management_of(&parsed))
 }
 
-/// Reads the manager dashboard's Overview.
+/// One bot's budget, narrowing lists, and what it has spent.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BotLimits {
+    /// The identifier.
+    pub id: String,
+    /// The name the selector shows.
+    pub name: String,
+    /// The squad it belongs to, or empty.
+    pub squad: String,
+    /// Tokens allowed in one UTC day; zero is no cap.
+    pub daily_tokens: i64,
+    /// Millionths of a dollar allowed in one UTC month; zero is no cap.
+    pub monthly_cost_micros: i64,
+    /// Tokens spent since the start of the UTC day.
+    pub spent_today_tokens: i64,
+    /// Millionths of a dollar spent since the start of the UTC month.
+    pub spent_month_micros: i64,
+    /// The projects it may work on; empty means every project.
+    pub projects: Vec<String>,
+    /// The tools it may ask for; empty means every tool it was offered.
+    pub tools: Vec<String>,
+}
+
+/// One squad's pool and what its bots have spent.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SquadLimits {
+    /// The identifier.
+    pub id: String,
+    /// The name the selector shows.
+    pub name: String,
+    /// Tokens allowed in one UTC day; zero is no cap.
+    pub daily_tokens: i64,
+    /// Millionths of a dollar allowed in one UTC month; zero is no cap.
+    pub monthly_cost_micros: i64,
+    /// Tokens every bot in the squad spent since the start of the UTC day.
+    pub spent_today_tokens: i64,
+    /// Millionths of a dollar every bot in the squad spent since the start of the UTC month.
+    pub spent_month_micros: i64,
+}
+
+/// The budgets and narrowing permissions, as the Settings section draws them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LimitsBoard {
+    /// Every bot, in name order.
+    pub bots: Vec<BotLimits>,
+    /// Every squad, in creation order.
+    pub squads: Vec<SquadLimits>,
+    /// The catalogue's tool names, for the picker.
+    pub tools: Vec<String>,
+    /// The sentence explaining what zero and empty mean.
+    pub meaning: String,
+}
+
+fn bot_limits_of(row: &serde_json::Value) -> BotLimits {
+    BotLimits {
+        id: row["id"].as_str().unwrap_or_default().to_owned(),
+        name: row["name"].as_str().unwrap_or_default().to_owned(),
+        squad: row["squad"].as_str().unwrap_or_default().to_owned(),
+        daily_tokens: row["daily_tokens"].as_i64().unwrap_or(0),
+        monthly_cost_micros: row["monthly_cost_micros"].as_i64().unwrap_or(0),
+        spent_today_tokens: row["spent_today_tokens"].as_i64().unwrap_or(0),
+        spent_month_micros: row["spent_month_micros"].as_i64().unwrap_or(0),
+        projects: strings(&row["projects"]),
+        tools: strings(&row["tools"]),
+    }
+}
+
+fn squad_limits_of(row: &serde_json::Value) -> SquadLimits {
+    SquadLimits {
+        id: row["id"].as_str().unwrap_or_default().to_owned(),
+        name: row["name"].as_str().unwrap_or_default().to_owned(),
+        daily_tokens: row["daily_tokens"].as_i64().unwrap_or(0),
+        monthly_cost_micros: row["monthly_cost_micros"].as_i64().unwrap_or(0),
+        spent_today_tokens: row["spent_today_tokens"].as_i64().unwrap_or(0),
+        spent_month_micros: row["spent_month_micros"].as_i64().unwrap_or(0),
+    }
+}
+
+/// Reads a limits answer into the board the window draws.
+fn limits_of(parsed: &serde_json::Value) -> LimitsBoard {
+    LimitsBoard {
+        bots: parsed["bots"]
+            .as_array()
+            .map(|rows| rows.iter().map(bot_limits_of).collect())
+            .unwrap_or_default(),
+        squads: parsed["squads"]
+            .as_array()
+            .map(|rows| rows.iter().map(squad_limits_of).collect())
+            .unwrap_or_default(),
+        tools: strings(&parsed["tools"]),
+        meaning: parsed["meaning"].as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+/// Reads every bot's budget and narrowing lists, every squad's pool, and the catalogue.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn limits(address: &str) -> Result<LimitsBoard> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, "/window/limits", &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the limits state: {e}")))?;
+    Ok(limits_of(&parsed))
+}
+
+/// Saves one bot's daily tokens and monthly micro-units.
+///
+/// Zero turns a cap off. The hub's answer is the whole board, so the window redraws
+/// only what the hub stored.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn save_bot_budget(
+    address: &str,
+    bot: &str,
+    daily_tokens: i64,
+    monthly_cost_micros: i64,
+) -> Result<LimitsBoard> {
+    post_limits(
+        address,
+        &serde_json::json!({
+            "action": "bot-budget",
+            "bot": bot,
+            "daily_tokens": daily_tokens,
+            "monthly_cost_micros": monthly_cost_micros,
+        }),
+    )
+    .await
+}
+
+/// Replaces one bot's project scope, where an empty list allows every project.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn save_bot_projects(
+    address: &str,
+    bot: &str,
+    projects: &[String],
+) -> Result<LimitsBoard> {
+    post_limits(
+        address,
+        &serde_json::json!({
+            "action": "bot-projects",
+            "bot": bot,
+            "projects": projects,
+        }),
+    )
+    .await
+}
+
+/// Replaces one bot's tool allowlist, where an empty list allows every offered tool.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn save_bot_tools(address: &str, bot: &str, tools: &[String]) -> Result<LimitsBoard> {
+    post_limits(
+        address,
+        &serde_json::json!({
+            "action": "bot-tools",
+            "bot": bot,
+            "tools": tools,
+        }),
+    )
+    .await
+}
+
+/// Saves one squad's pool.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn save_squad_budget(
+    address: &str,
+    squad: &str,
+    daily_tokens: i64,
+    monthly_cost_micros: i64,
+) -> Result<LimitsBoard> {
+    post_limits(
+        address,
+        &serde_json::json!({
+            "action": "squad-budget",
+            "squad": squad,
+            "daily_tokens": daily_tokens,
+            "monthly_cost_micros": monthly_cost_micros,
+        }),
+    )
+    .await
+}
+
+/// Posts one limits body and reads the board it answers with.
+async fn post_limits(address: &str, body: &serde_json::Value) -> Result<LimitsBoard> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let bytes = serde_json::to_vec(body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the limits body: {e}")))?;
+    let request =
+        aerie_hub::http::post_request(&target, "/window/limits", &[], "application/json", &bytes)?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the limits answer: {e}")))?;
+    Ok(limits_of(&parsed))
+}
+
 /// Reads the manager dashboard's Overview.
 ///
 /// The route is behind the dashboard switch; a hub whose manager has not enabled it answers
@@ -3870,6 +4350,12 @@ pub struct ProfileInfo {
     pub lab: bool,
     /// Connectors and the integration surfaces.
     pub integrations: bool,
+    /// The number of squads a person may have, from the installation's setting.
+    pub cap: i64,
+    /// The profiles the first run offers, canonical names.
+    pub offered: Vec<String>,
+    /// The profiles an administrator has hidden from the first run.
+    pub hidden: Vec<String>,
 }
 
 /// What changing the profile did, in the hub's words.
@@ -3902,7 +4388,11 @@ pub async fn profile(address: &str) -> Result<ProfileInfo> {
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the profile: {e}")))?;
-    Ok(profile_in(&parsed["profile"]))
+    let mut profile = profile_in(&parsed["profile"]);
+    profile.cap = parsed["cap"].as_i64().unwrap_or(profile.cap);
+    profile.offered = names_in(&parsed["offered"]);
+    profile.hidden = names_in(&parsed["hidden"]);
+    Ok(profile)
 }
 
 /// Records a new answer to "How do you work?", and returns what it did.
@@ -3928,6 +4418,60 @@ pub async fn save_profile(
         body["lab"] = serde_json::Value::Bool(toggles.lab);
         body["integrations"] = serde_json::Value::Bool(toggles.integrations);
     }
+    post_profile(address, body).await
+}
+
+/// Sets the number of squads a person may have.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses the cap or it cannot be reached.
+pub async fn set_squad_cap(address: &str, cap: i64) -> Result<ProfileChange> {
+    post_profile(address, serde_json::json!({"action": "cap", "cap": cap})).await
+}
+
+/// Turns squads and the board on without creating a bot.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn promote_profile(address: &str) -> Result<ProfileChange> {
+    post_profile(address, serde_json::json!({"action": "promote"})).await
+}
+
+/// Turns squads off once the named planner owns all the open work.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses the collapse or cannot be reached.
+pub async fn collapse_profile(address: &str, planner: &str) -> Result<ProfileChange> {
+    post_profile(
+        address,
+        serde_json::json!({"action": "collapse", "planner": planner}),
+    )
+    .await
+}
+
+/// Hides one profile from the first run.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses the name or cannot be reached.
+pub async fn hide_profile(address: &str, name: &str) -> Result<ProfileChange> {
+    post_profile(address, serde_json::json!({"action": "hide", "name": name})).await
+}
+
+/// Offers one profile in the first run again.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses the name or cannot be reached.
+pub async fn show_profile(address: &str, name: &str) -> Result<ProfileChange> {
+    post_profile(address, serde_json::json!({"action": "show", "name": name})).await
+}
+
+/// Posts one profile body and reads the answer every profile action shares.
+async fn post_profile(address: &str, body: serde_json::Value) -> Result<ProfileChange> {
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the profile: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
@@ -3945,8 +4489,12 @@ pub async fn save_profile(
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the profile answer: {e}")))?;
+    let mut profile = profile_in(&parsed["profile"]);
+    profile.cap = parsed["cap"].as_i64().unwrap_or(profile.cap);
+    profile.offered = names_in(&parsed["offered"]);
+    profile.hidden = names_in(&parsed["hidden"]);
     Ok(ProfileChange {
-        profile: profile_in(&parsed["profile"]),
+        profile,
         created: names_in(&parsed["created"]),
         present: names_in(&parsed["present"]),
         kept: names_in(&parsed["kept"]),
@@ -3964,6 +4512,10 @@ fn profile_in(value: &serde_json::Value) -> ProfileInfo {
         workspace: value["workspace"].as_bool().unwrap_or(false),
         lab: value["lab"].as_bool().unwrap_or(false),
         integrations: value["integrations"].as_bool().unwrap_or(false),
+        // The cap and the offered/hidden lists sit beside the profile in the answer.
+        cap: 3,
+        offered: Vec::new(),
+        hidden: Vec::new(),
     }
 }
 
@@ -3998,6 +4550,8 @@ pub struct BoardTaskInfo {
     pub blocker: String,
     /// The pack task type the task declares, or empty.
     pub task_type: String,
+    /// The role the task needs, or empty when any member may take it.
+    pub required_role: String,
     /// The title of the type's template, or empty.
     pub type_title: String,
 }
@@ -4043,6 +4597,30 @@ pub async fn board(address: &str, squad: &str) -> Result<BoardInfo> {
     Ok(board_in(&parsed))
 }
 
+/// Adds one task to the selected squad's board, and returns the board as it now stands.
+///
+/// The title is the only thing the window's empty-state form asks for; the priority is the board's
+/// ordinary `normal`, and a person can change either from the command line later.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses (an empty title, a profile that hides the
+/// board) or cannot be reached.
+pub async fn add_board_task(address: &str, squad: &str, title: &str) -> Result<BoardInfo> {
+    let path = if squad.is_empty() {
+        aerie_hub::board::PATH.to_owned()
+    } else {
+        format!(
+            "{}?squad={}",
+            aerie_hub::board::PATH,
+            squad.replace(' ', "%20")
+        )
+    };
+    let body = serde_json::json!({ "action": "add", "title": title, "priority": "normal" });
+    let parsed = post_json(address, &path, &body).await?;
+    Ok(board_in(&parsed))
+}
+
 /// One board out of the hub's answer.
 fn board_in(value: &serde_json::Value) -> BoardInfo {
     BoardInfo {
@@ -4061,6 +4639,7 @@ fn board_in(value: &serde_json::Value) -> BoardInfo {
                         evidence: row["evidence"].as_str().unwrap_or_default().to_owned(),
                         blocker: row["blocker"].as_str().unwrap_or_default().to_owned(),
                         task_type: row["task_type"].as_str().unwrap_or_default().to_owned(),
+                        required_role: row["required_role"].as_str().unwrap_or_default().to_owned(),
                         type_title: row["type_title"].as_str().unwrap_or_default().to_owned(),
                     })
                     .collect()
@@ -5053,6 +5632,8 @@ pub struct ConnectorInfo {
     pub path_prefixes: Vec<String>,
     /// The path template.
     pub template: String,
+    /// The named operations the adapter declares.
+    pub operations: Vec<String>,
     /// Whether a read credential is set.
     pub read_credential: bool,
     /// Whether a write credential is set.
@@ -5087,6 +5668,8 @@ pub struct ConnectorBoard {
     pub connectors: Vec<ConnectorInfo>,
     /// Every denied value.
     pub denies: Vec<DenyInfo>,
+    /// The built-in adapter preset identifiers.
+    pub presets: Vec<String>,
     /// The scope kinds.
     pub scopes: Vec<String>,
 }
@@ -5124,13 +5707,18 @@ pub async fn add_connector(
     port: &str,
     path: &str,
     template: &str,
+    preset: &str,
 ) -> Result<ConnectorBoard> {
-    let port = port
-        .trim()
-        .parse::<u16>()
-        .map_err(|_| aerie_core::AerieError::Invalid(format!("{:?} is not a port", port.trim())))?;
+    let port = if port.trim().is_empty() {
+        0
+    } else {
+        port.trim().parse::<u16>().map_err(|_| {
+            aerie_core::AerieError::Invalid(format!("{:?} is not a port", port.trim()))
+        })?
+    };
     let body = serde_json::json!({
         "action": "add",
+        "preset": preset.trim(),
         "name": name.trim(),
         "scope_kind": scope_kind.trim(),
         "scope_id": scope_id.trim(),
@@ -5203,6 +5791,16 @@ fn connector_board_in(body: &serde_json::Value) -> ConnectorBoard {
                         .unwrap_or_default(),
                     path_prefixes: strings(&row["path_prefixes"]),
                     template: row["template"].as_str().unwrap_or_default().to_owned(),
+                    operations: row["operations"]
+                        .as_array()
+                        .map(|operations| {
+                            operations
+                                .iter()
+                                .filter_map(|operation| operation["name"].as_str())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     read_credential: row["read_credential"].as_bool().unwrap_or(false),
                     write_credential: row["write_credential"].as_bool().unwrap_or(false),
                     allow_private: row["allow_private"].as_bool().unwrap_or(false),
@@ -5226,9 +5824,20 @@ fn connector_board_in(body: &serde_json::Value) -> ConnectorBoard {
                 .collect()
         })
         .unwrap_or_default();
+    let presets = body["presets"]
+        .as_array()
+        .map(|presets| {
+            presets
+                .iter()
+                .filter_map(|preset| preset["id"].as_str())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
     ConnectorBoard {
         connectors,
         denies,
+        presets,
         scopes: strings(&body["scopes"]),
     }
 }
@@ -5889,6 +6498,57 @@ fn peer_tokens_in(body: &serde_json::Value) -> PeerTokenBoard {
 }
 
 #[cfg(test)]
+mod limits_tests {
+    use super::*;
+
+    #[test]
+    fn a_limits_answer_is_read_into_bots_squads_and_the_catalogue() {
+        let body = serde_json::json!({
+            "bots": [{
+                "id": "bot-1",
+                "name": "Aerie",
+                "squad": "squad-1",
+                "daily_tokens": 200000,
+                "monthly_cost_micros": 5000000,
+                "spent_today_tokens": 40,
+                "spent_month_micros": 7,
+                "projects": ["Work", "Personal"],
+                "tools": ["board_list", "read_messages"],
+            }],
+            "squads": [{
+                "id": "squad-1",
+                "name": "Team",
+                "daily_tokens": 800000,
+                "monthly_cost_micros": 20000000,
+                "spent_today_tokens": 100,
+                "spent_month_micros": 50,
+            }],
+            "tools": ["board_list", "read_messages", "run"],
+            "meaning": "Zero tokens or micro-units means no cap.",
+        });
+        let board = limits_of(&body);
+        assert_eq!(board.bots[0].name, "Aerie");
+        assert_eq!(board.bots[0].daily_tokens, 200000);
+        assert_eq!(board.bots[0].spent_today_tokens, 40);
+        assert_eq!(board.bots[0].projects, vec!["Work", "Personal"]);
+        assert_eq!(board.bots[0].tools, vec!["board_list", "read_messages"]);
+        assert_eq!(board.squads[0].name, "Team");
+        assert_eq!(board.squads[0].spent_month_micros, 50);
+        assert_eq!(board.tools.len(), 3);
+        assert!(board.meaning.contains("no cap"));
+    }
+
+    #[test]
+    fn an_empty_answer_is_an_empty_board_rather_than_a_panic() {
+        let board = limits_of(&serde_json::json!({}));
+        assert!(board.bots.is_empty());
+        assert!(board.squads.is_empty());
+        assert!(board.tools.is_empty());
+        assert!(board.meaning.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod refusal_tests {
     use super::*;
 
@@ -6365,6 +7025,10 @@ mod provider_grant_tests {
                 "port": 443,
                 "path_prefixes": ["/repos"],
                 "template": "/repos/{owner}/{repo}/issues",
+                "operations": [
+                    {"name": "read", "op": "read", "method": "GET", "template": "/repos/{owner}/{repo}/issues/{number}"},
+                    {"name": "create", "op": "create", "method": "POST", "template": "/repos/{owner}/{repo}/issues"}
+                ],
                 "read_credential": true,
                 "write_credential": false,
                 "allow_private": false,
@@ -6374,12 +7038,18 @@ mod provider_grant_tests {
                 "enabled": true
             }],
             "denies": [{"kind": "host", "value": "evil.example", "note": "out of scope"}],
+            "presets": [{"id": "github"}, {"id": "jira"}],
             "scopes": ["environment", "project"]
         });
         let board = connector_board_in(&body);
         assert_eq!(board.connectors.len(), 1);
         assert_eq!(board.connectors[0].port, 443);
         assert!(board.connectors[0].read_credential);
+        assert_eq!(
+            board.connectors[0].operations,
+            vec!["read".to_owned(), "create".to_owned()]
+        );
+        assert_eq!(board.presets, vec!["github".to_owned(), "jira".to_owned()]);
         assert_eq!(board.denies[0].value, "evil.example");
         assert_eq!(
             board.scopes,
@@ -6549,5 +7219,52 @@ mod provider_grant_tests {
         assert_eq!(cost_cap("2").unwrap(), Some(2_000_000));
         assert_eq!(cost_cap("0.25").unwrap(), Some(250_000));
         assert!(cost_cap("-1").is_err());
+    }
+
+    #[test]
+    fn the_lab_reads_snapshot_records_and_says_when_they_are_absent() {
+        let body = serde_json::json!({
+            "on": true,
+            "resources": [],
+            "snapshots": [
+                {
+                    "id": "s1",
+                    "label": "before-upgrade",
+                    "hash": "git:4f4e4f6",
+                    "operator": "alice",
+                    "recorded_at": 1_700_000_000,
+                    "baseline": true,
+                    "baseline_at": 1_700_000_100
+                },
+                {
+                    "id": "s2",
+                    "label": "after-upgrade",
+                    "hash": "git:9a9a9a9",
+                    "operator": "bob",
+                    "recorded_at": 1_700_000_200,
+                    "baseline": false,
+                    "baseline_at": 0
+                }
+            ],
+            "message": ""
+        });
+        let lab = lab_in(&body);
+        let snapshots = lab.snapshots.expect("the answer listed snapshots");
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].label, "before-upgrade");
+        assert_eq!(snapshots[0].hash, "git:4f4e4f6");
+        assert_eq!(snapshots[0].operator, "alice");
+        assert_eq!(snapshots[0].recorded_at, 1_700_000_000);
+        assert!(snapshots[0].baseline);
+        assert_eq!(snapshots[0].baseline_at, 1_700_000_100);
+        assert!(!snapshots[1].baseline);
+        assert_eq!(snapshots[1].baseline_at, 0);
+
+        // An answer with no snapshots key is not an empty list: the panel says it was not listed.
+        let old = lab_in(&serde_json::json!({"on": true, "resources": []}));
+        assert_eq!(old.snapshots, None);
+        // An explicit empty array means the resource recorded none.
+        let none = lab_in(&serde_json::json!({"snapshots": []}));
+        assert_eq!(none.snapshots, Some(Vec::new()));
     }
 }
