@@ -13,7 +13,7 @@
 --
 -- A standing allowance must carry a cap and an expiry; the writer refuses one without them. A
 -- provider allowance creates a `provider_grants` row and names it in `grant_id`, because the router
--- already checks that table, and a second permission path would be a second answer.
+-- already checks that table and a second permission path would be a second answer.
 
 CREATE TABLE access_requests (
     id                   TEXT PRIMARY KEY,

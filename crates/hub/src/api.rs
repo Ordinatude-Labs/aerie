@@ -1835,6 +1835,9 @@ async fn setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respon
     if request.path == crate::management::PATH {
         return Some(management_route(state, request).await);
     }
+    if request.path == crate::limits::PATH {
+        return Some(limits_route(state, request).await);
+    }
     provider_setup_route(state, request).await
 }
 
@@ -2065,6 +2068,21 @@ async fn management_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response
         );
     };
     let answer = crate::management::answer(
+        pool,
+        request.method,
+        request.headers,
+        request.raw.get(request.end..).unwrap_or_default(),
+        request.peer,
+    )
+    .await;
+    json_response(answer.status, &answer.body)
+}
+
+async fn limits_route<A: Api>(state: &A, request: &Incoming<'_>) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no budgets to read");
+    };
+    let answer = crate::limits::answer(
         pool,
         request.method,
         request.headers,
@@ -2365,6 +2383,7 @@ fn is_workspace_path(path: &str) -> bool {
         crate::workspace::SCHEDULES,
         crate::workspace::MESSAGES,
         crate::workspace::RECENT_MESSAGES,
+        crate::workspace::GROUPS,
         crate::workspace::VAULT,
         crate::workspace::TEAMS,
         crate::workspace::NETWORK,
@@ -4015,6 +4034,8 @@ async fn workspace_bot_route<A: Api>(
         crate::workspace::messages(pool, query_of(target), body).await
     } else if path == crate::workspace::RECENT_MESSAGES {
         crate::workspace::recent_messages(pool, query_of(target)).await
+    } else if path == crate::workspace::GROUPS {
+        crate::workspace::groups(pool, query_of(target), body).await
     } else if path == crate::workspace::TEAMS {
         crate::workspace::teams(pool, body).await
     } else if path == crate::workspace::NETWORK {
@@ -4525,6 +4546,7 @@ async fn setup<A: Api>(
                     "has_owner": status.has_owner,
                     "has_provider": status.has_provider,
                     "name": status.name,
+                    "profiles": status.profiles,
                 }),
             ),
             Err(error) => {
@@ -4915,6 +4937,11 @@ async fn tools_turn<A: Api>(
     let delegation = aerie_store::settings::subtask_delegation(pool)
         .await
         .unwrap_or(true);
+    let gate = crate::tools::Gate {
+        subject: bot.name.clone(),
+        pool: pool.clone(),
+        patience: std::time::Duration::from_secs(CARD_WAIT_SECS),
+    };
     let executor = crate::tools::Admin {
         data_dir: data_dir.to_path_buf(),
         machine: machine.id.clone(),
@@ -4923,11 +4950,7 @@ async fn tools_turn<A: Api>(
         network: aerie_store::bots::network_policy(&bot).to_owned(),
         // The gate, so a command **on this machine** raises a card and a command in the container
         // does not (ADR 0045).
-        gate: Some(crate::tools::Gate {
-            subject: bot.name.clone(),
-            pool: pool.clone(),
-            patience: std::time::Duration::from_secs(CARD_WAIT_SECS),
-        }),
+        gate: Some(gate.clone()),
         memory: memory_on,
         consent: std::time::Duration::from_secs(CARD_WAIT_SECS),
         timeout: std::time::Duration::from_secs(TOOL_TIMEOUT_SECS),
@@ -4949,6 +4972,10 @@ async fn tools_turn<A: Api>(
         cancel: state.cancels().map(|_| crate::cancel::Cancel::new()),
         cancels: state.cancels(),
         key_id: destination.key_id.as_deref(),
+        // The same bot and store the gate names: this is where the budget and project scope are
+        // read before the first model call.
+        gate: Some(gate),
+        project: project.map(str::to_owned),
     };
     match tool_loop.run(messages).await {
         Ok(turn) => {

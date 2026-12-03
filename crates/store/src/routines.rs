@@ -93,7 +93,7 @@ pub struct NewRoutine<'a> {
     pub spec: Spec,
     /// The hours and days it may fire in, and the jitter.
     pub window: Window,
-    /// What to do with a window that passed: `run_once` or `skip`.
+    /// What to do with a window that passed: `run_once`, `skip`, or `catch_up`.
     pub missed_run: &'a str,
     /// The first time it is due, in Unix seconds. The caller computes it, because a cron expression
     /// needs the zone rules that live in the hub.
@@ -241,9 +241,9 @@ pub fn validate(new: &NewRoutine<'_>) -> Result<()> {
             "a routine belongs to a person, and no person was named".to_owned(),
         ));
     }
-    if !matches!(new.missed_run, "run_once" | "skip") {
+    if !matches!(new.missed_run, "run_once" | "skip" | "catch_up") {
         return Err(AerieError::Invalid(format!(
-            "{} is not a missed-run policy; use run_once or skip",
+            "{} is not a missed-run policy; use run_once, skip, or catch_up",
             new.missed_run
         )));
     }
@@ -721,6 +721,19 @@ mod tests {
         nameless.name = "";
         let error = add(store.pool(), &nameless).await.unwrap_err();
         assert!(error.message().contains("name"), "{}", error.message());
+    }
+
+    #[tokio::test]
+    async fn catch_up_is_accepted_as_a_missed_run_policy() {
+        let store = store().await;
+        let mut catch_up = new("catch-up", "One");
+        catch_up.missed_run = "catch_up";
+        let routine = add(store.pool(), &catch_up).await.unwrap();
+        let schedule = schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert_eq!(schedule.missed_run, "catch_up");
+        store.close().await;
     }
 
     #[tokio::test]

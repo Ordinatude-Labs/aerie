@@ -32,7 +32,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use aerie_core::{AerieError, Result, SecretValue, now_unix};
-use aerie_store::connectors::{self, Connector, Credential, NewCall, Op};
+use aerie_store::connectors::{self, Connector, ConnectorOperation, Credential, NewCall, Op};
 use sqlx::AnyPool;
 
 /// How long a queued write waits for the one ahead of it before it is refused.
@@ -252,7 +252,47 @@ pub async fn call(
         &connector.credential
     };
     let secret = credential(pool, data_dir, reference, bot).await?;
-    send(pool, connector, bot, op, path, body, &secret).await
+    send(pool, connector, bot, op, op.method(), path, body, &secret).await
+}
+
+/// Makes one call through one named operation, resolving the credential itself.
+///
+/// This is the tool path for an adapter that declares its own method: the semantic operation still
+/// decides the credential, the delete flag, the queue, and the retry rule, while the method and path
+/// come from [`ConnectorOperation`].
+///
+/// # Errors
+///
+/// Returns the refusals [`aerie_store::connectors::authorise`] makes, the resolver's errors, and the
+/// transport's.
+#[allow(clippy::too_many_arguments)]
+pub async fn call_operation(
+    pool: &AnyPool,
+    data_dir: &Path,
+    connector: &Connector,
+    bot: &str,
+    operation: &ConnectorOperation,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Answer> {
+    precheck(pool, connector, bot, operation.op, path).await?;
+    let reference = if operation.op.is_write() {
+        &connector.write_credential
+    } else {
+        &connector.credential
+    };
+    let secret = credential(pool, data_dir, reference, bot).await?;
+    send(
+        pool,
+        connector,
+        bot,
+        operation.op,
+        &operation.method,
+        path,
+        body,
+        &secret,
+    )
+    .await
 }
 
 /// Makes one call, with the credential already resolved.
@@ -280,7 +320,39 @@ pub async fn call_with(
     if op.is_write() {
         connectors::pace(pool, connector).await?;
     }
-    send(pool, connector, bot, op, path, body, secret).await
+    send(pool, connector, bot, op, op.method(), path, body, secret).await
+}
+
+/// Makes one call through one named operation, with the credential already resolved.
+///
+/// # Errors
+///
+/// Returns the same refusals as [`call_with`].
+#[allow(clippy::too_many_arguments)]
+pub async fn call_with_operation(
+    pool: &AnyPool,
+    connector: &Connector,
+    bot: &str,
+    operation: &ConnectorOperation,
+    path: &str,
+    body: Option<&str>,
+    secret: &Secret,
+) -> Result<Answer> {
+    precheck(pool, connector, bot, operation.op, path).await?;
+    if operation.op.is_write() {
+        connectors::pace(pool, connector).await?;
+    }
+    send(
+        pool,
+        connector,
+        bot,
+        operation.op,
+        &operation.method,
+        path,
+        body,
+        secret,
+    )
+    .await
 }
 
 /// Builds one request and sends it, after [`precheck`] and the pace check have passed.
@@ -290,6 +362,7 @@ async fn send(
     connector: &Connector,
     bot: &str,
     op: Op,
+    method: &str,
     path: &str,
     body: Option<&str>,
     secret: &Secret,
@@ -310,7 +383,7 @@ async fn send(
     }
     let content_type = "application/json";
     let request = crate::http::request(
-        op.method(),
+        method,
         &target,
         path,
         &headers,
@@ -779,11 +852,58 @@ mod tests {
                 port,
                 path_prefixes: "/repos/aerie",
                 request_template: "/repos/aerie/issues/{number}",
+                operations: &[],
                 response_schema: "",
                 credential: "secret://ci/api-read",
                 write_credential: "secret://ci/api-write",
                 allow_private: true,
                 allow_delete,
+                rate_limit: 30,
+                rate_window: 60,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn connector_with_operations(pool: &AnyPool, port: u16) -> Connector {
+        let operations = [
+            aerie_store::connectors::NewOperation {
+                name: "read",
+                op: "read",
+                method: "GET",
+                template: "/repos/aerie/issues/{number}",
+            },
+            aerie_store::connectors::NewOperation {
+                name: "comment",
+                op: "create",
+                method: "POST",
+                template: "/repos/aerie/issues/{number}/comments",
+            },
+            aerie_store::connectors::NewOperation {
+                name: "close",
+                op: "update",
+                method: "PATCH",
+                template: "/repos/aerie/issues/{number}",
+            },
+        ];
+        connectors::add(
+            pool,
+            &NewConnector {
+                name: "ci",
+                scope_kind: "project",
+                scope_id: "aerie",
+                host: "127.0.0.1",
+                port,
+                path_prefixes: "/repos/aerie",
+                request_template: "",
+                operations: &operations,
+                response_schema: "",
+                credential: "secret://ci/api-read",
+                write_credential: "secret://ci/api-write",
+                allow_private: true,
+                allow_delete: false,
                 rate_limit: 30,
                 rate_window: 60,
                 created_by: None,
@@ -845,6 +965,83 @@ mod tests {
         assert_eq!(row.status, Some(200));
         assert_eq!(row.url, "/repos/aerie/issues/7");
         assert!(row.response.contains("\"number\":7"));
+    }
+
+    #[tokio::test]
+    async fn a_named_non_default_operation_uses_its_method_and_the_write_credential() {
+        let (port, seen) = serve(vec![
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        ])
+        .await;
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bots::add(store.pool(), "Worker", "", "")
+            .await
+            .unwrap();
+        let connector = connector_with_operations(store.pool(), port).await;
+        let operation = connector.operation("comment").unwrap();
+        let secret = Secret::Value(SecretValue::new("write-value".to_owned()));
+        let answer = call_with_operation(
+            store.pool(),
+            &connector,
+            "Worker",
+            operation,
+            "/repos/aerie/issues/7/comments",
+            Some("{\"body\":\"one\"}"),
+            &secret,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(answer.status, 201);
+        assert!(
+            answer
+                .request
+                .starts_with("POST /repos/aerie/issues/7/comments HTTP/1.1\r\n"),
+            "{}",
+            answer.request
+        );
+        assert!(
+            answer
+                .request
+                .contains("Authorization: <secret://ci/api-write>"),
+            "a create operation uses the write credential: {}",
+            answer.request
+        );
+        assert!(!answer.request.contains("write-value"));
+        let row = connectors::request(store.pool(), &answer.request_id)
+            .await
+            .unwrap();
+        assert_eq!(row.op, "create");
+        assert_eq!(row.method, "POST");
+    }
+
+    #[tokio::test]
+    async fn a_named_operation_outside_the_scope_is_refused_before_a_connection() {
+        let (port, seen) = serve(vec![""]).await;
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bots::add(store.pool(), "Worker", "", "")
+            .await
+            .unwrap();
+        let connector = connector_with_operations(store.pool(), port).await;
+        let operation = connector.operation("read").unwrap();
+        let refused = call_with_operation(
+            store.pool(),
+            &connector,
+            "Worker",
+            operation,
+            "/repos/other/issues/7",
+            None,
+            &Secret::None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.message().contains("outside every one of them"),
+            "{}",
+            refused.message()
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

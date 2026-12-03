@@ -102,6 +102,14 @@ echo "== build =="
 # green run of a binary nobody rebuilt is a gate that passes code it never ran.
 cargo build "${jobs_args[@]}" --workspace --bins
 
+echo "== migrations and plan =="
+# A duplicated migration version, a SQLite/Postgres set that has drifted, or a plan row
+# that says it is not done without naming evidence is a promise the tree cannot keep.
+# The checker proves its own rules first, then checks the tree. Documented commands are
+# left to the next step, which calls check-doc-commands.py directly.
+step_script "plan checker self-test" python3 scripts/check-plan.py --self-test
+step_script "migrations and plan" python3 scripts/check-plan.py --skip-doc-commands
+
 echo "== documented commands =="
 # A command named in a guide or drawn by the window is a promise: a wrong word is a refusal a
 # person has to debug. The binary is built by now, so it can be asked what its commands are. The

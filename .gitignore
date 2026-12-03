@@ -63,3 +63,6 @@ dist/
 
 # Worktrees the team agents cut for their own slices, so the tree above stays clean.
 /wt/
+
+# Local UX build output
+target-ux/

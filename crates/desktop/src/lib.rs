@@ -252,6 +252,8 @@ struct Workspace {
     /// The lab: the resources, their locks, and what the profile says about the surface. With the
     /// toggle off this is the hidden answer and the panel draws one sentence.
     lab: hub::LabInfo,
+    /// The lab resource whose recorded snapshots the panel is showing, or empty.
+    lab_selected: String,
     /// The shared workspace as the hub last answered it.
     shared: hub::WorkspaceInfo,
     /// Which file the person selected, and which version. Empty and zero mean "the first file,
@@ -341,11 +343,13 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_workspace(&window, &data_dir, &address, &workspace, &providers);
         wire_profile(&window, &address, &workspace);
         wire_squad(&window, &address, &workspace);
-        wire_lab(&window, &address);
+        wire_message_groups(&window, &address, &workspace);
+        wire_lab(&window, &address, &workspace);
         wire_board_handoffs(&window, &address, &workspace);
         wire_shared_workspace(&window, &address, &workspace);
         wire_settings(&window, &address, &providers);
         wire_management(&window, &address);
+        wire_limits(&window, &address);
         // The hub view is a projection of the same data, so it is wired beside the surfaces it reads.
         let _hub_timer = wire_hub(&window, &address, &workspace);
         // Manage is read-only and exists only while the manager dashboard switch is on.
@@ -586,6 +590,28 @@ fn team_label(value: &str) -> String {
     .to_owned()
 }
 
+/// Who supervises the squad the chosen profile makes, in the words the summary can use.
+///
+/// Solo has no squad; Custom names no bots by itself, so its supervisor is a choice for Settings. A
+/// role is a label and still grants nothing, which the summary does not restate on every row.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn supervisor_label(value: &str) -> String {
+    match value {
+        "small_team" => "Coordinator (the squad's supervisor)".to_owned(),
+        "release_squad" => "Supervisor (the squad's coordinator)".to_owned(),
+        "solo" => "None — Solo has no squad".to_owned(),
+        _ => "None named yet — choose one in Settings → How you work".to_owned(),
+    }
+}
+
+/// Whether the first run leaves a budget in place.
+///
+/// The wizard asks for no budget, so a fresh installation starts uncapped and says so rather than
+/// leaving a person to assume one exists. A person sets a bot or squad budget afterwards, from the
+/// command line, and the summary's sentence names no number it did not read.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const BUDGET_LABEL: &str = "None yet — bots run uncapped until you set a budget.";
+
 /// Fills the wizard's summary with the answers and the deployment facts a person should see before
 /// they press Finish.
 ///
@@ -622,6 +648,14 @@ fn fill_wizard_summary(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         PanelRow {
             title: "How you work".into(),
             detail: profile_label(&window.get_setup_profile()).into(),
+        },
+        PanelRow {
+            title: "Supervisor".into(),
+            detail: supervisor_label(&window.get_setup_profile()).into(),
+        },
+        PanelRow {
+            title: "Budget".into(),
+            detail: BUDGET_LABEL.into(),
         },
         PanelRow {
             title: "Models".into(),
@@ -742,7 +776,18 @@ fn wire_setup(
             // is skippable and its skip is Solo, the default product: `skip` records the step's own
             // "none", and this step's "none" is one planner.
             match window.get_wizard_step() {
-                2 => window.set_setup_profile("solo".into()),
+                2 => {
+                    let chosen = if window.get_setup_profile_solo() {
+                        "solo"
+                    } else if window.get_setup_profile_small_team() {
+                        "small_team"
+                    } else if window.get_setup_profile_release_squad() {
+                        "release_squad"
+                    } else {
+                        "custom"
+                    };
+                    window.set_setup_profile(chosen.into());
+                }
                 3 => window.set_setup_provider_mode("none".into()),
                 4 => window.set_setup_network_mode("skip".into()),
                 5 => window.set_setup_team_mode("skip".into()),
@@ -755,6 +800,25 @@ fn wire_setup(
                     fill_wizard_summary(&window, &slot);
                 }
             }
+            window.set_wizard_message(slint::SharedString::default());
+            window.set_wizard_hint(slint::SharedString::default());
+        }
+    });
+
+    // The local single-user path: record the two optional steps' own "none" and go to the summary.
+    // The name, owner, and model steps are untouched, so their validation still decides whether the
+    // hub will accept the run; this only spares a person two screens they do not need on one machine.
+    window.on_setup_quick_start({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            window.set_setup_network_mode("skip".into());
+            window.set_setup_team_mode("skip".into());
+            window.set_wizard_step(6);
+            fill_wizard_summary(&window, &slot);
             window.set_wizard_message(slint::SharedString::default());
             window.set_wizard_hint(slint::SharedString::default());
         }
@@ -1085,6 +1149,21 @@ fn refresh(
             // than leaving a person in a shell where nothing works. It is a modal and not a page:
             // there is no conversation, no provider, and nothing to look at behind it.
             window.set_wizard_open(status.needs_setup);
+            // An administrator can hide a profile; the wizard draws only what the hub offers, and
+            // a previous answer that is no longer offered falls back to the first one it does.
+            let offered = |name: &str| status.profiles.iter().any(|profile| profile == name);
+            window.set_setup_profile_solo(offered("solo"));
+            window.set_setup_profile_small_team(offered("small_team"));
+            window.set_setup_profile_release_squad(offered("release_squad"));
+            window.set_setup_profile_custom(offered("custom"));
+            if status.needs_setup && !offered(window.get_setup_profile().as_str()) {
+                let first = status
+                    .profiles
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "custom".to_owned());
+                window.set_setup_profile(first.into());
+            }
             if status.needs_setup {
                 window.set_settings_open(false);
             }
@@ -3077,6 +3156,14 @@ fn paint_connectors(window: &AppWindow, board: &hub::ConnectorBoard) {
         .collect();
     window.set_connector_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_connector_deny_rows(slint::ModelRc::new(slint::VecModel::from(denies)));
+    let mut presets = vec![slint::SharedString::from("none")];
+    presets.extend(
+        board
+            .presets
+            .iter()
+            .map(|preset| slint::SharedString::from(preset.clone())),
+    );
+    window.set_connector_presets(slint::ModelRc::new(slint::VecModel::from(presets)));
     window.set_connector_scopes(slint::ModelRc::new(slint::VecModel::from(
         board
             .scopes
@@ -3107,6 +3194,7 @@ enum ConnectorChange {
         port: String,
         path: String,
         template: String,
+        preset: String,
     },
     Assign {
         connector: String,
@@ -3127,7 +3215,7 @@ fn wire_workspace_connectors(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         #[allow(clippy::too_many_arguments)]
-        move |name, scope_kind, scope_id, host, port, path, template| {
+        move |name, scope_kind, scope_id, host, port, path, template, preset| {
             run_connector_change(
                 &weak,
                 &slot,
@@ -3139,6 +3227,7 @@ fn wire_workspace_connectors(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                     port: port.to_string(),
                     path: path.to_string(),
                     template: template.to_string(),
+                    preset: preset.to_string(),
                 },
             );
         }
@@ -3202,6 +3291,7 @@ fn run_connector_change(
                     port,
                     path,
                     template,
+                    preset,
                 } => {
                     hub::add_connector(
                         &address,
@@ -3212,6 +3302,7 @@ fn run_connector_change(
                         &port,
                         &path,
                         &template,
+                        &preset,
                     )
                     .await
                 }
@@ -3982,6 +4073,7 @@ struct SettingsReads {
         std::result::Result<(Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>), aerie_core::AerieError>,
     packs: std::result::Result<hub::Packs, aerie_core::AerieError>,
     management: std::result::Result<hub::ManagementState, aerie_core::AerieError>,
+    limits: std::result::Result<hub::LimitsBoard, aerie_core::AerieError>,
     keys: std::result::Result<hub::ProviderKeys, aerie_core::AerieError>,
 }
 
@@ -4023,6 +4115,9 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
     let meta = block_on(hub::provider_meta(address));
     let packs = block_on(hub::packs(address));
     let management = block_on(hub::management(address));
+    // The budgets and narrowing lists are read with the rest of Settings: a person who opens
+    // the page to raise a cap expects the current spend beside the cap.
+    let limits = block_on(hub::limits(address));
     // A window that has only just opened has not filled the provider form yet. Use the active
     // provider from the list this thread already read, so the pool is not asked for an empty name
     // and then left showing "no pool yet".
@@ -4057,6 +4152,7 @@ fn read_settings(address: &str, key_provider: String) -> SettingsReads {
         meta,
         packs,
         management,
+        limits,
         keys,
     }
 }
@@ -4157,6 +4253,13 @@ fn apply_settings_reads(
         Err(error) => {
             window.set_management_available(false);
             window.set_management_message(error.message().into());
+        }
+    }
+    match reads.limits {
+        Ok(board) => paint_limits(window, &board, None, None),
+        Err(error) => {
+            window.set_limits_available(false);
+            window.set_limits_message(error.message().into());
         }
     }
     match reads.keys {
@@ -5152,7 +5255,7 @@ fn wire_workspace_routine_add(
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |name, bot, prompt, every, budget| {
+        move |name, bot, prompt, every, budget, catch_up| {
             let address = slot.lock().expect("the address lock").address.clone();
             if address.is_empty() {
                 return;
@@ -5167,6 +5270,7 @@ fn wire_workspace_routine_add(
                 prompt.as_str(),
                 every.as_str(),
                 budget.as_str(),
+                catch_up,
             )) {
                 Ok((rows, message)) => {
                     paint_routines(&window, &rows, &message, &workspace);
@@ -6273,6 +6377,19 @@ fn paint_profile(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_profile_workspace(profile.workspace);
     window.set_profile_lab(profile.lab);
     window.set_profile_integrations(profile.integrations);
+    window.set_profile_cap_text(profile.cap.to_string().into());
+    let offered: Vec<slint::SharedString> = profile
+        .offered
+        .iter()
+        .map(|name| profile_label(name).into())
+        .collect();
+    let hidden: Vec<slint::SharedString> = profile
+        .hidden
+        .iter()
+        .map(|name| profile_label(name).into())
+        .collect();
+    window.set_profile_offered_names(slint::ModelRc::new(slint::VecModel::from(offered)));
+    window.set_profile_hidden_names(slint::ModelRc::new(slint::VecModel::from(hidden)));
 }
 
 /// Connects the Settings "How you work" controls to the hub's profile route.
@@ -6388,9 +6505,175 @@ fn wire_profile(
             });
         }
     });
+
+    window.on_profile_cap_set({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |value| {
+            let Ok(cap) = value.trim().parse::<i64>() else {
+                if let Some(window) = weak.upgrade() {
+                    window.set_profile_message(
+                        "The squad cap is a whole number of one or more.".into(),
+                    );
+                }
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot);
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::set_squad_cap(&address, cap));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    apply_profile_change(&window, &slot, &workspace, outcome);
+                });
+            });
+        }
+    });
+
+    window.on_profile_hide({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let name = name.to_string();
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot);
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::hide_profile(&address, &name));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    apply_profile_change(&window, &slot, &workspace, outcome);
+                });
+            });
+        }
+    });
+
+    window.on_profile_show({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let name = name.to_string();
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot);
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::show_profile(&address, &name));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    apply_profile_change(&window, &slot, &workspace, outcome);
+                });
+            });
+        }
+    });
+
+    window.on_profile_promote({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot);
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::promote_profile(&address));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    apply_profile_change(&window, &slot, &workspace, outcome);
+                });
+            });
+        }
+    });
+
+    window.on_profile_collapse({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |planner| {
+            let planner = planner.trim().to_owned();
+            if planner.is_empty() {
+                if let Some(window) = weak.upgrade() {
+                    window.set_profile_message(
+                        "Collapse needs the planner's name; the open work must already be its own."
+                            .into(),
+                    );
+                }
+                return;
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot);
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::collapse_profile(&address, &planner));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    apply_profile_change(&window, &slot, &workspace, outcome);
+                });
+            });
+        }
+    });
 }
 
-/// The bots the column draws: the selected squad's when squads are on, every bot otherwise.
+/// Applies one profile answer to the window: the stored profile, its sentence, and every surface
+/// whose toggle may have moved. Shared by the answer, the cap, promote, and collapse.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn apply_profile_change(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    outcome: aerie_core::Result<hub::ProfileChange>,
+) {
+    match outcome {
+        Ok(change) => {
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.profile = change.profile.clone();
+            }
+            window.set_profile_message(change.message.into());
+            paint_profile(window, workspace);
+            // A profile or a squad action can change which squad the column and board draw.
+            load_squad(window, slot, workspace);
+            load_board(window, slot, workspace);
+            load_lab(window, slot, workspace);
+            load_shared_workspace(window, slot, workspace);
+            load_bots(window, slot, workspace);
+        }
+        Err(error) => window.set_profile_message(error.message().into()),
+    }
+}
 ///
 /// A squad is the set of bots that share a board (§7.15), so drawing a bot from another squad in this
 /// column would be drawing a worker who cannot take this board's work. With squads off — the solo
@@ -6475,6 +6758,9 @@ fn load_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<M
         // A hub that cannot be asked is a line on the surface, not a silently empty squad.
         Err(error) => window.set_squad_message(error.message().into()),
     }
+    // Groups belong to the selected squad, so they are re-read whenever the squad is. A group
+    // surface that kept the previous squad's names would name recipients the bot cannot reach.
+    load_message_groups(window, slot, workspace);
 }
 
 /// Connects the squad panel to the hub's `/squad` route.
@@ -6557,6 +6843,50 @@ fn wire_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<M
         }
     });
 
+    window.on_squad_create({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name| {
+            let name = name.trim().to_owned();
+            if name.is_empty() {
+                return;
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot);
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::create_squad(&address, &name));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(squad) => {
+                            window.set_squad_message(squad.message.clone().into());
+                            window.set_squad_name("".into());
+                            {
+                                let mut state = workspace.lock().expect("the workspace lock");
+                                state.squad = squad.clone();
+                            }
+                            paint_squad(&window, &squad);
+                            // The new squad is selected, so the column, the board, and the shared
+                            // workspace all change with it.
+                            load_bots(&window, &slot, &workspace);
+                            load_board(&window, &slot, &workspace);
+                            load_shared_workspace(&window, &slot, &workspace);
+                        }
+                        Err(error) => window.set_squad_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+
     window.on_squad_add({
         let report = report.clone();
         move |name| report("join", name.to_string(), String::new())
@@ -6575,7 +6905,140 @@ fn wire_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<M
     });
 }
 
-/// Draws the lab: the inventory, each resource's lock, and the sentence the profile or the hub sent.
+/// Draws the selected squad's message groups and their members.
+///
+/// A group is a recipient list, not a permission: the names here are the ones `send_message` may
+/// address with `to_group`, and the gate still decides whether the message is sent.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_message_groups(window: &AppWindow, groups: &hub::MessageGroups) {
+    let names: Vec<slint::SharedString> = groups
+        .groups
+        .iter()
+        .map(|group| group.name.clone().into())
+        .collect();
+    let rows: Vec<MessageGroupRow> = groups
+        .groups
+        .iter()
+        .map(|group| MessageGroupRow {
+            name: group.name.clone().into(),
+            members: slint::ModelRc::new(slint::VecModel::from(
+                group
+                    .members
+                    .iter()
+                    .map(|member| slint::SharedString::from(member.clone()))
+                    .collect::<Vec<_>>(),
+            )),
+        })
+        .collect();
+    // The picker names a group that is still in the list: a removal can leave its old index past
+    // the end, and an index with no group under it would send the change nowhere.
+    let index = window.get_group_index();
+    let highest = i32::try_from(names.len().saturating_sub(1)).unwrap_or(0);
+    window.set_group_index(if names.is_empty() {
+        0
+    } else {
+        index.clamp(0, highest)
+    });
+    window.set_group_names(slint::ModelRc::new(slint::VecModel::from(names)));
+    window.set_message_groups(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// Reads the selected squad's message groups and paints them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_message_groups(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let squad = {
+        let state = workspace.lock().expect("the workspace lock");
+        state.squad.id.clone()
+    };
+    match block_on(hub::message_groups(&address, &squad)) {
+        Ok(groups) => {
+            window.set_group_message("".into());
+            paint_message_groups(window, &groups);
+        }
+        // A refusal is the hub's sentence, drawn where the group card is.
+        Err(error) => window.set_group_message(error.message().into()),
+    }
+}
+
+/// Connects the message-group card to the hub's `/groups` route.
+///
+/// Every callback sends one change and redraws from the hub's answer, so the card cannot show a
+/// member the store does not have. A refusal is the hub's own sentence.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_message_groups(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let report = {
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |action: &'static str, name: String, bot: String| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let squad = {
+                let state = workspace.lock().expect("the workspace lock");
+                state.squad.id.clone()
+            };
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::change_message_group(
+                    &address, &squad, action, &name, &bot,
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(groups) => {
+                            window.set_group_message("".into());
+                            // The field that was used is cleared only on success, so a refusal
+                            // leaves the words a person can correct in place.
+                            if action == "create" {
+                                window.set_group_name("".into());
+                            }
+                            if action == "add-member" {
+                                window.set_group_bot("".into());
+                            }
+                            paint_message_groups(&window, &groups);
+                        }
+                        Err(error) => window.set_group_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    };
+
+    window.on_group_create({
+        let report = report.clone();
+        move |name| report("create", name.to_string(), String::new())
+    });
+    window.on_group_add_member({
+        let report = report.clone();
+        move |group, bot| report("add-member", group.to_string(), bot.to_string())
+    });
+    window.on_group_remove_member({
+        let report = report.clone();
+        move |group, bot| report("remove-member", group.to_string(), bot.to_string())
+    });
+    window.on_group_remove({
+        let report = report;
+        move |name| report("remove", name.to_string(), String::new())
+    });
+}
+/// Draws the lab: the inventory, each resource's lock, the recorded snapshots, and the sentence the
+/// profile or the hub sent.
 ///
 /// A resource that is not an enrolled machine is drawn with "records only" beside its lock, because
 /// its lock refuses no dispatched job and a row that implied otherwise would be a lie a person waits
@@ -6598,8 +7061,39 @@ fn paint_lab(window: &AppWindow, lab: &hub::LabInfo) {
             retired: resource.status == "retired",
         })
         .collect();
+    let now = aerie_core::now_unix();
+    let snapshots: Vec<LabSnapshotRow> = lab
+        .snapshots
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|snapshot| LabSnapshotRow {
+            label: snapshot.label.clone().into(),
+            hash: snapshot.hash.clone().into(),
+            operator: format!(
+                "{} · {}",
+                snapshot.operator,
+                thread::age(snapshot.recorded_at, now)
+            )
+            .into(),
+            baseline: snapshot.baseline,
+        })
+        .collect();
+    // An answer with no `snapshots` key is not "none recorded": say what the hub did.
+    let note = if lab.snapshot_resource.is_empty() {
+        String::new()
+    } else {
+        match &lab.snapshots {
+            None => "The hub's answer did not list snapshots.".to_owned(),
+            Some(rows) if rows.is_empty() => "This resource has recorded no snapshots.".to_owned(),
+            Some(_) => String::new(),
+        }
+    };
     window.set_lab_on(lab.on);
     window.set_lab_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_lab_snapshot_resource(lab.snapshot_resource.clone().into());
+    window.set_lab_snapshot_rows(slint::ModelRc::new(slint::VecModel::from(snapshots)));
+    window.set_lab_snapshot_note(note.into());
     window.set_lab_message(lab.message.clone().into());
 }
 
@@ -6610,7 +7104,12 @@ fn load_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mut
     if address.is_empty() {
         return;
     }
-    match block_on(hub::lab(&address, "")) {
+    let selected = workspace
+        .lock()
+        .expect("the workspace lock")
+        .lab_selected
+        .clone();
+    match block_on(hub::lab(&address, &selected)) {
         Ok(lab) => {
             {
                 let mut state = workspace.lock().expect("the workspace lock");
@@ -6628,24 +7127,46 @@ fn load_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mut
 /// Every callback reports one action and redraws from the hub's answer, so the rows and the locks
 /// cannot disagree. A refusal is the hub's sentence, drawn where the panel is rather than swallowed.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn wire_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+fn wire_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
     let report = {
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
         move |body: serde_json::Value| {
             let address = slot.lock().expect("the address lock").address.clone();
             if address.is_empty() {
                 return;
             }
+            let selected = workspace
+                .lock()
+                .expect("the workspace lock")
+                .lab_selected
+                .clone();
             let weak = weak.clone();
+            let workspace = Arc::clone(&workspace);
             std::thread::spawn(move || {
-                let outcome = block_on(hub::save_lab(&address, body));
+                let outcome: aerie_core::Result<hub::LabInfo> = block_on(async {
+                    let saved = hub::save_lab(&address, body).await?;
+                    if selected.is_empty() {
+                        return Ok(saved);
+                    }
+                    // The write answers the whole lab, but only a read with `?resource=` carries
+                    // that resource's snapshots. Keep the panel's selection across the action.
+                    match hub::lab(&address, &selected).await {
+                        Ok(lab) => Ok(lab),
+                        Err(_) => Ok(saved),
+                    }
+                });
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = weak.upgrade() else {
                         return;
                     };
                     match outcome {
                         Ok(lab) => {
+                            {
+                                let mut state = workspace.lock().expect("the workspace lock");
+                                state.lab = lab.clone();
+                            }
                             window.set_lab_message(lab.message.clone().into());
                             paint_lab(&window, &lab);
                         }
@@ -6655,6 +7176,43 @@ fn wire_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
             });
         }
     };
+
+    window.on_lab_show_snapshots({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name| {
+            let name = name.to_string();
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.lab_selected = name.clone();
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::lab(&address, &name));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(lab) => {
+                            {
+                                let mut state = workspace.lock().expect("the workspace lock");
+                                state.lab = lab.clone();
+                            }
+                            paint_lab(&window, &lab);
+                        }
+                        Err(error) => window.set_lab_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
 
     window.on_lab_add({
         let report = report.clone();
@@ -7483,14 +8041,23 @@ fn paint_board(window: &AppWindow, board: &hub::BoardInfo) {
             state: task.state.clone().into(),
             owner: task.owner.clone().into(),
             evidence: task.evidence.clone().into(),
-            kind: if task.task_type.is_empty() {
-                String::new()
-            } else if task.type_title.is_empty() {
-                task.task_type.clone()
-            } else {
-                task.type_title.clone()
-            }
-            .into(),
+            kind: {
+                let mut kind = if task.task_type.is_empty() {
+                    String::new()
+                } else if task.type_title.is_empty() {
+                    task.task_type.clone()
+                } else {
+                    task.type_title.clone()
+                };
+                if !task.required_role.is_empty() {
+                    if !kind.is_empty() {
+                        kind.push_str(" · ");
+                    }
+                    kind.push_str("needs ");
+                    kind.push_str(&task.required_role);
+                }
+                kind.into()
+            },
         })
         .collect();
     window.set_board_on(board.on);
@@ -7521,6 +8088,33 @@ fn wire_board_handoffs(
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
 ) {
+    // The empty board's one action. A title is all the form asks for; the board's own rules decide
+    // the rest, and the returned board is painted rather than guessed from the title.
+    window.on_board_add({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |title| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let squad = {
+                let state = workspace.lock().expect("the workspace lock");
+                state.squad.id.clone()
+            };
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match block_on(hub::add_board_task(&address, &squad, title.as_str())) {
+                Ok(board) => {
+                    paint_board(&window, &board);
+                    window.set_board_new_task(slint::SharedString::default());
+                }
+                Err(error) => window.set_board_message(error.message().into()),
+            }
+        }
+    });
     window.on_board_timeline({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -10560,6 +11154,326 @@ fn submit_management(
     });
 }
 
+/// Draws the budgets and permissions board.
+///
+/// The selectors keep their place across a read, so raising a cap does not move the
+/// person to another bot. A written answer is the whole board, which is why one save
+/// redraws every field from what the store holds rather than from the form.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_limits(
+    window: &AppWindow,
+    board: &hub::LimitsBoard,
+    bot: Option<usize>,
+    squad: Option<usize>,
+) {
+    window.set_limits_available(true);
+    window.set_limits_message(slint::SharedString::default());
+    window.set_limits_meaning(board.meaning.clone().into());
+    let names: Vec<slint::SharedString> = board
+        .bots
+        .iter()
+        .map(|row| row.name.clone().into())
+        .collect();
+    window.set_limits_bot_names(slint::ModelRc::new(slint::VecModel::from(names)));
+    let squads: Vec<slint::SharedString> = board
+        .squads
+        .iter()
+        .map(|row| row.name.clone().into())
+        .collect();
+    window.set_limits_squad_names(slint::ModelRc::new(slint::VecModel::from(squads)));
+    let tools: Vec<slint::SharedString> =
+        board.tools.iter().map(|tool| tool.clone().into()).collect();
+    window.set_limits_tool_catalogue(slint::ModelRc::new(slint::VecModel::from(tools)));
+
+    let bot_index =
+        bot.unwrap_or_else(|| usize::try_from(window.get_limits_bot_index()).unwrap_or(0));
+    let bot_index = if board.bots.is_empty() {
+        0
+    } else {
+        bot_index.min(board.bots.len() - 1)
+    };
+    window.set_limits_bot_index(i32::try_from(bot_index).unwrap_or(0));
+    paint_bot_limits(window, board.bots.get(bot_index));
+
+    let squad_index =
+        squad.unwrap_or_else(|| usize::try_from(window.get_limits_squad_index()).unwrap_or(0));
+    let squad_index = if board.squads.is_empty() {
+        0
+    } else {
+        squad_index.min(board.squads.len() - 1)
+    };
+    window.set_limits_squad_index(i32::try_from(squad_index).unwrap_or(0));
+    paint_squad_limits(window, board.squads.get(squad_index));
+}
+
+/// Puts one bot's budget, lists, and spend in the fields, or clears them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_bot_limits(window: &AppWindow, bot: Option<&hub::BotLimits>) {
+    let Some(bot) = bot else {
+        window.set_limits_daily_tokens("0".into());
+        window.set_limits_monthly_micros("0".into());
+        window.set_limits_projects(slint::SharedString::default());
+        window.set_limits_tools(slint::SharedString::default());
+        window.set_limits_spend(slint::SharedString::default());
+        return;
+    };
+    window.set_limits_daily_tokens(bot.daily_tokens.to_string().into());
+    window.set_limits_monthly_micros(bot.monthly_cost_micros.to_string().into());
+    window.set_limits_projects(bot.projects.join(", ").into());
+    window.set_limits_tools(bot.tools.join(", ").into());
+    window.set_limits_spend(
+        format!(
+            "Spent today: {} tokens · this month: {} micro-units",
+            bot.spent_today_tokens, bot.spent_month_micros
+        )
+        .into(),
+    );
+}
+
+/// Puts one squad's pool and spend in the fields, or clears them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_squad_limits(window: &AppWindow, squad: Option<&hub::SquadLimits>) {
+    let Some(squad) = squad else {
+        window.set_limits_squad_daily_tokens("0".into());
+        window.set_limits_squad_monthly_micros("0".into());
+        window.set_limits_squad_spend(slint::SharedString::default());
+        return;
+    };
+    window.set_limits_squad_daily_tokens(squad.daily_tokens.to_string().into());
+    window.set_limits_squad_monthly_micros(squad.monthly_cost_micros.to_string().into());
+    window.set_limits_squad_spend(
+        format!(
+            "Spent today: {} tokens · this month: {} micro-units",
+            squad.spent_today_tokens, squad.spent_month_micros
+        )
+        .into(),
+    );
+}
+
+/// Reads the limits board and paints it, keeping the selected rows.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_limits(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let bot = usize::try_from(window.get_limits_bot_index()).ok();
+    let squad = usize::try_from(window.get_limits_squad_index()).ok();
+    let weak = window.as_weak();
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::limits(&address));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(board) => paint_limits(&window, &board, bot, squad),
+                Err(error) => {
+                    window.set_limits_available(false);
+                    window.set_limits_message(error.message().into());
+                }
+            }
+        });
+    });
+}
+
+/// Connects Settings → Budgets and permissions to the hub's `/window/limits` route.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_limits(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_limits_refresh({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move || {
+            if let Some(window) = weak.upgrade() {
+                load_limits(&window, &slot);
+            }
+        }
+    });
+    window.on_limits_bot_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |index| {
+            if let Some(window) = weak.upgrade() {
+                window.set_limits_bot_index(index);
+                load_limits(&window, &slot);
+            }
+        }
+    });
+    window.on_limits_squad_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |index| {
+            if let Some(window) = weak.upgrade() {
+                window.set_limits_squad_index(index);
+                load_limits(&window, &slot);
+            }
+        }
+    });
+    window.on_limits_tool_pick({
+        let weak = window.as_weak();
+        move |tool| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let mut tools = split_limits(window.get_limits_tools().as_str());
+            let tool = tool.trim().to_owned();
+            if !tool.is_empty() && !tools.iter().any(|known| known == &tool) {
+                tools.push(tool);
+            }
+            window.set_limits_tools(tools.join(", ").into());
+        }
+    });
+    window.on_limits_bot_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |daily, monthly| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(bot) = selected_limit_name(&window, true) else {
+                return;
+            };
+            let Some((daily, monthly)) = parsed_limits(&window, daily.as_str(), monthly.as_str())
+            else {
+                return;
+            };
+            submit_limits(&weak, &slot, move |address| {
+                block_on(hub::save_bot_budget(&address, &bot, daily, monthly))
+            });
+        }
+    });
+    window.on_limits_projects_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |projects| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(bot) = selected_limit_name(&window, true) else {
+                return;
+            };
+            let projects = split_limits(projects.as_str());
+            submit_limits(&weak, &slot, move |address| {
+                block_on(hub::save_bot_projects(&address, &bot, &projects))
+            });
+        }
+    });
+    window.on_limits_tools_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |tools| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(bot) = selected_limit_name(&window, true) else {
+                return;
+            };
+            let tools = split_limits(tools.as_str());
+            submit_limits(&weak, &slot, move |address| {
+                block_on(hub::save_bot_tools(&address, &bot, &tools))
+            });
+        }
+    });
+    window.on_limits_squad_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |daily, monthly| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(squad) = selected_limit_name(&window, false) else {
+                return;
+            };
+            let Some((daily, monthly)) = parsed_limits(&window, daily.as_str(), monthly.as_str())
+            else {
+                return;
+            };
+            submit_limits(&weak, &slot, move |address| {
+                block_on(hub::save_squad_budget(&address, &squad, daily, monthly))
+            });
+        }
+    });
+}
+
+/// The bot or squad named by the selected row.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn selected_limit_name(window: &AppWindow, bot: bool) -> Option<String> {
+    if bot {
+        let index = usize::try_from(window.get_limits_bot_index()).ok()?;
+        window
+            .get_limits_bot_names()
+            .row_data(index)
+            .map(|name| name.to_string())
+    } else {
+        let index = usize::try_from(window.get_limits_squad_index()).ok()?;
+        window
+            .get_limits_squad_names()
+            .row_data(index)
+            .map(|name| name.to_string())
+    }
+}
+
+/// Reads the two integer fields, or puts the reason on the card and returns none.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn parsed_limits(window: &AppWindow, daily: &str, monthly: &str) -> Option<(i64, i64)> {
+    let daily = daily.trim().parse::<i64>();
+    let monthly = monthly.trim().parse::<i64>();
+    match (daily, monthly) {
+        (Ok(daily), Ok(monthly)) => Some((daily, monthly)),
+        _ => {
+            window.set_limits_message("A budget is a whole number; use 0 for no cap.".into());
+            None
+        }
+    }
+}
+
+/// Splits a comma-separated list, dropping empty entries and repeats.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn split_limits(text: &str) -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
+    for entry in text.split(',') {
+        let entry = entry.trim();
+        if !entry.is_empty() && !list.iter().any(|known| known == entry) {
+            list.push(entry.to_owned());
+        }
+    }
+    list
+}
+
+/// Posts one limits change on a thread and redraws from the board it answers with.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn submit_limits<F>(weak: &slint::Weak<AppWindow>, slot: &Arc<Mutex<Embedded>>, save: F)
+where
+    F: FnOnce(String) -> std::result::Result<hub::LimitsBoard, aerie_core::AerieError>
+        + Send
+        + 'static,
+{
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    window.set_limits_message("Saving…".into());
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let outcome = save(address);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(board) => {
+                    paint_limits(&window, &board, None, None);
+                    window.set_limits_message("Saved.".into());
+                }
+                Err(error) => window.set_limits_message(error.message().into()),
+            }
+        });
+    });
+}
+
 /// Watches recent mailbox traffic while the map is open.
 ///
 /// The map shows dots, not a live trace: one loopback read every two seconds for a view that is on
@@ -11301,6 +12215,16 @@ mod conversation_tests {
             "This machine's Tailscale network"
         );
         assert_eq!(team_label("join"), "Join a team with a code");
+        assert_eq!(
+            supervisor_label("small_team"),
+            "Coordinator (the squad's supervisor)"
+        );
+        assert_eq!(
+            supervisor_label("release_squad"),
+            "Supervisor (the squad's coordinator)"
+        );
+        assert!(supervisor_label("solo").contains("no squad"));
+        assert!(BUDGET_LABEL.contains("None yet"));
     }
 
     #[test]

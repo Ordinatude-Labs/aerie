@@ -1,20 +1,118 @@
 # Connectors
 
 Status: built, except where this page says otherwise (§7.49.291). A connector is the core's generic
-way to reach somebody else's system. It is **not** a GitHub integration, and nothing about GitHub,
-Jira, Azure DevOps, or mail is compiled into it: a connector is a row naming a host, a path template,
-and a credential **reference**, and a tool that makes one request through it.
+way to reach somebody else's system. It is **not** a GitHub SDK: a connector is a row naming a host,
+a scope, named operations with their own method and path template, and a credential **reference**.
+The built-in presets are shapes over that one REST connector, not vendor code.
 
 Parent: [docs/README.md](../README.md). Decision: [ADR 0047](../decisions/0047-phase-7-is-resumed.md).
 
 ## Setting one up
 
-`aerie-hub connector add <name> --scope-kind project --scope-id <name> --host <host> --port 443 \
-  --path /repos --template '/repos/{owner}/{repo}/issues' --credential <vault-name>` creates the row.
+Without a preset, the older single-template form still works:
+
+```console
+aerie-hub connector add <name> --scope-kind project --scope-id <name> --host <host> --port 443 \
+  --path /repos --template '/repos/{owner}/{repo}/issues' --credential <vault-name>
+```
+
+With a preset, the host, port, path prefixes, default scope kind, and operations are filled in; the
+person still names the scope and chooses the credential references:
+
+```console
+aerie-hub connector presets
+aerie-hub connector add github --preset github --scope-id aerie \
+  --credential secret://ci/github/read --write-credential secret://ci/github/write
+```
+
+`connector presets` writes nothing. It and `GET /connectors` list the same built-ins, and the
+window's connector add form offers them by name. A preset's host is the API host; Jira, ServiceNow,
+and Zendesk use a placeholder host such as `your-domain.atlassian.net`, which the person replaces
+with their own. A delete operation is declared by GitHub, Azure DevOps, Jira, Linear, ServiceNow,
+and Zendesk, but `--allow-delete` is still off unless a person passes it, and the delete is still a
+card.
+
 `connector assign <name> --bot <bot> [--write]` is the authority: the role is a label and this row is
 what the tools read. `connector deny <kind> <value> --note <sentence>` refuses a target before any
-call, and `connector list` prints the connectors and the deny list. Settings' connector panel is not
-built; the route `GET`/`POST /connectors` is what a later panel will read.
+call, and `connector list` prints the connectors and the deny list. The loopback route
+`GET`/`POST /connectors` is what the window panel reads and writes; it returns the connectors, the
+deny list, the allowed scopes, and the presets. Its add body accepts `preset` and an `operations`
+array, so a panel or a script can declare an adapter without the CLI.
+
+The window's empty connector list names the next action — add the first one with the form directly
+below it — rather than leaving a blank card.
+
+## Operations and presets
+
+An adapter declares several **named operations**. Each operation has a name a call passes as
+`operation`, a semantic `op` (`read`, `query`, `create`, `update`, `delete`, or `webhook`), an HTTP
+method, and a path template. The semantic `op` is still what decides the credential, the write
+queue, the card, the delete flag, and the retry rule; the stored method only says how that adapter
+spells the request. A read or query is `GET` or `POST` (GraphQL queries use `POST`), a create is
+`POST`, an update is `PUT`, `PATCH`, or `POST`, a delete is `DELETE` or `POST`, and a webhook has no
+outbound method. That agreement is validated when the connector is added.
+
+A call may say `{"operation":"comment"}`; without it, the old `{"op":"create"}` selects the first
+operation with that meaning, and a call with neither uses the connector's default operation (the
+first non-webhook one). An operation's path is checked by the same `authorise` call as the old
+template: the host must be the connector's one host, the path must sit under a declared prefix, and
+the hub-wide deny list is checked first. The credential is the read reference for a read or query
+and the write reference for a create, update, or delete.
+
+A row written before this model has only `request_template`. It loads as one operation per interface
+operation over that template (`read`, `query`, `create`, `update`, `delete`), with `read` as the
+default, so an old connector keeps working. New writes also store a JSON `operations` column
+(migration `0154`); the old `request_template` column remains as the default's template for a reader
+that still looks at it.
+
+The built-in presets are:
+
+| Preset | Host | Default scope | Declared operations |
+|---|---|---|---|
+| `github` | `api.github.com` | project | read, query, create, comment, update (`PATCH`), delete |
+| `azure-devops` | `dev.azure.com` | project | read, query, create, update (`PATCH`), delete |
+| `jira` | `your-domain.atlassian.net` | project | read, query, create, update (`PUT`), delete |
+| `linear` | `api.linear.app` | project | read, query, create, update, delete, all GraphQL `POST` to `/graphql` |
+| `servicenow` | `your-instance.service-now.com` | system | read, query, create, update (`PATCH`), delete |
+| `zendesk` | `your-subdomain.zendesk.com` | queue | read, query, create, update (`PUT`), delete |
+
+FreeScout, email, SIEM, and a read-only SQL connector are **not** built-in presets. FreeScout has an
+HTTP API but is not one of the six adapters this build names; email is SMTP/IMAP, a SIEM is usually
+syslog, and SQL needs a database wire protocol rather than the HTTP connector.
+
+## Signed adapter manifests
+
+A third party can ship an HTTP adapter without adding Rust to this tree. The document is a
+**signed connector-adapter manifest**: a host, a default scope kind, path prefixes, named operations,
+and an optional response schema. Installation verifies it and writes an ordinary connector row. It
+grants nothing else.
+
+```console
+aerie-hub connector install-adapter ./example-adapter.json \
+  --key <publisher-public-key-hex> --scope-id aerie \
+  --credential secret://ci/adapter-read --write-credential secret://ci/adapter-write
+aerie-hub connector adapters
+aerie-hub connector remove-adapter example-adapter
+```
+
+The manifest's `key_id` has to be the identifier `aerie_store::hub_keys::identifier` derives from a
+public key named with `--key`, which is the same key-id rule a pack uses. The signature is Ed25519
+over the canonical JSON of every field except `hash`, `signature`, and `key_id`, verified by the same
+`aerie_installer::signature::verify_detached` the plugin manifest and a file pack use. An unsigned
+document, a signature by an unknown key, a bad signature, and an edit after signing are all refused
+before any row is written. `--sha256` optionally pins the canonical content hash.
+
+The document has no field for a capability, a credential, a bot, a risk class, or a policy override,
+and unknown fields are a parse error. `connector_adapters::Transport` has one value, `rest`. The
+operator still chooses the scope id, the credential references, the rate limit, and whether a delete
+or a private address is allowed. Installing one assigns no bot, and every call still goes through
+the connector's scope, the hub-wide deny list, the credential resolver, the write queue, and the tool
+gate. `connector remove-adapter` refuses when the connector has request rows, because that log is
+evidence; disable the connector instead.
+
+FreeScout is an HTTP API and could be described by such a manifest. Email, a SIEM, and SQL cannot:
+their transports are SMTP/IMAP, syslog, and a database wire protocol, none of which this document
+can express, and no wire protocol is invented for them.
 
 ## The specification, bullet by bullet
 
@@ -23,16 +121,16 @@ with what is in this build, or with an honest sentence saying it is not.
 
 | Bullet | Answer |
 |---|---|
-| A generic connector interface: read, query, create, update, delete, webhook. | **Built.** `aerie_store::connectors::Op` is those six names; `parse` refuses anything else. Read and query are `GET`, create is `POST`, update is `PUT`, delete is `DELETE`. Webhook is the one operation that is **inbound** — see its row below. |
-| The first connector is a generic HTTPS/REST one: a request template, a response schema, a credential reference. | **Built.** `connectors` (migration `0123`) holds `request_template` (`/repos/{project}/issues/{number}`), `response_schema`, and `credential` / `write_credential`. The transport is [`crates/hub/src/http.rs`](../../crates/hub/src/http.rs): TLS with the public roots for every non-loopback host, a connect and read timeout, and a response cap. A plaintext remote target cannot be expressed. |
+| A generic connector interface: read, query, create, update, delete, webhook. | **Built.** `aerie_store::connectors::Op` is those six names; `parse` refuses anything else. Each named operation declares its own method and template, and the operation keeps its meaning: a read or query is `GET` or `POST`, a create is `POST`, an update is `PUT`, `PATCH`, or `POST`, and a delete is `DELETE` or `POST`. Webhook is the one operation that is **inbound** — see its row below. |
+| The first connector is a generic HTTPS/REST one: a request template, a response schema, a credential reference. | **Built, now with named operations.** `connectors` (migration `0123`, extended by `0154`) holds the old `request_template`, a JSON `operations` array, `response_schema`, and `credential` / `write_credential`. Each operation has its own method and template, so one adapter can spell a read, a query, and a create differently. The transport is [`crates/hub/src/http.rs`](../../crates/hub/src/http.rs): TLS with the public roots for every non-loopback host, a connect and read timeout, and a response cap. A plaintext remote target cannot be expressed. |
 | Every connector is scoped to an environment, project, board, queue, or system. A connector cannot reach a target outside its scope. | **Built.** `scope_kind` is one of those five; the connector has **one host and one port** and a newline-separated list of path prefixes. `connectors::authorise` refuses a different host, and a path outside every prefix, before a request is built. A `{name}` value may not contain `/`, `?`, `#`, `..`, a space, or a control character, so a value cannot grow a new path segment after the check. |
 | A hard deny list covers hosts, organizations, projects, repositories, mailboxes. A denied target is refused before the request is made. | **Built.** `connector_deny` is hub-wide and is checked **first**: a host on the list is refused even when the connector allows it, and the refusal names the entry and its note. Hosts match themselves and their subdomains; paths match by prefix on a segment boundary; an organization, project, repository, or mailbox matches the connector's scope id or any path segment. Matching is case-insensitive. |
 | Only the `integrator` role holds external write tokens. Other bots ask the integrator. | **Built, as an assignment and not a role check.** ADR 0047: a role never grants a capability and no code path may read a role when it decides what a tool may do. So the **token** is what is integrator-scoped: `connector_assignments` gives a bot `may_read` / `may_write` on one connector, and `connector_write` refuses a bot with no `may_write` row **before** a card is raised, telling it to ask the integrator. The `integrator` role is a label a squad gives a bot; `connector_assignments` is the authority, and no function in `crates/store/src/connectors.rs` takes a role. |
 | Reads are allowed by role. Writes are queued, serialized, rate-limited, and logged in `requests.md`. | **Built.** A read needs a read (or write) assignment and is R1 — no card. A write is a row in `connector_requests` in state `queued` **before** the request, exactly one row per connector may be `running`, so two writes never overlap; the tool waits its turn in a bounded 30-second loop and names the queue when it gives up. Pacing is counted from the finished and attempted rows inside `rate_window`; a refusal names `rate_limit` and `rate_window` (`Busy`). A write appends one line to the squad workspace's `requests.md` through `squad_workspace::write` — the lock and the append-only rule are that function's, and nothing appends behind it. |
-| A publish, merge, close, delete, send, or policy change requires a human approval bound to the exact action — the same gate as a host command. | **Built for every write, and a delete is narrower still.** `connector_write` is R2 in `aerie_policy::tools::risk_of`; it goes through `Gate` with an action of `{connector, op, path, body-hash}`, so a grant for one publish does not authorise the next. A delete additionally needs `allow_delete` on the connector, which is off by default and refused with a sentence. There is no connector setting that replaces the card. |
+| A publish, merge, close, delete, send, or policy change requires a human approval bound to the exact action — the same gate as a host command. | **Built for every write, and a delete is narrower still.** `connector_write` is R2 in `aerie_policy::tools::risk_of`; it goes through `Gate` with an action of `{connector, operation, op, method, path, body-hash}`, so a grant for one publish does not authorise the next. A delete additionally needs `allow_delete` on the connector, which is off by default and refused with a sentence. There is no connector setting that replaces the card. |
 | The integrator retries only idempotent reads. Writes are never retried blindly. | **Built.** `Op::retryable` is true for read and query only; the transport tries a read twice and a create, update, or delete once, and the row records `idempotent`. A failed write is `failed` with its reason and is not re-sent. |
 | Every external write stores the request, the response, the status, and the request id. | **Built.** `connector_requests` holds the redacted request text, the response body, the HTTP status, and the row's own `id` — which is the request id the tool reports and the id a line in `requests.md` carries. The credential's **reference** replaces the header value in the log, never the value. |
-| No adapter is hardcoded; a deployment that does no software development uses a different connector or none. | **True of the code, with one adapter shipped.** `kind` is a column, `rest` is the only value this build writes, and there is no GitHub, Jira, Azure DevOps, mail, SIEM, or SQL code anywhere in the connector path. A deployment with no software development adds no connector and no tool is offered. **Not built:** the other adapters §7.15 names, and the plugin/signed-package mechanism; an adapter in this build is code, and the guide says so. |
+| No adapter is hardcoded; a deployment that does no software development uses a different connector or none. | **True of the code: one REST connector, six data-only presets, and signed HTTP manifests.** `kind` is a column and `rest` is the only value this build writes. GitHub, Azure DevOps, Jira, Linear, ServiceNow, and Zendesk are `PRESETS` — host, prefixes, scope kind, and operation templates — and adding one writes a normal connector row. A third party can install a **signed adapter manifest** (migration `0160`) that becomes the same kind of row; it cannot name a capability, a credential, an assignment, or a policy, and every call is still gated. There is no vendor SDK or vendor-specific request builder. A deployment with no software development adds no connector and no tool is offered. **Not built:** email, SIEM, read-only SQL, and a FreeScout preset; the guide says so rather than implying them. |
 
 ## The four decisions, and why
 
@@ -67,12 +165,19 @@ scope is what narrows it.
 
 ## What is not built
 
-- The optional adapters: GitHub, Azure DevOps, Jira, Linear, ServiceNow, FreeScout or Zendesk, email,
-  SIEM, and a read-only SQL connector. The REST connector reaches any of those systems through their
-  HTTP API; the richer behaviour above the API is not written.
-- An adapter as a **plugin** with a declared capability list, a scoped credential, and a signed
-  package. `kind` is a column so a later adapter is a row and not a schema change, but a third-party
-  adapter is not loadable in this build.
+- Richer vendor behaviour above the HTTP API: pagination, rate-limit backoff per vendor, webhook
+  registration, and field mapping. The built-in presets declare the calls; they do not add a vendor
+  SDK or a vendor-specific response model.
+- FreeScout, email, SIEM, and a read-only SQL connector as **built-in presets**. FreeScout speaks
+  HTTP and can be installed as a signed adapter manifest; email and SIEM are not HTTP
+  request/response APIs, and SQL needs its own wire protocol. No transport for them is invented.
+- Richer vendor behaviour above the HTTP API, as the bullet above says. A signed adapter manifest
+  declares calls; it does not add a vendor SDK or a field mapper.
+- An adapter as an **MCP plugin** whose tools appear through the plugin handshake. This build
+  installs connector adapters as signed **data** over the reviewed REST path: the resulting
+  operations are reached through `connector_read` / `connector_write`, which are already carded and
+  gated, not through a new plugin tool. ADR 0052's rule is not faked; no second execution path
+  exists.
 - Webhooks **out**: a webhook is inbound, and this build receives them through
   [`crates/hub/src/hooks.rs`](../../crates/hub/src/hooks.rs). `Op::Webhook` is named and refused by
   the outbound path with a sentence.
@@ -121,7 +226,10 @@ aerie_store::connectors::assign(pool, "issues", "Integrator", true, true, Some("
 
 Then a bot calls `connector_read` with `{"connector":"issues","op":"read","values":{"number":"7"}}`,
 and the integrator calls `connector_write` with `{"connector":"issues","op":"create","body":"…"}` and
-answers a card.
+answers a card. When an adapter names several operations, pass `operation` instead of `op`, for
+example `{"connector":"github","operation":"comment","values":{"owner":"aerie","repo":"aerie","number":"7"},"body":"…"}`;
+the stored operation's method and template build the request, and its semantic `op` still selects
+the write credential, queue, and card.
 
 ## Evidence
 
@@ -137,7 +245,18 @@ Store (`crates/store/src/connectors.rs`):
 `a_write_assignment_on_a_connector_with_no_write_credential_is_refused`,
 `writes_queue_serialise_and_are_rate_limited_naming_the_bound`,
 `a_write_stores_the_request_the_response_the_status_and_the_id`,
-`the_operations_name_the_interface_and_the_retry_rule`.
+`the_operations_name_the_interface_and_the_retry_rule`,
+`an_adapter_can_declare_several_named_operations_and_the_row_keeps_them`,
+`a_legacy_single_template_still_loads_as_the_interface_operations`,
+`every_declared_operation_is_checked_against_the_deny_list_and_the_scope`,
+`the_built_in_presets_name_real_hosts_and_http_operations`.
+
+Store (`crates/store/src/connector_adapters.rs`):
+`an_unknown_field_is_refused`, `an_unknown_transport_is_refused`,
+`a_manifest_is_a_rest_adapter_only`, `a_duplicate_or_malformed_operation_is_refused`,
+`a_bad_host_or_prefix_is_refused`,
+`the_hash_ignores_the_signature_fields_and_changes_with_content`,
+`a_signed_hash_verifies`.
 
 Hub (`crates/hub/src/connector.rs` and `crates/hub/src/tools.rs`):
 `a_read_reaches_a_loopback_server_and_the_row_stores_the_answer`,
@@ -150,7 +269,19 @@ Hub (`crates/hub/src/connector.rs` and `crates/hub/src/tools.rs`):
 `the_response_schema_checks_the_keys_it_requires`,
 `a_webhook_is_inbound_and_this_module_never_sends_one`,
 `the_requests_log_is_appended_through_the_workspace_and_never_rewritten`,
-`a_connector_write_needs_an_assignment_and_then_a_person`.
+`a_connector_write_needs_an_assignment_and_then_a_person`,
+`a_named_non_default_operation_uses_its_method_and_the_write_credential`,
+`a_named_operation_outside_the_scope_is_refused_before_a_connection`,
+`the_route_lists_presets_and_adds_one_without_a_network_call`.
+
+Hub (`crates/hub/src/connector_adapters.rs`):
+`a_signed_adapter_installs_as_an_ordinary_connector_row`,
+`an_installed_adapter_grants_no_assignment_and_the_scope_and_deny_list_still_apply`,
+`a_bad_signature_is_refused_and_writes_nothing`,
+`an_unknown_key_is_refused_and_writes_nothing`,
+`an_adapter_edited_after_signing_is_refused_and_writes_nothing`,
+`a_pinned_hash_that_does_not_match_is_refused`,
+`an_installed_adapter_lists_and_removes_cleanly`.
 
 Every send is against a loopback server in the same process. No test resolves or reaches a public
 name, so the suite runs on a machine with no network.

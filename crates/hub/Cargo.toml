@@ -78,7 +78,7 @@ keystore-secret-service = ["keystore", "aerie-store/keystore-secret-service"]
 workspace = true
 
 [dev-dependencies]
-ed25519-dalek = { version = "2", features = ["serde"] }
+ed25519-dalek = { version = "3", features = ["serde"] }
 tempfile = "3"
 
 [lints]

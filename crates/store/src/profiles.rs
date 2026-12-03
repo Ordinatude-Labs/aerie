@@ -4,7 +4,7 @@
 //! starting configuration. There are four answers:
 //!
 //!   * **solo** (the default): one planner bot, and every optional surface off;
-//!   * **small team**: an implementer and a verifier, with squads and the board on;
+//!   * **small team**: a coordinator, an implementer, and a verifier, with squads and the board on;
 //!   * **release squad**: the nine roles §7.15 lists, and every surface on;
 //!   * **custom**: whatever the person chose, kept as they chose it.
 //!
@@ -30,7 +30,7 @@ use crate::bots;
 /// One planner, and every optional surface off. The default of a fresh installation.
 pub const SOLO: &str = "solo";
 
-/// An implementer and a verifier, with squads and the board on.
+/// A coordinator, an implementer, and a verifier, with squads and the board on.
 pub const SMALL_TEAM: &str = "small_team";
 
 /// The nine roles §7.15 lists, and every surface on.
@@ -41,6 +41,13 @@ pub const CUSTOM: &str = "custom";
 
 /// Every answer the question accepts, in the order the wizard offers them.
 pub const PROFILES: [&str; 4] = [SOLO, SMALL_TEAM, RELEASE_SQUAD, CUSTOM];
+
+/// The `settings` key an administrator hides first-run profiles under.
+///
+/// A hidden profile is offered nowhere new, but an installation already using it keeps it: hiding
+/// is a choice about the wizard, not a migration. [`CUSTOM`] is never hidden, because the design
+/// says a person can still choose each surface themselves.
+pub const HIDDEN_KEY: &str = "profiles_hidden";
 
 /// The installation's profile, and the surfaces its toggles govern.
 ///
@@ -142,6 +149,109 @@ pub fn template(name: &str) -> Result<Option<Profile>> {
         // Custom is the answer "keep what I chose", so it is not a template of its own.
         _ => None,
     })
+}
+
+/// Returns the profiles an administrator has hidden from the first run, in [`PROFILES`] order.
+///
+/// A value that is not a profile is ignored rather than failing the read, so a typo in the setting
+/// cannot make the wizard unopenable. [`CUSTOM`] is filtered out even if it was written: it is the
+/// answer that lets a person choose each surface, and hiding it would be hiding the escape.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the setting cannot be read.
+pub async fn hidden(pool: &AnyPool) -> Result<Vec<&'static str>> {
+    let stored = crate::settings::value(pool, HIDDEN_KEY)
+        .await?
+        .unwrap_or_default();
+    let wanted: Vec<&'static str> = stored
+        .split(',')
+        .filter_map(|name| parse(name.trim()).ok())
+        .filter(|name| *name != CUSTOM)
+        .collect();
+    Ok(PROFILES
+        .into_iter()
+        .filter(|profile| wanted.contains(profile))
+        .collect())
+}
+
+/// Returns the profiles the first run may offer, in [`PROFILES`] order.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the setting cannot be read.
+pub async fn offered(pool: &AnyPool) -> Result<Vec<&'static str>> {
+    let hidden = hidden(pool).await?;
+    Ok(PROFILES
+        .into_iter()
+        .filter(|profile| !hidden.contains(profile))
+        .collect())
+}
+
+/// Replaces the hidden set with `names`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a name that is not a profile, or [`CUSTOM`], and
+/// [`AerieError::Storage`] when the write fails.
+pub async fn set_hidden(pool: &AnyPool, names: &[&str]) -> Result<()> {
+    let mut canonical: Vec<&'static str> = Vec::new();
+    for name in names {
+        let profile = parse(name)?;
+        if profile == CUSTOM {
+            return Err(AerieError::Invalid(
+                "the Custom answer cannot be hidden; it is how a person chooses each surface \
+                 themselves"
+                    .to_owned(),
+            ));
+        }
+        if !canonical.contains(&profile) {
+            canonical.push(profile);
+        }
+    }
+    let stored = PROFILES
+        .into_iter()
+        .filter(|profile| canonical.contains(profile))
+        .collect::<Vec<_>>()
+        .join(",");
+    crate::settings::set_value(pool, HIDDEN_KEY, &stored).await
+}
+
+/// Hides one profile from the first run.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a name that is not a profile, or [`CUSTOM`], and
+/// [`AerieError::Storage`] when the write fails.
+pub async fn hide(pool: &AnyPool, name: &str) -> Result<()> {
+    let mut hidden = hidden(pool).await?;
+    let profile = parse(name)?;
+    if profile == CUSTOM {
+        return Err(AerieError::Invalid(
+            "the Custom answer cannot be hidden; it is how a person chooses each surface themselves"
+                .to_owned(),
+        ));
+    }
+    if !hidden.contains(&profile) {
+        hidden.push(profile);
+    }
+    set_hidden(pool, &hidden).await
+}
+
+/// Shows one hidden profile in the first run again.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a name that is not a profile, and [`AerieError::Storage`]
+/// when the read or write fails.
+pub async fn show(pool: &AnyPool, name: &str) -> Result<()> {
+    let profile = parse(name)?;
+    let hidden: Vec<&'static str> = hidden(pool)
+        .await?
+        .into_iter()
+        .filter(|hidden| *hidden != profile)
+        .collect();
+    set_hidden(pool, &hidden).await
 }
 
 /// Reads the installation's profile, creating the default row if an old database has none.
@@ -387,7 +497,13 @@ fn list(names: &[String]) -> String {
 /// created by [`bots::default_bot`], so applying it creates no second bot.
 fn named(profile: &str) -> &'static [(&'static str, &'static str)] {
     match profile {
-        SMALL_TEAM => &[("Implementer", "worker"), ("Verifier", "reviewer")],
+        // A supervised squad: the coordinator is what makes the board's automatic dispatch have a
+        // supervisor to answer to. The role still grants nothing (ADR 0028, kept by ADR 0047).
+        SMALL_TEAM => &[
+            ("Coordinator", "coordinator"),
+            ("Implementer", "worker"),
+            ("Verifier", "reviewer"),
+        ],
         RELEASE_SQUAD => &[
             ("Supervisor", "coordinator"),
             ("Planner", "planner"),
@@ -479,6 +595,12 @@ pub async fn apply(pool: &AnyPool, name: &str) -> Result<Applied> {
                 }
             }
         }
+        // A board-on profile names a squad, so the surface it turns on has the object it draws. A
+        // squad that already has a board keeps it, and a board the person named is not replaced.
+        // This is the same `create_board` call the window and the command line use.
+        if profile.board && crate::board::first_board(pool, &squad).await?.is_none() {
+            crate::board::create_board(pool, &squad, "Board").await?;
+        }
     }
     let kept = bots::list(pool)
         .await?
@@ -553,6 +675,25 @@ mod tests {
         assert!(!profile.workspace);
         assert!(!profile.lab);
         assert!(!profile.integrations);
+    }
+
+    #[tokio::test]
+    async fn a_hidden_profile_leaves_the_wizard_and_custom_cannot_be_hidden() {
+        let store = crate::Store::open_memory().await.unwrap();
+        assert_eq!(offered(store.pool()).await.unwrap(), PROFILES.to_vec());
+        hide(store.pool(), SMALL_TEAM).await.unwrap();
+        assert_eq!(hidden(store.pool()).await.unwrap(), vec![SMALL_TEAM]);
+        assert!(!offered(store.pool()).await.unwrap().contains(&SMALL_TEAM));
+        // Hiding does not change what is stored, so an installation already on it keeps it.
+        set(store.pool(), SMALL_TEAM).await.unwrap();
+        assert_eq!(current(store.pool()).await.unwrap().name, SMALL_TEAM);
+        show(store.pool(), "Small team").await.unwrap();
+        assert_eq!(offered(store.pool()).await.unwrap(), PROFILES.to_vec());
+        assert!(
+            hide(store.pool(), CUSTOM).await.is_err(),
+            "the Custom answer is the escape and cannot be hidden"
+        );
+        assert!(hide(store.pool(), "everyone").await.is_err());
     }
 
     #[tokio::test]
@@ -677,25 +818,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_small_team_creates_an_implementer_and_a_verifier_once() {
+    async fn a_small_team_creates_a_supervised_squad_once() {
         let store = crate::Store::open_memory().await.unwrap();
         let first = apply(store.pool(), SMALL_TEAM).await.unwrap();
-        assert_eq!(first.created, vec!["Implementer", "Verifier"]);
+        assert_eq!(
+            first.created,
+            vec!["Coordinator", "Implementer", "Verifier"],
+            "a small team has a supervisor, so its board can be dispatched"
+        );
         let bots = bots::list(store.pool()).await.unwrap();
-        assert_eq!(bots.len(), 2);
+        assert_eq!(bots.len(), 3);
+        let coordinator = bots::resolve(store.pool(), "Coordinator").await.unwrap();
+        assert_eq!(coordinator.role, "coordinator");
         let implementer = bots::resolve(store.pool(), "Implementer").await.unwrap();
         assert_eq!(implementer.role, "worker");
         assert!(implementer.instructions.contains("implementer"));
         let verifier = bots::resolve(store.pool(), "Verifier").await.unwrap();
         assert_eq!(verifier.role, "reviewer");
 
+        // The squad names the coordinator as its one supervisor, so the board has a dispatcher.
+        let squad = crate::squads::first(store.pool()).await.unwrap().unwrap();
+        let members = crate::membership::members(store.pool(), &squad)
+            .await
+            .unwrap();
+        let supervisors: Vec<&crate::membership::Member> =
+            members.iter().filter(|member| member.supervisor).collect();
+        assert_eq!(supervisors.len(), 1, "§7.15: exactly one supervisor");
+        assert_eq!(supervisors[0].name, "Coordinator");
+        assert_eq!(supervisors[0].role, "coordinator");
+        assert!(
+            crate::board::first_board(store.pool(), &squad)
+                .await
+                .unwrap()
+                .is_some(),
+            "a board-on profile makes the board its surface draws"
+        );
+
         // Applying again does not duplicate either bot.
         let second = apply(store.pool(), SMALL_TEAM).await.unwrap();
         assert!(second.created.is_empty(), "{:?}", second.created);
-        assert_eq!(second.present, vec!["Implementer", "Verifier"]);
+        assert_eq!(
+            second.present,
+            vec!["Coordinator", "Implementer", "Verifier"]
+        );
         assert_eq!(
             bots::list(store.pool()).await.unwrap().len(),
-            2,
+            3,
             "re-applying duplicates nothing"
         );
     }

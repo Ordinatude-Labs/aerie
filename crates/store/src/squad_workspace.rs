@@ -9,8 +9,8 @@
 //!
 //!   * **A write is atomic and versioned.** [`write`] inserts one row: the file's whole text, its
 //!     SHA-256, the unified line diff from the version before it, the bot, and the time. The row is
-//!     the version; a caller cannot write a file without one, and no row is ever updated or deleted
-//!     by this module.
+//!     the version; a caller cannot write a file without one. A row is never updated, and
+//!     [`retain`] deletes only versions beyond [`KEEP_VERSIONS`] per file, never the newest.
 //!   * **A short lock stops two writers.** [`acquire`] takes one row per (squad, file) with a
 //!     [`LOCK_TTL`] expiry; [`release`] removes it, and [`write`] takes and releases one itself. A
 //!     row whose expiry has passed is not a lock and the next writer reclaims it, so a holder that
@@ -73,6 +73,13 @@ pub const APPEND_ONLY: [&str; 2] = [DECISIONS_FILE, REQUESTS_FILE];
 
 /// The longest a workspace file may be, in bytes. A store row holds the whole text.
 pub const MAX_BYTES: usize = 512 * 1024;
+
+/// How many versions of one file the workspace keeps.
+///
+/// A version is the record of a write, and a record that grows forever is a workspace that fills a
+/// disk with history nobody reads. The newest [`KEEP_VERSIONS`] are kept, and the newest is always
+/// one of them, so a file always has its current text and the version before it.
+pub const KEEP_VERSIONS: i64 = 100;
 
 /// How long a lock is good for, in seconds.
 ///
@@ -328,6 +335,240 @@ pub async fn history(pool: &AnyPool, squad: &str, path: &str, limit: i64) -> Res
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(from_row).collect())
+}
+
+/// Deletes versions beyond [`KEEP_VERSIONS`] per file and returns how many went.
+///
+/// The newest version is never deleted, so the file's current text and the version before it always
+/// survive. A version row is otherwise never updated; this is the one write in this module that
+/// removes history, and it exists because a record that grows forever is a disk that fills with
+/// history nobody reads.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the files, their newest version, or the delete cannot be
+/// read or written.
+pub async fn retain(pool: &AnyPool) -> Result<u64> {
+    let files = sqlx::query("SELECT DISTINCT squad_id, path FROM workspace_versions")
+        .fetch_all(pool)
+        .await?;
+    let mut gone = 0;
+    for row in files {
+        let squad: String = row.get("squad_id");
+        let path: String = row.get("path");
+        let newest: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(version) FROM workspace_versions WHERE squad_id = $1 AND path = $2",
+        )
+        .bind(&squad)
+        .bind(&path)
+        .fetch_one(pool)
+        .await?;
+        let Some(newest) = newest else {
+            continue;
+        };
+        let cutoff = newest.saturating_sub(KEEP_VERSIONS);
+        if cutoff <= 0 {
+            continue;
+        }
+        gone += sqlx::query(
+            "DELETE FROM workspace_versions WHERE squad_id = $1 AND path = $2 AND version <= $3",
+        )
+        .bind(&squad)
+        .bind(&path)
+        .bind(cutoff)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok(gone)
+}
+
+/// One hunk of a variant against its base: replace `base[start..end]` with `lines`.
+struct Hunk {
+    start: usize,
+    end: usize,
+    lines: Vec<String>,
+}
+
+/// Merges a stale write with the current text, line by line, or names the lines that conflict.
+///
+/// `base` is the version the caller read, `ours` is the text it wants to write, and `theirs` is what
+/// another bot wrote after it. A hunk changes one side only applies. A hunk both sides changed is one
+/// change when the resulting lines are identical, and a conflict when they are not. An insertion
+/// inside another side's replaced range is a conflict; an insertion at its boundary is not.
+///
+/// The return is the merged text, or one-based line numbers in `base` where the two versions
+/// disagree. A caller that gets a conflict writes nothing: a guessed merge is a silent loss.
+///
+/// # Errors
+///
+/// This is a pure function and has none; the `Result` carries the conflict list.
+pub fn merge_text(base: &str, ours: &str, theirs: &str) -> std::result::Result<String, Vec<usize>> {
+    if ours == theirs || theirs == base {
+        return Ok(ours.to_owned());
+    }
+    if ours == base {
+        return Ok(theirs.to_owned());
+    }
+    let base_lines = split(base);
+    let ours_lines = split(ours);
+    let theirs_lines = split(theirs);
+    let mut conflicts = Vec::new();
+    let mut accepted: Vec<Hunk> = hunks(&base_lines, &ours_lines);
+    for hunk in hunks(&base_lines, &theirs_lines) {
+        let mut duplicate = false;
+        let mut this_conflict = false;
+        for other in &accepted {
+            if !overlaps(other, &hunk) {
+                continue;
+            }
+            if other.start == hunk.start && other.end == hunk.end && other.lines == hunk.lines {
+                duplicate = true;
+                break;
+            }
+            this_conflict = true;
+            let line = other.start.max(hunk.start) + 1;
+            if !conflicts.contains(&line) {
+                conflicts.push(line);
+            }
+        }
+        if !duplicate && !this_conflict {
+            accepted.push(hunk);
+        }
+    }
+    if !conflicts.is_empty() {
+        conflicts.sort_unstable();
+        return Err(conflicts);
+    }
+    accepted.sort_by_key(|hunk| (hunk.start, hunk.end));
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for hunk in accepted {
+        if hunk.start < cursor {
+            // A hunk that starts before the last one ended was not detected as a conflict above;
+            // refusing is safer than losing a line.
+            return Err(vec![hunk.start + 1]);
+        }
+        for line in &base_lines[cursor..hunk.start] {
+            out.push_str(line);
+        }
+        for line in &hunk.lines {
+            out.push_str(line);
+        }
+        cursor = hunk.end;
+    }
+    for line in &base_lines[cursor..] {
+        out.push_str(line);
+    }
+    Ok(out)
+}
+
+/// Groups the non-equal operations of a diff into hunks over the base's line indices.
+fn hunks(base: &[&str], variant: &[&str]) -> Vec<Hunk> {
+    let ops = myers(base, variant, 0);
+    let mut hunks = Vec::new();
+    let mut base_pos = 0usize;
+    let mut index = 0usize;
+    while index < ops.len() {
+        if matches!(ops[index], Op::Equal(_)) {
+            base_pos += 1;
+            index += 1;
+            continue;
+        }
+        let start = base_pos;
+        let mut deleted = 0usize;
+        let mut lines = Vec::new();
+        while index < ops.len() && !matches!(ops[index], Op::Equal(_)) {
+            match ops[index] {
+                Op::Delete(_) => {
+                    deleted += 1;
+                    base_pos += 1;
+                }
+                Op::Insert(new) => lines.push(variant[new].to_owned()),
+                Op::Equal(_) => unreachable!("the loop stops at an equal line"),
+            }
+            index += 1;
+        }
+        hunks.push(Hunk {
+            start,
+            end: start + deleted,
+            lines,
+        });
+    }
+    hunks
+}
+
+/// Whether two hunks change the same part of the base.
+fn overlaps(a: &Hunk, b: &Hunk) -> bool {
+    match (a.start == a.end, b.start == b.end) {
+        (true, true) => a.start == b.start,
+        (true, false) => b.start < a.start && a.start < b.end,
+        (false, true) => a.start < b.start && b.start < a.end,
+        (false, false) => a.start < b.end && b.start < a.end,
+    }
+}
+
+/// Writes a stale change by merging it with the current text, or refuses with the conflicting lines.
+///
+/// This is [`write`] with `expect` naming an older version: the caller has read version *n*, another
+/// bot has written *n+1*, and the two texts change different lines. The base is read by its hash, the
+/// merge is [`merge_text`], and the result is written through [`write`] under the **current** hash, so
+/// a third writer still refuses the write rather than being overwritten.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when `expect` names no version of the file, or when the two
+/// changes conflict, naming the base lines; and the errors [`write`] returns.
+pub async fn write_merged(
+    pool: &AnyPool,
+    squad: &str,
+    path: &str,
+    content: &str,
+    by: &str,
+    expect: &str,
+) -> Result<Version> {
+    validate_path(path)?;
+    let path = path.trim();
+    let (squad_id, _name) = squad_row(pool, squad).await?;
+    let current = newest(pool, &squad_id, path).await?;
+    let Some((_, current_text)) = current.as_ref() else {
+        return write(pool, squad, path, content, by, None).await;
+    };
+    let current_hash = sha256_hex(current_text.as_bytes());
+    if current_hash == expect.trim() {
+        return write(pool, squad, path, content, by, Some(&current_hash)).await;
+    }
+    let base: Option<String> = sqlx::query_scalar(
+        "SELECT content FROM workspace_versions WHERE squad_id = $1 AND path = $2 AND hash = $3 \
+         ORDER BY version DESC LIMIT 1",
+    )
+    .bind(&squad_id)
+    .bind(path)
+    .bind(expect.trim())
+    .fetch_optional(pool)
+    .await?;
+    let Some(base) = base else {
+        return Err(AerieError::PolicyDenied(format!(
+            "{path:?} has moved on and the hash you read is not a version of it; read it again. \
+             Nothing was written."
+        )));
+    };
+    let merged = match merge_text(&base, content, current_text) {
+        Ok(merged) => merged,
+        Err(lines) => {
+            let lines = lines
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(AerieError::PolicyDenied(format!(
+                "{path:?} has changes on both sides at line{} {lines}; nothing was written. Read \
+                 the current version and decide which text to keep.",
+                if lines.contains(',') { "s" } else { "" }
+            )));
+        }
+    };
+    write(pool, squad, path, &merged, by, Some(&current_hash)).await
 }
 
 /// Builds a [`Version`] from one joined row.
@@ -1091,6 +1332,128 @@ mod tests {
         crate::membership::join(store.pool(), squad, name)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retention_keeps_the_newest_versions_and_never_the_current_one() {
+        let (store, squad) = setup().await;
+        bot(&store, &squad, "worker-a").await;
+        for index in 1..=KEEP_VERSIONS + 2 {
+            write(
+                store.pool(),
+                &squad,
+                "status.md",
+                &format!("version {index}\n"),
+                "worker-a",
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            history(store.pool(), &squad, "status.md", 200)
+                .await
+                .unwrap()
+                .len() as i64,
+            KEEP_VERSIONS + 2
+        );
+        assert_eq!(retain(store.pool()).await.unwrap(), 2);
+        let kept = history(store.pool(), &squad, "status.md", 200)
+            .await
+            .unwrap();
+        assert_eq!(kept.len() as i64, KEEP_VERSIONS);
+        assert_eq!(kept[0].version, KEEP_VERSIONS + 2, "the newest survives");
+        assert_eq!(kept.last().unwrap().version, 3);
+        // A second pass finds nothing to delete, and the current text is still readable.
+        assert_eq!(retain(store.pool()).await.unwrap(), 0);
+        assert_eq!(
+            read(store.pool(), &squad, "status.md").await.unwrap(),
+            format!("version {}\n", KEEP_VERSIONS + 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_write_merges_disjoint_changes_and_refuses_overlapping_ones() {
+        let base = "one\ntwo\nthree\n";
+        assert_eq!(
+            merge_text(base, "one\nTWO\nthree\n", "one\ntwo\nTHREE\n").unwrap(),
+            "one\nTWO\nTHREE\n"
+        );
+        assert_eq!(
+            merge_text(base, "one\nTWO\nthree\n", "one\ntwo\nthree\n").unwrap(),
+            "one\nTWO\nthree\n"
+        );
+        assert_eq!(
+            merge_text(base, base, "one\ntwo\nTHREE\n").unwrap(),
+            "one\ntwo\nTHREE\n"
+        );
+        let conflict = merge_text(base, "one\nOURS\nthree\n", "one\nTHEIRS\nthree\n").unwrap_err();
+        assert_eq!(conflict, vec![2]);
+        // The whole-file case: an insertion on one side and a replacement on the other.
+        assert_eq!(
+            merge_text("a\nb\n", "a\ninserted\nb\n", "a\nB\n").unwrap(),
+            "a\ninserted\nB\n"
+        );
+
+        let (store, squad) = setup().await;
+        bot(&store, &squad, "worker-a").await;
+        bot(&store, &squad, "worker-b").await;
+        let first = write(store.pool(), &squad, "status.md", base, "worker-a", None)
+            .await
+            .unwrap();
+        // Worker A changes line two.
+        write(
+            store.pool(),
+            &squad,
+            "status.md",
+            "one\nTWO\nthree\n",
+            "worker-a",
+            Some(&first.hash),
+        )
+        .await
+        .unwrap();
+        // Worker B read version one and changed line three; the stale write merges instead of
+        // being refused, and the version names the merge's author.
+        let merged = write_merged(
+            store.pool(),
+            &squad,
+            "status.md",
+            "one\ntwo\nTHREE\n",
+            "worker-b",
+            &first.hash,
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged.version, 3);
+        assert_eq!(merged.content, "one\nTWO\nTHREE\n");
+        assert_eq!(merged.author_name, "worker-b");
+        // The same shape with both sides changing line two is a conflict and writes nothing.
+        let before = history(store.pool(), &squad, "status.md", 10)
+            .await
+            .unwrap();
+        let refused = write_merged(
+            store.pool(),
+            &squad,
+            "status.md",
+            "one\nMINE\nthree\n",
+            "worker-b",
+            &first.hash,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.message().contains("line 2"),
+            "{}",
+            refused.message()
+        );
+        assert_eq!(
+            history(store.pool(), &squad, "status.md", 10)
+                .await
+                .unwrap()
+                .len(),
+            before.len(),
+            "a conflict writes no version"
+        );
     }
 
     #[tokio::test]

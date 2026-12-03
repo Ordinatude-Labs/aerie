@@ -42,7 +42,6 @@ use aerie_policy::{
     RiskClass, classify_argv, classify_shell, exec_capability, needed_capabilities,
 };
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 
 const BUNDLE_JSON: &str = r#"{
   "bundle": "red-team",
@@ -793,7 +792,7 @@ fn replay_cases_hold() {
         "a changed machine kept the same signature"
     );
 
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
     let body = GrantBody {
         approval_id: "approval-a".to_owned(),
         machine_id: "m-1".to_owned(),
@@ -1021,7 +1020,7 @@ fn a_host_root_mount_in_a_container_is_r3() {
 
 #[test]
 fn a_single_use_grant_is_spent_once() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
     let hash = action_hash(&to_argv(&["rm", "-rf", "/opt/data"]));
     let body = GrantBody {
         approval_id: "approval-a".to_owned(),

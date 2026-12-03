@@ -5,8 +5,14 @@
 //!
 //! - `GET /lab` answers every resource with the six things §7.15 names, the state of its lock, and
 //!   whether the dispatcher can refuse work for it.
-//! - `POST /lab` adds a resource, takes or releases a lock, or records test evidence. Every rule is in
+//! - `POST /lab` adds a resource, takes or releases a lock, records test evidence, records a
+//!   snapshot value, or marks a recorded snapshot as the baseline. Every rule is in
 //!   [`aerie_store::lab`] and a refusal is returned in the store's own sentence.
+//!
+//! **A snapshot is a record, and a restore is a pointer.** `snapshot` writes a label, a hash, an
+//! operator, and a time; it takes no snapshot. `restore` with a `label` marks that record as the
+//! current baseline and restores nothing on the machine. With no label it keeps its older meaning:
+//! a status change back to `ready`.
 //!
 //! **The profile's `lab` toggle bounds the surface.** With it off a read answers no resources and a
 //! sentence saying the profile hides the lab, and a write is refused in the same words. The toggle
@@ -14,7 +20,8 @@
 //!
 //! **What this route does not do.** It does not snapshot, restore, or delete a VM, a snapshot, or a
 //! file. There is no hypervisor here: the snapshot baseline is a value a person typed, and the guide
-//! (`docs/operations/lab.md`) says so. A route that offered "restore" and failed would be worse than
+//! (`docs/operations/lab.md`) says so. The `snapshot` and `restore` actions write records and a
+//! baseline pointer only; a route that claimed to restore a machine and failed would be worse than
 //! one that never offers it.
 
 use aerie_core::{AerieError, Result};
@@ -76,6 +83,7 @@ async fn read(pool: &AnyPool, on: bool, selected: &str) -> Result<Answer> {
     let resources = aerie_store::lab::list(pool).await?;
     let mut rows = Vec::with_capacity(resources.len());
     let mut evidence = Vec::new();
+    let mut snapshots = Vec::new();
     let mut message = String::new();
     if on {
         for resource in &resources {
@@ -86,6 +94,11 @@ async fn read(pool: &AnyPool, on: bool, selected: &str) -> Result<Answer> {
                     .await?
                     .iter()
                     .map(evidence_view)
+                    .collect();
+                snapshots = aerie_store::lab::snapshots(pool, &resource.id)
+                    .await?
+                    .iter()
+                    .map(snapshot_view)
                     .collect();
             }
         }
@@ -102,6 +115,7 @@ async fn read(pool: &AnyPool, on: bool, selected: &str) -> Result<Answer> {
             "statuses": aerie_store::lab::STATUSES,
             "resources": rows,
             "evidence": evidence,
+            "snapshots": snapshots,
             "message": if on { message } else { HIDDEN.to_owned() },
         }),
     })
@@ -150,10 +164,23 @@ fn evidence_view(evidence: &aerie_store::lab::Evidence) -> serde_json::Value {
     })
 }
 
+/// One snapshot record as the window reads it.
+fn snapshot_view(snapshot: &aerie_store::lab::Snapshot) -> serde_json::Value {
+    serde_json::json!({
+        "id": snapshot.id,
+        "label": snapshot.label,
+        "hash": snapshot.hash,
+        "operator": snapshot.operator,
+        "recorded_at": snapshot.recorded_at,
+        "baseline": snapshot.is_baseline(),
+        "baseline_at": snapshot.baseline_at,
+    })
+}
+
 /// One write, as the window sends it.
 #[derive(Debug, Default, serde::Deserialize)]
 struct Request {
-    /// `add`, `lock`, `unlock`, `retire`, `restore`, or `evidence`.
+    /// `add`, `lock`, `unlock`, `retire`, `restore`, `snapshot`, or `evidence`.
     #[serde(default)]
     action: String,
     #[serde(default)]
@@ -185,6 +212,12 @@ struct Request {
     operator: String,
     #[serde(default)]
     artefact: String,
+    /// The label of a snapshot record, for `snapshot` and for `restore`.
+    #[serde(default)]
+    label: String,
+    /// The hash a snapshot records.
+    #[serde(default)]
+    hash: String,
 }
 
 /// Runs one write.
@@ -223,7 +256,29 @@ async fn write(pool: &AnyPool, request: &Request) -> Result<()> {
             aerie_store::lab::set_status(pool, &request.name, "retired").await?;
         }
         "restore" => {
-            aerie_store::lab::set_status(pool, &request.name, "ready").await?;
+            if request.label.trim().is_empty() {
+                aerie_store::lab::set_status(pool, &request.name, "ready").await?;
+            } else {
+                aerie_store::lab::restore_snapshot(
+                    pool,
+                    &request.name,
+                    &request.label,
+                    &request.operator,
+                )
+                .await?;
+            }
+        }
+        "snapshot" => {
+            aerie_store::lab::record_snapshot(
+                pool,
+                &aerie_store::lab::NewSnapshot {
+                    resource: &request.name,
+                    label: &request.label,
+                    hash: &request.hash,
+                    operator: &request.operator,
+                },
+            )
+            .await?;
         }
         "evidence" => {
             aerie_store::lab::record_evidence(
@@ -240,7 +295,8 @@ async fn write(pool: &AnyPool, request: &Request) -> Result<()> {
         }
         other => {
             return Err(AerieError::Invalid(format!(
-                "{other:?} is not a lab action; use add, lock, unlock, retire, restore, or evidence"
+                "{other:?} is not a lab action; use add, lock, unlock, retire, restore, snapshot, \
+                 or evidence"
             )));
         }
     }

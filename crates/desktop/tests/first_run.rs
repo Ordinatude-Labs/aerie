@@ -181,9 +181,11 @@ async fn the_first_run_answer_sets_the_bots_and_settings_can_change_it() {
     assert!(!profile.routines, "small team has no routines");
     let bots = hub::bots(&running.address).await.expect("the bot list");
     let names: Vec<&str> = bots.iter().map(|bot| bot.name.as_str()).collect();
+    assert!(names.contains(&"Coordinator"), "{names:?}");
     assert!(names.contains(&"Implementer"), "{names:?}");
     assert!(names.contains(&"Verifier"), "{names:?}");
     let roles: Vec<&str> = bots.iter().map(|bot| bot.role.as_str()).collect();
+    assert!(roles.contains(&"coordinator"));
     assert!(roles.contains(&"worker") && roles.contains(&"reviewer"));
 
     // Settings changes the answer. The bots the new profile does not name stay, and the answer says
@@ -203,7 +205,7 @@ async fn the_first_run_answer_sets_the_bots_and_settings_can_change_it() {
             .await
             .expect("the bot list")
             .len(),
-        2,
+        3,
         "changing the profile deleted no bot"
     );
 

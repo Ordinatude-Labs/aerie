@@ -33,6 +33,12 @@
 //! deletes a VM, a snapshot, or a file. §7.15 puts snapshot and restore at R3, and a tool that does
 //! either is not in this build; [`crate::lab`]'s guide says so in the product's own words.
 //!
+//! A [`Snapshot`] is a **record** of one of those values, not a VM image: a label, a hash, the
+//! operator, and the time. [`restore_snapshot`] marks one record as the current baseline and clears
+//! the mark on the others, and writes that hash into `lab_resources.snapshot_baseline`; it calls no
+//! hypervisor and restores nothing. The word "restore" names the decision a person recorded, and
+//! [`Snapshot::baseline_at`] is when they recorded it.
+//!
 //! # The binding to work
 //!
 //! The dispatcher's rule (`crates/hub/src/dispatch.rs`) is not this module's to change: a target is
@@ -45,6 +51,7 @@
 use std::collections::BTreeSet;
 
 use aerie_core::{AerieError, Result, now_unix};
+use serde_json::json;
 use sqlx::{AnyPool, Row as _};
 
 /// The columns a [`Resource`] is built from.
@@ -53,6 +60,10 @@ use sqlx::{AnyPool, Row as _};
 /// reader is added to all of them.
 pub const COLUMNS: &str = "id, kind, name, labels, owner, access_path, snapshot_baseline, \
      config_hash, status, machine_id, secret_ref, created_at, updated_at";
+
+/// The columns a [`Snapshot`] is built from.
+pub const SNAPSHOT_COLUMNS: &str =
+    "id, resource_id, label, hash, operator, recorded_at, baseline_at";
 
 /// The kinds of resource §7.15 names, in the order it names them.
 pub const KINDS: [&str; 5] = [
@@ -267,6 +278,46 @@ pub struct Evidence {
     pub recorded_at: i64,
 }
 
+/// The fields of a snapshot a person recorded.
+#[derive(Clone, Debug, Default)]
+pub struct NewSnapshot<'a> {
+    /// The resource's handle or identifier.
+    pub resource: &'a str,
+    /// The name a person uses for this record.
+    pub label: &'a str,
+    /// The hash of what they say was there.
+    pub hash: &'a str,
+    /// Who recorded it.
+    pub operator: &'a str,
+}
+
+/// One recorded snapshot: a value a person wrote down, not a VM image.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    /// The identifier.
+    pub id: String,
+    /// The resource it belongs to.
+    pub resource: String,
+    /// The name a person uses for it.
+    pub label: String,
+    /// The recorded hash.
+    pub hash: String,
+    /// Who recorded it.
+    pub operator: String,
+    /// When it was recorded, in Unix seconds.
+    pub recorded_at: i64,
+    /// When it was marked the current baseline, in Unix seconds, or 0.
+    pub baseline_at: i64,
+}
+
+impl Snapshot {
+    /// Whether this record is the resource's current baseline.
+    #[must_use]
+    pub fn is_baseline(&self) -> bool {
+        self.baseline_at > 0
+    }
+}
+
 /// Returns the name of the lease that is one resource's lock.
 ///
 /// The name is one function so the lock is taken, read, and released under the same string. A second
@@ -384,6 +435,30 @@ pub fn normalise_labels(labels: &str) -> Result<String> {
         )));
     }
     Ok(unique.into_iter().collect::<Vec<_>>().join(","))
+}
+
+/// Normalises a snapshot label: one word, trimmed, lowercased.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty label, one longer than [`MAX_LABEL`], one with a
+/// character a label cannot carry, or one that looks like a credential.
+pub fn normalise_snapshot_label(label: &str) -> Result<String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err(AerieError::Invalid(
+            "a snapshot needs a label, because it is how a person names the record to restore"
+                .to_owned(),
+        ));
+    }
+    let normalised = normalise_labels(label)?;
+    if normalised.contains(',') {
+        return Err(AerieError::Invalid(
+            "a snapshot has one label, not a list; a comma is not part of a snapshot label"
+                .to_owned(),
+        ));
+    }
+    Ok(normalised)
 }
 
 /// Returns why a value looks like a credential, or `None` when it does not.
@@ -959,6 +1034,221 @@ pub async fn evidence(pool: &AnyPool, resource: &str) -> Result<Vec<Evidence>> {
         .collect())
 }
 
+/// Refuses a resource that cannot hold a snapshot record.
+///
+/// A snapshot is about a machine's state, so only a kind in [`MACHINE_KINDS`] may carry one, and a
+/// resource with no access path is not reachable enough for the record to mean anything. The second
+/// check is defensive: [`add`] already requires an access path, and an older row is still a row.
+fn require_snapshot_target(resource: &Resource) -> Result<()> {
+    if !MACHINE_KINDS.contains(&resource.kind.as_str()) {
+        return Err(AerieError::Invalid(format!(
+            "resource {} is a {}, not a machine; a snapshot records the state of a machine",
+            resource.name, resource.kind
+        )));
+    }
+    if resource.access_path.trim().is_empty() {
+        return Err(AerieError::Invalid(format!(
+            "resource {} has no access path, so a snapshot record would name nothing reachable; \
+             set the access path first",
+            resource.name
+        )));
+    }
+    Ok(())
+}
+
+/// Checks a snapshot's hash: one of the shapes [`validate_config_hash`] takes, and not empty.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty value or one that is not a hash.
+pub fn validate_snapshot_hash(hash: &str) -> Result<()> {
+    let hash = hash.trim();
+    if hash.is_empty() {
+        return Err(AerieError::Invalid(
+            "a snapshot records a hash of what was there; an empty hash is not a record".to_owned(),
+        ));
+    }
+    validate_config_hash(hash)
+}
+
+/// Records one snapshot and returns its identifier.
+///
+/// This writes a row. It does not take a snapshot, call a hypervisor, or touch the machine named by
+/// the resource's access path. The hash is the value the operator says was there.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a resource that is not a machine, a resource with no access
+/// path, an empty or invalid label or hash, an operator that does not validate, or a label the
+/// resource already uses; [`AerieError::NotFound`] when the resource does not exist; and
+/// [`AerieError::Storage`] when the write or its audit row fails.
+pub async fn record_snapshot(pool: &AnyPool, new: &NewSnapshot<'_>) -> Result<String> {
+    let resource = get(pool, new.resource).await?;
+    require_snapshot_target(&resource)?;
+    let label = normalise_snapshot_label(new.label)?;
+    validate_snapshot_hash(new.hash)?;
+    validate_text(new.operator, "snapshot operator", true)?;
+    let hash = new.hash.trim();
+
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT id FROM lab_snapshots WHERE resource_id = $1 AND label = $2")
+            .bind(&resource.id)
+            .bind(&label)
+            .fetch_optional(pool)
+            .await?;
+    if existing.is_some() {
+        return Err(AerieError::Invalid(format!(
+            "resource {} already has a snapshot labelled {label}; restore it, or record this one \
+             under another label",
+            resource.name
+        )));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_unix();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO lab_snapshots \
+             (id, resource_id, label, hash, operator, recorded_at, baseline_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, 0)",
+    )
+    .bind(&id)
+    .bind(&resource.id)
+    .bind(&label)
+    .bind(hash)
+    .bind(new.operator.trim())
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    crate::audit::append_audit_in_transaction(
+        &mut tx,
+        None,
+        None,
+        "lab.snapshot",
+        &json!({
+            "resource": resource.name,
+            "snapshot": id,
+            "label": label,
+            "hash": hash,
+            "operator": new.operator.trim(),
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Returns one resource's recorded snapshots, newest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the resource does not exist and [`AerieError::Storage`]
+/// when the rows cannot be read.
+pub async fn snapshots(pool: &AnyPool, resource: &str) -> Result<Vec<Snapshot>> {
+    let resource = get(pool, resource).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {SNAPSHOT_COLUMNS} FROM lab_snapshots \
+         WHERE resource_id = $1 ORDER BY recorded_at DESC, id"
+    )))
+    .bind(&resource.id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(snapshot_of).collect())
+}
+
+/// Marks one recorded snapshot as the resource's current baseline.
+///
+/// This is what "restore" means in this build: the chosen record becomes the baseline pointer, the
+/// others stop being it, and `lab_resources.snapshot_baseline` is set to the chosen hash so the
+/// status view shows the decision. **Nothing on the machine changes.** No hypervisor is called, no
+/// VM is returned to a state, and no file is written on the resource's access path.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a resource that is not a machine, a resource with no access
+/// path, an empty or invalid label, or an operator that does not validate;
+/// [`AerieError::NotFound`] when the resource or the labelled snapshot does not exist;
+/// and [`AerieError::Storage`] when the write or its audit row fails.
+pub async fn restore_snapshot(
+    pool: &AnyPool,
+    resource: &str,
+    label: &str,
+    operator: &str,
+) -> Result<Snapshot> {
+    let resource = get(pool, resource).await?;
+    require_snapshot_target(&resource)?;
+    let label = normalise_snapshot_label(label)?;
+    validate_text(operator, "snapshot operator", true)?;
+
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {SNAPSHOT_COLUMNS} FROM lab_snapshots WHERE resource_id = $1 AND label = $2"
+    )))
+    .bind(&resource.id)
+    .bind(&label)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| {
+        AerieError::NotFound(format!(
+            "snapshot {label} on resource {}: record it first with `aerie-hub lab snapshot {} \
+             --label {label} --hash <hash>`",
+            resource.name, resource.name
+        ))
+    })?;
+    let snapshot = snapshot_of(&row);
+    let now = now_unix();
+    let mut tx = pool.begin().await?;
+    // Clear the old pointer before setting the new one: the partial unique index allows one marked
+    // record per resource, so a single statement could pass through two marked rows.
+    sqlx::query("UPDATE lab_snapshots SET baseline_at = 0 WHERE resource_id = $1")
+        .bind(&resource.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE lab_snapshots SET baseline_at = $2 WHERE id = $1")
+        .bind(&snapshot.id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE lab_resources SET snapshot_baseline = $2, updated_at = $3 WHERE id = $1")
+        .bind(&resource.id)
+        .bind(&snapshot.hash)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    crate::audit::append_audit_in_transaction(
+        &mut tx,
+        None,
+        None,
+        "lab.snapshot.restore",
+        &json!({
+            "resource": resource.name,
+            "snapshot": snapshot.id,
+            "label": snapshot.label,
+            "hash": snapshot.hash,
+            "operator": operator.trim(),
+            "baseline_at": now,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Snapshot {
+        baseline_at: now,
+        ..snapshot
+    })
+}
+
+/// Builds one snapshot record from a row.
+fn snapshot_of(row: &sqlx::any::AnyRow) -> Snapshot {
+    Snapshot {
+        id: row.get("id"),
+        resource: row.get("resource_id"),
+        label: row.get("label"),
+        hash: row.get("hash"),
+        operator: row.get("operator"),
+        recorded_at: row.get("recorded_at"),
+        baseline_at: row.get("baseline_at"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1508,5 +1798,245 @@ mod tests {
         // Restoring makes it bookable again, and the row is the same one.
         assert!(set_status(&pool, "vm-9", "ready").await.unwrap());
         assert!(lock(&pool, "vm-9", "bob", 60).await.is_ok());
+    }
+
+    async fn audit_detail(pool: &AnyPool, action: &str) -> Vec<serde_json::Value> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = $1 ORDER BY id",
+        )
+        .bind(action)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.iter()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_records_a_label_a_hash_a_time_and_an_operator() {
+        let pool = pool().await;
+        server(&pool, "build-01", "m1").await;
+        let id = record_snapshot(
+            &pool,
+            &NewSnapshot {
+                resource: "build-01",
+                label: "Before_Upgrade",
+                hash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                operator: "alice",
+            },
+        )
+        .await
+        .unwrap();
+        let rows = snapshots(&pool, "build-01").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].label, "before_upgrade", "a label is normalised");
+        assert!(rows[0].hash.starts_with("sha256:"));
+        assert_eq!(rows[0].operator, "alice");
+        assert!(rows[0].recorded_at > 0);
+        assert!(!rows[0].is_baseline(), "recording is not restoring");
+        // The record is a row, and the resource's baseline is unchanged until somebody restores it.
+        assert_eq!(
+            get(&pool, "build-01").await.unwrap().snapshot_baseline,
+            "git:4f4e4f6"
+        );
+        let audit = audit_detail(&pool, "lab.snapshot").await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["label"], "before_upgrade");
+        assert_eq!(audit[0]["operator"], "alice");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_needs_a_hash_a_label_and_a_machine() {
+        let pool = pool().await;
+        server(&pool, "build-01", "m1").await;
+        add(
+            &pool,
+            &NewResource {
+                kind: "shared_directory",
+                name: "scratch",
+                owner: "alice",
+                access_path: "/srv/lab/scratch",
+                ..NewResource::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let no_hash = record_snapshot(
+            &pool,
+            &NewSnapshot {
+                resource: "build-01",
+                label: "empty",
+                hash: "",
+                operator: "alice",
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(no_hash.message().contains("an empty hash is not a record"));
+
+        let no_label = record_snapshot(
+            &pool,
+            &NewSnapshot {
+                resource: "build-01",
+                label: " ",
+                hash: "git:4f4e4f6",
+                operator: "alice",
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(no_label.message().contains("a snapshot needs a label"));
+
+        let not_machine = record_snapshot(
+            &pool,
+            &NewSnapshot {
+                resource: "scratch",
+                label: "before",
+                hash: "git:4f4e4f6",
+                operator: "alice",
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(not_machine.message().contains("not a machine"));
+
+        record_snapshot(
+            &pool,
+            &NewSnapshot {
+                resource: "build-01",
+                label: "before",
+                hash: "git:4f4e4f6",
+                operator: "alice",
+            },
+        )
+        .await
+        .unwrap();
+        let duplicate = record_snapshot(
+            &pool,
+            &NewSnapshot {
+                resource: "build-01",
+                label: "before",
+                hash: "git:91e5f55",
+                operator: "bob",
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            duplicate
+                .message()
+                .contains("already has a snapshot labelled before")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_of_a_resource_with_no_access_path_is_refused() {
+        let pool = pool().await;
+        server(&pool, "build-01", "m1").await;
+        sqlx::query("UPDATE lab_resources SET access_path = '' WHERE name = 'build-01'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = record_snapshot(
+            &pool,
+            &NewSnapshot {
+                resource: "build-01",
+                label: "before",
+                hash: "git:4f4e4f6",
+                operator: "alice",
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.message().contains("has no access path"));
+    }
+
+    #[tokio::test]
+    async fn restore_marks_a_recorded_snapshot_as_the_baseline_and_restores_no_machine() {
+        let pool = pool().await;
+        server(&pool, "build-01", "m1").await;
+        record_snapshot(
+            &pool,
+            &NewSnapshot {
+                resource: "build-01",
+                label: "before",
+                hash: "git:4f4e4f6",
+                operator: "alice",
+            },
+        )
+        .await
+        .unwrap();
+        record_snapshot(
+            &pool,
+            &NewSnapshot {
+                resource: "build-01",
+                label: "after",
+                hash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                operator: "alice",
+            },
+        )
+        .await
+        .unwrap();
+
+        let restored = restore_snapshot(&pool, "build-01", "Before", "alice")
+            .await
+            .unwrap();
+        assert_eq!(restored.label, "before");
+        assert_eq!(restored.hash, "git:4f4e4f6");
+        assert!(restored.is_baseline());
+
+        let rows = snapshots(&pool, "build-01").await.unwrap();
+        let before = rows.iter().find(|row| row.label == "before").unwrap();
+        let after = rows.iter().find(|row| row.label == "after").unwrap();
+        assert!(before.is_baseline());
+        assert!(!after.is_baseline(), "only one record is the baseline");
+        assert_eq!(
+            get(&pool, "build-01").await.unwrap().snapshot_baseline,
+            "git:4f4e4f6",
+            "the status view shows the chosen baseline"
+        );
+
+        // The audit names the decision and the operator; it never claims a machine changed.
+        let audit = audit_detail(&pool, "lab.snapshot.restore").await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["label"], "before");
+        assert_eq!(audit[0]["operator"], "alice");
+
+        // A label nobody recorded is refused by name, and nothing moves.
+        let missing = restore_snapshot(&pool, "build-01", "never-recorded", "alice")
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, AerieError::NotFound(_)));
+        assert!(missing.message().contains("record it first"));
+        assert_eq!(
+            snapshots(&pool, "build-01")
+                .await
+                .unwrap()
+                .iter()
+                .filter(|row| row.is_baseline())
+                .count(),
+            1
+        );
+
+        // A record on a resource that is not a machine is refused, whatever the label.
+        add(
+            &pool,
+            &NewResource {
+                kind: "network_unit",
+                name: "switch-1",
+                owner: "alice",
+                access_path: "ssh switch-1.lab",
+                ..NewResource::default()
+            },
+        )
+        .await
+        .unwrap();
+        let not_machine = restore_snapshot(&pool, "switch-1", "before", "alice")
+            .await
+            .unwrap_err();
+        assert!(not_machine.message().contains("not a machine"));
     }
 }

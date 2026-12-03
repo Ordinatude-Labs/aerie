@@ -699,11 +699,21 @@ mod tests {
         .unwrap()
         {
             Some(id) => id,
-            None => crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            // The server is shared with the other `_on_postgres` tests, and each of them may
+            // bootstrap the one owner first. The refusal can be the single-owner trigger or the
+            // unique username, depending on which insert wins the race; either way the read-back
+            // below asserts that an owner exists and this test then uses it.
+            None => match crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
                 .await
-                .unwrap()
-                .user_id
-                .to_string(),
+            {
+                Ok(owner) => owner.user_id.to_string(),
+                Err(_) => sqlx::query_scalar(
+                    "SELECT id FROM users WHERE role = 'owner' AND disabled = 0 ORDER BY created_at, id LIMIT 1",
+                )
+                .fetch_one(store.pool())
+                .await
+                .unwrap(),
+            },
         };
         let enabled = change(store.pool(), Action::BroadcastOn, Some("lan"), &actor)
             .await

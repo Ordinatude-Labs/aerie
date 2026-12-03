@@ -336,6 +336,11 @@ async fn turn(
         spent: AtomicI64::new(0),
         tokens: AtomicI64::new(0),
     };
+    let gate = Gate {
+        subject: bot.name.clone(),
+        pool: pool.clone(),
+        patience: std::time::Duration::from_secs(crate::api::CARD_WAIT_SECS),
+    };
     let admin = crate::tools::Admin {
         data_dir: context.data_dir.clone(),
         machine: machine.id.clone(),
@@ -344,11 +349,7 @@ async fn turn(
         network: aerie_store::bots::network_policy(&bot).to_owned(),
         // The same gate a person's turn uses, and no second one. A read-only routine's tools never
         // consult it; a declared write does, exactly as a conversation would.
-        gate: Some(Gate {
-            subject: bot.name.clone(),
-            pool: pool.clone(),
-            patience: std::time::Duration::from_secs(crate::api::CARD_WAIT_SECS),
-        }),
+        gate: Some(gate.clone()),
         memory: false,
         consent: std::time::Duration::from_secs(crate::api::CARD_WAIT_SECS),
         timeout: std::time::Duration::from_secs(crate::api::TOOL_TIMEOUT_SECS),
@@ -372,6 +373,10 @@ async fn turn(
         cancel: None,
         cancels: None,
         key_id: key_id.as_deref(),
+        // A routine spends the bot's budget like any other turn. It names no project, so a bot
+        // narrowed to a project scope cannot run one.
+        gate: Some(gate),
+        project: None,
     };
     let facts = crate::ask::facts(pool).await;
     let system = format!(
@@ -530,6 +535,8 @@ async fn write_output(
                 visibility: "human_visible",
                 body: &body,
                 attachments: &[],
+                via: "",
+                grant_id: "",
             },
         )
         .await
@@ -612,7 +619,11 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
                         budget_micros: request.budget_micros,
                         spec,
                         window,
-                        missed_run: "skip",
+                        missed_run: if request.missed_run.trim().is_empty() {
+                            "skip"
+                        } else {
+                            request.missed_run.trim()
+                        },
                         next_run_at,
                     },
                 )
@@ -715,6 +726,9 @@ struct Request {
     /// How often an `add` fires, in seconds.
     #[serde(default)]
     interval_secs: i64,
+    /// What an `add` does with a window the hub missed: `skip` (default), `run_once`, or `catch_up`.
+    #[serde(default)]
+    missed_run: String,
 }
 
 /// Alerts the person that a routine paused itself, through the existing notification path.
@@ -800,7 +814,8 @@ fn truncate(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use aerie_store::Store;
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
 
     /// The machine a routine's tools would run on. A real identifier, because a session is keyed by
     /// one.
@@ -831,6 +846,15 @@ mod tests {
         aerie_store::bots::add(store.pool(), "planner", "", "")
             .await
             .unwrap();
+        named_routine(store, "digest", write).await
+    }
+
+    /// Adds one routine for an existing `planner` bot, under a name the caller chooses.
+    async fn named_routine(
+        store: &Store,
+        name: &str,
+        write: &str,
+    ) -> aerie_store::routines::Routine {
         let owner = aerie_store::bootstrap::current_owner(store.pool())
             .await
             .unwrap()
@@ -839,7 +863,7 @@ mod tests {
         aerie_store::routines::add(
             store.pool(),
             &aerie_store::routines::NewRoutine {
-                name: "digest",
+                name,
                 owner: &owner,
                 bot: "planner",
                 prompt: "Summarise yesterday's commits",
@@ -870,8 +894,17 @@ mod tests {
         for write in ["run", "run_host", "write_file", "schedule_create"] {
             assert!(!names.contains(&write), "{write} must not be offered");
         }
-        // A declared write gets the ordinary catalogue, unchanged.
+        // A declared write gets the ordinary catalogue, unchanged, including the two commands that
+        // are absent from the read-only list on purpose.
         assert_eq!(catalogue_for(true), crate::tools::catalogue());
+        let offered = catalogue_for(true);
+        let declared: Vec<&str> = offered.iter().map(|tool| tool.name.as_str()).collect();
+        for command in ["run", "run_host"] {
+            assert!(
+                declared.contains(&command),
+                "{command} is missing from a declared write's catalogue: {declared:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -904,6 +937,416 @@ mod tests {
         .await;
         assert_eq!(outcome.decision, crate::tools::Decision::Refused);
         assert!(outcome.content.contains("read-only"), "{}", outcome.content);
+    }
+
+    /// A Unix socket that answers the admin requests a container or host command makes.
+    ///
+    /// The point is only that the call reached the machine: a run is answered with a queued job and a
+    /// finished one, and the `seen` list keeps the request lines so a test can tell the container
+    /// request from the host one.
+    fn serve_fake_admin(
+        data_dir: &std::path::Path,
+        seen: Arc<Mutex<Vec<String>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let path = crate::admin::socket_path(data_dir);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        tokio::spawn(async move {
+            let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(read).lines();
+                    let Ok(Some(line)) = lines.next_line().await else {
+                        return;
+                    };
+                    seen.lock().unwrap().push(line.clone());
+                    let answer = if line.contains("job_status") {
+                        r#"{"response":"status","status":"exited","exit_code":0,"stdout":"hi","stderr":"","output_gap":false}"#
+                    } else {
+                        r#"{"response":"accepted","job_id":"job-1"}"#
+                    };
+                    let _ = write.write_all(answer.as_bytes()).await;
+                    let _ = write.write_all(b"\n").await;
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_declared_write_can_run_in_the_container_and_on_the_host_through_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "planner", "", "")
+            .await
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = serve_fake_admin(dir.path(), Arc::clone(&seen));
+        let workspace = dir.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let gate = Gate {
+            subject: "planner".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(2),
+        };
+        let admin = crate::tools::Admin {
+            data_dir: dir.path().to_path_buf(),
+            machine: MACHINE.to_owned(),
+            workspace: workspace.clone(),
+            image: String::new(),
+            network: "none".to_owned(),
+            gate: Some(gate),
+            memory: false,
+            consent: std::time::Duration::from_secs(1),
+            timeout: std::time::Duration::from_secs(2),
+            delegation: false,
+            project: None,
+        };
+        let run = ToolCall {
+            id: "run".to_owned(),
+            name: "run".to_owned(),
+            arguments: r#"{"argv":["echo","hi"]}"#.to_owned(),
+        };
+        let host = ToolCall {
+            id: "host".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: r#"{"argv":["ls"]}"#.to_owned(),
+        };
+
+        // A read-only routine refuses both names with the established sentence, before the machine is
+        // asked: no admin request is written and no card is raised.
+        let read_only = Guarded {
+            admin: &admin,
+            write: false,
+        };
+        for call in [&run, &host] {
+            let outcome = Executor::run(&read_only, call).await;
+            assert_eq!(outcome.decision, crate::tools::Decision::Refused);
+            assert!(outcome.content.contains("read-only"), "{}", outcome.content);
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a read-only routine reached the machine"
+        );
+        let cards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM privileges")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(cards, 0, "a read-only routine asked the gate");
+
+        // A person has allowed this exact host action, so the declared write can reach the machine
+        // through the ordinary gate rather than a second executor.
+        let action = serde_json::json!({ "argv": ["ls"] });
+        let request = aerie_store::privileges::request_under(
+            store.pool(),
+            "planner",
+            "run_host",
+            &action,
+            "R0",
+        )
+        .await
+        .unwrap();
+        aerie_store::privileges::decide(
+            store.pool(),
+            &request,
+            aerie_store::privileges::Answer::Always,
+            "owner",
+        )
+        .await
+        .unwrap();
+
+        let declared = Guarded {
+            admin: &admin,
+            write: true,
+        };
+        let outcome = Executor::run(&declared, &run).await;
+        assert_eq!(
+            outcome.decision,
+            crate::tools::Decision::Allowed,
+            "{}",
+            outcome.content
+        );
+        assert!(outcome.content.contains("hi"), "{}", outcome.content);
+        let outcome = Executor::run(&declared, &host).await;
+        assert_eq!(
+            outcome.decision,
+            crate::tools::Decision::Allowed,
+            "{}",
+            outcome.content
+        );
+        assert!(outcome.content.contains("hi"), "{}", outcome.content);
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.contains(r#""argv":["echo","hi"]"#)
+                    && line.contains(r#""container":"""#)),
+            "the container run reached the machine: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.contains(r#""argv":["ls"]"#) && !line.contains(r#""container""#)),
+            "the host run reached the machine as a host call: {requests:?}"
+        );
+        server.abort();
+        store.close().await;
+    }
+
+    /// Reads one HTTP request, headers and body, so the fake provider never answers a half-sent body.
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..read]);
+            if let Some(head) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                let text = String::from_utf8_lossy(&data[..head]);
+                let length = text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if data.len() >= head + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    /// A loopback provider that asks for `run_host` and then answers in words, twice.
+    ///
+    /// Its first answer to each run asks for the command; its second is the final words. It reports
+    /// usage on both calls, so the routine's tokens and cost come from the provider rather than an
+    /// estimate. It needs no key, because the endpoint is loopback.
+    fn serve_fake_chat(
+        listener: tokio::net::TcpListener,
+        calls: Arc<AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::AsyncWriteExt as _;
+        let tool = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_host",
+                            "arguments": "{\"argv\":[\"ls\"]}"
+                        }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 11, "completion_tokens": 7 }
+        })
+        .to_string();
+        let final_words = serde_json::json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "finished" }
+            }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 3 }
+        })
+        .to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let _ = read_http_request(&mut stream).await;
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                let body = if call.is_multiple_of(2) {
+                    tool.clone()
+                } else {
+                    final_words.clone()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        })
+    }
+
+    /// Refuses the next `run_host` card the gate raises.
+    async fn refuse_one_run_host_card(pool: &sqlx::AnyPool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let pending = aerie_store::privileges::pending(pool).await.unwrap();
+            if let Some(row) = pending.into_iter().find(|row| row.tool == "run_host") {
+                aerie_store::privileges::decide(
+                    pool,
+                    &row.id,
+                    aerie_store::privileges::Answer::Refused,
+                    "owner",
+                )
+                .await
+                .unwrap();
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the write path never raised a permission card"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A store and hub with one active, connected machine and a loopback provider.
+    async fn connected_context(
+        address: std::net::SocketAddr,
+    ) -> (Arc<HubContext>, Store, crate::session::SessionHandle) {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "planner", "", "")
+            .await
+            .unwrap();
+        aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+        let provider = aerie_store::providers::add(
+            store.pool(),
+            None,
+            "fake",
+            aerie_store::providers::Kind::Ollama,
+            &format!("http://{address}/v1"),
+            "",
+            &["fake-model".to_owned()],
+        )
+        .await
+        .unwrap();
+        aerie_store::prices::set(
+            store.pool(),
+            &provider,
+            "fake-model",
+            aerie_store::prices::Price::per_million(1_000_000, 2_000_000),
+        )
+        .await
+        .unwrap();
+        let registry = crate::session::SessionRegistry::new();
+        let handle = registry
+            .attach_with_close(&aerie_core::MachineId::parse(MACHINE).unwrap())
+            .unwrap()
+            .0;
+        let context = Arc::new(HubContext {
+            store: store.clone(),
+            registry,
+            approval_public_key: String::new(),
+            approval_key_id: String::new(),
+            heartbeat_interval_secs: 5,
+            spill_root: std::path::PathBuf::new(),
+            data_dir: std::path::PathBuf::new(),
+            allowed_subnets: Vec::new(),
+            draining: std::sync::atomic::AtomicBool::new(false),
+        });
+        (context, store, handle)
+    }
+
+    #[tokio::test]
+    async fn a_fake_loopback_provider_records_the_run_and_shows_which_path_the_write_took() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = serve_fake_chat(listener, Arc::clone(&calls));
+        let (context, store, _session) = connected_context(address).await;
+
+        // The read-only routine: the model asks for `run_host`, the executor refuses it before the
+        // gate, and the run still records the provider's tokens and cost and its final words.
+        let read_only = named_routine(&store, "digest", "").await;
+        let schedule = aerie_store::schedules::get(store.pool(), &read_only.schedule_id)
+            .await
+            .unwrap();
+        let id = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fire(&context, &schedule, &read_only),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let run = aerie_store::routines::run(store.pool(), &id).await.unwrap();
+        assert_eq!(run.state, "refused");
+        assert_eq!(run.tokens, 26, "the provider's own reported usage");
+        assert_eq!(run.cost_micros, 36, "priced from the same usage");
+        assert_eq!(run.result, "finished");
+        let actions: serde_json::Value = serde_json::from_str(&run.actions).unwrap();
+        assert_eq!(actions[0]["tool"], "run_host");
+        assert_eq!(actions[0]["decision"], "refused");
+        let cards: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM privileges WHERE tool = 'run_host'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(cards, 0, "read-only never reached the gate");
+
+        // The declared-write routine: the same call reaches the gate, which raises a card. The person
+        // refuses it, so the write does not run; the refusal is the proof the write path was gated.
+        let declared = named_routine(&store, "writer", "commit a note to the workspace").await;
+        let schedule = aerie_store::schedules::get(store.pool(), &declared.schedule_id)
+            .await
+            .unwrap();
+        let answer = tokio::spawn({
+            let pool = store.pool().clone();
+            async move { refuse_one_run_host_card(&pool).await }
+        });
+        let id = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fire(&context, &schedule, &declared),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        answer.await.unwrap();
+        let run = aerie_store::routines::run(store.pool(), &id).await.unwrap();
+        assert_eq!(run.state, "refused");
+        assert_eq!(run.tokens, 26);
+        assert_eq!(run.cost_micros, 36);
+        assert_eq!(run.result, "finished");
+        let actions: serde_json::Value = serde_json::from_str(&run.actions).unwrap();
+        assert_eq!(actions[0]["tool"], "run_host");
+        assert_eq!(actions[0]["decision"], "refused");
+        let scope: Option<String> = sqlx::query_scalar(
+            "SELECT scope FROM privileges WHERE tool = 'run_host' \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .fetch_optional(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            scope.as_deref(),
+            Some("refused"),
+            "the declared write raised a card, and the person's refusal stopped it"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "two provider calls per run"
+        );
+        provider.abort();
+        store.close().await;
     }
 
     #[test]

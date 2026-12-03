@@ -810,7 +810,6 @@ mod tests {
     use crate::pool::Store;
     use p256::ecdsa::signature::Signer as _;
     use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
-    use rand::rngs::OsRng;
 
     const RP_ID: &str = "localhost";
 
@@ -907,7 +906,7 @@ mod tests {
 
     #[test]
     fn a_cose_ed25519_key_parses() {
-        let signing = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let signing = ed25519_dalek::SigningKey::from_bytes(&rand::random::<[u8; 32]>());
         let cose = ciborium::value::Value::Map(vec![
             (
                 ciborium::value::Value::Integer(1.into()),

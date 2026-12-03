@@ -38,6 +38,14 @@ pub async fn run(pool: AnyPool, data_dir: PathBuf) {
         // Memory hygiene rides the same minute: an entry whose expiry passed is marked forgotten,
         // which is a write every read already behaves as if it had happened.
         let _ = aerie_store::memory::expire(&pool, now_unix()).await;
+        // Mailbox hygiene too: a message past its ttl is pruned, and §7.26's retention keeps
+        // ordinary traffic 90 days and an escalated decision a year.
+        let now = now_unix();
+        let _ = aerie_store::mailbox::expire(&pool, now).await;
+        let _ = aerie_store::mailbox::retain(&pool, now).await;
+        // A workspace version is a record of a write; the newest hundred per file are the history
+        // a person reads, and older ones are the disk filling with what nobody opens.
+        let _ = aerie_store::squad_workspace::retain(&pool).await;
         match run_once(&pool, &data_dir).await {
             Ok(Some(task)) => {
                 tracing::info!(task = %task.id, state = %task.state, "deferred task settled");

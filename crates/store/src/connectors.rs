@@ -142,6 +142,400 @@ impl Op {
     }
 }
 
+/// One named operation an adapter declares: its place in the interface, its HTTP method, and its
+/// path template.
+///
+/// The operation's **name** is what a caller passes as `operation`; its [`Op`] says whether it is a
+/// read, a query, a create, an update, a delete, or an inbound webhook. The method is stored rather
+/// than derived because an adapter knows its own API: GitHub updates with `PATCH`, Jira with `PUT`,
+/// ServiceNow with `PATCH`, and a GraphQL adapter queries with `POST`. The `op` still decides the
+/// credential, the write queue, and the retry rule, so a method cannot make a write look like a read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConnectorOperation {
+    /// The name a call's `operation` argument uses.
+    pub name: String,
+    /// The interface operation it is.
+    pub op: Op,
+    /// The HTTP method. Upper case, one of `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`.
+    pub method: String,
+    /// The path template, with `{name}` placeholders.
+    pub template: String,
+}
+
+impl ConnectorOperation {
+    /// Parses and validates one operation.
+    ///
+    /// The method has to agree with the operation's meaning: a read or query is `GET` or `POST`
+    /// (GraphQL queries use `POST`), a create is `POST`, an update is `PUT`, `PATCH`, or `POST`, a
+    /// delete is `DELETE` or `POST`, and a webhook carries no outbound method. That agreement is what
+    /// keeps a write from being sent with a read's credential or outside the write queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Invalid`] for a bad name, operation, method, or template.
+    pub fn parse(name: &str, op: &str, method: &str, template: &str) -> Result<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() || name.len() > 64 {
+            return Err(AerieError::Invalid(
+                "an operation name is one word, at most 64 characters".to_owned(),
+            ));
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        {
+            return Err(AerieError::Invalid(
+                "an operation name is lowercase letters, digits, `-`, and `_`".to_owned(),
+            ));
+        }
+        let op = Op::parse(op)?;
+        let method = method.trim().to_ascii_uppercase();
+        let allowed = match op {
+            Op::Read | Op::Query => matches!(method.as_str(), "GET" | "POST"),
+            Op::Create => method == "POST",
+            // A GraphQL mutation is a POST; the semantic operation still decides the credential,
+            // the queue, and the card.
+            Op::Update => matches!(method.as_str(), "PUT" | "PATCH" | "POST"),
+            Op::Delete => matches!(method.as_str(), "DELETE" | "POST"),
+            // An inbound webhook has no outbound method; the empty method says so.
+            Op::Webhook => method.is_empty(),
+        };
+        if !allowed {
+            return Err(AerieError::Invalid(format!(
+                "the operation {name:?} is {}, and its method {method:?} does not agree; a read or \
+                 query is GET or POST, a create is POST, an update is PUT, PATCH, or POST, and a \
+                 delete is DELETE or POST",
+                op.as_str()
+            )));
+        }
+        let template = template.trim();
+        if template.is_empty() || !template.starts_with('/') || template.contains(char::is_control)
+        {
+            return Err(AerieError::Invalid(
+                "an operation template is a path beginning with `/`, with `{name}` placeholders for \
+                 the caller's values"
+                    .to_owned(),
+            ));
+        }
+        Ok(Self {
+            name,
+            op,
+            method,
+            template: template.to_owned(),
+        })
+    }
+}
+
+/// One operation in a preset, as static data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PresetOperation {
+    /// The name a call's `operation` argument uses.
+    pub name: &'static str,
+    /// The interface operation it is.
+    pub op: &'static str,
+    /// The HTTP method.
+    pub method: &'static str,
+    /// The path template.
+    pub template: &'static str,
+}
+
+/// A built-in adapter shape: a host, prefixes, scopes, and operations.
+///
+/// A preset **writes nothing**. It fills a form or a command's defaults, and a person adds the row;
+/// its credential is still a reference the person chooses, its scope id is still theirs to name, and
+/// a delete is still off unless they pass `--allow-delete`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Preset {
+    /// The identifier `connector add --preset` takes.
+    pub id: &'static str,
+    /// A human title.
+    pub title: &'static str,
+    /// One sentence on the API it speaks.
+    pub summary: &'static str,
+    /// The host the adapter's API is at.
+    pub host: &'static str,
+    /// The port.
+    pub port: u16,
+    /// The path prefixes the preset declares.
+    pub path_prefixes: &'static [&'static str],
+    /// The default scope kind.
+    pub scope_kind: &'static str,
+    /// The operations the adapter declares.
+    pub operations: &'static [PresetOperation],
+}
+
+/// The adapters this build ships as HTTP presets.
+///
+/// These are shapes over the one REST connector, not vendor SDKs. A preset that has no HTTP API is
+/// deliberately absent: email is SMTP/IMAP, a SIEM is usually syslog, and a SQL connector needs a
+/// database wire protocol. FreeScout has an HTTP API but is not one of the six adapters this build
+/// names; the guide says so rather than implying it is here.
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        id: "github",
+        title: "GitHub",
+        summary: "Issues and comments on github.com through the REST v3 API.",
+        host: "api.github.com",
+        port: 443,
+        path_prefixes: &["/repos"],
+        scope_kind: "project",
+        operations: &[
+            PresetOperation {
+                name: "read",
+                op: "read",
+                method: "GET",
+                template: "/repos/{owner}/{repo}/issues/{number}",
+            },
+            PresetOperation {
+                name: "query",
+                op: "query",
+                method: "GET",
+                template: "/repos/{owner}/{repo}/issues",
+            },
+            PresetOperation {
+                name: "create",
+                op: "create",
+                method: "POST",
+                template: "/repos/{owner}/{repo}/issues",
+            },
+            PresetOperation {
+                name: "comment",
+                op: "create",
+                method: "POST",
+                template: "/repos/{owner}/{repo}/issues/{number}/comments",
+            },
+            PresetOperation {
+                name: "update",
+                op: "update",
+                method: "PATCH",
+                template: "/repos/{owner}/{repo}/issues/{number}",
+            },
+            PresetOperation {
+                name: "delete",
+                op: "delete",
+                method: "DELETE",
+                template: "/repos/{owner}/{repo}/issues/{number}",
+            },
+        ],
+    },
+    Preset {
+        id: "azure-devops",
+        title: "Azure DevOps",
+        summary: "Work items on dev.azure.com through the REST API.",
+        host: "dev.azure.com",
+        port: 443,
+        // The organization and project are path segments a person supplies, so the preset cannot
+        // narrow the prefix without knowing them. The deny list still matches them as segments.
+        path_prefixes: &["/"],
+        scope_kind: "project",
+        operations: &[
+            PresetOperation {
+                name: "read",
+                op: "read",
+                method: "GET",
+                template: "/{organization}/{project}/_apis/wit/workitems/{id}",
+            },
+            PresetOperation {
+                name: "query",
+                op: "query",
+                method: "GET",
+                template: "/{organization}/{project}/_apis/wit/workitems",
+            },
+            PresetOperation {
+                name: "create",
+                op: "create",
+                method: "POST",
+                template: "/{organization}/{project}/_apis/wit/workitems/{type}",
+            },
+            PresetOperation {
+                name: "update",
+                op: "update",
+                method: "PATCH",
+                template: "/{organization}/{project}/_apis/wit/workitems/{id}",
+            },
+            PresetOperation {
+                name: "delete",
+                op: "delete",
+                method: "DELETE",
+                template: "/{organization}/{project}/_apis/wit/workitems/{id}",
+            },
+        ],
+    },
+    Preset {
+        id: "jira",
+        title: "Jira",
+        summary: "Issues on a Jira Cloud site through REST API v3.",
+        host: "your-domain.atlassian.net",
+        port: 443,
+        path_prefixes: &["/rest/api/3"],
+        scope_kind: "project",
+        operations: &[
+            PresetOperation {
+                name: "read",
+                op: "read",
+                method: "GET",
+                template: "/rest/api/3/issue/{key}",
+            },
+            PresetOperation {
+                name: "query",
+                op: "query",
+                method: "GET",
+                template: "/rest/api/3/search",
+            },
+            PresetOperation {
+                name: "create",
+                op: "create",
+                method: "POST",
+                template: "/rest/api/3/issue",
+            },
+            PresetOperation {
+                name: "update",
+                op: "update",
+                method: "PUT",
+                template: "/rest/api/3/issue/{key}",
+            },
+            PresetOperation {
+                name: "delete",
+                op: "delete",
+                method: "DELETE",
+                template: "/rest/api/3/issue/{key}",
+            },
+        ],
+    },
+    Preset {
+        id: "linear",
+        title: "Linear",
+        summary: "GraphQL at api.linear.app; every operation is a POST to `/graphql`.",
+        host: "api.linear.app",
+        port: 443,
+        path_prefixes: &["/graphql"],
+        scope_kind: "project",
+        operations: &[
+            PresetOperation {
+                name: "read",
+                op: "read",
+                method: "POST",
+                template: "/graphql",
+            },
+            PresetOperation {
+                name: "query",
+                op: "query",
+                method: "POST",
+                template: "/graphql",
+            },
+            PresetOperation {
+                name: "create",
+                op: "create",
+                method: "POST",
+                template: "/graphql",
+            },
+            PresetOperation {
+                name: "update",
+                op: "update",
+                method: "POST",
+                template: "/graphql",
+            },
+            PresetOperation {
+                name: "delete",
+                op: "delete",
+                method: "POST",
+                template: "/graphql",
+            },
+        ],
+    },
+    Preset {
+        id: "servicenow",
+        title: "ServiceNow",
+        summary: "Table records on a ServiceNow instance through the Table API.",
+        host: "your-instance.service-now.com",
+        port: 443,
+        path_prefixes: &["/api/now/table"],
+        scope_kind: "system",
+        operations: &[
+            PresetOperation {
+                name: "read",
+                op: "read",
+                method: "GET",
+                template: "/api/now/table/{table}/{sys_id}",
+            },
+            PresetOperation {
+                name: "query",
+                op: "query",
+                method: "GET",
+                template: "/api/now/table/{table}",
+            },
+            PresetOperation {
+                name: "create",
+                op: "create",
+                method: "POST",
+                template: "/api/now/table/{table}",
+            },
+            PresetOperation {
+                name: "update",
+                op: "update",
+                method: "PATCH",
+                template: "/api/now/table/{table}/{sys_id}",
+            },
+            PresetOperation {
+                name: "delete",
+                op: "delete",
+                method: "DELETE",
+                template: "/api/now/table/{table}/{sys_id}",
+            },
+        ],
+    },
+    Preset {
+        id: "zendesk",
+        title: "Zendesk",
+        summary: "Support tickets on a Zendesk subdomain through API v2.",
+        host: "your-subdomain.zendesk.com",
+        port: 443,
+        path_prefixes: &["/api/v2"],
+        scope_kind: "queue",
+        operations: &[
+            PresetOperation {
+                name: "read",
+                op: "read",
+                method: "GET",
+                template: "/api/v2/tickets/{id}",
+            },
+            PresetOperation {
+                name: "query",
+                op: "query",
+                method: "GET",
+                template: "/api/v2/tickets",
+            },
+            PresetOperation {
+                name: "create",
+                op: "create",
+                method: "POST",
+                template: "/api/v2/tickets",
+            },
+            PresetOperation {
+                name: "update",
+                op: "update",
+                method: "PUT",
+                template: "/api/v2/tickets/{id}",
+            },
+            PresetOperation {
+                name: "delete",
+                op: "delete",
+                method: "DELETE",
+                template: "/api/v2/tickets/{id}",
+            },
+        ],
+    },
+];
+
+/// Returns one preset by identifier, case-insensitively.
+#[must_use]
+pub fn preset(id: &str) -> Option<&'static Preset> {
+    let id = id.trim();
+    PRESETS
+        .iter()
+        .find(|preset| preset.id.eq_ignore_ascii_case(id))
+}
+
 /// What a connector is scoped to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScopeKind {
@@ -279,7 +673,12 @@ pub struct Connector {
     /// The path prefixes it may reach.
     pub path_prefixes: Vec<String>,
     /// The path template, with `{name}` placeholders.
+    ///
+    /// This is the row's old single template. It is kept for a caller that reads it and for a row
+    /// written before operations existed; [`Self::operations`] is what a call resolves.
     pub request_template: String,
+    /// The named operations the adapter declares, in the order the row lists them.
+    pub operations: Vec<ConnectorOperation>,
     /// The response schema, as JSON, or empty.
     pub response_schema: String,
     /// The credential reference for a read.
@@ -298,6 +697,42 @@ pub struct Connector {
     pub enabled: bool,
 }
 
+impl Connector {
+    /// Returns the operation with one name.
+    #[must_use]
+    pub fn operation(&self, name: &str) -> Option<&ConnectorOperation> {
+        let name = name.trim();
+        self.operations
+            .iter()
+            .find(|operation| operation.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Returns the operation a call uses when it names none.
+    ///
+    /// A legacy row synthesises read first, so this is its read operation. A preset lists its
+    /// operations in the order the guide shows them, and the first non-webhook one is the default.
+    #[must_use]
+    pub fn default_operation(&self) -> Option<&ConnectorOperation> {
+        self.operations
+            .iter()
+            .find(|operation| operation.op != Op::Webhook)
+            .or_else(|| self.operations.first())
+    }
+}
+
+/// One operation a new connector declares.
+#[derive(Clone, Copy, Debug)]
+pub struct NewOperation<'a> {
+    /// The name a call's `operation` argument uses.
+    pub name: &'a str,
+    /// `read`, `query`, `create`, `update`, `delete`, or `webhook`.
+    pub op: &'a str,
+    /// `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`.
+    pub method: &'a str,
+    /// The path template.
+    pub template: &'a str,
+}
+
 /// The fields a new connector is written from.
 #[derive(Clone, Copy, Debug)]
 pub struct NewConnector<'a> {
@@ -314,7 +749,12 @@ pub struct NewConnector<'a> {
     /// Newline-separated path prefixes.
     pub path_prefixes: &'a str,
     /// The path template.
+    ///
+    /// When [`Self::operations`] is empty this one template is kept for every read, query, create,
+    /// update, and delete, which is the row shape before adapters could declare operations.
     pub request_template: &'a str,
+    /// The named operations. Empty means the legacy single-template row.
+    pub operations: &'a [NewOperation<'a>],
     /// The response schema, as JSON, or empty.
     pub response_schema: &'a str,
     /// The read credential reference.
@@ -428,14 +868,59 @@ pub async fn add(pool: &AnyPool, new: &NewConnector<'_>) -> Result<Connector> {
         ));
     }
     let prefixes = path_prefixes(new.path_prefixes)?;
-    let template = new.request_template.trim();
-    if template.is_empty() || !template.starts_with('/') {
-        return Err(AerieError::Invalid(
-            "a request template is a path beginning with `/`, with `{name}` placeholders for the \
-             caller's values"
-                .to_owned(),
-        ));
-    }
+    let operations = if new.operations.is_empty() {
+        let template = new.request_template.trim();
+        if template.is_empty() || !template.starts_with('/') {
+            return Err(AerieError::Invalid(
+                "a request template is a path beginning with `/`, with `{name}` placeholders for \
+                 the caller's values; a connector with no operations needs one"
+                    .to_owned(),
+            ));
+        }
+        // The row before adapters declared operations: one template, used by each interface
+        // operation. `read` is first, so it is the default.
+        legacy_operations(template)
+    } else {
+        let mut operations = Vec::with_capacity(new.operations.len());
+        for operation in new.operations {
+            let parsed = ConnectorOperation::parse(
+                operation.name,
+                operation.op,
+                operation.method,
+                operation.template,
+            )?;
+            if operations
+                .iter()
+                .any(|existing: &ConnectorOperation| existing.name == parsed.name)
+            {
+                return Err(AerieError::Invalid(format!(
+                    "the connector declares the operation {:?} twice",
+                    parsed.name
+                )));
+            }
+            operations.push(parsed);
+        }
+        operations
+    };
+    let template = {
+        let given = new.request_template.trim();
+        if !given.is_empty() {
+            if !given.starts_with('/') || given.contains(char::is_control) {
+                return Err(AerieError::Invalid(
+                    "a request template is a path beginning with `/`, with `{name}` placeholders \
+                     for the caller's values"
+                        .to_owned(),
+                ));
+            }
+            given.to_owned()
+        } else {
+            operations
+                .first()
+                .map(|operation| operation.template.clone())
+                .unwrap_or_default()
+        }
+    };
+    let operations_json = stored_operations(&operations)?;
     let read = Credential::parse(new.credential)?;
     let write = Credential::parse(new.write_credential)?;
     if write.is_none() && new.allow_delete {
@@ -454,9 +939,10 @@ pub async fn add(pool: &AnyPool, new: &NewConnector<'_>) -> Result<Connector> {
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO connectors (id, name, kind, scope_kind, scope_id, host, port, path_prefixes, \
-         request_template, response_schema, credential, write_credential, allow_private, \
-         allow_delete, rate_limit, rate_window, enabled, created_by, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17, $18)",
+         request_template, operations, response_schema, credential, write_credential, \
+         allow_private, allow_delete, rate_limit, rate_window, enabled, created_by, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, \
+         $18, $19)",
     )
     .bind(&id)
     .bind(name)
@@ -466,7 +952,8 @@ pub async fn add(pool: &AnyPool, new: &NewConnector<'_>) -> Result<Connector> {
     .bind(&host)
     .bind(i64::from(new.port))
     .bind(prefixes.join("\n"))
-    .bind(template)
+    .bind(&template)
+    .bind(operations_json)
     .bind(new.response_schema.trim())
     .bind(read.as_str())
     .bind(write.as_str())
@@ -479,6 +966,49 @@ pub async fn add(pool: &AnyPool, new: &NewConnector<'_>) -> Result<Connector> {
     .execute(pool)
     .await?;
     get_by_id(pool, &id).await
+}
+
+/// Removes one connector that has never made a call.
+///
+/// The request log is evidence, so a connector with a request row is refused rather than deleted.
+/// The caller can disable it instead, which is the right answer when the goal is to stop using it
+/// but keep the record of what it did.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when there is no such connector,
+/// [`AerieError::PolicyDenied`] when it has request rows, and [`AerieError::Storage`] when the rows
+/// cannot be removed.
+pub async fn remove(pool: &AnyPool, name: &str) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let id: Option<String> = sqlx::query_scalar("SELECT id FROM connectors WHERE name = $1")
+        .bind(name.trim())
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(id) = id else {
+        return Ok(false);
+    };
+    let calls: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM connector_requests WHERE connector_id = $1")
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if calls > 0 {
+        return Err(AerieError::PolicyDenied(format!(
+            "the connector {name:?} has {calls} request rows; the log is evidence, so disable it \
+             rather than removing it"
+        )));
+    }
+    sqlx::query("DELETE FROM connector_assignments WHERE connector_id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM connectors WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Returns one connector by name.
@@ -523,6 +1053,8 @@ pub async fn list(pool: &AnyPool) -> Result<Vec<Connector>> {
 
 fn from_row(row: &sqlx::any::AnyRow) -> Connector {
     let prefixes: String = row.get("path_prefixes");
+    let request_template: String = row.get("request_template");
+    let operations_text: String = row.try_get("operations").unwrap_or_default();
     Connector {
         id: row.get("id"),
         name: row.get("name"),
@@ -537,7 +1069,8 @@ fn from_row(row: &sqlx::any::AnyRow) -> Connector {
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect(),
-        request_template: row.get("request_template"),
+        operations: stored_operations_in(&operations_text, &request_template),
+        request_template,
         response_schema: row.get("response_schema"),
         credential: row.get("credential"),
         write_credential: row.get("write_credential"),
@@ -547,6 +1080,60 @@ fn from_row(row: &sqlx::any::AnyRow) -> Connector {
         rate_window: row.get("rate_window"),
         enabled: row.get::<i64, _>("enabled") != 0,
     }
+}
+
+/// The operations a row written before operations existed is read as.
+fn legacy_operations(template: &str) -> Vec<ConnectorOperation> {
+    [Op::Read, Op::Query, Op::Create, Op::Update, Op::Delete]
+        .into_iter()
+        .map(|op| ConnectorOperation {
+            name: op.as_str().to_owned(),
+            op,
+            method: op.method().to_owned(),
+            template: template.to_owned(),
+        })
+        .collect()
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct StoredOperation {
+    name: String,
+    op: String,
+    method: String,
+    template: String,
+}
+
+fn stored_operations(operations: &[ConnectorOperation]) -> Result<String> {
+    let rows: Vec<StoredOperation> = operations
+        .iter()
+        .map(|operation| StoredOperation {
+            name: operation.name.clone(),
+            op: operation.op.as_str().to_owned(),
+            method: operation.method.clone(),
+            template: operation.template.clone(),
+        })
+        .collect();
+    serde_json::to_string(&rows)
+        .map_err(|error| AerieError::Internal(format!("the connector operations: {error}")))
+}
+
+fn stored_operations_in(text: &str, template: &str) -> Vec<ConnectorOperation> {
+    let Ok(rows) = serde_json::from_str::<Vec<StoredOperation>>(text.trim()) else {
+        return legacy_operations(template);
+    };
+    if rows.is_empty() {
+        return legacy_operations(template);
+    }
+    let mut operations = Vec::with_capacity(rows.len());
+    for row in rows {
+        match ConnectorOperation::parse(&row.name, &row.op, &row.method, &row.template) {
+            Ok(operation) => operations.push(operation),
+            // A row whose stored operations are malformed is not silently turned into a different
+            // target: the old single template is the shape every build knows.
+            Err(_) => return legacy_operations(template),
+        }
+    }
+    operations
 }
 
 fn path_prefixes(text: &str) -> Result<Vec<String>> {
@@ -1303,6 +1890,7 @@ mod tests {
             port: 443,
             path_prefixes: vec!["/repos/aerie".to_owned()],
             request_template: "/repos/aerie/issues/{number}".to_owned(),
+            operations: legacy_operations("/repos/aerie/issues/{number}"),
             response_schema: String::new(),
             credential: String::new(),
             write_credential: String::new(),
@@ -1325,6 +1913,7 @@ mod tests {
                 port: 8080,
                 path_prefixes: "/repos/aerie",
                 request_template: "/repos/aerie/issues/{number}",
+                operations: &[],
                 response_schema: "",
                 credential: "secret://ci/api-read",
                 write_credential,
@@ -1633,6 +2222,167 @@ mod tests {
         assert!(record.request.contains("POST /repos/aerie/issues"));
         assert_eq!(record.approval, "the action hash");
         assert!(record.started_at.is_some() && record.finished_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_adapter_can_declare_several_named_operations_and_the_row_keeps_them() {
+        let pool = pool().await;
+        let operations = [
+            NewOperation {
+                name: "read",
+                op: "read",
+                method: "GET",
+                template: "/repos/aerie/issues/{number}",
+            },
+            NewOperation {
+                name: "comment",
+                op: "create",
+                method: "POST",
+                template: "/repos/aerie/issues/{number}/comments",
+            },
+            NewOperation {
+                name: "close",
+                op: "update",
+                method: "PATCH",
+                template: "/repos/aerie/issues/{number}",
+            },
+        ];
+        let made = add(
+            &pool,
+            &NewConnector {
+                name: "issues",
+                scope_kind: "project",
+                scope_id: "aerie",
+                host: "api.example.test",
+                port: 443,
+                path_prefixes: "/repos/aerie",
+                request_template: "",
+                operations: &operations,
+                response_schema: "",
+                credential: "secret://ci/read",
+                write_credential: "secret://ci/write",
+                allow_private: false,
+                allow_delete: false,
+                rate_limit: 30,
+                rate_window: 60,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(made.operations.len(), 3);
+        assert_eq!(made.default_operation().unwrap().name, "read");
+        assert_eq!(made.operation("comment").unwrap().op, Op::Create);
+        assert_eq!(made.operation("comment").unwrap().method, "POST");
+        assert_eq!(
+            made.operation("close").unwrap().template,
+            "/repos/aerie/issues/{number}"
+        );
+        // A reload reads the same operations from the JSON column.
+        let loaded = get(&pool, "issues").await.unwrap();
+        assert_eq!(loaded.operations, made.operations);
+        assert_eq!(loaded.request_template, "/repos/aerie/issues/{number}");
+    }
+
+    #[tokio::test]
+    async fn a_legacy_single_template_still_loads_as_the_interface_operations() {
+        let pool = pool().await;
+        let made = add_one(&pool, "secret://ci/write", 30).await;
+        assert_eq!(made.request_template, "/repos/aerie/issues/{number}");
+        assert_eq!(made.default_operation().unwrap().name, "read");
+        for name in ["read", "query", "create", "update", "delete"] {
+            let operation = made.operation(name).unwrap();
+            assert_eq!(operation.template, "/repos/aerie/issues/{number}");
+        }
+    }
+
+    #[test]
+    fn every_declared_operation_is_checked_against_the_deny_list_and_the_scope() {
+        let mut connector = connector();
+        connector.operations = vec![
+            ConnectorOperation {
+                name: "read".to_owned(),
+                op: Op::Read,
+                method: "GET".to_owned(),
+                template: "/repos/aerie/issues/{number}".to_owned(),
+            },
+            ConnectorOperation {
+                name: "comment".to_owned(),
+                op: Op::Create,
+                method: "POST".to_owned(),
+                template: "/repos/aerie/issues/{number}/comments".to_owned(),
+            },
+            ConnectorOperation {
+                name: "close".to_owned(),
+                op: Op::Update,
+                method: "PATCH".to_owned(),
+                template: "/repos/aerie/issues/{number}".to_owned(),
+            },
+        ];
+        // Each operation's own template is inside the connector's host and prefixes.
+        for operation in &connector.operations {
+            authorise(&connector, &[], "api.example.test", &operation.template).unwrap();
+        }
+        // A deny that covers one operation's path refuses that operation even though the connector
+        // allows the host.
+        let denies = vec![Deny {
+            kind: "path".to_owned(),
+            value: "/repos/aerie/issues".to_owned(),
+            note: "the customer archived the repository".to_owned(),
+        }];
+        for operation in &connector.operations {
+            assert!(
+                authorise(&connector, &denies, "api.example.test", &operation.template).is_err(),
+                "the deny list did not cover {:?}",
+                operation.name
+            );
+        }
+        // The scope refuses a host or path that is outside it, for each operation too.
+        let outside = ConnectorOperation {
+            name: "elsewhere".to_owned(),
+            op: Op::Read,
+            method: "GET".to_owned(),
+            template: "/repos/other/issues/{number}".to_owned(),
+        };
+        assert!(authorise(&connector, &[], "api.example.test", &outside.template).is_err());
+        assert!(
+            authorise(
+                &connector,
+                &[],
+                "evil.example.test",
+                &connector.operations[1].template
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_built_in_presets_name_real_hosts_and_http_operations() {
+        let ids: Vec<&str> = PRESETS.iter().map(|preset| preset.id).collect();
+        for id in [
+            "github",
+            "azure-devops",
+            "jira",
+            "linear",
+            "servicenow",
+            "zendesk",
+        ] {
+            assert!(ids.contains(&id), "the preset {id} is missing");
+            let preset = preset(id).unwrap();
+            assert!(!preset.host.is_empty());
+            assert!(!preset.path_prefixes.is_empty());
+            assert!(!preset.operations.is_empty());
+            for operation in preset.operations {
+                ConnectorOperation::parse(
+                    operation.name,
+                    operation.op,
+                    operation.method,
+                    operation.template,
+                )
+                .unwrap_or_else(|error| panic!("{id} {}: {}", operation.name, error.message()));
+            }
+        }
+        assert!(preset("free-scout").is_none());
     }
 
     #[test]

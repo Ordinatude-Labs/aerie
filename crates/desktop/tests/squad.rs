@@ -74,11 +74,24 @@ async fn the_squad_route_reads_and_changes_the_members_the_window_draws() {
         .iter()
         .map(|member| member.name.as_str())
         .collect();
-    assert_eq!(names, vec!["Implementer", "Verifier"]);
-    assert_eq!(squad.members[0].role, "worker");
-    assert_eq!(squad.members[1].role, "reviewer");
+    assert_eq!(names, vec!["Coordinator", "Implementer", "Verifier"]);
+    assert_eq!(squad.members[0].role, "coordinator");
+    assert_eq!(squad.members[1].role, "worker");
+    assert_eq!(squad.members[2].role, "reviewer");
     assert_eq!(squad.roles.len(), 7);
-    assert!(squad.members.iter().all(|member| !member.supervisor));
+    assert_eq!(
+        squad
+            .members
+            .iter()
+            .filter(|member| member.supervisor)
+            .count(),
+        1,
+        "small team names its coordinator as supervisor"
+    );
+    // Remove the coordinator so the test can appoint Rover as the one supervisor.
+    hub::save_squad(&running.address, &squad.id, "remove", "Coordinator", "")
+        .await
+        .expect("the coordinator leaves");
 
     // A bot the hub already has joins the squad, and the answer is the squad as it now stands.
     let store = store(&scratch).await;

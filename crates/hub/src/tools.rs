@@ -26,6 +26,23 @@ use aerie_core::{AerieError, Result};
 use aerie_llm::{Assistant, ChatMessage, ToolCall, ToolSpec};
 use sqlx::AnyPool;
 
+/// Where one `send_message` goes: one recipient, every other member of a role, or every enabled
+/// member of a group in the sender's squad (§7.26's broadcast).
+enum Destination<'a> {
+    /// One bot's name, or [`aerie_store::mailbox::HUMAN`].
+    One(&'a str),
+    /// A role the sender's squad holds, and the names that hold it, sorted.
+    Role {
+        role: &'static str,
+        recipients: Vec<String>,
+    },
+    /// A group in the sender's squad, and the enabled members it reaches, sorted.
+    Group {
+        group: &'a str,
+        recipients: Vec<String>,
+    },
+}
+
 /// How many times the model may be asked in one turn.
 ///
 /// It is the loop's own bound and not a suggestion: a model that keeps calling tools is a model that
@@ -513,19 +530,35 @@ pub fn catalogue() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "send_message".to_owned(),
-            description: "Send a message to another bot in this installation, or to the person \
-                          by addressing it to \"human\". Direct only: there is no squad, role, or \
-                          broadcast in this build, so `to` is one bot's name or \"human\". The \
-                          recipient acts on it, so it is offered as a permission request. A body \
-                          is at most 8 KiB and never carries a secret; attach paths instead. Keep \
-                          the same `message_id` when you retry, so one request stays one message."
+            description: "Send a message to another bot in this installation, to every member of a \
+                          role or group in your squad, or to the person by addressing it to \
+                          \"human\". Give exactly one of `to`, `to_role`, or `to_group`; the last \
+                          two need you to be in a squad and reach its other members. A direct message \
+                          to a bot in another squad needs a live grant between the two squads, made \
+                          by a person; role and group broadcasts stay in your squad. The recipient \
+                          acts on it, so it is offered as a permission \
+                          request. A body is at most 8 KiB and never carries a secret; attach paths \
+                          instead. Keep the same `message_id` when you retry, so one request stays \
+                          one message."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "to": {
                         "type": "string",
-                        "description": "One bot's name, or \"human\" for the person at this hub."
+                        "description": "One bot's name, or \"human\" for the person at this hub. A bot in another squad is reachable only under a live grant between your squads."
+                    },
+                    "to_role": {
+                        "type": "string",
+                        "description": "A role in your squad: every other member holding it receives a copy. One of coordinator, planner, worker, reviewer, support, security, integrator."
+                    },
+                    "to_group": {
+                        "type": "string",
+                        "description": "A group in your squad: every other enabled member receives a copy. A person makes groups on this hub; the group must belong to your squad."
+                    },
+                    "via_supervisor": {
+                        "type": "boolean",
+                        "description": "Relay this one message through your squad's supervisor: the recipient sees the real sender and that the hub carried it via the supervisor. Requires `to` and a squad with a supervisor."
                     },
                     "body": {
                         "type": "string",
@@ -723,7 +756,9 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           the history is never rewritten. `decisions.md` and `requests.md` are \
                           append-only: a write may add lines after the old text and may not change \
                           one. Pass `expect` with the hash you read to have a write refused if \
-                          another bot got there first."
+                          another bot got there first, or `merge: true` to merge a stale write line \
+                          by line instead of being refused; a line both sides changed is refused \
+                          and named."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -739,6 +774,10 @@ pub fn catalogue() -> Vec<ToolSpec> {
                     "expect": {
                         "type": "string",
                         "description": "The hash of the version you read. The write is refused when the file has moved on."
+                    },
+                    "merge": {
+                        "type": "boolean",
+                        "description": "With `expect`, merge a stale write line by line. Disjoint changes both land; a line changed on both sides is refused with its number."
                     }
                 },
                 "required": ["path", "content"],
@@ -1514,16 +1553,38 @@ impl Admin {
             .as_str()
             .map(str::trim)
             .filter(|hash| !hash.is_empty());
-        match aerie_store::squad_workspace::write(
-            &gate.pool,
-            &squad,
-            path,
-            content,
-            &gate.subject,
-            expect,
-        )
-        .await
-        {
+        let merge = arguments["merge"].as_bool().unwrap_or(false);
+        let result = if merge {
+            match expect {
+                Some(expect) => {
+                    aerie_store::squad_workspace::write_merged(
+                        &gate.pool,
+                        &squad,
+                        path,
+                        content,
+                        &gate.subject,
+                        expect,
+                    )
+                    .await
+                }
+                None => {
+                    return Outcome::refused(
+                        "`merge` needs `expect`, the hash you read; there is no base to merge with",
+                    );
+                }
+            }
+        } else {
+            aerie_store::squad_workspace::write(
+                &gate.pool,
+                &squad,
+                path,
+                content,
+                &gate.subject,
+                expect,
+            )
+            .await
+        };
+        match result {
             Ok(written) => {
                 // The table is the history; the directory is the current state. A failure to
                 // mirror it is a warning: the version is committed, and the next write puts the
@@ -1600,9 +1661,10 @@ impl Admin {
         Ok((gate.clone(), connector))
     }
 
-    /// Builds the path one connector call asks for, from the template and the caller's values.
+    /// Builds the path one connector call asks for, from the operation's template and the caller's
+    /// values.
     fn connector_path(
-        connector: &aerie_store::connectors::Connector,
+        template: &str,
         arguments: &serde_json::Value,
     ) -> std::result::Result<String, String> {
         let mut values = Vec::new();
@@ -1614,7 +1676,7 @@ impl Admin {
                 values.push((key.clone(), value.to_owned()));
             }
         }
-        let path = aerie_store::connectors::render(&connector.request_template, &values)
+        let path = aerie_store::connectors::render(template, &values)
             .map_err(|error| error.message().to_owned())?;
         let query = arguments["query"].as_str().map(str::trim).unwrap_or("");
         if query.is_empty() {
@@ -1624,6 +1686,90 @@ impl Admin {
             return Err("`query` begins with `?` and holds no `#` or control character".to_owned());
         }
         Ok(format!("{path}{query}"))
+    }
+
+    /// Returns the operation a call names, or the one its semantic `op` selects.
+    ///
+    /// A call may pass `operation` to pick a named operation an adapter declares. Without it, the
+    /// old `op` argument still works: it selects the first operation with that meaning, and a call
+    /// that names neither uses the connector's default operation.
+    fn connector_operation<'a>(
+        connector: &'a aerie_store::connectors::Connector,
+        arguments: &serde_json::Value,
+        write: bool,
+    ) -> std::result::Result<&'a aerie_store::connectors::ConnectorOperation, String> {
+        if let Some(name) = arguments["operation"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let operation = connector.operation(name).ok_or_else(|| {
+                format!(
+                    "{:?} has no operation {name:?}; it has {}",
+                    connector.name,
+                    connector
+                        .operations
+                        .iter()
+                        .map(|operation| operation.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+            if operation.op.is_write() != write {
+                return Err(if write {
+                    format!(
+                        "the operation {name:?} is {}; connector_write takes a create, update, or \
+                         delete",
+                        operation.op.as_str()
+                    )
+                } else {
+                    format!(
+                        "the operation {name:?} is {}; connector_read takes a read or query",
+                        operation.op.as_str()
+                    )
+                });
+            }
+            return Ok(operation);
+        }
+        if let Some(operation_name) = arguments["op"]
+            .as_str()
+            .map(str::trim)
+            .filter(|operation| !operation.is_empty())
+        {
+            let op = aerie_store::connectors::Op::parse(operation_name)
+                .map_err(|error| error.message().to_owned())?;
+            let operation = connector
+                .operations
+                .iter()
+                .find(|operation| operation.op == op)
+                .ok_or_else(|| {
+                    format!(
+                        "{:?} has no {} operation declared",
+                        connector.name,
+                        op.as_str()
+                    )
+                })?;
+            if !operation.op.is_write() && write {
+                return Err("connector_write takes a create, update, or delete".to_owned());
+            }
+            if operation.op.is_write() != write {
+                return Err(
+                    "connector_read takes a read or query; a write is connector_write".to_owned(),
+                );
+            }
+            return Ok(operation);
+        }
+        let operation = connector
+            .default_operation()
+            .ok_or_else(|| format!("{:?} declares no operation", connector.name))?;
+        if operation.op.is_write() != write {
+            return Err(if write {
+                "connector_write needs `op` or `operation`: create, update, or delete".to_owned()
+            } else {
+                "connector_read needs a read or query operation".to_owned()
+            });
+        }
+        Ok(operation)
     }
 
     /// Lists the connectors this bot is assigned to.
@@ -1682,36 +1828,34 @@ impl Admin {
             Ok(pair) => pair,
             Err(said) => return Outcome::refused(said),
         };
-        let op = match arguments["op"].as_str().map(str::trim) {
-            Some(operation) => match aerie_store::connectors::Op::parse(operation) {
-                Ok(op) if !op.is_write() && op != aerie_store::connectors::Op::Webhook => op,
-                Ok(_) => {
-                    return Outcome::refused(
-                        "connector_read takes `read` or `query`; a write is connector_write",
-                    );
-                }
-                Err(error) => return Outcome::refused(error.message().to_owned()),
-            },
-            None => aerie_store::connectors::Op::Read,
+        let operation = match Self::connector_operation(&connector, arguments, false) {
+            Ok(operation) => operation,
+            Err(said) => return Outcome::refused(said),
         };
-        let path = match Self::connector_path(&connector, arguments) {
+        if operation.op == aerie_store::connectors::Op::Webhook {
+            return Outcome::refused(
+                "a webhook is an inbound call; this build receives one through hooks, not here",
+            );
+        }
+        let path = match Self::connector_path(&operation.template, arguments) {
             Ok(path) => path,
             Err(said) => return Outcome::refused(said),
         };
-        match crate::connector::call(
+        match crate::connector::call_operation(
             &gate.pool,
             &self.data_dir,
             &connector,
             &gate.subject,
-            op,
+            operation,
             &path,
             None,
         )
         .await
         {
             Ok(answer) => Outcome::ran(format!(
-                "{} {} — request {} — {} bytes\n{}",
-                op.method(),
+                "{} {} {} — request {} — {} bytes\n{}",
+                operation.op.as_str(),
+                operation.method,
                 path,
                 answer.request_id,
                 answer.body.len(),
@@ -1727,22 +1871,12 @@ impl Admin {
             Ok(pair) => pair,
             Err(said) => return Outcome::refused(said),
         };
-        let op = match arguments["op"].as_str().map(str::trim) {
-            Some(operation) => match aerie_store::connectors::Op::parse(operation) {
-                Ok(op) if op.is_write() => op,
-                Ok(_) => {
-                    return Outcome::refused(
-                        "connector_write takes `create`, `update`, or `delete`; a read is \
-                         connector_read",
-                    );
-                }
-                Err(error) => return Outcome::refused(error.message().to_owned()),
-            },
-            None => {
-                return Outcome::refused("connector_write needs `op`: create, update, or delete");
-            }
+        let operation = match Self::connector_operation(&connector, arguments, true) {
+            Ok(operation) => operation,
+            Err(said) => return Outcome::refused(said),
         };
-        let path = match Self::connector_path(&connector, arguments) {
+        let op = operation.op;
+        let path = match Self::connector_path(&operation.template, arguments) {
             Ok(path) => path,
             Err(said) => return Outcome::refused(said),
         };
@@ -1761,7 +1895,9 @@ impl Admin {
         // body's hash. A grant for one publish does not authorise another.
         let action = serde_json::json!({
             "connector": connector.name,
+            "operation": operation.name,
             "op": op.as_str(),
+            "method": operation.method,
             "path": path,
             "body": body.map(|body| aerie_core::hash::sha256_hex(body.as_bytes())),
         });
@@ -1778,12 +1914,12 @@ impl Admin {
             } => risk,
             refused => return refused,
         };
-        let result = crate::connector::call(
+        let result = crate::connector::call_operation(
             &gate.pool,
             &self.data_dir,
             &connector,
             &gate.subject,
-            op,
+            operation,
             &path,
             body,
         )
@@ -1815,8 +1951,9 @@ impl Admin {
         }
         match result {
             Ok(answer) => Outcome::ran(format!(
-                "{} {} — status {} — request {}\n{}",
-                op.method(),
+                "{} {} {} — status {} — request {}\n{}",
+                operation.op.as_str(),
+                operation.method,
                 path,
                 answer.status,
                 answer.request_id,
@@ -1824,8 +1961,9 @@ impl Admin {
             ))
             .with_risk(risk),
             Err(error) => Outcome::refused(format!(
-                "{} {} was not completed: {}",
-                op.method(),
+                "{} {} {} was not completed: {}",
+                operation.op.as_str(),
+                operation.method,
                 path,
                 error.message()
             ))
@@ -2311,45 +2449,218 @@ impl Admin {
     /// catalogue uses, and the call goes through [`Gate::decide`] so the owner's standing rules are
     /// applied here as they are to every other gated tool.
     ///
-    /// `origin` is `bot` and nothing the model writes can change that. There is no squad or role to
-    /// address: this build has no squads (ADR 0028), and a message the tool pretended to route would
-    /// be a message nobody receives.
+    /// `origin` is `bot` and nothing the model writes can change that. `to` addresses one bot or the
+    /// person; `to_role` broadcasts to the other members of one role in the sender's squad.
     async fn send_message(&self, arguments: &serde_json::Value) -> Outcome {
         let Some(gate) = self.gate.as_ref() else {
             return Outcome::refused(
                 "this hub has no store to record a permission in, so a message cannot be sent",
             );
         };
-        let Some(to) = arguments["to"]
+        let to = arguments["to"]
             .as_str()
             .map(str::trim)
-            .filter(|to| !to.is_empty())
-        else {
-            return Outcome::refused("send_message needs `to`, one bot's name or \"human\"");
+            .filter(|to| !to.is_empty());
+        let to_role = arguments["to_role"]
+            .as_str()
+            .map(str::trim)
+            .filter(|role| !role.is_empty());
+        let to_group = arguments["to_group"]
+            .as_str()
+            .map(str::trim)
+            .filter(|group| !group.is_empty());
+        // Exactly one destination. A body with two would leave which one wins to argument order.
+        let given = usize::from(to.is_some())
+            + usize::from(to_role.is_some())
+            + usize::from(to_group.is_some());
+        if given == 0 {
+            return Outcome::refused(
+                "send_message needs `to` (one bot's name or \"human\"), `to_role` (a role in your \
+                 squad), or `to_group` (a group in your squad)",
+            );
+        }
+        if given > 1 {
+            return Outcome::refused(
+                "send_message takes `to`, `to_role`, or `to_group`, not both or more than one; one \
+                 message has one destination",
+            );
+        }
+        let destination = if let Some(to) = to {
+            // One recipient, and it has to exist. A name with no bot behind it is refused
+            // rather than written to a mailbox nobody reads.
+            if to != aerie_store::mailbox::HUMAN {
+                match aerie_store::bots::resolve(&gate.pool, to).await {
+                    Ok(bot) if bot.name == gate.subject => {
+                        return Outcome::refused(
+                            "a message to itself is a loop; address another bot or \"human\"",
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Outcome::refused(format!(
+                            "there is no bot named {to:?} on this hub; address one bot, a role \
+                             in your squad with `to_role`, a group with `to_group`, or \"human\""
+                        ));
+                    }
+                }
+            }
+            Destination::One(to)
+        } else if let Some(role) = to_role {
+            let role = match aerie_store::bots::parse_role(role) {
+                Ok(role) => role,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+            let squad = match aerie_store::membership::squad_of(&gate.pool, &gate.subject).await {
+                Ok(Some(squad)) => squad,
+                Ok(None) => {
+                    return Outcome::refused(
+                        "a role broadcast needs you to be in a squad; this bot is not, so there \
+                         is no role list to send to",
+                    );
+                }
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+            let bots = match aerie_store::bots::list(&gate.pool).await {
+                Ok(bots) => bots,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+            let mut recipients: Vec<String> = bots
+                .into_iter()
+                .filter(|bot| {
+                    bot.enabled
+                        && bot.squad == squad
+                        && bot.role == role
+                        && bot.name != gate.subject
+                })
+                .map(|bot| bot.name)
+                .collect();
+            recipients.sort();
+            if recipients.is_empty() {
+                return Outcome::refused(format!(
+                    "no other member of your squad holds the role {role:?}, so the broadcast \
+                     would reach nobody"
+                ));
+            }
+            Destination::Role { role, recipients }
+        } else {
+            // The count above says this is the one destination that was given.
+            let Some(group) = to_group else {
+                return Outcome::refused("send_message needs a group to address");
+            };
+            let squad = match aerie_store::membership::squad_of(&gate.pool, &gate.subject).await {
+                Ok(Some(squad)) => squad,
+                Ok(None) => {
+                    return Outcome::refused(
+                        "a group message needs you to be in a squad; this bot is not, so there is \
+                         no group to address",
+                    );
+                }
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+            // The group must belong to this squad, the sender must be in it, and every member is
+            // resolved now so an empty group is refused before the gate and before any write.
+            let recipients = match aerie_store::mailbox_groups::members_for(
+                &gate.pool,
+                &squad,
+                group,
+                &gate.subject,
+            )
+            .await
+            {
+                Ok(recipients) => recipients,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+            if recipients.is_empty() {
+                return Outcome::refused(format!(
+                    "group {group:?} has no other enabled member in your squad, so the broadcast \
+                     would reach nobody"
+                ));
+            }
+            Destination::Group { group, recipients }
         };
+        let mut via = String::new();
+        if arguments["via_supervisor"].as_bool().unwrap_or(false) {
+            let Destination::One(target) = &destination else {
+                return Outcome::refused(
+                    "via_supervisor applies to one recipient; a role or group broadcast already \
+                     stays in your squad",
+                );
+            };
+            let squad = match aerie_store::membership::squad_of(&gate.pool, &gate.subject).await {
+                Ok(Some(squad)) => squad,
+                Ok(None) => {
+                    return Outcome::refused(
+                        "supervisor-mediated routing needs you to be in a squad; this bot is not",
+                    );
+                }
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+            let supervisor = match aerie_store::membership::supervisor_of(&gate.pool, &squad).await
+            {
+                Ok(supervisor) if !supervisor.is_empty() => supervisor,
+                Ok(_) => {
+                    return Outcome::refused(
+                        "this squad has no supervisor, so there is nobody to route through",
+                    );
+                }
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+            let supervisor = match aerie_store::bots::resolve(&gate.pool, &supervisor).await {
+                Ok(bot) => bot,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+            if *target != aerie_store::mailbox::HUMAN {
+                let recipient = match aerie_store::bots::resolve(&gate.pool, target).await {
+                    Ok(bot) => bot,
+                    Err(error) => return Outcome::refused(error.message().to_owned()),
+                };
+                if recipient.squad != squad {
+                    return Outcome::refused(
+                        "supervisor-mediated routing stays in the sender's squad; that bot is in \
+                         another squad",
+                    );
+                }
+            }
+            via = supervisor.name;
+        }
+        // A direct message to a bot in another squad needs a live grant for that ordered pair. The
+        // store checks it too; this is where the caller gets the sentence and the grant identifier
+        // that is recorded with the row. Role and group broadcasts never leave the sender's squad,
+        // and a supervisor relay is refused above when it would cross.
+        let mut grant_id = String::new();
+        if let Destination::One(target) = &destination
+            && *target != aerie_store::mailbox::HUMAN
+        {
+            let from_squad =
+                match aerie_store::membership::squad_of(&gate.pool, &gate.subject).await {
+                    Ok(squad) => squad,
+                    Err(error) => return Outcome::refused(error.message().to_owned()),
+                };
+            let to_squad = match aerie_store::membership::squad_of(&gate.pool, target).await {
+                Ok(squad) => squad,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+            if let (Some(from_squad), Some(to_squad)) = (from_squad, to_squad)
+                && from_squad != to_squad
+            {
+                match aerie_store::mailbox_grants::live(&gate.pool, &from_squad, &to_squad).await {
+                    Ok(Some(grant)) => grant_id = grant.id,
+                    Ok(None) => {
+                        return Outcome::refused(format!(
+                            "{target} is in another squad; a message between squads needs a live \
+                             grant from your squad to theirs. A person makes one with `aerie-hub \
+                             message grant --from-squad … --to-squad …`."
+                        ));
+                    }
+                    Err(error) => return Outcome::refused(error.message().to_owned()),
+                }
+            }
+        }
         let Some(body) = arguments["body"].as_str() else {
             return Outcome::refused("send_message needs `body`");
         };
         if let Err(error) = aerie_store::mailbox::validate_body(body) {
             return Outcome::refused(error.message().to_owned());
-        }
-        // One recipient, and it has to exist. This is the scope sentence: a squad or a role has no
-        // row to resolve, so the refusal says so rather than writing a message no one will read.
-        if to != aerie_store::mailbox::HUMAN {
-            match aerie_store::bots::resolve(&gate.pool, to).await {
-                Ok(bot) if bot.name == gate.subject => {
-                    return Outcome::refused(
-                        "a message to itself is a loop; address another bot or \"human\"",
-                    );
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    return Outcome::refused(format!(
-                        "there is no bot named {to:?} on this hub; this build addresses one bot or \
-                         \"human\" and does not route to a squad, group, or role"
-                    ));
-                }
-            }
         }
         let mut attachments = Vec::new();
         if let Some(items) = arguments["attachments"].as_array() {
@@ -2391,12 +2702,31 @@ impl Admin {
         if aerie_store::mailbox::Visibility::parse(visibility).is_none() {
             return Outcome::refused(format!("{visibility:?} is not a visibility"));
         }
-        let action = serde_json::json!({
-            "tool": "send_message",
-            "to": to,
-            "kind": kind,
-            "body": body,
-        });
+        let action = match &destination {
+            Destination::One(to) => serde_json::json!({
+                "tool": "send_message",
+                "to": to,
+                "via_supervisor": !via.is_empty(),
+                "via": via.clone(),
+                "grant": grant_id.clone(),
+                "kind": kind,
+                "body": body,
+            }),
+            Destination::Role { role, recipients } => serde_json::json!({
+                "tool": "send_message",
+                "to_role": role,
+                "recipients": recipients,
+                "kind": kind,
+                "body": body,
+            }),
+            Destination::Group { group, recipients } => serde_json::json!({
+                "tool": "send_message",
+                "to_group": group,
+                "recipients": recipients,
+                "kind": kind,
+                "body": body,
+            }),
+        };
         match gate
             .decide(
                 &ToolCall {
@@ -2414,11 +2744,18 @@ impl Admin {
             } => {}
             refused => return refused,
         }
+        // The base recipient is only the New's own `to`; broadcast replaces it per row.
+        let base_to = match &destination {
+            Destination::One(to) => *to,
+            Destination::Role { recipients, .. } | Destination::Group { recipients, .. } => {
+                recipients[0].as_str()
+            }
+        };
         let new = aerie_store::mailbox::New {
             message_id: &message_id,
             thread_id: &thread_id,
             from: &gate.subject,
-            to,
+            to: base_to,
             kind,
             priority,
             reply_to: arguments["reply_to"].as_str(),
@@ -2429,12 +2766,35 @@ impl Admin {
             visibility,
             body,
             attachments: &attachments,
+            via: &via,
+            grant_id: &grant_id,
         };
-        match aerie_store::mailbox::send(&gate.pool, &new).await {
-            Ok(row) => Outcome::ran(format!(
+        let result = match &destination {
+            Destination::One(_) => aerie_store::mailbox::send(&gate.pool, &new)
+                .await
+                .map(|row| vec![row]),
+            Destination::Role { recipients, .. } | Destination::Group { recipients, .. } => {
+                aerie_store::mailbox::broadcast(&gate.pool, &new, recipients).await
+            }
+        };
+        match result {
+            Ok(rows) if rows.len() == 1 => Outcome::ran(format!(
                 "sent message {} to {} in thread {} ({} · {})",
-                row.message_id, row.to, row.thread_id, row.kind, row.priority
+                rows[0].message_id, rows[0].to, rows[0].thread_id, rows[0].kind, rows[0].priority
             )),
+            Ok(rows) => {
+                let names = rows
+                    .iter()
+                    .map(|row| row.to.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Outcome::ran(format!(
+                    "sent broadcast {} to {} bots ({names}) in thread {}",
+                    rows[0].message_id,
+                    rows.len(),
+                    rows[0].thread_id
+                ))
+            }
             Err(error) => Outcome::refused(error.message().to_owned()),
         }
     }
@@ -2470,8 +2830,13 @@ impl Admin {
                 } else {
                     format!(" [{}]", message.attachments.join(", "))
                 };
+                let via = if message.via.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · via {}", message.via)
+                };
                 format!(
-                    "{} → {} · {} · {} · origin {} · {}:{attachments} {}",
+                    "{} → {} · {} · {} · origin {}{via} · {}:{attachments} {}",
                     message.from,
                     message.to,
                     message.kind,
@@ -3400,6 +3765,13 @@ pub struct Loop<'a, E: Executor> {
     /// that the key is still usable, so a key another turn quarantined does not quietly serve the
     /// rest of this turn.
     pub key_id: Option<&'a str>,
+    /// The gate this turn acts under, when it has a store. Before the first model call the loop
+    /// asks the bot's budget and project scope whether the turn may start at all; a turn with no
+    /// gate has no bot row to read and is the test or routine case.
+    pub gate: Option<Gate>,
+    /// The project this turn is attributed to, when one is. A bot with a project scope may only
+    /// start a turn in one of its projects, and a turn with no project is refused there.
+    pub project: Option<String>,
 }
 
 /// One call, as a person watching would want it drawn.
@@ -3460,6 +3832,10 @@ impl<E: Executor> Loop<'_, E> {
     ///
     /// As [`run`](Self::run).
     pub async fn run_with<A: Asker>(&self, asker: &A, messages: Vec<ChatMessage>) -> Result<Turn> {
+        // A bot's budget and project scope are read before the first model call: a turn that is
+        // already over a cap, or attributed to a project the bot may not work on, must not spend
+        // anything at all.
+        self.check_bot_limits().await?;
         // The run brackets the turn: start before the first provider call and finish, cancel, or
         // fail on the way out, including the "asked too many times" refusal below.
         let run = self.trace.map(crate::trace::TraceSink::start_run);
@@ -3527,6 +3903,38 @@ impl<E: Executor> Loop<'_, E> {
                 return Err(AerieError::Cancelled(stopped));
             }
         }
+    }
+
+    /// Refuses a turn whose bot is over its budget or outside its project scope.
+    ///
+    /// The budget is the one [`aerie_store::bot_limits`] reads from the usage ledger, and the scope
+    /// is the bot's own list of projects. An empty scope allows every project; a narrowed bot may
+    /// not start a turn with no project, because its work would be attributed nowhere.
+    async fn check_bot_limits(&self) -> Result<()> {
+        let Some(gate) = self.gate.as_ref() else {
+            return Ok(());
+        };
+        let now = aerie_core::now_unix();
+        aerie_store::bot_limits::check(&gate.pool, &gate.subject, now).await?;
+        if aerie_store::bot_limits::permits_project(
+            &gate.pool,
+            &gate.subject,
+            self.project.as_deref(),
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        let allowed = aerie_store::bot_limits::projects(&gate.pool, &gate.subject).await?;
+        let attributed = self.project.as_deref().map_or_else(
+            || "this turn is attributed to no project".to_owned(),
+            |project| format!("this turn is attributed to {project}"),
+        );
+        Err(AerieError::PolicyDenied(format!(
+            "the bot {} may only work on {}; {attributed} and the turn was refused",
+            gate.subject,
+            allowed.join(", ")
+        )))
     }
 
     /// Refuses a turn that has used its asks, been stopped, or lost its pool key.
@@ -3651,7 +4059,31 @@ impl<E: Executor> Loop<'_, E> {
             }
         }
         let outcomes: Vec<Outcome> =
-            futures_util::future::join_all(chunk.iter().map(|call| self.executor.run(call))).await;
+            futures_util::future::join_all(chunk.iter().map(|call| async move {
+                // A narrowing allowlist is checked before the executor or the gate sees the call. It
+                // only removes tools; the gate still decides whether a permitted tool may run.
+                if let Some(gate) = &self.gate {
+                    match aerie_store::bot_limits::permits_tool(
+                        &gate.pool,
+                        &gate.subject,
+                        &call.name,
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Outcome::refused(format!(
+                                "{} is not in this bot's tool allowlist; ask the supervisor or the \
+                             owner to widen it",
+                                call.name
+                            ));
+                        }
+                        Err(error) => return Outcome::refused(error.message().to_owned()),
+                    }
+                }
+                self.executor.run(call).await
+            }))
+            .await;
         let mut calls = Vec::with_capacity(chunk.len());
         let mut messages = Vec::with_capacity(chunk.len());
         for (call, outcome) in chunk.iter().zip(outcomes) {
@@ -3809,7 +4241,226 @@ mod tests {
             cancel: None,
             cancels: None,
             key_id: None,
+            gate: None,
+            project: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_turn_is_refused_before_the_model_is_asked_when_the_bot_is_over_budget() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::bot_limits::set_limits(store.pool(), &bot.name, 100, 0)
+            .await
+            .unwrap();
+        let now = aerie_core::now_unix();
+        aerie_store::usage_events::record(
+            store.pool(),
+            &aerie_store::usage_events::New {
+                run_id: Some("run"),
+                task_id: None,
+                conversation_id: None,
+                bot_id: Some(&bot.id),
+                user_id: None,
+                project_id: None,
+                provider_id: None,
+                provider: "main",
+                model: "m",
+                kind: "chat",
+                input_tokens: 60,
+                output_tokens: 40,
+                cost_micros: 0,
+                estimated: false,
+                started_at: now,
+                finished_at: Some(now),
+                status: "done",
+            },
+        )
+        .await
+        .unwrap();
+
+        let script = Script::new(vec![Assistant {
+            content: "must not be asked".to_owned(),
+            tool_calls: Vec::new(),
+        }]);
+        let config: &'static aerie_llm::Config = Box::leak(Box::new(config()));
+        let loop_ = Loop {
+            config,
+            tools: Vec::new(),
+            executor: Table {
+                answer: Outcome::ran("must not run"),
+                ran: Mutex::new(Vec::new()),
+            },
+            pool: Some(store.pool()),
+            trace: None,
+            cancel: None,
+            cancels: None,
+            key_id: None,
+            gate: Some(Gate {
+                subject: bot.name.clone(),
+                pool: store.pool().clone(),
+                patience: std::time::Duration::from_secs(1),
+            }),
+            project: None,
+        };
+        let error = loop_
+            .run_with(
+                &script,
+                vec![ChatMessage::User {
+                    content: "do some work".to_owned(),
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert!(
+            error.message().contains("100") && error.message().contains("daily tokens"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            script.seen.lock().unwrap().is_empty(),
+            "the model was asked after the budget was already spent"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_tool_outside_the_bots_allowlist_is_refused_before_the_executor() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::bot_limits::set_tools(store.pool(), &bot.name, &["run_host"])
+            .await
+            .unwrap();
+        let script = Script::new(vec![
+            Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "read_messages".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            },
+            Assistant {
+                content: "done".to_owned(),
+                tool_calls: Vec::new(),
+            },
+        ]);
+        let config: &'static aerie_llm::Config = Box::leak(Box::new(config()));
+        let loop_ = Loop {
+            config,
+            tools: Vec::new(),
+            executor: Table {
+                answer: Outcome::ran("must not run"),
+                ran: Mutex::new(Vec::new()),
+            },
+            pool: Some(store.pool()),
+            trace: None,
+            cancel: None,
+            cancels: None,
+            key_id: None,
+            gate: Some(Gate {
+                subject: bot.name.clone(),
+                pool: store.pool().clone(),
+                patience: std::time::Duration::from_secs(1),
+            }),
+            project: None,
+        };
+        let turn = loop_
+            .run_with(
+                &script,
+                vec![ChatMessage::User {
+                    content: "read the mail".to_owned(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn.content, "done");
+        assert!(
+            turn.tool_messages.iter().any(|message| match message {
+                ChatMessage::Tool { content, .. } => content.contains("allowlist"),
+                _ => false,
+            }),
+            "the model is told the tool is outside the allowlist: {:?}",
+            turn.tool_messages
+        );
+        assert!(
+            turn.calls.iter().any(|call| call.decision == "refused"),
+            "{:?}",
+            turn.calls
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_is_refused_when_its_project_is_outside_the_bots_scope() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::projects::create(store.pool(), "Work")
+            .await
+            .unwrap();
+        aerie_store::projects::create(store.pool(), "Personal")
+            .await
+            .unwrap();
+        aerie_store::bot_limits::set_projects(store.pool(), &bot.name, &["Work"])
+            .await
+            .unwrap();
+
+        let config: &'static aerie_llm::Config = Box::leak(Box::new(config()));
+        let loop_for = |project: Option<&str>| Loop {
+            config,
+            tools: Vec::new(),
+            executor: Table {
+                answer: Outcome::ran("must not run"),
+                ran: Mutex::new(Vec::new()),
+            },
+            pool: Some(store.pool()),
+            trace: None,
+            cancel: None,
+            cancels: None,
+            key_id: None,
+            gate: Some(Gate {
+                subject: bot.name.clone(),
+                pool: store.pool().clone(),
+                patience: std::time::Duration::from_secs(1),
+            }),
+            project: project.map(str::to_owned),
+        };
+        let script = Script::new(vec![Assistant {
+            content: "must not be asked".to_owned(),
+            tool_calls: Vec::new(),
+        }]);
+        for project in [Some("Personal"), None] {
+            let error = loop_for(project)
+                .run_with(
+                    &script,
+                    vec![ChatMessage::User {
+                        content: "do some work".to_owned(),
+                    }],
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "policy_denied");
+            assert!(
+                error.message().contains("Work"),
+                "the refusal does not name the allowed project: {}",
+                error.message()
+            );
+        }
+        assert!(script.seen.lock().unwrap().is_empty());
+
+        // The allowed project still runs the turn.
+        let answer = loop_for(Some("Work"))
+            .run_with(
+                &script,
+                vec![ChatMessage::User {
+                    content: "do some work".to_owned(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.content, "must not be asked");
+        store.close().await;
     }
 
     #[tokio::test]
@@ -3902,6 +4553,8 @@ mod tests {
             cancel: None,
             cancels: None,
             key_id: None,
+            gate: None,
+            project: None,
         };
         loop_
             .run_with(
@@ -4242,6 +4895,372 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_role_broadcast_reaches_the_other_members_of_the_role() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let sender = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let squad = aerie_store::squads::add(store.pool(), "owner", "alpha")
+            .await
+            .unwrap();
+        for (name, role) in [
+            ("Verifier One", "reviewer"),
+            ("Verifier Two", "reviewer"),
+            ("Implementer", "worker"),
+        ] {
+            aerie_store::bots::add(store.pool(), name, "", "")
+                .await
+                .unwrap();
+            aerie_store::bots::set_role(store.pool(), name, role)
+                .await
+                .unwrap();
+            aerie_store::membership::join(store.pool(), &squad, name)
+                .await
+                .unwrap();
+        }
+        aerie_store::membership::join(store.pool(), &squad, &sender.name)
+            .await
+            .unwrap();
+        aerie_store::bots::set_permissions(store.pool(), &sender.name, "full")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: sender.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "send_message".to_owned(),
+            arguments: serde_json::json!({
+                "to_role": "reviewer",
+                "body": "please review the build",
+                "message_id": "m-role"
+            })
+            .to_string(),
+        };
+        let sent = Executor::run(&admin, &call).await;
+        assert_eq!(sent.decision, Decision::Allowed, "{}", sent.content);
+        assert!(
+            sent.content.contains("2 bots"),
+            "the answer says how many: {}",
+            sent.content
+        );
+        for name in ["Verifier One", "Verifier Two"] {
+            assert_eq!(
+                aerie_store::mailbox::read(store.pool(), name, 10)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "{name} received one copy"
+            );
+        }
+        assert!(
+            aerie_store::mailbox::read(store.pool(), "Implementer", 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "another role is not reached"
+        );
+        assert!(
+            aerie_store::mailbox::read(store.pool(), &sender.name, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the sender is not one of its own recipients"
+        );
+        // The same base identifier again re-addresses the same copies.
+        let again = Executor::run(&admin, &call).await;
+        assert_eq!(again.decision, Decision::Allowed, "{}", again.content);
+        for name in ["Verifier One", "Verifier Two"] {
+            assert_eq!(
+                aerie_store::mailbox::read(store.pool(), name, 10)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        // A role nobody holds, or both destinations at once, is refused before anything is written.
+        let empty = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c2".to_owned(),
+                name: "send_message".to_owned(),
+                arguments: serde_json::json!({
+                    "to_role": "security",
+                    "body": "anyone?",
+                    "message_id": "m-empty"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(empty.decision, Decision::Refused);
+        assert!(
+            empty.content.contains("would reach nobody"),
+            "{}",
+            empty.content
+        );
+        let both = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c3".to_owned(),
+                name: "send_message".to_owned(),
+                arguments: serde_json::json!({
+                    "to": "Implementer",
+                    "to_role": "reviewer",
+                    "body": "which one?",
+                    "message_id": "m-both"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(both.decision, Decision::Refused);
+        assert!(both.content.contains("not both"), "{}", both.content);
+        // A one-recipient relay names the supervisor in `via` and keeps the real sender.
+        aerie_store::membership::set_supervisor(store.pool(), &squad, "Verifier One")
+            .await
+            .unwrap();
+        let relayed = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c4".to_owned(),
+                name: "send_message".to_owned(),
+                arguments: serde_json::json!({
+                    "to": "Implementer",
+                    "via_supervisor": true,
+                    "body": "please pick this up",
+                    "message_id": "m-relay"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(relayed.decision, Decision::Allowed, "{}", relayed.content);
+        let rows = aerie_store::mailbox::read(store.pool(), "Implementer", 10)
+            .await
+            .unwrap();
+        let relay = rows
+            .iter()
+            .find(|row| row.message_id == "m-relay")
+            .expect("the relayed message reached the target");
+        assert_eq!(relay.from, sender.name, "the real sender is kept");
+        assert_eq!(relay.via, "Verifier One", "the supervisor is named");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_group_message_reaches_its_members_excludes_the_sender_and_refuses_an_empty_group() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let sender = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let squad = aerie_store::squads::add(store.pool(), "owner", "alpha")
+            .await
+            .unwrap();
+        let other_squad = aerie_store::squads::add(store.pool(), "owner", "beta")
+            .await
+            .unwrap();
+        for name in ["Verifier One", "Verifier Two", "Implementer"] {
+            aerie_store::bots::add(store.pool(), name, "", "")
+                .await
+                .unwrap();
+            aerie_store::membership::join(store.pool(), &squad, name)
+                .await
+                .unwrap();
+        }
+        aerie_store::bots::add(store.pool(), "Outsider", "", "")
+            .await
+            .unwrap();
+        aerie_store::membership::join(store.pool(), &other_squad, "Outsider")
+            .await
+            .unwrap();
+        aerie_store::membership::join(store.pool(), &squad, &sender.name)
+            .await
+            .unwrap();
+        aerie_store::bots::set_permissions(store.pool(), &sender.name, "full")
+            .await
+            .unwrap();
+        let group = aerie_store::mailbox_groups::create(store.pool(), &squad, "reviewers")
+            .await
+            .unwrap();
+        // The sender is put in its own group so the test proves it is excluded at send time.
+        for name in [sender.name.as_str(), "Verifier One", "Verifier Two"] {
+            aerie_store::mailbox_groups::add_member(store.pool(), &squad, &group.id, name)
+                .await
+                .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = admin(dir.path());
+        runner.gate = Some(Gate {
+            subject: sender.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "send_message".to_owned(),
+            arguments: serde_json::json!({
+                "to_group": "reviewers",
+                "body": "please review the build",
+                "message_id": "m-group"
+            })
+            .to_string(),
+        };
+        let sent = Executor::run(&runner, &call).await;
+        assert_eq!(sent.decision, Decision::Allowed, "{}", sent.content);
+        assert!(sent.content.contains("2 bots"), "{}", sent.content);
+        for name in ["Verifier One", "Verifier Two"] {
+            assert_eq!(
+                aerie_store::mailbox::read(store.pool(), name, 10)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "{name} received one copy"
+            );
+        }
+        for name in ["Implementer", "Outsider", sender.name.as_str()] {
+            assert!(
+                aerie_store::mailbox::read(store.pool(), name, 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{name} is not a recipient"
+            );
+        }
+        // A retry with the same base identifier re-addresses the same copies.
+        let again = Executor::run(&runner, &call).await;
+        assert_eq!(again.decision, Decision::Allowed, "{}", again.content);
+        for name in ["Verifier One", "Verifier Two"] {
+            assert_eq!(
+                aerie_store::mailbox::read(store.pool(), name, 10)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        // An empty group is refused before the gate: a rule that would refuse every message is
+        // not the sentence the caller gets.
+        aerie_store::mailbox_groups::create(store.pool(), &squad, "empty")
+            .await
+            .unwrap();
+        aerie_store::rules::add(
+            store.pool(),
+            &aerie_store::rules::NewRule {
+                name: "no messages",
+                scope: aerie_store::rules::SCOPE_INSTALLATION,
+                scope_id: None,
+                pattern: "send_message",
+                condition: "",
+                owner: "owner",
+            },
+        )
+        .await
+        .unwrap();
+        let empty = Executor::run(
+            &runner,
+            &ToolCall {
+                id: "c2".to_owned(),
+                name: "send_message".to_owned(),
+                arguments: serde_json::json!({
+                    "to_group": "empty",
+                    "body": "anyone?",
+                    "message_id": "m-empty-group"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(empty.decision, Decision::Refused);
+        assert!(
+            empty.content.contains("would reach nobody"),
+            "the empty group is refused before the gate: {}",
+            empty.content
+        );
+        // A group in another squad is not addressable through this sender's squad.
+        aerie_store::mailbox_groups::create(store.pool(), &other_squad, "outsiders")
+            .await
+            .unwrap();
+        let foreign = Executor::run(
+            &runner,
+            &ToolCall {
+                id: "c3".to_owned(),
+                name: "send_message".to_owned(),
+                arguments: serde_json::json!({
+                    "to_group": "outsiders",
+                    "body": "not yours",
+                    "message_id": "m-foreign-group"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(foreign.decision, Decision::Refused);
+        assert!(foreign.content.contains("no group"), "{}", foreign.content);
+        // Two destinations at once is refused before anything is written.
+        let both = Executor::run(
+            &runner,
+            &ToolCall {
+                id: "c4".to_owned(),
+                name: "send_message".to_owned(),
+                arguments: serde_json::json!({
+                    "to": "Implementer",
+                    "to_group": "reviewers",
+                    "body": "which one?",
+                    "message_id": "m-both-group"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(both.decision, Decision::Refused);
+        assert!(both.content.contains("not both"), "{}", both.content);
+        // A sender in no squad has no group list to address.
+        aerie_store::bots::add(store.pool(), "Solo", "", "")
+            .await
+            .unwrap();
+        aerie_store::bots::set_permissions(store.pool(), "Solo", "full")
+            .await
+            .unwrap();
+        let mut solo = admin(dir.path());
+        solo.gate = Some(Gate {
+            subject: "Solo".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        let no_squad = Executor::run(
+            &solo,
+            &ToolCall {
+                id: "c5".to_owned(),
+                name: "send_message".to_owned(),
+                arguments: serde_json::json!({
+                    "to_group": "reviewers",
+                    "body": "nobody to reach",
+                    "message_id": "m-no-squad"
+                })
+                .to_string(),
+            },
+        )
+        .await;
+        assert_eq!(no_squad.decision, Decision::Refused);
+        assert!(
+            no_squad.content.contains("needs you to be in a squad"),
+            "{}",
+            no_squad.content
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn a_message_from_a_bot_is_gated_and_a_retry_is_still_one_message() {
         // `send_message` writes a row another bot acts on, so it goes through the same gate as a
         // host command — under its own R1 class — and nothing exists while the card is waiting.
@@ -4386,8 +5405,8 @@ mod tests {
         );
         assert_eq!(read_back.risk, "R0");
 
-        // A name with no bot behind it is refused in a sentence rather than written to a squad this
-        // build does not have.
+        // A name with no bot behind it is refused in a sentence that names the two valid
+        // destinations rather than written to a mailbox nobody reads.
         let nowhere = Executor::run(
             &admin,
             &ToolCall {
@@ -4403,10 +5422,128 @@ mod tests {
         )
         .await;
         assert_eq!(nowhere.decision, Decision::Refused);
+        assert!(nowhere.content.contains("to_role"), "{}", nowhere.content);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_cross_squad_message_needs_a_live_grant_for_that_pair() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let bootstrap =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let owner = bootstrap.user_id.to_string();
+        let sender = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let alpha = aerie_store::squads::add(store.pool(), &owner, "alpha")
+            .await
+            .unwrap();
+        let beta = aerie_store::squads::add(store.pool(), &owner, "beta")
+            .await
+            .unwrap();
+        let gamma = aerie_store::squads::add(store.pool(), &owner, "gamma")
+            .await
+            .unwrap();
+        for (name, squad) in [("Target", &beta), ("Outsider", &gamma)] {
+            aerie_store::bots::add(store.pool(), name, "", "")
+                .await
+                .unwrap();
+            aerie_store::membership::join(store.pool(), squad, name)
+                .await
+                .unwrap();
+        }
+        aerie_store::membership::join(store.pool(), &alpha, &sender.name)
+            .await
+            .unwrap();
+        aerie_store::bots::set_permissions(store.pool(), &sender.name, "full")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: sender.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        let send = |to: &str, id: &str| ToolCall {
+            id: id.to_owned(),
+            name: "send_message".to_owned(),
+            arguments: serde_json::json!({
+                "to": to,
+                "body": "please pick this up",
+                "message_id": id
+            })
+            .to_string(),
+        };
+
+        // Without a grant the message is refused before anything is written.
+        let refused = Executor::run(&admin, &send("Target", "m-no-grant")).await;
+        assert_eq!(refused.decision, Decision::Refused);
         assert!(
-            nowhere.content.contains("does not route to a squad"),
-            "{}",
-            nowhere.content
+            refused.content.contains("grant"),
+            "the sentence names the missing grant: {}",
+            refused.content
+        );
+        assert!(
+            aerie_store::mailbox::read(store.pool(), "Target", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A grant for the reverse direction does not let alpha write to beta.
+        aerie_store::mailbox_grants::create(store.pool(), &beta, &alpha, &owner)
+            .await
+            .unwrap();
+        let wrong_direction = Executor::run(&admin, &send("Target", "m-wrong-way")).await;
+        assert_eq!(wrong_direction.decision, Decision::Refused);
+
+        // The explicit alpha -> beta grant is what allows it, and the row records the grant.
+        let grant = aerie_store::mailbox_grants::create(store.pool(), &alpha, &beta, &owner)
+            .await
+            .unwrap();
+        let allowed = Executor::run(&admin, &send("Target", "m-granted")).await;
+        assert_eq!(allowed.decision, Decision::Allowed, "{}", allowed.content);
+        let rows = aerie_store::mailbox::read(store.pool(), "Target", 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].grant_id, grant.id,
+            "the grant is recorded on the row"
+        );
+        let crossings: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = $1")
+                .bind(aerie_store::mailbox_grants::CROSS_SQUAD_ACTION)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(crossings, 1, "a cross-squad send is audited");
+
+        // The same grant does not reach a third squad.
+        let other_pair = Executor::run(&admin, &send("Outsider", "m-other-pair")).await;
+        assert_eq!(other_pair.decision, Decision::Refused);
+        assert!(
+            aerie_store::mailbox::read(store.pool(), "Outsider", 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a grant for one pair does not leak to another"
+        );
+
+        // Revoking it stops the next message.
+        aerie_store::mailbox_grants::revoke(store.pool(), &alpha, &beta, &owner)
+            .await
+            .unwrap();
+        let after_revoke = Executor::run(&admin, &send("Target", "m-after-revoke")).await;
+        assert_eq!(after_revoke.decision, Decision::Refused);
+        assert_eq!(
+            aerie_store::mailbox::read(store.pool(), "Target", 10)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the revoked grant let exactly the earlier message through"
         );
         store.close().await;
     }
@@ -5678,6 +6815,8 @@ mod tests {
             cancel: None,
             cancels: None,
             key_id: None,
+            gate: None,
+            project: None,
         };
         loop_
             .run_with(
@@ -6669,6 +7808,7 @@ mod tests {
                 port: 9,
                 path_prefixes: "/repos/aerie",
                 request_template: "/repos/aerie/issues/{number}",
+                operations: &[],
                 response_schema: "",
                 credential: "secret://ci/api-read",
                 write_credential: "secret://ci/api-write",
@@ -7027,6 +8167,8 @@ mod tests {
             cancel: Some(cancel),
             cancels: None,
             key_id: None,
+            gate: None,
+            project: None,
         };
         let error = loop_
             .run_with(
@@ -7102,6 +8244,8 @@ mod tests {
             cancel: Some(cancel),
             cancels: Some(&cancels),
             key_id: None,
+            gate: None,
+            project: None,
         };
         let error = loop_
             .run_with(
@@ -7167,6 +8311,8 @@ mod tests {
             cancel: None,
             cancels: None,
             key_id: Some(&key.id),
+            gate: None,
+            project: None,
         };
         let script = Script::new(vec![Assistant {
             content: "must not be asked".to_owned(),

@@ -2,8 +2,9 @@
 
 Status: **partly built** (§7.49.288). The inventory, the labels, the owner, the access path, the
 recorded snapshot baseline, the config hash, the status, and an exclusive lock with a TTL and an owner
-are built. **Snapshot and restore are not built, and neither is deleting a VM.** No hypervisor is
-called from this build, and the section that says so is not a footnote.
+are built. **Snapshot records and a baseline pointer are built; taking, restoring, or deleting a VM
+or a snapshot is not.** No hypervisor is called from this build, and the section that says so is not
+a footnote.
 
 The lab is the fifth slice of the resumed Phase 7 track
 ([ADR 0047](../decisions/0047-phase-7-is-resumed.md)): the machines, appliances, and directories a
@@ -18,7 +19,7 @@ Parent: [docs/README.md](../README.md).
 | Inventory lab resources: build servers, test VMs, appliances, network units, shared directories | **built** | `lab_resources` (migration `0121`); `aerie-hub lab add`, `lab list`; `GET /lab` |
 | Each resource has labels, an owner, an access path, a snapshot baseline, a config hash, and a status | **built** | the same row; labels are normalised and sorted, the baseline is **recorded** and not restorable, the config hash is a value a person typed |
 | Exclusive resources use a lock with a TTL and an owner. No bot runs on a locked resource | **built, with one limit named below** | the lock is a lease row (`leases`, migration `0037`) named `lab:<id>`; the dispatcher and the job queue refuse work for a locked resource that is a machine |
-| Snapshot and restore are `R3`. Deleting a VM, a snapshot, or another user's files is denied by default | **not built; nothing can do it** | there is no VM, snapshot, or delete tool in this build, so nothing is allowed to try. `snapshot_baseline` records a starting point |
+| Snapshot and restore are `R3`. Deleting a VM, a snapshot, or another user's files is denied by default | **the records are built; the hypervisor half is not** | `lab_snapshots` (migration `0154`) stores a label, a hash, an operator, and a time; `lab restore --label` marks one record as the current baseline. No tool takes, restores, or deletes a VM, a snapshot, or another user's files, because there is no such tool to call |
 | Access to lab networks goes through the agent on a gateway machine, with the same policy and approvals. Do not store lab credentials in chat or workspace files | **the credential half is built; the gateway half is the existing agent boundary** | a resource holds the **name** of a vault entry (`secret_ref`) and the store refuses anything that looks like a value; lab work runs through the ordinary agent, gate, and approvals |
 | Test evidence is stored as an artifact with provenance: machine, time, command, and operator | **built** | `lab_evidence` references a `verified_artefacts` row; `aerie-hub` has no separate artefact store for it |
 
@@ -33,12 +34,13 @@ looked as if it refused would not be.
 
 ## The data
 
-Migration `0121` adds two tables.
+Migration `0121` adds two tables, and migration `0154` adds the snapshot records.
 
 | Table | What it holds |
 |---|---|
 | `lab_resources` | one row per resource: kind, name, labels, owner, access path, recorded snapshot baseline, config hash, status, the machine it is, and the name of a vault entry |
 | `lab_evidence` | one row per piece of test evidence: the resource, machine, command, operator, time, and the **path of the verified artefact** that holds the output |
+| `lab_snapshots` (migration `0154`) | one row per snapshot **record**: the resource, a label unique within it, the hash the operator wrote down, who recorded it, when, and when it was marked the current baseline (`0` for a record that is not) |
 
 **The lock is not a table here.** "A lock with a TTL and an owner" is the row `leases` already holds:
 `name`, `holder`, `expires_at`, with one statement that takes a lease that has expired or is the
@@ -74,17 +76,32 @@ store, so:
 
 - `snapshot_baseline` is a **recorded value** — a commit id, an image digest, a config hash a person
   typed. It is there so two people compare the same starting point. **Nothing in Aerie restores it.**
+- `aerie-hub lab snapshot <resource> --label <label> --hash <hash>` writes a **record**: the label,
+  the hash, the operator, and the time, in `lab_snapshots`. It does not take a snapshot, read the
+  machine, or call its access path.
+- `aerie-hub lab restore <resource> --label <label>` **restores nothing on the machine**. It marks
+  that record as the resource's current baseline (one record per resource), clears the mark on the
+  others, writes the record's hash into `snapshot_baseline`, and audits the decision. The word
+  "restore" names the decision a person recorded; it is not a hypervisor call.
+- only a resource that is a machine (`build_server`, `test_vm`, `appliance`) and has an access path
+  may hold either a record or a baseline mark. A network unit, a shared directory, or a row with no
+  access path is refused by name.
 - no tool in this build **deletes a VM, a snapshot, or another user's files**. The default is not
   "denied by policy"; it is "there is no such tool to call". Retiring a lab resource is a status on
   the inventory row, not a delete: the hypervisor, if there is one, still holds the machine.
-- R3 is where a snapshot or restore tool would sit when one exists: a tool that can destroy a
+- R3 is where a real snapshot or restore tool would sit when one exists: a tool that can destroy a
   machine's state is exactly the class that needs a card, an approval, and a hash the person saw.
   When such a tool exists it belongs beside the installer tools and behind the same gate, and this
   page will say what it does.
 
-A refusal that names the missing capability is worth more than a feature that pretends. `aerie-hub
-lab status` prints the baseline with the words "(recorded; nothing restores it)" beside it for that
-reason.
+The record is worth having without the hypervisor because it makes two people compare the same
+starting point and one decision visible in the audit log. What it must not do is pretend: the answer
+from `lab restore --label` says "no hypervisor was called and nothing on the machine changed", and
+`aerie-hub lab status` still prints the baseline with "(recorded; nothing restores it)" beside it.
+
+`lab restore <resource>` **without** `--label` keeps its older meaning: it returns a retired or
+maintenance resource to `ready`. That is a status change on the inventory row, not a snapshot
+restore. Use `--label` for the baseline pointer.
 
 ## The rules
 
@@ -102,6 +119,11 @@ reason.
 | A config hash is a hash | `lab::validate_config_hash` | `a config hash is sha256:<hex>, sha1:<hex>, git:<commit>, or a bare hex hash …` |
 | Evidence references a verified artefact | `lab::record_evidence` | `artefact <path>: test evidence references a file this hub verified, and it has no record of that one` |
 | Evidence names its provenance | `lab::record_evidence` | `a lab resource needs evidence machine` (and command, operator) |
+| A snapshot is a machine's record | `lab::require_snapshot_target` | `resource <name> is a <kind>, not a machine; a snapshot records the state of a machine` |
+| A snapshot has a reachable access path | `lab::require_snapshot_target` | `resource <name> has no access path, so a snapshot record would name nothing reachable` |
+| A snapshot hash is a hash, and not empty | `lab::validate_snapshot_hash` | `a snapshot records a hash of what was there; an empty hash is not a record` |
+| A snapshot label is unique on its resource | `lab::record_snapshot` | `resource <name> already has a snapshot labelled <label>; restore it, or record this one under another label` |
+| Restore names a record that exists | `lab::restore_snapshot` | `snapshot <label> on resource <name>: record it first with …` |
 
 ## Credentials
 
@@ -141,14 +163,26 @@ otherwise "just use the build server" can see that somebody else has it.
 - `aerie-hub lab lock <name> --owner <person> [--ttl-secs N]` takes the lock; one hour by default, at
   most a week. It prints the holder and the end, and says so when the resource is not a machine.
 - `aerie-hub lab unlock <name> --owner <person>` releases it.
+- `aerie-hub lab snapshot <name> --label <label> --hash <hash> [--operator <person>]` records a
+  snapshot value. It prints the record's identifier and says that no hypervisor was called. The
+  operator defaults to the installation's owner.
+- `aerie-hub lab restore <name> --label <label> [--operator <person>]` marks that record as the
+  current baseline and prints the label, hash, and time. It restores nothing on the machine.
+  `lab restore <name>` without `--label` still returns a resource to `ready`.
 - `aerie-hub lab status [<name>] [--json]` prints a resource with its baseline, hash, machine, secret
   **name**, and lock — including `STALE: <owner> took it and it ended at <time>`.
-- `GET /lab[?resource=<name>]` answers the inventory, each resource's lock, and the evidence of the
-  named resource. `POST /lab` takes `add`, `lock`, `unlock`, or `evidence`.
+- `GET /lab[?resource=<name>]` answers the inventory, each resource's lock, the evidence of the named
+  resource, and its snapshot records (`snapshots`, with `baseline` set on the current one).
+  `POST /lab` takes `add`, `lock`, `unlock`, `retire`, `restore`, `snapshot`, or `evidence`.
+  `restore` with a `label` moves the baseline pointer; without one it sets the status to `ready`.
 - The window gains a LAB panel beside the board, drawing the same rows: name, kind, status, the lock,
-  and the two buttons a person uses. The panel is a Slint binding and has **no automated test**; what
-  is proved is the `GET` it is painted from and the `POST` its buttons send, through the window's own
-  client in `crates/desktop/tests/lab.rs`.
+  and the buttons a person uses. Its `snapshots` button asks `GET /lab?resource=<name>` and draws
+  each recorded snapshot's label, hash, operator, and time, with `baseline` on the record `restore`
+  last pointed at. The panel carries the line "Restore moves the recorded baseline pointer; no VM was
+  restored." An answer that omits the `snapshots` array says so, rather than drawing "none recorded".
+  The panel is a Slint binding and has **no automated test**; what is proved is the `GET` it is
+  painted from and the `POST` its buttons send, through the window's own client in
+  `crates/desktop/tests/lab.rs`.
 
 **The profile's `lab` toggle bounds all of it.** With it off a read answers no resources and the
 sentence "The usage profile hides the lab; Settings → How you work turns it back on. Nothing was
@@ -170,7 +204,14 @@ Store (`crates/store/src/lab.rs`): `an_inventory_row_carries_the_six_things_the_
 `a_machine_resource_without_an_enrolled_machine_is_not_booked`, `a_retired_resource_is_not_booked`,
 `evidence_records_machine_time_command_and_operator`,
 `evidence_for_an_unverified_artefact_is_refused`,
-`evidence_whose_command_looks_like_a_credential_is_refused`.
+`evidence_whose_command_looks_like_a_credential_is_refused`,
+`a_snapshot_records_a_label_a_hash_a_time_and_an_operator`,
+`a_snapshot_needs_a_hash_a_label_and_a_machine`,
+`a_snapshot_of_a_resource_with_no_access_path_is_refused`,
+`restore_marks_a_recorded_snapshot_as_the_baseline_and_restores_no_machine`.
 
 Hub: `a_task_for_a_machine_that_is_a_locked_lab_resource_is_refused_and_stays_pending`,
-`a_stale_lock_does_not_refuse_a_task`. Window client: see above.
+`a_stale_lock_does_not_refuse_a_task`. Window client:
+`the_lab_route_reads_the_inventory_and_the_lock_the_window_draws`,
+`a_snapshot_is_recorded_and_restore_only_moves_the_baseline_pointer`, and the hidden-lab and
+non-machine-lock tests above.

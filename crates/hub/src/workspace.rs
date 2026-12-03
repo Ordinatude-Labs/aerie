@@ -360,6 +360,109 @@ pub const MESSAGES: &str = "/messages";
 /// minute) and `limit`, and it never delivers, marks, or writes anything.
 pub const RECENT_MESSAGES: &str = "/messages/recent";
 
+/// The path that lists and changes the groups a squad may address.
+///
+/// `GET ?squad=ID` lists that squad's groups and members. `POST` with an `action` creates or removes
+/// a group, or adds or removes a member. It is loopback only, like `/messages`: a person at this
+/// machine makes a group, and the group is never a grant — a message still passes the gate.
+pub const GROUPS: &str = "/groups";
+
+/// One group change as the window or a script sends it.
+#[derive(serde::Deserialize)]
+struct GroupRequest {
+    /// `create`, `add-member`, `remove-member`, or `remove`.
+    action: String,
+    /// The squad's identifier. Omitted means the installation's default squad.
+    #[serde(default)]
+    squad: String,
+    /// The group's name: the new name for `create`, and the group to change otherwise.
+    #[serde(default)]
+    name: String,
+    /// The bot to add or remove.
+    #[serde(default)]
+    bot: String,
+}
+
+/// One group as the window draws it.
+fn group_json(group: &aerie_store::mailbox_groups::Group) -> serde_json::Value {
+    serde_json::json!({
+        "id": group.id,
+        "squad_id": group.squad_id,
+        "name": group.name,
+        "created_at": group.created_at,
+        "members": group
+            .members
+            .iter()
+            .map(|member| serde_json::json!({ "id": member.id, "name": member.name }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// The squad a group request names, or the installation's default squad when it names none.
+async fn squad_for(pool: &AnyPool, requested: &str) -> Result<String> {
+    let requested = requested.trim();
+    if !requested.is_empty() {
+        return Ok(requested.to_owned());
+    }
+    let owner = actor(pool).await?;
+    aerie_store::squads::ensure_default(pool, &owner).await
+}
+
+/// Answers the groups route: the list, or one change.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an unknown action, a missing name, or a bot outside the
+/// squad; [`AerieError::NotFound`] for a squad, group, or bot that does not exist; and
+/// [`AerieError::Storage`] when a row cannot be read or written.
+pub async fn groups(pool: &AnyPool, query: &str, body: Option<&[u8]>) -> Result<Answer> {
+    let (squad, action) = if let Some(body) = body {
+        let Ok(request) = serde_json::from_slice::<GroupRequest>(body) else {
+            return Err(AerieError::Invalid(
+                "the body is not a group change: it needs an action and a name".to_owned(),
+            ));
+        };
+        let squad = squad_for(pool, &request.squad).await?;
+        let name = request.name.trim();
+        match request.action.trim() {
+            "create" => {
+                aerie_store::mailbox_groups::create(pool, &squad, name).await?;
+            }
+            "add-member" => {
+                aerie_store::mailbox_groups::add_member(pool, &squad, name, &request.bot).await?;
+            }
+            "remove-member" => {
+                aerie_store::mailbox_groups::remove_member(pool, &squad, name, &request.bot)
+                    .await?;
+            }
+            "remove" | "delete" => {
+                aerie_store::mailbox_groups::delete(pool, &squad, name).await?;
+            }
+            other => {
+                return Err(AerieError::Invalid(format!(
+                    "{other:?} is not a group action; use create, add-member, remove-member, or \
+                     remove"
+                )));
+            }
+        }
+        (squad, request.action)
+    } else {
+        (
+            squad_for(pool, &value_of(query, "squad").unwrap_or_default()).await?,
+            String::new(),
+        )
+    };
+    let groups = aerie_store::mailbox_groups::list(pool, &squad).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "squad": squad,
+            "action": action,
+            "groups": groups.iter().map(group_json).collect::<Vec<_>>(),
+        }),
+    })
+}
+
 /// One message as the window sends it: a person's relay into a bot's mailbox.
 #[derive(serde::Deserialize)]
 struct MessageRequest {
@@ -399,6 +502,9 @@ fn message_json(message: &aerie_store::mailbox::Message) -> serde_json::Value {
         "attachments": message.attachments,
         "created_at": message.created_at,
         "expires_at": message.expires_at,
+        "hops": message.hops,
+        "via": message.via,
+        "grant_id": message.grant_id,
     })
 }
 
@@ -474,6 +580,8 @@ pub async fn messages(pool: &AnyPool, query: &str, body: Option<&[u8]>) -> Resul
                 visibility: "human_visible",
                 body: &request.body,
                 attachments: &[],
+                via: "",
+                grant_id: "",
             },
         )
         .await?;
@@ -2195,6 +2303,131 @@ mod tests {
             1,
             "the refusal added nothing"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_person_makes_a_group_with_a_route_and_only_its_squad_can_use_it() {
+        // The route is the surface a person needs to create a group; the send path is tested in the
+        // tool loop. Every change comes back as the squad's current list, so a caller does not have
+        // to guess what the last write did.
+        let (store, _dir) = store().await;
+        let squad = aerie_store::squads::add(store.pool(), "owner", "alpha")
+            .await
+            .unwrap();
+        for name in ["Verifier One", "Verifier Two", "Implementer"] {
+            aerie_store::bots::add(store.pool(), name, "", "")
+                .await
+                .unwrap();
+            aerie_store::membership::join(store.pool(), &squad, name)
+                .await
+                .unwrap();
+        }
+        let create = serde_json::to_vec(&serde_json::json!({
+            "action": "create",
+            "squad": squad,
+            "name": "reviewers",
+        }))
+        .unwrap();
+        let answer = groups(store.pool(), "", Some(&create)).await.unwrap();
+        assert_eq!(answer.body["squad"], squad);
+        assert_eq!(answer.body["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(answer.body["groups"][0]["name"], "reviewers");
+        assert_eq!(
+            answer.body["groups"][0]["members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        for bot in ["Verifier One", "Verifier Two"] {
+            let add = serde_json::to_vec(&serde_json::json!({
+                "action": "add-member",
+                "squad": squad,
+                "name": "reviewers",
+                "bot": bot,
+            }))
+            .unwrap();
+            let answer = groups(store.pool(), "", Some(&add)).await.unwrap();
+            let members = answer.body["groups"][0]["members"].as_array().unwrap();
+            assert!(members.iter().any(|member| member["name"] == bot));
+        }
+        // GET is the same list, scoped by the query.
+        let listed = groups(store.pool(), &format!("squad={squad}"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed.body["groups"][0]["members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            listed.body["groups"][0]["members"][0]["name"],
+            "Verifier One"
+        );
+
+        // A bot outside the squad cannot join the group.
+        let other = aerie_store::squads::add(store.pool(), "owner", "beta")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "Outsider", "", "")
+            .await
+            .unwrap();
+        aerie_store::membership::join(store.pool(), &other, "Outsider")
+            .await
+            .unwrap();
+        let outside = serde_json::to_vec(&serde_json::json!({
+            "action": "add-member",
+            "squad": squad,
+            "name": "reviewers",
+            "bot": "Outsider",
+        }))
+        .unwrap();
+        let refused = groups(store.pool(), "", Some(&outside)).await.unwrap_err();
+        assert!(
+            refused.message().contains("not in squad"),
+            "{}",
+            refused.message()
+        );
+
+        let remove_member = serde_json::to_vec(&serde_json::json!({
+            "action": "remove-member",
+            "squad": squad,
+            "name": "reviewers",
+            "bot": "Verifier Two",
+        }))
+        .unwrap();
+        let answer = groups(store.pool(), "", Some(&remove_member))
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.body["groups"][0]["members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let remove = serde_json::to_vec(&serde_json::json!({
+            "action": "remove",
+            "squad": squad,
+            "name": "reviewers",
+        }))
+        .unwrap();
+        let answer = groups(store.pool(), "", Some(&remove)).await.unwrap();
+        assert!(answer.body["groups"].as_array().unwrap().is_empty());
+
+        // An unknown action is a sentence, not a silent no-op.
+        let nonsense = serde_json::to_vec(&serde_json::json!({
+            "action": "rename",
+            "squad": squad,
+            "name": "reviewers",
+        }))
+        .unwrap();
+        assert!(groups(store.pool(), "", Some(&nonsense)).await.is_err());
         store.close().await;
     }
 

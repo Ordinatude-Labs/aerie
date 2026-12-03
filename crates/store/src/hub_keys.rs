@@ -76,7 +76,11 @@ pub async fn ensure_for(pool: &AnyPool, master: &MasterKey, role: &str) -> Resul
     if let Some(key) = active_for(pool, role).await? {
         return Ok(key);
     }
-    let signing = SigningKey::generate(&mut rand::rngs::OsRng);
+    // `ed25519-dalek` 3 takes its generator from `rand_core` 0.9 while the workspace's `rand`
+    // is 0.8, so the 32-byte seed is filled from the OS here and handed to `from_bytes`.
+    let mut secret = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut secret);
+    let signing = SigningKey::from_bytes(&secret);
     let public_key = aerie_core::hash::hex_encode(signing.verifying_key().as_bytes());
     let key_id = identifier(&public_key);
     let sealed =

@@ -84,9 +84,15 @@ async fn the_board_panel_reads_tasks_by_state_with_owner_and_evidence() {
         .await
         .expect("the squads are readable")
         .expect("small team made a squad");
-    let board = aerie_store::board::create_board(store.pool(), &squad, "board")
+    let board = match aerie_store::board::first_board(store.pool(), &squad)
         .await
-        .expect("a board");
+        .expect("the boards are readable")
+    {
+        Some(board) => board.id,
+        None => aerie_store::board::create_board(store.pool(), &squad, "board")
+            .await
+            .expect("a board"),
+    };
     let task = aerie_store::board::add_task(store.pool(), &board, "Sort the logs", "", "high")
         .await
         .expect("a task");
