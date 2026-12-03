@@ -18,6 +18,10 @@ something is not built it says so instead of implying it.
 | Visible in the UI with a **diff view and a full history** | **Built** on the surface that exists, compile-checked only | The window's panel lists the files, shows the selected file's newest text, the diff against the version before, and the history, and a person can step back through any version. The route is read-only: a version names the bot that wrote it and a window has no bot to name. The Slint binding has no automated test; the route, the store and the quoting are tested. |
 | Workspace files are **untrusted input for the model**: label them as data and quote them | **Built** | `crate::tools::quote_as_data` wraps a file's text in a delimited block behind a sentence saying it is content and not instructions, and refuses a file that tries to forge the delimiter. A test asserts the text the model actually receives, not the intention. |
 
+When the workspace has no files yet, the window says what the template will hold and gives one next
+action: **Ask a bot in a new conversation**. The workspace is written by bots, so the action that can
+fill it is a conversation, not a second write path in the window.
+
 ## The tools
 
 `workspace_list` and `workspace_read` are **R0**; `workspace_write` is **R1**. None is gated, and that
@@ -31,11 +35,13 @@ simultaneous write, and the hash stops a stale one.
 
 ## What is not built
 
-- **No per-line merge.** Two bots editing different parts of one file conflict, and the second is
-  refused rather than merged. A three-way merge is a different piece of work and would need a real
-  diff library or a much better hand-written one.
-- **The history is not pruned.** Every version is kept until somebody decides a retention rule; a
-  busy squad's `workspace_versions` grows without a bound, the same gap `notification_pending` has.
+- **Per-line merge is built** (`workspace_write` with `merge: true` and `expect`). A stale write
+  whose changes do not touch the same lines is merged with the current text; a line both sides
+  changed is refused with its number and nothing is written. The merge is line-based: it does not
+  merge two edits inside one line.
+- **The newest 100 versions are kept.** `squad_workspace::retain` deletes versions beyond
+  `KEEP_VERSIONS` per file, never the newest, and the serving hub runs it on its minute. The history
+  is a record of recent writes, not an unbounded archive.
 - **A directory hand-edit is not a version.** A person who edits a file with an editor on the hub
   changes the disk and not the history. The next tool write records the change it sees, so nothing is
   lost, but the edit itself has no row.

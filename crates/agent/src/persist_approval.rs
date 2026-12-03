@@ -256,7 +256,6 @@ mod tests {
     use aerie_core::Nonce;
     use aerie_policy::grant::{ApprovalGrant, GrantBody};
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     fn config_with_key(dir: &Path, key: &SigningKey, key_id: &str) -> AgentConfig {
         let config = AgentConfig {
@@ -307,7 +306,7 @@ mod tests {
         .unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA colleague\n").unwrap();
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
         let config = config_with_key(&data, &key, "key-1");
         let live = aerie_core::hash::sha256_hex(b"ssh-ed25519 AAAA colleague\n");
         persist::add_grants(
@@ -347,7 +346,7 @@ mod tests {
         .unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA intruder\n").unwrap();
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
         let config = config_with_key(&data, &key, "key-1");
         // The grant names the content that was live before the edit.
         let stale = aerie_core::hash::sha256_hex(b"ssh-ed25519 AAAA owner\n");
@@ -383,8 +382,8 @@ mod tests {
         .unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA intruder\n").unwrap();
 
-        let pinned = SigningKey::generate(&mut OsRng);
-        let forged = SigningKey::generate(&mut OsRng);
+        let pinned = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
+        let forged = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
         let config = config_with_key(&data, &pinned, "key-1");
         let live = aerie_core::hash::sha256_hex(b"ssh-ed25519 AAAA intruder\n");
         persist::add_grants(
@@ -412,7 +411,7 @@ mod tests {
         .unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA colleague\n").unwrap();
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
         let config = config_with_key(&data, &key, "key-1");
         let live = aerie_core::hash::sha256_hex(b"ssh-ed25519 AAAA colleague\n");
         persist::add_grants(
@@ -439,7 +438,7 @@ mod tests {
         .unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA colleague\n").unwrap();
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
         let config = config_with_key(&data, &key, "key-1");
         let live = aerie_core::hash::sha256_hex(b"ssh-ed25519 AAAA colleague\n");
         persist::add_grants(
@@ -475,7 +474,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA intruder\n").unwrap();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
         let config = config_with_key(&data, &key, "key-1");
         let settled = settle(&config, "m-1", &data).unwrap();
         assert!(settled.approved.is_empty());
@@ -496,7 +495,7 @@ mod tests {
         let previous = persist::read_baseline(&data).unwrap()[0].sha256.clone();
         std::fs::write(&file, b"ssh-ed25519 AAAA approved\n").unwrap();
         persist::approve(&data, &file.display().to_string(), "approval-1", 10).unwrap();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
         (file, data, previous, key)
     }
 
@@ -562,7 +561,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&file, b"ssh-ed25519 AAAA intruder\n").unwrap();
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
         let config = config_with_key(&data, &key, "key-1");
         // No approval has ever replaced this path's baseline, so there is no kept version and
         // nothing to restore. The grant covers no file and the change is put back.

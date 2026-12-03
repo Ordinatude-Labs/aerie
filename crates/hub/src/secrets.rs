@@ -435,6 +435,10 @@ fn error_class(error: &AerieError) -> String {
 }
 
 #[cfg(test)]
+// The tests generate x25519 identities because that is the age format already on disk. age 0.13
+// deprecates generating new ones in favour of its post-quantum identity, but reading and writing
+// the existing format is still supported and is exactly what these tests cover.
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use aerie_store::Store;

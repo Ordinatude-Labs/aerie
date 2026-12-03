@@ -90,9 +90,29 @@ deleted."*; a write is refused in the same words. The rows stay, because a toggl
 nothing.
 
 The window draws a **BOARD** section in the right column from `paint_board`: tasks ordered by the
-board's own states, each with its state, title, owner, and evidence. The Slint binding has no
-automated test and none is claimed; the client and the route are proved by
-`crates/desktop/tests/board.rs`.
+board's own states, each with its state, title, owner, and evidence. When the board is empty it draws
+one next action — a title field and **Add task** — which posts the same `add` action as the command
+line. The Slint binding has no automated test and none is claimed; the client, the empty-state add,
+and the route are proved by `crates/desktop/tests/board.rs`.
+
+## The first run to board path, end to end
+
+`crates/desktop/tests/first_run_to_board.rs` is the acceptance test for the core product path. It
+starts the embedded hub, completes a first run on **Small team**, then applies **Release squad** —
+the profile that names a coordinator — and asserts the coordinator is the squad's supervisor. It
+adds an unowned task through `POST /board`, runs the supervisor's sweep, and reads the assignment
+back. It then proves the two gates: a bot whose tool allowlist excludes `read_file` is refused
+before the executor runs, and a bot over its daily token budget is refused before the fake loopback
+provider is asked. Finally a person relays one message through `POST /messages` and reads it back
+with `origin` stamped `human` by the hub.
+
+Run it with:
+
+```sh
+cargo test -p aerie-desktop --test first_run_to_board
+```
+
+The provider is a fake on loopback and the test needs no network, key, or machine.
 
 ## Collapsing a squad
 

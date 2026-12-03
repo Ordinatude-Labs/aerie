@@ -33,6 +33,13 @@ A second stack is an audit problem, not a size problem. The hub uses rustls.
 
 The ignore is in `.cargo/audit.toml` with the reason. Remove it when `sqlx` drops the dependency.
 
+`RUSTSEC-2026-0543` (`chrono`) and `RUSTSEC-2026-0555` (`chrono-tz`) are
+unmaintained advisories with no patched release. Both crates are used directly
+for scheduling and timezone conversion, and Slint pulls `chrono` as well, so the
+replacement is tracked rather than finished. The per-id ignores, the accepted
+risk, and the exit condition are in `deny.toml` and
+[docs/operations/dependency-security-review.md](../operations/dependency-security-review.md).
+
 ## Release signing design
 
 The release plan:

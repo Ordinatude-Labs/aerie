@@ -43,7 +43,9 @@ pub struct Schedule {
     pub runs: i64,
     /// How many runs it may attempt, when the operator set a limit.
     pub max_runs: Option<i64>,
-    /// What to do with a window that passed: `run_once` or `skip`.
+    /// What to do with a window that passed: `run_once`, `skip`, or `catch_up`.
+    ///
+    /// `catch_up` is a routine policy; a command schedule treats it as `run_once`.
     pub missed_run: String,
     /// How many runs in a row have failed.
     pub failures: i64,
@@ -121,7 +123,9 @@ pub struct NewSchedule<'a> {
     pub container: Option<&'a str>,
     /// How many runs it may attempt, when the operator set a limit.
     pub max_runs: Option<i64>,
-    /// What to do with a window that passed: `run_once` or `skip`.
+    /// What to do with a window that passed: `run_once`, `skip`, or `catch_up`.
+    ///
+    /// `catch_up` is a routine policy; a command schedule treats it as `run_once`.
     pub missed_run: &'a str,
 }
 
@@ -171,9 +175,9 @@ pub async fn create(pool: &AnyPool, new: &NewSchedule<'_>) -> Result<Schedule> {
             )));
         }
     }
-    if !matches!(new.missed_run, "run_once" | "skip") {
+    if !matches!(new.missed_run, "run_once" | "skip" | "catch_up") {
         return Err(AerieError::Invalid(format!(
-            "{} is not a missed-run policy; use run_once or skip",
+            "{} is not a missed-run policy; use run_once, skip, or catch_up",
             new.missed_run
         )));
     }
@@ -388,7 +392,8 @@ pub async fn due(pool: &AnyPool, now: i64) -> Result<Vec<Schedule>> {
 /// The next time comes from the caller, because a cron expression needs the zone
 /// rules that live in the hub. It is computed from the attempt, not from the
 /// previous due time: a schedule whose window was missed because no machine was
-/// connected does not fire twice to catch up. A catch-up policy is a later change.
+/// connected does not fire twice to catch up. A routine with `catch_up` is the one
+/// exception, and the scheduler fires each owed window through this same call.
 ///
 /// # Errors
 ///
@@ -722,6 +727,35 @@ mod tests {
         )
         .await;
         assert!(no_zone.is_err(), "a cron schedule needs a time zone");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn catch_up_is_accepted_as_a_missed_run_policy() {
+        let store = Store::open_memory().await.unwrap();
+        let argv = argv();
+        let created = create(
+            store.pool(),
+            &NewSchedule {
+                name: "routine policy",
+                bot: "",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                spec: every(60),
+                window: Window::default(),
+                next_run_at: 0,
+                container: None,
+                max_runs: None,
+                missed_run: "catch_up",
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.missed_run, "catch_up");
+        // The scheduler owns the routine-only behaviour; the store keeps the value.
+        let read = get(store.pool(), &created.id).await.unwrap();
+        assert_eq!(read.missed_run, "catch_up");
         store.close().await;
     }
 

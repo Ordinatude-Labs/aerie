@@ -335,10 +335,9 @@ pub fn grant_body_sha256(body: &GrantBody) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
 
     fn signing_key() -> SigningKey {
-        SigningKey::generate(&mut OsRng)
+        SigningKey::from_bytes(&rand::random::<[u8; 32]>())
     }
 
     fn body(action_hash: &str, expires_at: i64) -> GrantBody {

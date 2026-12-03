@@ -135,7 +135,11 @@ def transcribe(text: str) -> str:
 #
 # A file named here is not generated. It must exist, and it must have a SQLite
 # source of the same version, so the two sets cannot drift apart in number.
-HAND_WRITTEN = {"0056_team_accounts.sql", "0093_notification_desktop_kind.sql"}
+HAND_WRITTEN = {
+    "0056_team_accounts.sql",
+    "0093_notification_desktop_kind.sql",
+    "0155_schedule_catch_up.sql",
+}
 
 
 def build() -> dict[str, str]:

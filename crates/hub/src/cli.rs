@@ -572,7 +572,7 @@ pub enum Command {
         #[command(subcommand)]
         action: PeerAction,
     },
-    /// Message commands: what a person said while the assistant was working.
+    /// Message commands: the queue a person steers, and the squad message grants.
     Message {
         /// The message action.
         #[command(subcommand)]
@@ -1302,6 +1302,30 @@ pub enum MessageAction {
         #[arg(long)]
         conversation: String,
     },
+    /// Grant a direct message from one squad to another. An owner makes it.
+    Grant {
+        /// The squad that may send.
+        #[arg(long = "from-squad")]
+        from_squad: String,
+        /// The squad that may be written to.
+        #[arg(long = "to-squad")]
+        to_squad: String,
+    },
+    /// Revoke a live grant from one squad to another.
+    Revoke {
+        /// The squad that was allowed to send.
+        #[arg(long = "from-squad")]
+        from_squad: String,
+        /// The squad that was written to.
+        #[arg(long = "to-squad")]
+        to_squad: String,
+    },
+    /// List squad message grants, optionally only those naming one squad.
+    Grants {
+        /// Only grants naming this squad on either side.
+        #[arg(long)]
+        squad: Option<String>,
+    },
 }
 
 /// Context actions.
@@ -1685,6 +1709,44 @@ pub enum BotAction {
         #[arg(long, default_value_t = true)]
         enabled: bool,
     },
+    /// Set what a bot may spend in a UTC day and a UTC month. Zero means no cap.
+    Budget {
+        /// The bot's name or identifier.
+        name: String,
+        /// Tokens, input and output together, allowed in one UTC day. 0 is no cap.
+        #[arg(long, default_value_t = 0)]
+        daily_tokens: i64,
+        /// Millionths of a dollar allowed in one UTC month. 0 is no cap.
+        #[arg(long, default_value_t = 0)]
+        monthly_cost_micros: i64,
+    },
+    /// Narrow a bot to the projects it may work on. No project clears the scope.
+    Scope {
+        /// The bot's name or identifier.
+        name: String,
+        /// A project's name or identifier. Repeat it; omit all to allow every project.
+        #[arg(long = "project")]
+        project: Vec<String>,
+    },
+    /// Set the squad pool the supervisor allocates from. Zero means no cap.
+    SquadBudget {
+        /// The squad's name or identifier.
+        squad: String,
+        /// Tokens across the squad in one UTC day. 0 is no cap.
+        #[arg(long, default_value_t = 0)]
+        daily_tokens: i64,
+        /// Millionths of a dollar across the squad in one UTC month. 0 is no cap.
+        #[arg(long, default_value_t = 0)]
+        monthly_cost_micros: i64,
+    },
+    /// Narrow a bot to the tools it may ask for. No tool clears the allowlist.
+    Tools {
+        /// The bot's name or identifier.
+        name: String,
+        /// A tool name. Repeat it; omit all to offer every tool.
+        #[arg(long = "tool")]
+        tool: Vec<String>,
+    },
 }
 
 /// Vault actions: the secrets a bot, a team, or the installation stores.
@@ -1963,7 +2025,8 @@ pub struct ScheduleAdd {
     #[arg(long)]
     max_runs: Option<i64>,
     /// What to do with a window that passed while the hub was down: `run_once`
-    /// fires it late, `skip` waits for the next one. The default is run_once.
+    /// fires it late, `skip` waits for the next one. `catch_up` is a routine
+    /// policy; a command schedule treats it as `run_once`. The default is run_once.
     #[arg(long, default_value = "run_once")]
     missed_run: String,
     /// The machine identifier. Without it, the first active machine is used.
@@ -2183,6 +2246,30 @@ pub enum RoutineAction {
 pub enum ConnectorAction {
     /// Add one connector. Nothing here sends a request; the tools do, through this row.
     Add(Box<ConnectorAdd>),
+    /// List the built-in adapter presets. Listing one writes nothing.
+    Presets {
+        /// Print one JSON object per preset, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install a signed adapter manifest as an ordinary connector row.
+    ///
+    /// The manifest names the host, path prefixes, and operations. The operator names the scope, the
+    /// credential references, and whether a delete or private address is allowed. Installing one
+    /// assigns no bot and bypasses no check: every call still goes through the connector's scope,
+    /// the deny list, the credential resolver, and the tool gate.
+    InstallAdapter(Box<ConnectorInstallAdapter>),
+    /// List the installed signed adapters.
+    Adapters {
+        /// Print one JSON object per adapter, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove one installed adapter and the connector row it wrote.
+    RemoveAdapter {
+        /// The adapter identifier the install printed.
+        id: String,
+    },
     /// List the connectors, and the deny list.
     List {
         /// Print one JSON object per connector and one per denied value, for a script.
@@ -2216,25 +2303,32 @@ pub enum ConnectorAction {
 #[derive(Debug, clap::Args)]
 pub struct ConnectorAdd {
     /// The name a tool argument uses: lowercase letters, digits, `-`, and `_`.
-    name: String,
+    ///
+    /// With `--preset` it defaults to the preset's identifier.
+    name: Option<String>,
+    /// Fill the host, port, path prefixes, scope kind, and operations from a built-in adapter.
+    #[arg(long)]
+    preset: Option<String>,
     /// What the connector is scoped to: environment, project, board, queue, or system.
-    #[arg(long, default_value = "project")]
-    scope_kind: String,
+    #[arg(long)]
+    scope_kind: Option<String>,
     /// The name of that scope.
     #[arg(long)]
     scope_id: String,
     /// The one host it may reach.
     #[arg(long)]
-    host: String,
+    host: Option<String>,
     /// The one port.
     #[arg(long)]
-    port: u16,
+    port: Option<u16>,
     /// A path prefix it may reach, matched on a boundary. Repeat for each.
     #[arg(long = "path")]
     path_prefixes: Vec<String>,
     /// The path template, with `{name}` placeholders the caller fills.
+    ///
+    /// A preset fills an operation template when this is absent.
     #[arg(long)]
-    template: String,
+    template: Option<String>,
     /// A JSON object of required top-level keys in the answer, or empty.
     #[arg(long, default_value = "")]
     schema: String,
@@ -2256,6 +2350,46 @@ pub struct ConnectorAdd {
     /// The window, in seconds.
     #[arg(long, default_value_t = 60)]
     rate_window: i64,
+}
+
+/// The fields of `connector install-adapter`.
+#[derive(Debug, clap::Args)]
+pub struct ConnectorInstallAdapter {
+    /// The signed adapter manifest file.
+    manifest: PathBuf,
+    /// The name of the scope this deployment uses.
+    #[arg(long)]
+    scope_id: String,
+    /// Override the manifest's default scope kind.
+    #[arg(long)]
+    scope_kind: Option<String>,
+    /// The read credential reference.
+    #[arg(long, default_value = "")]
+    credential: String,
+    /// The write credential reference, or empty for a read-only adapter.
+    #[arg(long = "write-credential", default_value = "")]
+    write_credential: String,
+    /// Allow a private or loopback address. Off by default.
+    #[arg(long)]
+    allow_private: bool,
+    /// Allow a DELETE through this connector. Off by default, and a delete is carded besides.
+    #[arg(long)]
+    allow_delete: bool,
+    /// Writes allowed per window.
+    #[arg(long, default_value_t = 30)]
+    rate_limit: i64,
+    /// The window, in seconds.
+    #[arg(long, default_value_t = 60)]
+    rate_window: i64,
+    /// A public key to trust the adapter from, in hex. Repeat to trust more than one.
+    ///
+    /// The manifest's `key_id` has to be the identifier this key derives, which is the same naming
+    /// rule `aerie-hub key` and a pack use.
+    #[arg(long = "key")]
+    keys: Vec<String>,
+    /// The content hash the adapter is expected to have, in hex.
+    #[arg(long)]
+    sha256: Option<String>,
 }
 
 /// Handoff actions.
@@ -2353,10 +2487,36 @@ pub enum LabAction {
         /// The resource name.
         name: String,
     },
-    /// Bring a retired or maintenance resource back to ready.
+    /// Bring a retired or maintenance resource back to ready, or mark a recorded snapshot as the
+    /// baseline.
+    ///
+    /// Without `--label` this is a status change on the inventory row. With `--label` it marks the
+    /// record with that label as the current baseline. Neither calls a hypervisor: a snapshot is a
+    /// value a person wrote down, and a restore is a pointer to one of those records.
     Restore {
         /// The resource name.
         name: String,
+        /// Mark the snapshot with this label as the baseline, instead of returning the resource to
+        /// ready. This calls no hypervisor.
+        #[arg(long)]
+        label: Option<String>,
+        /// The person making the decision. Defaults to the installation's owner.
+        #[arg(long)]
+        operator: Option<String>,
+    },
+    /// Record a snapshot value a person wrote down. This takes no snapshot and calls no hypervisor.
+    Snapshot {
+        /// The resource name. It must be a machine with an access path.
+        name: String,
+        /// The name a person uses for this record, unique within the resource.
+        #[arg(long)]
+        label: String,
+        /// The hash of what was there: `sha256:<hex>`, `git:<commit>`, or a bare hash.
+        #[arg(long)]
+        hash: String,
+        /// The person recording it. Defaults to the installation's owner.
+        #[arg(long)]
+        operator: Option<String>,
     },
     /// Print one resource, or the whole lab, with each lock's state.
     Status {
@@ -2446,7 +2606,8 @@ pub struct RoutineAdd {
     #[arg(long, default_value_t = 0)]
     jitter: u32,
     /// What to do with a window that passed while the hub was down: `skip` (the default for a
-    /// routine) waits for the next one; `run_once` fires it late.
+    /// routine) waits for the next one; `run_once` fires it late; `catch_up` fires every missed
+    /// window in order, up to 8, and records how many beyond that were skipped.
     #[arg(long, default_value = "skip")]
     missed_run: String,
 }
@@ -4659,7 +4820,7 @@ impl Cli {
                 let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
                 run_secret(&data_dir, store.pool(), action, &actor.id.to_string()).await
             }
-            Command::Bot { action } => run_bot(store.pool(), action).await,
+            Command::Bot { action } => run_bot(store.pool(), action, local_actor()).await,
             Command::Tailnet { action } => run_tailnet(store.pool(), action).await,
             Command::Vault { action } => {
                 let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
@@ -5233,7 +5394,7 @@ async fn run_tailnet(pool: &sqlx::AnyPool, action: TailnetAction) -> Result<()> 
     Ok(())
 }
 
-async fn run_bot(pool: &sqlx::AnyPool, action: BotAction) -> Result<()> {
+async fn run_bot(pool: &sqlx::AnyPool, action: BotAction, actor: Option<&str>) -> Result<()> {
     use aerie_store::bots;
     match action {
         BotAction::Add {
@@ -5280,6 +5441,114 @@ async fn run_bot(pool: &sqlx::AnyPool, action: BotAction) -> Result<()> {
                 "{name} is now {}",
                 if enabled { "enabled" } else { "disabled" }
             );
+        }
+        BotAction::Budget {
+            name,
+            daily_tokens,
+            monthly_cost_micros,
+        } => {
+            let limits =
+                aerie_store::bot_limits::set_limits(pool, &name, daily_tokens, monthly_cost_micros)
+                    .await?;
+            append_audit(
+                pool,
+                actor,
+                None,
+                "bot.budget_changed",
+                &json!({
+                    "bot": name,
+                    "daily_tokens": limits.daily_tokens,
+                    "monthly_cost_micros": limits.monthly_cost_micros,
+                }),
+            )
+            .await?;
+            println!(
+                "{name}: {} daily tokens, {} monthly cost micro-units",
+                if limits.daily_tokens == 0 {
+                    "no cap on".to_owned()
+                } else {
+                    limits.daily_tokens.to_string()
+                },
+                if limits.monthly_cost_micros == 0 {
+                    "no cap on".to_owned()
+                } else {
+                    limits.monthly_cost_micros.to_string()
+                }
+            );
+        }
+        BotAction::Scope { name, project } => {
+            let refs: Vec<&str> = project.iter().map(String::as_str).collect();
+            aerie_store::bot_limits::set_projects(pool, &name, &refs).await?;
+            let allowed = aerie_store::bot_limits::projects(pool, &name).await?;
+            append_audit(
+                pool,
+                actor,
+                None,
+                "bot.scope_changed",
+                &json!({ "bot": name, "projects": allowed }),
+            )
+            .await?;
+            if allowed.is_empty() {
+                println!("{name} may work on every project");
+            } else {
+                println!("{name} may work on {}", allowed.join(", "));
+            }
+        }
+        BotAction::SquadBudget {
+            squad,
+            daily_tokens,
+            monthly_cost_micros,
+        } => {
+            let limits = aerie_store::bot_limits::set_squad_limits(
+                pool,
+                &squad,
+                daily_tokens,
+                monthly_cost_micros,
+            )
+            .await?;
+            append_audit(
+                pool,
+                actor,
+                None,
+                "squad.budget_changed",
+                &json!({
+                    "squad": squad,
+                    "daily_tokens": limits.daily_tokens,
+                    "monthly_cost_micros": limits.monthly_cost_micros,
+                }),
+            )
+            .await?;
+            println!(
+                "{squad}: {} daily tokens, {} monthly cost micro-units",
+                if limits.daily_tokens == 0 {
+                    "no cap on".to_owned()
+                } else {
+                    limits.daily_tokens.to_string()
+                },
+                if limits.monthly_cost_micros == 0 {
+                    "no cap on".to_owned()
+                } else {
+                    limits.monthly_cost_micros.to_string()
+                }
+            );
+        }
+        BotAction::Tools { name, tool } => {
+            let refs: Vec<&str> = tool.iter().map(String::as_str).collect();
+            aerie_store::bot_limits::set_tools(pool, &name, &refs).await?;
+            let allowed = aerie_store::bot_limits::tools(pool, &name).await?;
+            append_audit(
+                pool,
+                actor,
+                None,
+                "bot.tools_changed",
+                &json!({ "bot": name, "tools": allowed }),
+            )
+            .await?;
+            if allowed.is_empty() {
+                println!("{name} may ask for every tool");
+            } else {
+                println!("{name} may ask for {}", allowed.join(", "));
+            }
         }
     }
     Ok(())
@@ -11002,6 +11271,14 @@ async fn serve(
             crate::deferred::run(pool, data_dir).await;
         });
     }
+    // The squad supervisor assigns unowned board work to the least-loaded member of its role. It
+    // only dispatches (ADR 0053): approval, roles, budgets, and completion stay the person's.
+    let supervisor = {
+        let pool = store.pool().clone();
+        tokio::spawn(async move {
+            crate::supervisor::run(pool, crate::supervisor::PERIOD).await;
+        })
+    };
     // The API listener runs beside the agent listener when `--api-bind` names an
     // address. A desktop stream must reach an agent session, and the session map
     // is process-local, so the route and the sessions have to share a process.
@@ -11055,6 +11332,7 @@ async fn serve(
     sweeper.abort();
     peer_sweeper.abort();
     notifier.abort();
+    supervisor.abort();
     admin.abort();
     if let Some(api) = api {
         api.abort();
@@ -11916,6 +12194,7 @@ async fn run_connector(pool: &sqlx::AnyPool, action: ConnectorAction) -> Result<
         ConnectorAction::Add(args) => {
             let ConnectorAdd {
                 name,
+                preset,
                 scope_kind,
                 scope_id,
                 host,
@@ -11932,6 +12211,102 @@ async fn run_connector(pool: &sqlx::AnyPool, action: ConnectorAction) -> Result<
             } = *args;
             // A schema with a typo is a sentence here, not a failed request later.
             crate::connector::validate_schema(&schema)?;
+            let built_in = match preset.as_deref().map(str::trim) {
+                Some(id) if !id.is_empty() => {
+                    Some(aerie_store::connectors::preset(id).ok_or_else(|| {
+                        AerieError::Invalid(format!(
+                            "{id:?} is not a connector preset; list them with `connector presets`"
+                        ))
+                    })?)
+                }
+                _ => None,
+            };
+            let name = match name {
+                Some(name) if !name.trim().is_empty() => name,
+                _ => built_in.map(|preset| preset.id.to_owned()).ok_or_else(|| {
+                    AerieError::Invalid(
+                        "connector add needs a name, or `--preset` to take the preset's name"
+                            .to_owned(),
+                    )
+                })?,
+            };
+            let scope_kind = match scope_kind {
+                Some(scope_kind) if !scope_kind.trim().is_empty() => scope_kind,
+                _ => built_in
+                    .map(|preset| preset.scope_kind.to_owned())
+                    .unwrap_or_else(|| "project".to_owned()),
+            };
+            let host = match host {
+                Some(host) if !host.trim().is_empty() => host,
+                _ => built_in
+                    .map(|preset| preset.host.to_owned())
+                    .ok_or_else(|| {
+                        AerieError::Invalid(
+                            "connector add needs `--host`, or a `--preset` that fills it"
+                                .to_owned(),
+                        )
+                    })?,
+            };
+            let port = match port {
+                Some(port) if port > 0 => port,
+                _ => built_in.map(|preset| preset.port).ok_or_else(|| {
+                    AerieError::Invalid(
+                        "connector add needs `--port`, or a `--preset` that fills it".to_owned(),
+                    )
+                })?,
+            };
+            let path_prefixes = if path_prefixes.is_empty() {
+                built_in
+                    .map(|preset| {
+                        preset
+                            .path_prefixes
+                            .iter()
+                            .map(|prefix| (*prefix).to_owned())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            } else {
+                path_prefixes
+            };
+            let operation_rows: Vec<(String, String, String, String)> = built_in
+                .map(|preset| {
+                    preset
+                        .operations
+                        .iter()
+                        .map(|operation| {
+                            (
+                                operation.name.to_owned(),
+                                operation.op.to_owned(),
+                                operation.method.to_owned(),
+                                operation.template.to_owned(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let operations: Vec<aerie_store::connectors::NewOperation<'_>> = operation_rows
+                .iter()
+                .map(
+                    |(name, op, method, template)| aerie_store::connectors::NewOperation {
+                        name,
+                        op,
+                        method,
+                        template,
+                    },
+                )
+                .collect();
+            let template = match template {
+                Some(template) if !template.trim().is_empty() => template,
+                _ => operation_rows
+                    .first()
+                    .map(|(_, _, _, template)| template.clone())
+                    .ok_or_else(|| {
+                        AerieError::Invalid(
+                            "connector add needs `--template`, or a `--preset` that fills one"
+                                .to_owned(),
+                        )
+                    })?,
+            };
             let prefixes = path_prefixes.join("\n");
             let connector = aerie_store::connectors::add(
                 pool,
@@ -11943,6 +12318,7 @@ async fn run_connector(pool: &sqlx::AnyPool, action: ConnectorAction) -> Result<
                     port,
                     path_prefixes: &prefixes,
                     request_template: &template,
+                    operations: &operations,
                     response_schema: &schema,
                     credential: &credential,
                     write_credential: &write_credential,
@@ -11962,17 +12338,141 @@ async fn run_connector(pool: &sqlx::AnyPool, action: ConnectorAction) -> Result<
                 &json!({
                     "connector": connector.name,
                     "connector_id": connector.id,
+                    "preset": preset,
                     "scope_kind": connector.scope_kind,
                     "scope_id": connector.scope_id,
                     "host": connector.host,
                     "port": connector.port,
+                    "operations": connector.operations.iter().map(|operation| operation.name.as_str()).collect::<Vec<_>>(),
                 }),
             )
             .await?;
             println!(
-                "{}\t{}\t{}:{}\t{}",
-                connector.name, connector.scope_id, connector.host, connector.port, connector.kind
+                "{}\t{}\t{}:{}\t{}\t{} operations",
+                connector.name,
+                connector.scope_id,
+                connector.host,
+                connector.port,
+                connector.kind,
+                connector.operations.len()
             );
+            Ok(())
+        }
+        ConnectorAction::Presets { json } => {
+            for preset in aerie_store::connectors::PRESETS {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&crate::connectors::preset_json(preset)).map_err(
+                            |error| AerieError::Internal(format!(
+                                "render the connector preset: {error}"
+                            ))
+                        )?
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\t{}:{}\t{}\t{}\t{}",
+                        preset.id,
+                        preset.scope_kind,
+                        preset.host,
+                        preset.port,
+                        preset.path_prefixes.join(","),
+                        preset
+                            .operations
+                            .iter()
+                            .map(|operation| operation.name)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        preset.summary
+                    );
+                }
+            }
+            Ok(())
+        }
+        ConnectorAction::InstallAdapter(args) => {
+            let text = std::fs::read_to_string(&args.manifest).map_err(|error| {
+                AerieError::Config(format!("cannot read {}: {error}", args.manifest.display()))
+            })?;
+            let keys = crate::packs::Keyring::new(&args.keys)?;
+            let options = crate::connector_adapters::InstallOptions {
+                scope_id: &args.scope_id,
+                scope_kind: args.scope_kind.as_deref(),
+                credential: &args.credential,
+                write_credential: &args.write_credential,
+                allow_private: args.allow_private,
+                allow_delete: args.allow_delete,
+                rate_limit: args.rate_limit,
+                rate_window: args.rate_window,
+            };
+            let row = crate::connector_adapters::install_file(
+                pool,
+                &text,
+                &keys,
+                &options,
+                args.sha256.as_deref(),
+            )
+            .await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "connector.adapter_installed",
+                &json!({
+                    "adapter": row.adapter_id,
+                    "version": row.version,
+                    "publisher": row.publisher,
+                    "connector": row.connector_name,
+                    "sha256": row.sha256,
+                    "key_id": row.key_id,
+                }),
+            )
+            .await?;
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                row.adapter_id, row.version, row.publisher, row.connector_name, row.sha256
+            );
+            Ok(())
+        }
+        ConnectorAction::Adapters { json } => {
+            for row in crate::connector_adapters::list(pool).await? {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "adapter": row.adapter_id,
+                            "version": row.version,
+                            "publisher": row.publisher,
+                            "connector": row.connector_name,
+                            "sha256": row.sha256,
+                            "key_id": row.key_id,
+                            "installed_at": row.installed_at,
+                        }))
+                        .map_err(|error| AerieError::Internal(
+                            format!("render the adapter: {error}")
+                        ))?
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        row.adapter_id, row.version, row.publisher, row.connector_name, row.sha256
+                    );
+                }
+            }
+            Ok(())
+        }
+        ConnectorAction::RemoveAdapter { id } => {
+            if !crate::connector_adapters::remove(pool, &id).await? {
+                return Err(AerieError::NotFound(format!("the installed adapter {id}")));
+            }
+            append_audit(
+                pool,
+                None,
+                None,
+                "connector.adapter_removed",
+                &json!({"adapter": id}),
+            )
+            .await?;
+            println!("removed\t{id}");
             Ok(())
         }
         ConnectorAction::List { json } => {
@@ -12149,6 +12649,22 @@ async fn run_handoff(pool: &sqlx::AnyPool, action: HandoffAction) -> Result<()> 
     }
 }
 
+/// Returns the person a lab snapshot record names.
+///
+/// A named operator is used as given. Without one the installation's owner is named, which is the
+/// account a single-account install acts as; a snapshot record is a statement about who wrote the
+/// value down, so it is never anonymous.
+async fn lab_operator(pool: &sqlx::AnyPool, named: Option<&str>) -> Result<String> {
+    if let Some(named) = named.map(str::trim).filter(|named| !named.is_empty()) {
+        return Ok(named.to_owned());
+    }
+    let owner = current_owner(pool).await?;
+    let user = aerie_store::users::get_by_id(pool, &owner.user_id.to_string())
+        .await?
+        .ok_or_else(|| AerieError::NotFound("the owner account".to_owned()))?;
+    Ok(user.username)
+}
+
 async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
     match action {
         LabAction::Add(args) => {
@@ -12275,7 +12791,26 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
             );
             Ok(())
         }
-        LabAction::Restore { name } => {
+        LabAction::Restore {
+            name,
+            label,
+            operator,
+        } => {
+            if let Some(label) = label {
+                let operator = lab_operator(pool, operator.as_deref()).await?;
+                let snapshot =
+                    aerie_store::lab::restore_snapshot(pool, &name, &label, &operator).await?;
+                println!(
+                    "{}\t{}\t{}",
+                    snapshot.label, snapshot.hash, snapshot.baseline_at
+                );
+                println!(
+                    "note: {} is now the recorded baseline of {}; no hypervisor was called and \
+                     nothing on the machine changed",
+                    snapshot.label, name
+                );
+                return Ok(());
+            }
             let changed = aerie_store::lab::set_status(pool, &name, "ready").await?;
             append_audit(
                 pool,
@@ -12288,6 +12823,30 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
             println!(
                 "{name}\t{}",
                 if changed { "ready" } else { "already ready" }
+            );
+            Ok(())
+        }
+        LabAction::Snapshot {
+            name,
+            label,
+            hash,
+            operator,
+        } => {
+            let operator = lab_operator(pool, operator.as_deref()).await?;
+            let id = aerie_store::lab::record_snapshot(
+                pool,
+                &aerie_store::lab::NewSnapshot {
+                    resource: &name,
+                    label: &label,
+                    hash: &hash,
+                    operator: &operator,
+                },
+            )
+            .await?;
+            println!("{id}");
+            println!(
+                "note: {} records {label} for {name}; it took no snapshot and called no hypervisor",
+                hash.trim()
             );
             Ok(())
         }
@@ -14299,6 +14858,48 @@ async fn run_message(pool: &sqlx::AnyPool, action: MessageAction, user_id: &str)
                 }
             }
         }
+        MessageAction::Grant {
+            from_squad,
+            to_squad,
+        } => {
+            let grant =
+                aerie_store::mailbox_grants::create(pool, &from_squad, &to_squad, user_id).await?;
+            println!(
+                "{}\t{} -> {}\t{}",
+                grant.id, grant.from_squad_name, grant.to_squad_name, grant.state
+            );
+            Ok(())
+        }
+        MessageAction::Revoke {
+            from_squad,
+            to_squad,
+        } => {
+            let grant =
+                aerie_store::mailbox_grants::revoke(pool, &from_squad, &to_squad, user_id).await?;
+            println!(
+                "{}\t{} -> {}\t{}",
+                grant.id, grant.from_squad_name, grant.to_squad_name, grant.state
+            );
+            Ok(())
+        }
+        MessageAction::Grants { squad } => {
+            let grants = aerie_store::mailbox_grants::list(pool, squad.as_deref()).await?;
+            if grants.is_empty() {
+                println!("no squad message grants");
+            }
+            for grant in grants {
+                println!(
+                    "{}\t{}\t{} -> {}\tby {}\tcreated {}",
+                    grant.id,
+                    grant.state,
+                    grant.from_squad_name,
+                    grant.to_squad_name,
+                    grant.created_by,
+                    grant.created_at
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -15881,6 +16482,62 @@ mod tests {
         vec!["/usr/bin/touch".to_owned(), "/tmp/probe".to_owned()]
     }
 
+    #[test]
+    fn message_grant_actions_take_the_two_squads_and_a_list_may_name_one() {
+        let grant = Cli::try_parse_from([
+            "aerie-hub",
+            "message",
+            "grant",
+            "--from-squad",
+            "alpha",
+            "--to-squad",
+            "beta",
+        ])
+        .unwrap();
+        match grant.command {
+            Command::Message {
+                action:
+                    MessageAction::Grant {
+                        from_squad,
+                        to_squad,
+                    },
+            } => {
+                assert_eq!(from_squad, "alpha");
+                assert_eq!(to_squad, "beta");
+            }
+            other => panic!("expected a grant, got {other:?}"),
+        }
+        let revoke = Cli::try_parse_from([
+            "aerie-hub",
+            "message",
+            "revoke",
+            "--from-squad",
+            "alpha",
+            "--to-squad",
+            "beta",
+        ])
+        .unwrap();
+        assert!(matches!(
+            revoke.command,
+            Command::Message {
+                action: MessageAction::Revoke { .. }
+            }
+        ));
+        let grants =
+            Cli::try_parse_from(["aerie-hub", "message", "grants", "--squad", "alpha"]).unwrap();
+        match grants.command {
+            Command::Message {
+                action: MessageAction::Grants { squad },
+            } => assert_eq!(squad.as_deref(), Some("alpha")),
+            other => panic!("expected a list, got {other:?}"),
+        }
+        // Both squads are required: a grant that names one is not a pair.
+        assert!(
+            Cli::try_parse_from(["aerie-hub", "message", "grant", "--from-squad", "alpha"])
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn a_terminal_that_closes_without_an_answer_is_not_a_success() {
         // A refusal, a crash, and a dropped event are the same thing from here. Reporting `Ok`
@@ -15936,6 +16593,82 @@ mod tests {
             "the refusal was lost: {}",
             error.message()
         );
+    }
+
+    #[test]
+    fn the_bot_budget_and_scope_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "bot",
+            "budget",
+            "Builder",
+            "--daily-tokens",
+            "5000",
+            "--monthly-cost-micros",
+            "250000",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Bot {
+                action:
+                    BotAction::Budget {
+                        name,
+                        daily_tokens,
+                        monthly_cost_micros,
+                    },
+            } => {
+                assert_eq!(name, "Builder");
+                assert_eq!(daily_tokens, 5_000);
+                assert_eq!(monthly_cost_micros, 250_000);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // The budget's defaults are zero, which is the store's word for no cap.
+        let cli = Cli::try_parse_from(["aerie-hub", "bot", "budget", "Builder"]).unwrap();
+        match cli.command {
+            Command::Bot {
+                action:
+                    BotAction::Budget {
+                        daily_tokens,
+                        monthly_cost_micros,
+                        ..
+                    },
+            } => {
+                assert_eq!(daily_tokens, 0);
+                assert_eq!(monthly_cost_micros, 0);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `--project` repeats, and no `--project` is the empty list that clears the scope.
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "bot",
+            "scope",
+            "Builder",
+            "--project",
+            "Work",
+            "--project",
+            "Personal",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Bot {
+                action: BotAction::Scope { name, project },
+            } => {
+                assert_eq!(name, "Builder");
+                assert_eq!(project, vec!["Work".to_owned(), "Personal".to_owned()]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["aerie-hub", "bot", "scope", "Builder"]).unwrap();
+        match cli.command {
+            Command::Bot {
+                action: BotAction::Scope { project, .. },
+            } => assert!(project.is_empty()),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

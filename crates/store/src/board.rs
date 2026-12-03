@@ -118,6 +118,11 @@ pub struct Task {
     /// The pack task type the task declares, or empty. The template is resolved when it is read, so
     /// this row holds the declaration and not a copy of the rule.
     pub task_type: String,
+    /// The role the task needs, or empty when any squad member may take it (ADR 0053).
+    ///
+    /// The role is a label and never a grant. It is read only to decide who is eligible for the
+    /// work, by a person assigning it or by the supervisor's loop.
+    pub required_role: String,
 }
 
 /// One reassignment event.
@@ -142,7 +147,7 @@ pub struct Reassignment {
 /// The columns a [`Task`] is built from, with the names joined in.
 const TASK_COLUMNS: &str = "t.id, t.board_id, t.title, t.description, t.owner, t.state, t.priority, \
      t.evidence, t.blocker, t.unblock_owner, t.needs_verification, t.verified_by, t.created_at, \
-     t.updated_at, t.task_type, COALESCE(owner_bot.name, '') AS owner_name, \
+     t.updated_at, t.task_type, t.required_role, COALESCE(owner_bot.name, '') AS owner_name, \
      COALESCE(unblock_bot.name, '') AS unblock_owner_name, \
      COALESCE(verified_bot.name, '') AS verified_by_name";
 
@@ -378,6 +383,27 @@ pub async fn add_task_typed(
     priority: &str,
     task_type: &str,
 ) -> Result<String> {
+    add_task_with_role(pool, board, title, description, priority, task_type, "").await
+}
+
+/// Puts one task on a board, declaring the task type and the role it needs.
+///
+/// The role is stored in its canonical spelling ([`crate::bots::parse_role`]), and an empty role is
+/// a task any squad member may take. A role grants nothing: it is read only to choose an assignee
+/// (ADR 0053).
+///
+/// # Errors
+///
+/// The same as [`add_task_typed`], plus a role that is not one of [`crate::bots::ROLES`].
+pub async fn add_task_with_role(
+    pool: &AnyPool,
+    board: &str,
+    title: &str,
+    description: &str,
+    priority: &str,
+    task_type: &str,
+    required_role: &str,
+) -> Result<String> {
     let title = title.trim();
     if title.is_empty() {
         return Err(AerieError::Invalid("a task needs a title".to_owned()));
@@ -397,6 +423,11 @@ pub async fn add_task_typed(
             "the task type {task_type:?} is not one; use letters, digits, - and _"
         )));
     }
+    let required_role = if required_role.trim().is_empty() {
+        String::new()
+    } else {
+        crate::bots::parse_role(required_role)?.to_owned()
+    };
     let priority = parse_priority(priority)?;
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM boards WHERE id = $1")
         .bind(board.trim())
@@ -412,7 +443,7 @@ pub async fn add_task_typed(
     let now = now_unix();
     sqlx::query(
         "INSERT INTO board_tasks (id, board_id, title, description, state, priority, task_type, \
-         created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
+         required_role, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
     )
     .bind(&id)
     .bind(board.trim())
@@ -421,6 +452,7 @@ pub async fn add_task_typed(
     .bind(OPEN)
     .bind(priority)
     .bind(task_type)
+    .bind(required_role)
     .bind(now)
     .execute(pool)
     .await?;
@@ -969,6 +1001,7 @@ fn row_to_task(row: &sqlx::any::AnyRow) -> Task {
         created_at: row.get::<i64, _>("created_at"),
         updated_at: row.get::<i64, _>("updated_at"),
         task_type: row.get::<String, _>("task_type"),
+        required_role: row.get::<String, _>("required_role"),
     }
 }
 
@@ -1003,6 +1036,47 @@ mod tests {
             .await
             .unwrap();
         crate::bots::resolve(store.pool(), name).await.unwrap().id
+    }
+
+    #[tokio::test]
+    async fn a_task_carries_the_role_it_needs_or_none() {
+        let (store, _squad, board) = setup().await;
+        let typed = add_task_with_role(
+            store.pool(),
+            &board,
+            "Verify the release",
+            "",
+            "normal",
+            "",
+            "verifier",
+        )
+        .await
+        .unwrap();
+        // The alias is stored as the canonical role, so a reader compares one spelling.
+        assert_eq!(
+            get(store.pool(), &typed).await.unwrap().required_role,
+            "reviewer"
+        );
+        let open = add_task(store.pool(), &board, "Sort the logs", "", "normal")
+            .await
+            .unwrap();
+        assert_eq!(get(store.pool(), &open).await.unwrap().required_role, "");
+        let refused = add_task_with_role(
+            store.pool(),
+            &board,
+            "Do the impossible",
+            "",
+            "normal",
+            "",
+            "wizard",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.message().contains("is not a bot role"),
+            "{}",
+            refused.message()
+        );
     }
 
     #[tokio::test]

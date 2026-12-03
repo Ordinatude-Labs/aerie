@@ -18,9 +18,15 @@ yanked = "deny"
 # transitive today; `docs/plan/implementation-plan.md` names each of them with its parent.
 unmaintained = "workspace"
 ignore = [
-    # Timing variability in crypto-bigint 0.5.5, reached through age's default
-    # p256/hpke features. Aerie uses age::x25519 only. See .cargo/audit.toml.
-    "RUSTSEC-2026-0387",
+    # 2026-12-03. chrono and chrono-tz are unmaintained with no patched release. Replacing
+    # them is not a dependency bump: aerie-store's notification rules expose chrono_tz::Tz,
+    # and the hub's cron and scheduler walk local time through chrono's Datelike/Timelike
+    # and chrono_tz's database. Slint also pulls chrono transitively, so it cannot leave the
+    # tree. The risk is accepted, scoped to these two ids, and recorded in
+    # docs/operations/dependency-security-review.md with the exit condition. Remove each
+    # ignore when the upstream crate is revived or the call sites move to jiff.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; no patched release exists and slint still requires it. Accepted 2026-12-03. See docs/operations/dependency-security-review.md." },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained; no patched release exists and aerie-store's timezone type depends on it. Accepted 2026-12-03. See docs/operations/dependency-security-review.md." },
 ]
 
 [licenses]

@@ -3,15 +3,8 @@
 # Run from the repository root: cargo audit
 
 [advisories]
-# RUSTSEC-2026-0387 (crypto-bigint 0.5.5, timing variability).
-#
-# The crate is in every hub binary: age 0.12.1 builds its default features,
-# which include p256 0.13 and hpke, and p256 0.13 uses elliptic-curve 0.13 and
-# crypto-bigint 0.5.5. There is no patched 0.5.x; the fix is crypto-bigint
-# 0.7.6, which needs elliptic-curve 0.14 and so a p256 0.14 that age does not
-# yet accept. Aerie calls only `age::x25519` (see crates/hub/src/secrets.rs):
-# it decrypts with an X25519 identity, so an age file with a p256 or HPKE
-# stanza has no matching identity and is refused before any p256 arithmetic
-# runs. The advisory is therefore linked but unreachable from Aerie's own
-# operations. Remove this ignore when age accepts p256 0.14 or newer.
-ignore = ["RUSTSEC-2026-0387"]
+# RUSTSEC-2026-0543 and RUSTSEC-2026-0555: chrono and chrono-tz are unmaintained.
+# No patched release exists; see deny.toml and
+# docs/operations/dependency-security-review.md for the accepted risk and the exit
+# condition.
+ignore = ["RUSTSEC-2026-0543", "RUSTSEC-2026-0555"]

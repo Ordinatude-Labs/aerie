@@ -50,6 +50,12 @@ pub struct Status {
     pub has_provider: bool,
     /// What the installation calls itself, so a window can introduce it by name.
     pub name: String,
+    /// The usage profiles the first run may offer, in the order it offers them.
+    ///
+    /// An administrator can hide one from the wizard; this is the list that is left. The list is
+    /// empty on an installation whose owner is already written, where the wizard is closed anyway.
+    #[serde(default)]
+    pub profiles: Vec<String>,
 }
 
 /// Returns what the first-run route should say.
@@ -72,6 +78,11 @@ pub async fn status(pool: &AnyPool) -> Result<Status> {
         has_owner,
         has_provider: provider.is_some(),
         name: aerie_store::settings::app_name(pool).await?,
+        profiles: aerie_store::profiles::offered(pool)
+            .await?
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
     })
 }
 
@@ -133,6 +144,23 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
         return Err(AerieError::PolicyDenied(
             "this hub already has an owner; the first-run page is closed".to_owned(),
         ));
+    }
+    // A hidden profile is not an answer the wizard may submit, even if a stale page still draws
+    // it. Custom is always offered, so the refusal names a real alternative.
+    let chosen = if run.profile.trim().is_empty() {
+        aerie_store::profiles::SOLO
+    } else {
+        run.profile.trim()
+    };
+    let chosen = aerie_store::profiles::parse(chosen)?;
+    if !aerie_store::profiles::offered(pool)
+        .await?
+        .contains(&chosen)
+    {
+        return Err(AerieError::Invalid(format!(
+            "the first run does not offer the profile {chosen:?}; choose one this installation \
+             offers, or Custom to set each surface yourself"
+        )));
     }
     let workspace = if run.workspace.trim().is_empty() {
         "Default"
@@ -409,7 +437,11 @@ mod tests {
         assert_eq!(profile.name, aerie_store::profiles::SMALL_TEAM);
         assert!(profile.squads && profile.board);
         let bots = aerie_store::bots::list(store.pool()).await.unwrap();
-        assert_eq!(bots.len(), 2, "the implementer and the verifier");
+        assert_eq!(
+            bots.len(),
+            3,
+            "the coordinator, the implementer, and the verifier"
+        );
         store.close().await;
     }
 
@@ -422,6 +454,32 @@ mod tests {
             .await
             .unwrap_err();
         assert!(refused.message().contains("solo"));
+        assert!(
+            !status(store.pool()).await.unwrap().has_owner,
+            "a refused answer leaves the wizard open"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_hidden_profile_is_refused_before_the_owner_is_written() {
+        let (store, dir) = store().await;
+        aerie_store::profiles::hide(store.pool(), aerie_store::profiles::SMALL_TEAM)
+            .await
+            .unwrap();
+        let offered = status(store.pool()).await.unwrap().profiles;
+        assert!(!offered.iter().any(|name| name == "small_team"));
+        assert!(offered.iter().any(|name| name == "custom"));
+        let mut answer = run(None);
+        answer.profile = "small_team".to_owned();
+        let refused = complete(store.pool(), dir.path(), &answer)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message().contains("does not offer"),
+            "{}",
+            refused.message()
+        );
         assert!(
             !status(store.pool()).await.unwrap().has_owner,
             "a refused answer leaves the wizard open"

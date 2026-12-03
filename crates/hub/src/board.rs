@@ -152,6 +152,7 @@ fn view(
         "needs_verification": task.needs_verification,
         "verified_by": task.verified_by_name,
         "task_type": task.task_type,
+        "required_role": task.required_role,
         "type_title": template.map_or("", |template| template.title.as_str()),
         "required_evidence": template.map_or_else(Vec::new, |template| template.evidence.clone()),
     })
@@ -173,13 +174,14 @@ async fn write(pool: &AnyPool, board: &str, request: &Request) -> Result<()> {
                     "no enabled pack supplies the task type {task_type:?}; enable one or declare no type"
                 )));
             }
-            aerie_store::board::add_task_typed(
+            aerie_store::board::add_task_with_role(
                 pool,
                 board,
                 request.title.as_deref().unwrap_or_default(),
                 request.description.as_deref().unwrap_or_default(),
                 request.priority.as_deref().unwrap_or("normal"),
                 task_type,
+                request.required_role.as_deref().unwrap_or_default(),
             )
             .await?;
         }
@@ -289,6 +291,8 @@ struct Request {
     #[serde(default)]
     task_type: Option<String>,
     #[serde(default)]
+    required_role: Option<String>,
+    #[serde(default)]
     evidence: Option<String>,
     #[serde(default)]
     blocker: Option<String>,
@@ -354,6 +358,7 @@ mod tests {
             description: None,
             priority: None,
             task_type: Some(task_type.to_owned()),
+            required_role: None,
             evidence: None,
             blocker: None,
             unblock_owner: None,
@@ -455,11 +460,14 @@ mod tests {
         let body = json(
             store.pool(),
             &format!("?squad={squad}"),
-            Some(br#"{"action":"add","title":"Sort the logs","priority":"high"}"#),
+            Some(
+                br#"{"action":"add","title":"Sort the logs","priority":"high","required_role":"worker"}"#,
+            ),
         )
         .await;
         assert_eq!(body["tasks"][0]["title"], "Sort the logs");
         assert_eq!(body["tasks"][0]["priority"], "high");
+        assert_eq!(body["tasks"][0]["required_role"], "worker");
         let id = body["tasks"][0]["id"].as_str().unwrap().to_owned();
         let missing = answer(
             store.pool(),

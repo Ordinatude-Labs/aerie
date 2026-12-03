@@ -116,10 +116,16 @@ more than a minute — is late. `--missed-run` decides what happens:
 | --- | --- |
 | `run_once` (default) | The run happens as soon as the hub is back, and the next window counts from then. |
 | `skip` | The window is dropped, `schedule.skipped` records how late it was, and the schedule waits for the next one. |
+| `catch_up` | A routine fires every missed window in order, up to 8; a command schedule treats it as `run_once`. |
 
 `skip` is what a run that must happen at a particular hour needs: a backup that
 starts six hours late is not the backup you asked for. `run_once` is for "it does not
 matter when, as long as it happens".
+
+`catch_up` is a **routine** policy (see [`routines.md`](routines.md)). A command
+schedule accepts the value but fires once, because replaying a command is a
+different decision: it may write, copy, or delete, and the person asked for one run,
+not a backlog.
 
 The grace is one minute. A tick runs every second, so a window a minute old means the
 scheduler was not running.
@@ -127,9 +133,10 @@ scheduler was not running.
 ## Windows that are skipped for other reasons
 
 The next due time is set from the moment the run was attempted, not from the
-previous due time. A hub that was stopped for an hour does not fire twelve catch-up
-runs when it starts: it fires once and waits for the next interval. A `run_once`
-catch-up policy is a later change.
+previous due time. A command schedule that was stopped for an hour does not fire
+twelve catch-up runs when it starts: it fires once and waits for the next interval.
+A routine with `--missed-run catch_up` is the exception, and the scheduler fires its
+owed windows; a command backfill is not built.
 
 ## Failures and the lease
 
@@ -176,7 +183,8 @@ recent attempt.
 - Windows beyond an hour of lateness: the grace is a fixed minute, and a run that
   arrives after a long outage is treated the same as one that arrives after a short
   one.
-- A catch-up policy, and notification of a missed run.
+- A catch-up policy for command schedules. `catch_up` is a routine policy; replaying
+  a command is a different decision. Notification of a missed run is also not built.
 - A pause after three consecutive failures.
 - A scheduler lease, so two hubs on one store cannot both tick. The deployment is
   one hub per store, and the window is spent before the task is dispatched, so a

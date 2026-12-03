@@ -31,7 +31,7 @@ Three columns around a conversation, and nothing to navigate to:
 | Left, **Bots** | The personas. A conversation is held with one, so this is the navigation; the box at the foot of the column adds one |
 | Middle, the **conversation** | Always there. Chat is not a page: it is the thing the window is for. A message sent while a reply is running waits in the hub's queue, and the line under the composer says how many and what the conversation costs in context tokens, red at 90 % of the model's window |
 | Right, **Context** | The selected bot's context in four tabs: **Overview** (its computer and run, plus any squad, board, workspace, or routine surfaces), **Files**, **Secrets**, and **Messages**. Each tab carries a count when it has one. Files is the data directory and what is in it, with sizes, read from this machine. Secrets is every secret that bot may reach, each labelled with the vault it lives in |
-| Top left, **☰** | Settings, with a left navigation: **Providers**, **Models**, **Work**, **Network**, **Teams**, **Security**, **Management**, and **Advanced** |
+| Top left, **☰** | Settings, with a left navigation: **Providers**, **Models**, **Work**, **Network**, **Teams**, **Security**, **Budgets and permissions**, **Management**, and **Advanced** |
 | Footer | Status, as a line: the hub's address, whether it has an owner, where the key lives, and where the data directory is |
 
 The right column and the bot column fold away below 720 logical pixels; the bot list becomes a picker
@@ -40,11 +40,17 @@ in the top bar, and the panels are on the settings page (ADR 0031).
 Settings is the whole body while it is open: a left navigation chooses one section, only that section
 is drawn, and the content column is capped at 780 logical pixels with the section name above the
 scroll and **Back to chat** always available. On a phone the navigation becomes a picker above the
-same content. **Management** holds two independent options, both off by default: the **Manager
-dashboard**, with the cost overlay that follows it, and the **Live broadcast**. The manager is the
-installation's owner in v1, turning either on is audited, and turning the broadcast off revokes the TV
-token. They are drawn from the hub's state and are shown disabled, with one line saying why, until the
-management route is wired.
+same content. **Budgets and permissions** holds a bot selector with its daily token cap, monthly
+micro-unit cap, project allowlist, and tool allowlist, a squad selector with the squad's pool, and
+the current spend beside each. Zero means no cap and an empty list means every project or every tool
+the bot was offered; that sentence sits under the controls rather than in a manual. The tool picker
+lists the catalogue's own names, so a person adds a tool the hub actually offers instead of guessing
+at a spelling. Every save is a loopback write to `GET/POST /window/limits`, and the page redraws from
+the board the store returns. **Management** holds two independent options, both off by default: the
+**Manager dashboard**, with the cost overlay that follows it, and the **Live broadcast**. The manager
+is the installation's owner in v1, turning either on is audited, and turning the broadcast off revokes
+the TV token. They are drawn from the hub's state and are shown disabled, with one line saying why,
+until the management route is wired.
 
 ## The composer
 
@@ -107,6 +113,20 @@ A choice is a radio, not a shade of grey: the selected card carries a check and 
 models step names what is missing when the provider is incomplete, and offers **Continue without a
 model** beside the fields; skipping is never the only way forward.
 
+**The quick path.** On the network or team step, **Use local defaults** records both optional steps
+as "not now" and goes straight to the summary. It is the one action a single-user install on one
+machine needs; the name, owner, and model steps keep their own validation, so the summary is still
+only reachable when those answers are usable. A hub with no model provider is a real deployment: it
+serves the interface and the webhooks, and every model request says it has none.
+
+**Small team is supervised.** Small team creates a Coordinator, an Implementer, and a Verifier, and
+names the Coordinator the squad's supervisor. Release squad names a Supervisor with the coordinator
+role. The summary says who supervises the chosen squad and whether a budget exists; a fresh
+installation has no budget, so it says so and the bots run uncapped until one is set.
+
+**The glossary.** Settings → Work carries a compact **Glossary** card in plain language, and the
+full page is [glossary.md](glossary.md).
+
 **Nothing needs the internet.** Every network step can be skipped, and a skipped step is recorded as
 "not now" rather than left blank, so Settings says what is missing and how to do it later.
 
@@ -167,6 +187,33 @@ A refusal comes back as a sentence and changes nothing. The rules are the first 
 key. The key check covers the key that would be *left* by the save as well as the one typed, which is
 why moving a keyless provider to a remote endpoint is refused rather than stored and failing later.
 
+### The provider key pool
+
+A provider can hold more than one credential. The **Key pool** card on the provider page opens a
+**Manage keys** drawer for the provider selected in the form:
+
+- The card says **No pool yet** (requests use the provider key above) or **Pool in use** (the
+  provider key above is ignored while a healthy pool key exists), and names the key the router would
+  choose next.
+- Each key row has a label, a status — **healthy**, **disabled**, **quarantined**, **daily cap**, or
+  **monthly cap** — today's calls and tokens, this month's cost, and its caps and rolling request
+  rate. **Details** shows the last error, when a quarantine ends, and the per-model split.
+- **Add a key** takes a label, the credential, and optional daily token and monthly dollar caps.
+  **0** or blank is no cap. The credential is sealed with the installation's master key before the
+  row is written and is never returned to the window: there is no reveal or copy action.
+- **Test** asks the provider for its model list and falls back to one one-token completion when the
+  endpoint has no list route. A 401, 403, or 429 quarantines the key.
+- **Disable**, **Enable**, **Pause** (with an optional reason), **Clear** on a quarantined key, and
+  **Remove** act on one key. Removing a key keeps its usage history; removing the last key returns
+  the provider to its own credential.
+- **Save caps** and **Save rate** edit a key in place.
+
+The drawer is loopback only (`GET`/`POST /providers/keys`), like the provider form. Every write is
+audited as a `provider.key.*` row naming the provider, the key's label or identifier, and the action,
+never the value. A non-empty pool whose every key is disabled, quarantined, or over a cap refuses the
+call with a sentence; it does not quietly fall back to the provider key above. The full design is in
+[the key-pool notes](../features/key-pool.md).
+
 ### If the window cannot reach the hub
 
 The status line at the foot of the window says so, and the hub's address is on Settings. A hub that
@@ -194,7 +241,33 @@ aerie-hub bot add Reviewer --model big-model --instructions "Be terse."
 aerie-hub bot update Reviewer --instructions "Be brief and concrete."
 aerie-hub bot rename Reviewer Critic
 aerie-hub bot enable Critic --enabled false
+aerie-hub bot budget Critic --daily-tokens 200000 --monthly-cost-micros 5000000
+aerie-hub bot scope Critic --project Work --project Personal
 ```
+
+A **budget** is a cap on what the bot may spend: tokens in one UTC day and millionths of a dollar
+in one UTC month. Zero means no cap, and the turn that crosses a cap is the last one — the next turn
+is refused before the model is asked, with the cap and the spend in the sentence. A **scope** narrows
+the bot to the projects it may work on. No `--project` clears the scope, which allows every project;
+a narrowed bot refuses a turn attributed to another project, or to none at all. Both are written
+from the command line or from **Settings → Budgets and permissions**, and audited as
+`bot.budget_changed` and `bot.scope_changed`. The same section shows what the bot has spent today and
+this month, and each write redraws from the board the store returned rather than from the form.
+
+The **squad pool** is the budget the supervisor holds and allocates from:
+
+```
+aerie-hub bot squad-budget Team --daily-tokens 800000 --monthly-cost-micros 20000000
+aerie-hub bot tools Critic --tool read_messages --tool board_list
+```
+
+The pool is checked across every bot in the squad, so per-bot budgets are allocations underneath it
+and cannot add up past it. `bot tools` is a narrowing allowlist: no `--tool` means every tool the bot
+already had, and a listed set refuses any other tool before the executor or the gate sees it. Neither
+ever grants more than the bot already had; a role still grants nothing. The squad cap and the tool
+list are also in **Settings → Budgets and permissions**. The whole route is loopback only, the read is
+a `limits.read` audit row, and each change is audited as `squad.budget_changed` or
+`bot.tools_changed`.
 
 The first read creates the installation's own assistant, `Aerie`, so a fresh installation has
 something to talk to. Each bot keeps its own conversation in the window: switching to look at another

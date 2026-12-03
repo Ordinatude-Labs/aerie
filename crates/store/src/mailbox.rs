@@ -9,11 +9,20 @@
 //! - **Human relay**: the window composes a message as [`Origin::Human`], and the hub — never the
 //!   caller — stamps the origin. The text is stored exactly as it was typed.
 //!
-//! **There is no squad and no role.** Squads do not exist in this build ([ADR 0028]), so a broadcast
-//! to a role, group, or squad is not implemented, not queued, and not pretended: [`send`] takes one
-//! recipient, and a name with no bot behind it is refused by the tool that calls it. `Visibility`
-//! still carries `squad` because the envelope is §7.26's and the value is recorded for the day
-//! squads exist; recording it is not routing to one.
+//! **A recipient is one mailbox.** [`send`] takes one recipient, and [`broadcast`] writes one row
+//! per recipient. The tool resolves a role or a group to the names it reaches; [`crate::mailbox_groups`]
+//! owns the group's squad scope, and a name with no bot behind it is refused before this module
+//! stores anything. [`Visibility`] still carries `squad` because the envelope is §7.26's; recording
+//! it is not routing to one.
+//!
+//! # A thread that loops or floods is stopped
+//!
+//! §7.26's limits are enforced here, before a row is written: a reply is one hop deeper than its
+//! parent and a thread stops at [`MAX_HOPS`]; an identical reply inside [`LOOP_WINDOW_SECS`] is a
+//! loop; a thread stops at [`MAX_PER_THREAD_PER_HOUR`] in an hour; and a mailbox stops at
+//! [`MAX_INBOX_DEPTH`] undelivered messages. Each refusal is a sentence and one [`LIMIT_ACTION`]
+//! audit row that names the thread and the limit and never the body. [`retain`] is §7.26's
+//! retention: ordinary traffic leaves after 90 days and an escalated decision after a year.
 //!
 //! # The message identifier is the identity
 //!
@@ -42,6 +51,7 @@
 //! identifier — one per line. There is no column for bytes.
 
 use aerie_core::{AerieError, Redactor, Result, now_unix};
+use serde_json::json;
 use sqlx::{AnyPool, Row};
 
 /// The largest body a message may carry, in bytes.
@@ -49,6 +59,30 @@ use sqlx::{AnyPool, Row};
 /// A message is an instruction, not a file. What does not fit belongs in the workspace, and the
 /// message carries its path.
 pub const MAX_BODY_BYTES: usize = 8 * 1024;
+
+/// The longest `message_id`, in characters. A broadcast appends its position to the sender's base.
+pub const MAX_ID: usize = 128;
+
+/// How many replies deep one thread may go before routing stops (§7.26's default).
+pub const MAX_HOPS: i64 = 6;
+
+/// The most messages one thread may hold in an hour.
+pub const MAX_PER_THREAD_PER_HOUR: i64 = 60;
+
+/// The most undelivered messages one recipient's mailbox may hold.
+pub const MAX_INBOX_DEPTH: i64 = 500;
+
+/// How long an identical reply is treated as a loop rather than a second thought, in seconds.
+pub const LOOP_WINDOW_SECS: i64 = 120;
+
+/// How long an ordinary message is kept, in seconds (90 days).
+pub const RETENTION_SECS: i64 = 90 * 24 * 60 * 60;
+
+/// How long an escalated decision is kept, in seconds (one year).
+pub const ESCALATION_RETENTION_SECS: i64 = 365 * 24 * 60 * 60;
+
+/// The action an audit row names when a routing limit stopped a message.
+pub const LIMIT_ACTION: &str = "mailbox.limit";
 
 /// The recipient name that means the person in front of this hub.
 pub const HUMAN: &str = "human";
@@ -58,7 +92,8 @@ pub const HUMAN: &str = "human";
 /// A column added to the row and forgotten in one read did not fail to compile in `bots`; it panicked
 /// with `ColumnNotFound` the first time that read ran. One constant, used by every statement.
 pub const COLUMNS: &str = "message_id, thread_id, sender, recipient, kind, priority, reply_to, \
-     correlation_id, origin, deadline, ttl, visibility, body, attachments, created_at, expires_at";
+     correlation_id, origin, deadline, ttl, visibility, body, attachments, created_at, expires_at, \
+     hops, via, grant_id";
 
 /// What a message asks of its recipient.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,8 +184,8 @@ impl Priority {
 
 /// Who may see a message.
 ///
-/// `squad` is recorded and not routed: squads do not exist in this build (ADR 0028). A read is by
-/// recipient, so no value of this field widens who can see a row.
+/// `squad` is recorded and not routed: a read is by recipient, so no value of this field widens who
+/// can see a row. Squads exist, but a message is one recipient and not a squad broadcast.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Visibility {
     /// The sender and the recipient.
@@ -256,6 +291,12 @@ pub struct Message {
     pub created_at: i64,
     /// `created_at + ttl`, or `None` when it does not expire.
     pub expires_at: Option<i64>,
+    /// How many replies deep it is: 0 starts a thread, and a reply is its parent's plus one.
+    pub hops: i64,
+    /// The supervisor the hub relayed it through, or empty for a direct message.
+    pub via: String,
+    /// The squad grant this message was sent under, or empty inside one squad.
+    pub grant_id: String,
 }
 
 impl Message {
@@ -297,6 +338,10 @@ pub struct New<'a> {
     pub body: &'a str,
     /// References, and never content.
     pub attachments: &'a [String],
+    /// The supervisor the hub relayed it through, or empty for a direct message.
+    pub via: &'a str,
+    /// The squad grant this message crosses under, or empty inside one squad.
+    pub grant_id: &'a str,
 }
 
 /// Refuses a body that is too large or that carries a secret shape.
@@ -344,7 +389,7 @@ fn validate(new: &New<'_>) -> Result<()> {
             "a message needs a message_id; it is the idempotency key".to_owned(),
         ));
     }
-    if new.message_id.chars().count() > 128 {
+    if new.message_id.chars().count() > MAX_ID {
         return Err(AerieError::Invalid(
             "a message_id is at most 128 characters".to_owned(),
         ));
@@ -366,6 +411,8 @@ fn validate(new: &New<'_>) -> Result<()> {
         ("thread_id", new.thread_id),
         ("from", new.from),
         ("to", new.to),
+        ("via", new.via),
+        ("grant_id", new.grant_id),
     ] {
         if value.chars().any(char::is_control) {
             return Err(AerieError::Invalid(format!(
@@ -424,6 +471,33 @@ fn validate(new: &New<'_>) -> Result<()> {
     validate_body(new.body)
 }
 
+/// The squad a sender or recipient belongs to, or `None` for a name with no bot behind it.
+///
+/// A test message names a party that is not a bot; that is the solo case and not an error. The
+/// cross-squad question is only asked when both parties are bots with a squad.
+async fn bot_squad(pool: &AnyPool, name: &str) -> Result<Option<String>> {
+    let squad: Option<Option<String>> =
+        sqlx::query_scalar("SELECT squad_id FROM bots WHERE name = $1 OR id = $1")
+            .bind(name.trim())
+            .fetch_optional(pool)
+            .await?;
+    Ok(squad.flatten().filter(|squad| !squad.is_empty()))
+}
+
+/// The two squads when a message crosses between them, or `None` inside one squad.
+async fn crossing(pool: &AnyPool, new: &New<'_>) -> Result<Option<(String, String)>> {
+    let Some(from_squad) = bot_squad(pool, new.from).await? else {
+        return Ok(None);
+    };
+    let Some(to_squad) = bot_squad(pool, new.to).await? else {
+        return Ok(None);
+    };
+    if from_squad == to_squad {
+        return Ok(None);
+    }
+    Ok(Some((from_squad, to_squad)))
+}
+
 /// Stores one message and returns it.
 ///
 /// Repeating the call with the same `message_id` returns the message that is already there, so the
@@ -440,14 +514,135 @@ pub async fn send(pool: &AnyPool, new: &New<'_>) -> Result<Message> {
     if let Some(existing) = fetch(pool, new.message_id).await? {
         return same_message(&existing, new);
     }
+    // A message that crosses from one squad to another needs a live grant for that ordered pair.
+    // The grant is checked here as well as in the tool so a second caller cannot reach the store
+    // and skip the permission. Inside one squad, to the person, and a relay have no crossing.
+    let crossing = crossing(pool, new).await?;
+    if let Some((from_squad, to_squad)) = &crossing {
+        let grant_id = new.grant_id.trim();
+        if grant_id.is_empty() {
+            return Err(AerieError::PolicyDenied(format!(
+                "{} is in another squad; a message between squads needs a live grant from squad \
+                 {:?} to squad {:?}, made by an owner with `aerie-hub message grant`",
+                new.to, from_squad, to_squad
+            )));
+        }
+        let live = crate::mailbox_grants::live(pool, from_squad, to_squad).await?;
+        if !matches!(live, Some(grant) if grant.id == grant_id) {
+            return Err(AerieError::PolicyDenied(format!(
+                "the grant {grant_id:?} is not live for messages from squad {from_squad:?} to \
+                 squad {to_squad:?}; an owner makes a grant with `aerie-hub message grant`"
+            )));
+        }
+    }
     let now = now_unix();
+    // A reply is one hop deeper than the message it answers. A parent the store no longer holds
+    // (pruned by retention) leaves the new row at zero rather than refusing a reply to history.
+    let parent = match new.reply_to {
+        Some(id) => fetch(pool, id).await?,
+        None => None,
+    };
+    let hops = parent
+        .as_ref()
+        .map_or(0, |parent| parent.hops.saturating_add(1));
+    if hops > MAX_HOPS {
+        return refuse_limit(
+            pool,
+            "hops",
+            new,
+            hops,
+            format!(
+                "this message would be hop {hops} of a thread that stops at {MAX_HOPS}; routing \
+                 stopped and the person is told. Continue the work in a new thread or ask the \
+                 person to decide."
+            ),
+        )
+        .await;
+    }
+    // An identical reply inside the dedupe window is a reply loop: the same words going back to
+    // the same bot. A different answer, or the same words after the window, is a new message.
+    if new.reply_to.is_some() {
+        let repeats: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mailbox_messages \
+             WHERE thread_id = $1 AND sender = $2 AND recipient = $3 AND body = $4 \
+               AND reply_to IS NOT NULL AND created_at >= $5",
+        )
+        .bind(new.thread_id)
+        .bind(new.from)
+        .bind(new.to)
+        .bind(new.body)
+        .bind(now.saturating_sub(LOOP_WINDOW_SECS))
+        .fetch_one(pool)
+        .await?;
+        if repeats > 0 {
+            return refuse_limit(
+                pool,
+                "loop",
+                new,
+                hops,
+                format!(
+                    "the same reply is already in this thread within {LOOP_WINDOW_SECS} seconds; \
+                     that is a loop, and routing stopped. Ask the person to break the tie."
+                ),
+            )
+            .await;
+        }
+    }
+    // A thread is a conversation, not a channel a bot can flood. The count includes expired rows
+    // because they are still part of the hour the thread spent.
+    let in_thread: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mailbox_messages WHERE thread_id = $1 AND created_at >= $2",
+    )
+    .bind(new.thread_id)
+    .bind(now.saturating_sub(3_600))
+    .fetch_one(pool)
+    .await?;
+    if in_thread >= MAX_PER_THREAD_PER_HOUR {
+        return refuse_limit(
+            pool,
+            "rate",
+            new,
+            hops,
+            format!(
+                "this thread already holds {in_thread} messages in the last hour and stops at \
+                 {MAX_PER_THREAD_PER_HOUR}; routing stopped and the person is told."
+            ),
+        )
+        .await;
+    }
+    // A mailbox nobody reads must not become an unbounded queue. Expired messages do not count
+    // because a read will not deliver them.
+    let waiting: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mailbox_messages WHERE recipient = $1 \
+           AND (expires_at IS NULL OR expires_at > $2)",
+    )
+    .bind(new.to)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    if waiting >= MAX_INBOX_DEPTH {
+        return refuse_limit(
+            pool,
+            "inbox",
+            new,
+            hops,
+            format!(
+                "{} has {waiting} messages waiting and a mailbox holds {MAX_INBOX_DEPTH}; routing \
+                 stopped and the person is told.",
+                new.to
+            ),
+        )
+        .await;
+    }
     let expires_at = new.ttl.map(|ttl| now.saturating_add(ttl));
     let attachments = new.attachments.join("\n");
     let insert = sqlx::query(
         "INSERT INTO mailbox_messages \
          (message_id, thread_id, sender, recipient, kind, priority, reply_to, correlation_id, \
-          origin, deadline, ttl, visibility, body, attachments, created_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+          origin, deadline, ttl, visibility, body, attachments, created_at, expires_at, hops, via, \
+          grant_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+                 $19)",
     )
     .bind(new.message_id)
     .bind(new.thread_id)
@@ -465,6 +660,9 @@ pub async fn send(pool: &AnyPool, new: &New<'_>) -> Result<Message> {
     .bind(&attachments)
     .bind(now)
     .bind(expires_at)
+    .bind(hops)
+    .bind(new.via)
+    .bind(new.grant_id.trim())
     .execute(pool)
     .await;
     if let Err(error) = insert {
@@ -476,9 +674,148 @@ pub async fn send(pool: &AnyPool, new: &New<'_>) -> Result<Message> {
         }
         return Err(error.into());
     }
-    fetch(pool, new.message_id).await?.ok_or_else(|| {
+    let written = fetch(pool, new.message_id).await?.ok_or_else(|| {
         AerieError::Storage("the message was written and could not be read".to_owned())
-    })
+    })?;
+    // The row keeps the grant; the audit names the pair as it was at the moment the message crossed
+    // so a person reading the chain does not have to reconstruct it from a grant that may have been
+    // revoked since. It names no body.
+    if let Some((from_squad, to_squad)) = &crossing {
+        crate::append_audit(
+            pool,
+            None,
+            None,
+            crate::mailbox_grants::CROSS_SQUAD_ACTION,
+            &json!({
+                "message": new.message_id,
+                "thread": new.thread_id,
+                "from": new.from,
+                "to": new.to,
+                "from_squad": from_squad,
+                "to_squad": to_squad,
+                "grant": new.grant_id.trim(),
+            }),
+        )
+        .await?;
+    }
+    Ok(written)
+}
+
+/// Stores one message for each recipient and returns them, in order.
+///
+/// This is §7.26's **broadcast**: one sender's message to several bots, each with its own row so each
+/// mailbox is still read by recipient and an unread recipient's copy waits for it. The rows share
+/// the thread and the body, and their identifiers are the sender's base identifier followed by `~1`,
+/// `~2`, and so on in the recipients' order. A retry with the same base therefore re-addresses the
+/// same rows rather than writing a second broadcast.
+///
+/// Limits apply per row: the thread rate and every mailbox is checked by [`send`]. A refusal part way
+/// through leaves the rows already written, and the same retry completes the rest; the alternative,
+/// one transaction, would also mean one answer for a mailbox that is full, which hides whose copy is
+/// missing.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for no recipients, a repeated recipient, the sender among them,
+/// or a derived identifier that would be longer than [`MAX_ID`]; and whatever [`send`] refuses.
+pub async fn broadcast(
+    pool: &AnyPool,
+    base: &New<'_>,
+    recipients: &[String],
+) -> Result<Vec<Message>> {
+    validate(base)?;
+    if recipients.is_empty() {
+        return Err(AerieError::Invalid(
+            "a broadcast needs at least one recipient".to_owned(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for recipient in recipients {
+        if recipient.trim().is_empty() {
+            return Err(AerieError::Invalid(
+                "a broadcast recipient is empty".to_owned(),
+            ));
+        }
+        if recipient == base.from {
+            return Err(AerieError::Invalid(
+                "a broadcast cannot include its own sender".to_owned(),
+            ));
+        }
+        if !seen.insert(recipient.as_str()) {
+            return Err(AerieError::Invalid(format!(
+                "{recipient:?} is named twice in one broadcast"
+            )));
+        }
+    }
+    let last = if recipients.len() > 1 {
+        format!("{}~{}", base.message_id, recipients.len() - 1)
+    } else {
+        base.message_id.to_owned()
+    };
+    if last.chars().count() > MAX_ID {
+        return Err(AerieError::Invalid(format!(
+            "a broadcast message_id is at most {} characters, because each copy appends its \
+             position to it",
+            MAX_ID.saturating_sub(4)
+        )));
+    }
+    let mut sent = Vec::with_capacity(recipients.len());
+    for (index, recipient) in recipients.iter().enumerate() {
+        let id = if index == 0 {
+            base.message_id.to_owned()
+        } else {
+            format!("{}~{}", base.message_id, index)
+        };
+        let new = New {
+            message_id: &id,
+            thread_id: base.thread_id,
+            from: base.from,
+            to: recipient,
+            kind: base.kind,
+            priority: base.priority,
+            reply_to: base.reply_to,
+            correlation_id: base.correlation_id,
+            origin: base.origin,
+            deadline: base.deadline,
+            ttl: base.ttl,
+            visibility: base.visibility,
+            body: base.body,
+            attachments: base.attachments,
+            via: base.via,
+            grant_id: base.grant_id,
+        };
+        sent.push(send(pool, &new).await?);
+    }
+    Ok(sent)
+}
+
+/// Refuses a message that would pass a routing limit, and records why.
+///
+/// The audit row is the alert: it names the thread, the two parties, the limit, and the hop count,
+/// and never the body. A notification rule reading the chain can deliver it to the person, and a
+/// person reading the chain later can see which thread was stopped and why.
+async fn refuse_limit(
+    pool: &AnyPool,
+    reason: &str,
+    new: &New<'_>,
+    hops: i64,
+    sentence: String,
+) -> Result<Message> {
+    crate::append_audit(
+        pool,
+        None,
+        None,
+        LIMIT_ACTION,
+        &json!({
+            "reason": reason,
+            "thread": new.thread_id,
+            "from": new.from,
+            "to": new.to,
+            "hops": hops,
+        }),
+    )
+    .await?;
+    Err(AerieError::PolicyDenied(sentence))
 }
 
 /// Returns the existing row when a repeated send is the same message.
@@ -490,6 +827,8 @@ fn same_message(existing: &Message, new: &New<'_>) -> Result<Message> {
         && existing.priority == new.priority
         && existing.visibility == new.visibility
         && existing.origin.as_str() == new.origin.as_str()
+        && existing.via == new.via
+        && existing.grant_id == new.grant_id.trim()
         && existing.body == new.body
         && existing.attachments == new.attachments;
     if same {
@@ -632,6 +971,32 @@ pub async fn expire(pool: &AnyPool, before: i64) -> Result<u64> {
     Ok(gone)
 }
 
+/// Deletes messages past their retention age and returns how many went.
+///
+/// §7.26 keeps ordinary traffic for 90 days and an escalated decision for a year. The age is counted
+/// from `created_at`, not from a ttl: a message with no ttl still leaves the store eventually, which
+/// the ttl prune alone never did. A thread whose early rows are gone keeps its later ones; retention
+/// is a bound on history, not a delete of a conversation that is still running.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the delete fails.
+pub async fn retain(pool: &AnyPool, now: i64) -> Result<u64> {
+    let ordinary = now.saturating_sub(RETENTION_SECS);
+    let escalated = now.saturating_sub(ESCALATION_RETENTION_SECS);
+    let gone = sqlx::query(
+        "DELETE FROM mailbox_messages \
+         WHERE (kind <> 'escalation' AND created_at <= $1) \
+            OR (kind = 'escalation' AND created_at <= $2)",
+    )
+    .bind(ordinary)
+    .bind(escalated)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(gone)
+}
+
 /// Builds one message from a row.
 fn from_row(row: &sqlx::any::AnyRow) -> Result<Message> {
     let attachments: String = row.try_get("attachments")?;
@@ -656,6 +1021,9 @@ fn from_row(row: &sqlx::any::AnyRow) -> Result<Message> {
             .collect(),
         created_at: row.try_get("created_at")?,
         expires_at: row.try_get("expires_at")?,
+        hops: row.try_get("hops")?,
+        via: row.try_get("via")?,
+        grant_id: row.try_get("grant_id")?,
     })
 }
 
@@ -679,7 +1047,189 @@ mod tests {
             visibility: "private",
             body,
             attachments: &[],
+            via: "",
+            grant_id: "",
         }
+    }
+
+    #[tokio::test]
+    async fn a_reply_chain_stops_after_six_hops() {
+        let store = crate::Store::open_memory().await.unwrap();
+        send(store.pool(), &message("m0", "Builder", "start"))
+            .await
+            .unwrap();
+        let mut parent = "m0".to_owned();
+        for hop in 1..=MAX_HOPS {
+            let id = format!("m{hop}");
+            let body = format!("step {hop}");
+            let mut reply = message(&id, "Aerie", &body);
+            reply.from = "Builder";
+            reply.reply_to = Some(&parent);
+            let row = send(store.pool(), &reply).await.unwrap();
+            assert_eq!(row.hops, hop);
+            parent = id;
+        }
+        let too_deep = "m7".to_owned();
+        let mut reply = message(&too_deep, "Aerie", "step 7");
+        reply.from = "Builder";
+        reply.reply_to = Some(&parent);
+        let refused = send(store.pool(), &reply).await.unwrap_err();
+        assert!(
+            refused.message().contains("hop 7"),
+            "the sentence names the hop: {}",
+            refused.message()
+        );
+        assert!(fetch(store.pool(), "m7").await.unwrap().is_none());
+        // The limit is in the audit chain, so a notification rule can reach the person.
+        let limits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = $1")
+            .bind(LIMIT_ACTION)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(limits, 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_same_reply_inside_the_window_is_a_loop() {
+        let store = crate::Store::open_memory().await.unwrap();
+        send(store.pool(), &message("m0", "Builder", "please build"))
+            .await
+            .unwrap();
+        let mut first = message("m1", "Aerie", "already built");
+        first.from = "Builder";
+        first.reply_to = Some("m0");
+        send(store.pool(), &first).await.unwrap();
+        let mut again = message("m2", "Aerie", "already built");
+        again.from = "Builder";
+        again.reply_to = Some("m1");
+        let refused = send(store.pool(), &again).await.unwrap_err();
+        assert!(refused.message().contains("loop"), "{}", refused.message());
+        assert!(fetch(store.pool(), "m2").await.unwrap().is_none());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_thread_stops_at_its_hourly_limit() {
+        let store = crate::Store::open_memory().await.unwrap();
+        for index in 0..MAX_PER_THREAD_PER_HOUR {
+            let id = format!("m{index}");
+            let body = format!("message {index}");
+            send(store.pool(), &message(&id, "Builder", &body))
+                .await
+                .unwrap();
+        }
+        let refused = send(store.pool(), &message("one-too-many", "Builder", "again"))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message().contains("in the last hour"),
+            "{}",
+            refused.message()
+        );
+        assert!(fetch(store.pool(), "one-too-many").await.unwrap().is_none());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_stops_at_its_depth_limit() {
+        let store = crate::Store::open_memory().await.unwrap();
+        for index in 0..MAX_INBOX_DEPTH {
+            let id = format!("m{index}");
+            let thread = format!("t{index}");
+            let body = format!("message {index}");
+            let mut row = message(&id, "Builder", &body);
+            row.thread_id = &thread;
+            send(store.pool(), &row).await.unwrap();
+        }
+        let mut full = message("one-too-many", "Builder", "another");
+        full.thread_id = "t-full";
+        let refused = send(store.pool(), &full).await.unwrap_err();
+        assert!(
+            refused.message().contains("messages waiting"),
+            "{}",
+            refused.message()
+        );
+        assert!(fetch(store.pool(), "one-too-many").await.unwrap().is_none());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_messages_are_kept_ninety_days_and_escalations_a_year() {
+        let store = crate::Store::open_memory().await.unwrap();
+        send(store.pool(), &message("old", "Builder", "an old note"))
+            .await
+            .unwrap();
+        let mut escalation = message("escalated", "human", "a decision");
+        escalation.kind = "escalation";
+        send(store.pool(), &escalation).await.unwrap();
+        let mut ancient = message("ancient", "human", "a year ago");
+        ancient.kind = "escalation";
+        send(store.pool(), &ancient).await.unwrap();
+        let now = now_unix();
+        sqlx::query("UPDATE mailbox_messages SET created_at = $1 WHERE message_id = $2")
+            .bind(now - RETENTION_SECS - 1)
+            .bind("old")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mailbox_messages SET created_at = $1 WHERE message_id = $2")
+            .bind(now - RETENTION_SECS - 1)
+            .bind("escalated")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mailbox_messages SET created_at = $1 WHERE message_id = $2")
+            .bind(now - ESCALATION_RETENTION_SECS - 1)
+            .bind("ancient")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(retain(store.pool(), now).await.unwrap(), 2);
+        assert!(fetch(store.pool(), "old").await.unwrap().is_none());
+        assert!(fetch(store.pool(), "ancient").await.unwrap().is_none());
+        assert!(
+            fetch(store.pool(), "escalated").await.unwrap().is_some(),
+            "an escalated decision keeps a year"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_writes_one_row_per_recipient_and_a_retry_is_the_same_rows() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let base = message("m-broadcast", "unused", "please review");
+        let recipients = vec!["Verifier One".to_owned(), "Verifier Two".to_owned()];
+        let sent = broadcast(store.pool(), &base, &recipients).await.unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].message_id, "m-broadcast");
+        assert_eq!(sent[1].message_id, "m-broadcast~1");
+        assert_eq!(sent[0].to, "Verifier One");
+        assert_eq!(sent[1].to, "Verifier Two");
+        assert_eq!(sent[0].thread_id, sent[1].thread_id);
+        assert_eq!(
+            read(store.pool(), "Verifier One", 10).await.unwrap().len(),
+            1
+        );
+        // The same base again re-addresses the same two rows rather than writing two more.
+        let again = broadcast(store.pool(), &base, &recipients).await.unwrap();
+        assert_eq!(again.len(), 2);
+        assert_eq!(
+            read(store.pool(), "Verifier Two", 10).await.unwrap().len(),
+            1
+        );
+
+        let repeated = vec!["Verifier One".to_owned(), "Verifier One".to_owned()];
+        assert!(broadcast(store.pool(), &base, &repeated).await.is_err());
+        assert!(broadcast(store.pool(), &base, &[]).await.is_err());
+        let includes_sender = vec!["Aerie".to_owned()];
+        assert!(
+            broadcast(store.pool(), &base, &includes_sender)
+                .await
+                .is_err(),
+            "a broadcast cannot include its own sender"
+        );
+        store.close().await;
     }
 
     #[tokio::test]

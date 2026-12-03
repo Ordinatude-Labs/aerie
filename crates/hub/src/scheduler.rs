@@ -40,6 +40,23 @@ pub const FAILURES_BEFORE_PAUSE: i64 = 3;
 /// running: the hub was stopped, restarted, or blocked past any reasonable delay.
 pub const MISSED_GRACE_SECS: i64 = 60;
 
+/// How many missed windows a routine with `catch_up` fires in one tick.
+///
+/// A hub that was down for a long time has more missed windows than anyone wants to
+/// run at once. Eight is enough to cover a night or a weekend of an hourly routine,
+/// and small enough that a routine that fires every second cannot turn a restart into
+/// thousands of model calls. The windows past the limit are recorded in one
+/// `routine.catch_up_limited` row and the schedule moves to the next window after now.
+pub const CATCH_UP_LIMIT: usize = 8;
+
+/// The most missed windows a tick counts while it looks for the ones past the limit.
+///
+/// [`CATCH_UP_LIMIT`] bounds what fires; this bounds what the tick walks. A routine
+/// that fires every second, with a hub that was down for a year, must not spend the
+/// tick counting millions of windows. When the scan stops first, the audit row says
+/// `truncated` and names at least how many were skipped.
+const CATCH_UP_SCAN_LIMIT: usize = 10_000;
+
 /// How long the scheduler may run before it logs that it is behind.
 const SLOW_TICK_MS: u128 = 2_000;
 
@@ -210,6 +227,34 @@ pub fn preview(
     Ok(times)
 }
 
+/// Returns the windows a catch-up routine owes: the first [`CATCH_UP_LIMIT`] missed
+/// windows in order, the number skipped past the limit, whether the count stopped at
+/// [`CATCH_UP_SCAN_LIMIT`], and the first window after `now`.
+///
+/// A window is owed when its planned time is at or before `now`; the caller has
+/// already established that the first one is more than [`MISSED_GRACE_SECS`] late.
+/// The next window is computed from the previous one, so an interval keeps its rhythm
+/// and the window and jitter are applied exactly as they are for a single fire.
+fn catch_up_windows(
+    schedule: &aerie_store::schedules::Schedule,
+    now: i64,
+) -> aerie_core::Result<(Vec<i64>, usize, bool, i64)> {
+    let mut planned = Vec::with_capacity(CATCH_UP_LIMIT);
+    let mut skipped = 0usize;
+    let mut cursor = schedule.next_run_at;
+    let mut scanned = 0usize;
+    while cursor <= now && scanned < CATCH_UP_SCAN_LIMIT {
+        if planned.len() < CATCH_UP_LIMIT {
+            planned.push(cursor);
+        } else {
+            skipped += 1;
+        }
+        cursor = next_window(schedule, cursor)?;
+        scanned += 1;
+    }
+    Ok((planned, skipped, cursor <= now, next_window(schedule, now)?))
+}
+
 /// Polls the connector triggers that are due.
 ///
 /// The poller runs on the same tick and under the same lease as the scheduler, so two
@@ -286,7 +331,8 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
         }
         // A window that passed while no tick was running is late. `skip` drops it
         // and waits for the next one; `run_once` fires it now, which is the older
-        // behaviour and still the default.
+        // behaviour and still the default. `catch_up` is handled on the routine path
+        // below, so a command schedule naming it falls through and fires once.
         if schedule.missed_run == "skip" && now - schedule.next_run_at > MISSED_GRACE_SECS {
             let skipped_to = next_window(&schedule, now)?;
             aerie_store::schedules::advance(pool, &schedule.id, now, skipped_to, None).await?;
@@ -356,6 +402,106 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
                     continue;
                 }
             };
+            // A catch-up routine owes every window that passed while no tick ran, not just the
+            // newest. Each window is spent before the assistant is called, so a crash or a second
+            // tick cannot repeat it, and the run key still names the planned time. A command
+            // schedule with this policy is the ordinary `run_once` below: backfilling a command is
+            // a different decision (it may write, copy, or delete), so only a routine catches up.
+            if schedule.missed_run == "catch_up" && now - schedule.next_run_at > MISSED_GRACE_SECS {
+                let (planned, skipped, truncated, next_after_now) =
+                    catch_up_windows(&schedule, now)?;
+                if skipped > 0 {
+                    aerie_store::append_audit(
+                        pool,
+                        Some(&routine.owner),
+                        None,
+                        "routine.catch_up_limited",
+                        &serde_json::json!({
+                            "routine": routine.name,
+                            "routine_id": routine.id,
+                            "planned_at": schedule.next_run_at,
+                            "fired": planned.len(),
+                            "skipped": skipped,
+                            "limit": CATCH_UP_LIMIT,
+                            "truncated": truncated,
+                        }),
+                    )
+                    .await?;
+                    tracing::warn!(
+                        routine = %routine.name,
+                        fired = planned.len(),
+                        skipped,
+                        limit = CATCH_UP_LIMIT,
+                        truncated,
+                        "a routine outage exceeded the catch-up limit; the rest was skipped"
+                    );
+                }
+                for (index, planned_at) in planned.iter().enumerate() {
+                    // Advance before firing, to the next missed window while there is one and to
+                    // the first window after now for the last. A crash between the two loses this
+                    // window instead of repeating it, and a second tick can never see it again.
+                    let advance_to = if index + 1 < planned.len() {
+                        planned[index + 1]
+                    } else {
+                        next_after_now
+                    };
+                    aerie_store::schedules::advance(pool, &schedule.id, now, advance_to, None)
+                        .await?;
+                    aerie_store::append_audit(
+                        pool,
+                        Some(&routine.owner),
+                        None,
+                        "routine.fired",
+                        &serde_json::json!({
+                            "routine": routine.name,
+                            "routine_id": routine.id,
+                            "planned_at": planned_at,
+                            "fired_at": now,
+                            "catch_up": true,
+                        }),
+                    )
+                    .await?;
+                    let mut firing = schedule.clone();
+                    firing.next_run_at = *planned_at;
+                    match crate::routine::fire(context, &firing, &routine).await {
+                        Ok(Some(run_id)) => {
+                            tracing::info!(
+                                routine = %routine.name,
+                                run_id,
+                                planned_at,
+                                "a missed routine window ran"
+                            );
+                            created.push(run_id);
+                        }
+                        Ok(None) => {
+                            tracing::info!(
+                                routine = %routine.name,
+                                planned_at,
+                                "a routine window was already claimed"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                routine = %routine.name,
+                                planned_at,
+                                %error,
+                                "a routine could not record its run"
+                            );
+                        }
+                    }
+                    // Two failed runs pause a routine. The rest of the batch is not fired after
+                    // that: a pause is the person's stop, and it is not undone by the catch-up.
+                    let current = aerie_store::schedules::get(pool, &schedule.id).await?;
+                    if current.state != "active" {
+                        tracing::info!(
+                            routine = %routine.name,
+                            "the routine paused during its catch-up; the remaining windows wait"
+                        );
+                        break;
+                    }
+                }
+                continue;
+            }
             let next_due = next_window(&schedule, now)?;
             aerie_store::schedules::advance(pool, &schedule.id, now, next_due, None).await?;
             aerie_store::append_audit(
@@ -1223,6 +1369,207 @@ mod tests {
             .unwrap();
         assert!(after.next_run_at > 0);
         assert!(after.last_task_id.is_none());
+        store.close().await;
+    }
+
+    /// Adds a routine whose timing row is due at `next_run_at`, and returns it and that row.
+    async fn catching_up_routine(
+        store: &Store,
+        name: &str,
+        next_run_at: i64,
+    ) -> (
+        aerie_store::routines::Routine,
+        aerie_store::schedules::Schedule,
+    ) {
+        aerie_store::bots::add(store.pool(), "planner", "", "")
+            .await
+            .unwrap();
+        let owner = aerie_store::bootstrap::current_owner(store.pool())
+            .await
+            .unwrap()
+            .user_id
+            .to_string();
+        let routine = aerie_store::routines::add(
+            store.pool(),
+            &aerie_store::routines::NewRoutine {
+                name,
+                owner: &owner,
+                bot: "planner",
+                prompt: "Summarise yesterday",
+                scope: "",
+                write_scope: "",
+                budget_micros: 1_000_000,
+                spec: Spec::Every {
+                    interval_secs: 3600,
+                },
+                window: Window::default(),
+                missed_run: "catch_up",
+                next_run_at,
+            },
+        )
+        .await
+        .unwrap();
+        // The expected no-machine failures would pause the routine after two runs. This test is
+        // about the schedule's catch-up, so the pause count is moved out of reach; the pause rule
+        // has its own test in `routine.rs`.
+        sqlx::query("UPDATE routines SET failures = -100 WHERE id = $1")
+            .bind(&routine.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let schedule = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        (routine, schedule)
+    }
+
+    /// Reads the planned time of every `routine.fired` audit row, oldest first.
+    async fn fired_planned_times(store: &Store) -> Vec<i64> {
+        let details: Vec<String> = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'routine.fired' ORDER BY id ASC",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        details
+            .iter()
+            .map(|detail| {
+                serde_json::from_str::<serde_json::Value>(detail).unwrap()["planned_at"]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_catch_up_routine_fires_every_missed_window_in_order_once() {
+        let (context, store) = context().await;
+        // The hub was down for six hourly windows. The half hour keeps every boundary away from
+        // the tick's own second.
+        let start = now_unix() - (5 * 3600 + 1800);
+        let (routine, _) = catching_up_routine(&store, "catch-up", start).await;
+
+        let fired = tick(&context).await.unwrap();
+        assert_eq!(fired.len(), 6, "every missed window fires");
+
+        let expected: Vec<i64> = (0..6).map(|i| start + i * 3600).collect();
+        // Audit order is firing order: oldest first, newest last.
+        assert_eq!(fired_planned_times(&store).await, expected);
+
+        let mut runs = aerie_store::routines::runs(store.pool(), &routine.id, 20)
+            .await
+            .unwrap();
+        runs.sort_by_key(|run| run.planned_at);
+        assert_eq!(
+            runs.iter().map(|run| run.planned_at).collect::<Vec<_>>(),
+            expected
+        );
+        for run in &runs {
+            assert_eq!(run.key, format!("{}:{}", routine.id, run.planned_at));
+        }
+        assert!(
+            runs.iter().all(|run| run.state == "failed"),
+            "the runs are recorded even though no machine could answer"
+        );
+
+        let after = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert!(
+            after.next_run_at > now_unix(),
+            "the row advances past the last caught-up window"
+        );
+        assert!(after.next_run_at >= start + 6 * 3600);
+
+        // A second tick finds nothing due and cannot replay a window.
+        assert!(tick(&context).await.unwrap().is_empty());
+        assert_eq!(
+            aerie_store::routines::runs(store.pool(), &routine.id, 20)
+                .await
+                .unwrap()
+                .len(),
+            6
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_long_catch_up_outage_is_bounded_by_the_limit() {
+        let (context, store) = context().await;
+        // Twenty-one hourly windows were missed; the cap fires the first eight.
+        let start = now_unix() - (20 * 3600 + 1800);
+        let (routine, _) = catching_up_routine(&store, "too many", start).await;
+
+        let fired = tick(&context).await.unwrap();
+        assert_eq!(fired.len(), CATCH_UP_LIMIT);
+        let runs = aerie_store::routines::runs(store.pool(), &routine.id, 20)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), CATCH_UP_LIMIT);
+        let mut planned: Vec<i64> = runs.iter().map(|run| run.planned_at).collect();
+        planned.sort_unstable();
+        assert_eq!(
+            planned,
+            (0..CATCH_UP_LIMIT)
+                .map(|i| start + i as i64 * 3600)
+                .collect::<Vec<_>>()
+        );
+
+        // It skips the rest and waits for the first window after now. An interval is
+        // anchored to the attempt, as it is on the ordinary path.
+        let after = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert!(after.next_run_at > now_unix());
+        assert!(after.next_run_at >= start + 21 * 3600);
+
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'routine.catch_up_limited'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["fired"].as_u64(), Some(CATCH_UP_LIMIT as u64));
+        assert_eq!(detail["skipped"].as_u64(), Some(13));
+        assert_eq!(detail["limit"].as_u64(), Some(CATCH_UP_LIMIT as u64));
+        assert_eq!(detail["truncated"].as_bool(), Some(false));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_command_schedule_treats_catch_up_as_run_once() {
+        let (context, store) = context().await;
+        machine(&context, &store).await;
+        let argv = vec!["date".to_owned()];
+        let created = aerie_store::schedules::create(
+            store.pool(),
+            &aerie_store::schedules::NewSchedule {
+                name: "command catch up",
+                bot: "",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                spec: aerie_store::schedules::Spec::Every {
+                    interval_secs: 3600,
+                },
+                window: aerie_store::schedules::Window::default(),
+                next_run_at: now_unix() - 6 * 3600,
+                container: None,
+                max_runs: None,
+                missed_run: "catch_up",
+            },
+        )
+        .await
+        .unwrap();
+
+        let fired = tick(&context).await.unwrap();
+        assert_eq!(fired.len(), 1, "a command backfills one run, not six");
+        let after = aerie_store::schedules::get(store.pool(), &created.id)
+            .await
+            .unwrap();
+        assert_eq!(after.runs, 1);
+        assert!(after.next_run_at > now_unix());
         store.close().await;
     }
 }

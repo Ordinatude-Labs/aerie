@@ -18,7 +18,7 @@ CREATE TABLE peer_tokens (
     sealed_token     TEXT NOT NULL,
     expires_at       BIGINT NOT NULL,
     state            TEXT NOT NULL CHECK (state IN ('active', 'revoked')),
-    created_at       INTEGER NOT NULL
+    created_at       BIGINT NOT NULL
 );
 
 CREATE INDEX peer_tokens_model ON peer_tokens (state, expires_at);

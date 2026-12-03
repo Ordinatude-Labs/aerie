@@ -77,18 +77,36 @@ pub async fn answer(pool: &AnyPool, target: &str, body: Option<&[u8]>) -> Result
             "the body is not a squad action: it needs an `action`".to_owned(),
         ));
     };
+    let action = request.action.trim();
+    // A squad that does not exist yet cannot be resolved, so create comes before the resolvers.
+    if action == "create" {
+        let name = request
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| AerieError::Invalid("create needs `name`".to_owned()))?;
+        let owner = aerie_store::current_owner(pool).await?.user_id.to_string();
+        let created = aerie_store::squads::add(pool, &owner, name).await?;
+        // A squad made in the window gets the board it is for, through the same store call the
+        // empty board's add action and the command line use. A squad from the command line keeps
+        // the board it already has, and no second writer is introduced.
+        aerie_store::board::create_board(pool, &created, "Board").await?;
+        return read(pool, Some(&created), &format!("{name:?} is a squad."), on).await;
+    }
     let squad = match request.squad.as_deref().map(str::trim) {
         Some(named) if !named.is_empty() => exists(pool, named).await?,
         _ => match named {
             Some(named) => exists(pool, &named).await?,
             None => aerie_store::squads::first(pool).await?.ok_or_else(|| {
                 AerieError::Invalid(
-                    "there is no squad yet; a profile with squads on makes one".to_owned(),
+                    "there is no squad yet; create one, or a profile with squads on makes one"
+                        .to_owned(),
                 )
             })?,
         },
     };
-    let said = match request.action.trim() {
+    let said = match action {
         "join" => {
             let bot = required(&request.bot, "join")?;
             let member = aerie_store::membership::join(pool, &squad, bot).await?;
@@ -122,7 +140,8 @@ pub async fn answer(pool: &AnyPool, target: &str, body: Option<&[u8]>) -> Result
         }
         other => {
             return Err(AerieError::Invalid(format!(
-                "{other:?} is not a squad action; the actions are join, role, supervisor, and remove"
+                "{other:?} is not a squad action; the actions are create, join, role, supervisor, \
+                 and remove"
             )));
         }
     };
@@ -233,6 +252,8 @@ struct Request {
     bot: Option<String>,
     #[serde(default)]
     role: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[cfg(test)]
@@ -257,6 +278,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_squad_is_created_and_named_from_the_window() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        aerie_store::profiles::apply(store.pool(), aerie_store::profiles::SMALL_TEAM)
+            .await
+            .unwrap();
+        // A profile with squads on gives the installation its default squad; a person adds named
+        // ones beside it.
+        let initial = json(store.pool(), "", None).await;
+        assert_eq!(initial["squad"]["name"], "Default");
+        let first = json(
+            store.pool(),
+            "",
+            Some(br#"{"action":"create","name":"alpha"}"#),
+        )
+        .await;
+        assert_eq!(first["squad"]["name"], "alpha");
+        assert_eq!(first["squads"].as_array().unwrap().len(), 2);
+        let second = json(
+            store.pool(),
+            "",
+            Some(br#"{"action":"create","name":"beta"}"#),
+        )
+        .await;
+        assert_eq!(second["squads"].as_array().unwrap().len(), 3);
+        assert_eq!(second["squad"]["name"], "beta", "the new squad is selected");
+        // The store's own sentence names the duplicate, and the cap is still the store's.
+        let refused = answer(
+            store.pool(),
+            "",
+            Some(br#"{"action":"create","name":"alpha"}"#),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.message().contains("already have a squad called"),
+            "{}",
+            refused.message()
+        );
+    }
+
+    #[tokio::test]
     async fn the_read_names_the_members_their_roles_and_the_supervisor() {
         let (store, squad) = setup().await;
         let body = json(store.pool(), &format!("?squad={squad}"), None).await;
@@ -268,8 +333,10 @@ mod tests {
             .iter()
             .map(|member| member["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["Implementer", "Verifier"]);
-        assert_eq!(body["members"][0]["role"], "worker");
+        assert_eq!(names, vec!["Coordinator", "Implementer", "Verifier"]);
+        assert_eq!(body["members"][0]["role"], "coordinator");
+        assert_eq!(body["members"][0]["supervisor"], true);
+        assert_eq!(body["members"][1]["role"], "worker");
         assert_eq!(body["roles"].as_array().unwrap().len(), 7);
     }
 
@@ -285,7 +352,7 @@ mod tests {
             Some(br#"{"action":"join","bot":"Extra"}"#),
         )
         .await;
-        assert_eq!(joined["members"].as_array().unwrap().len(), 3);
+        assert_eq!(joined["members"].as_array().unwrap().len(), 4);
         assert!(joined["message"].as_str().unwrap().contains("in the squad"));
         let roled = json(
             store.pool(),
@@ -300,6 +367,31 @@ mod tests {
             .find(|member| member["name"] == "Extra")
             .unwrap();
         assert_eq!(extra["role"], "coordinator");
+        // The small team profile named Coordinator its supervisor, so the route refuses a second
+        // one until the first leaves. Removing it clears the field, and Extra can then take it.
+        let refused = answer(
+            store.pool(),
+            &format!("?squad={squad}"),
+            Some(br#"{"action":"supervisor","bot":"Extra"}"#),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.message().contains("Coordinator"),
+            "{}",
+            refused.message()
+        );
+        let left = json(
+            store.pool(),
+            &format!("?squad={squad}"),
+            Some(br#"{"action":"remove","bot":"Coordinator"}"#),
+        )
+        .await;
+        assert!(
+            left["message"].as_str().unwrap().contains("no supervisor"),
+            "{}",
+            left["message"]
+        );
         let supervised = json(
             store.pool(),
             &format!("?squad={squad}"),
