@@ -124,6 +124,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [linux-packages.md](operations/linux-packages.md) | The Debian package, the RPM, and the shell installer. |
 | [macos-package.md](operations/macos-package.md) | The macOS `.pkg`: written, never run, and deferred to the next version. |
 | [desktop-app.md](operations/desktop-app.md) | The window: its seven surfaces, the first run, changing the provider and the key without a restart, and the master key. |
+| [dependency-security-review.md](operations/dependency-security-review.md) | The dependency bumps that closed advisories, and the accepted chrono/chrono-tz risk with its exit condition. |
 
 ## Decisions
 

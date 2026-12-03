@@ -58,7 +58,13 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0050](0050-a-federated-provider-call-is-forwarded-to-the-paying-hub.md) | A federated provider call is forwarded by the paying hub, under a grant token | draft, Version 2 |
 | [0051](0051-a-shared-memory-entry-travels-to-a-paired-hub.md) | A shared memory entry travels to a paired hub, and nothing else does | draft, Version 2 |
 | [0052](0052-a-plugin-tool-is-a-tool-and-every-call-is-carded.md) | A plugin tool is a tool, and every call is carded | draft, Version 2 |
-| [0053](0053-a-supervisor-assigns-it-never-approves.md) | A squad supervisor assigns work, and it never approves | draft, Version 2 |
+| [0053](0053-a-supervisor-assigns-it-never-approves.md) | A squad supervisor assigns work, and it never approves | accepted, built in §7.49.320 |
+| [0054](0054-a-budget-narrows-and-a-pool-does-not-grant.md) | A budget narrows, a squad pool does not grant, and a tool allowlist can only narrow | accepted |
+| [0055](0055-workspace-history-is-bounded-and-a-stale-write-merges-line-by-line.md) | Workspace history is bounded, and a stale write merges line by line | accepted |
+| [0056](0056-a-lab-restore-moves-a-recorded-baseline-pointer.md) | A lab "restore" moves a recorded baseline pointer and restores nothing | accepted |
+| [0057](0057-supervisor-mediated-routing-is-a-hub-side-relay.md) | Supervisor-mediated routing is a hub-side relay with provenance | accepted |
+| [0058](0058-the-native-slint-desktop-is-the-primary-client.md) | The native Slint desktop is the primary client, and the Vue app is a labelled preview | accepted; the preview label is not yet drawn |
+| [0059](0059-a-capability-grant-that-widens-is-not-built.md) | A capability grant that widens a bot is not built | accepted; a deliberate absence |
 
 ## Format
 

@@ -4577,6 +4577,29 @@ notification channel, and where fuzzing runs — are decided in
 | 359 | The design asks for long-term memory with local embeddings; a search was a case-insensitive substring and the protocol's embeddings type had no writer. | Migration `0138` adds `embedding_json`/`embedding_model`; `aerie-hub memory embed` backfills a vector through the `Summarization` route, `memory search` ranks by cosine, and `recall` uses the same path when `memory semantic on` is set, falling back to the word search. A vector from another model is not compared. Store and hub tests cover storage, the work list, an empty vector refused, cosine, and a no-provider refusal. The rewrite after a model change is built in §7.49.315. Peer sync and a window remain not built. §7.49.313. | 7.49.313 |
 | 361 | A semantic search compares only vectors from one model, and an installation that changed its embedding model had no way to rewrite the old vectors: `memory embed` skipped every entry that already had one, so the search quietly matched nothing. | `memory::clear_embeddings` empties the vector and model on every row, and `aerie-hub memory reembed` chooses the `Summarization` route **before** clearing and then rewrites live entries in batches with the one model, stopping when a batch makes no progress. `clearing_the_embeddings_leaves_every_entry_for_the_rewrite` proves the store half and `a_reembed_with_no_provider_keeps_the_vectors_it_has` proves a refused route clears nothing. Peer sync and a window remain not built. §7.49.315. | 7.49.315 |
 | 360 | The design lets a bot notice by itself that work does not belong in its project and propose a move; the fit check only ran on a stated header, and a model had no way to raise the same question a person sees. | `propose_project_switch` is R1: it validates that the suggestion exists and accepts the category, and that the current project is the mismatch, then writes the same `pending` row the chat route uses and waits for a person. `continue`/`allow` lets the turn go on, `switch` records the choice and tells the model to stop because a turn cannot re-resolve its provider mid-flight, and `deny`/`cancel` is a refusal; no answer runs nothing. `a_project_switch_is_validated_before_anybody_is_asked`, `a_proposed_switch_waits_for_a_person_and_moves_nothing_itself`, and `an_unanswered_project_switch_proposal_runs_nothing` prove it. A bot-project allowlist and the other fit signals are not built. §7.49.314. | 7.49.314 |
+| 366 | A squad has exactly one supervisor and a board that can fill with unowned work, and nothing chose who should take it: the board waited for a person or a bot to claim, and a task that named the role it needed had no column to say so. | Migration `0151` adds `board_tasks.required_role` and `board::add_task_with_role` stores it canonically (empty means any member); the board route's add action and the window's row carry it. `crates/hub/src/supervisor.rs` runs beside the scheduler once a minute, and for each squad with a supervisor assigns each unowned `open` task to the least-loaded eligible member under its role's WIP limit, through `board::assign` with the reason `supervisor: least-loaded`, at most three per squad per tick. A task no eligible member can take stays open and is audited `supervisor.unfilled` once per task per hour; a squad with an empty supervisor runs nothing and the profile's `squads` toggle stops every squad. It has no path to approval, a role change, a grant, a budget, a bot, a merge, or a completion. `unowned_work_goes_to_the_least_loaded_member_of_its_role`, `a_task_nobody_can_take_is_left_open_and_reported_once_an_hour`, `one_tick_assigns_at_most_the_squad_cap`, `a_squad_with_no_supervisor_and_a_profile_with_squads_off_run_nothing`, and `a_task_carries_the_role_it_needs_or_none` prove it. A control that creates a squad in the window is built in §7.49.321. §7.49.320. | 7.49.320 |
+| 367 | A squad could be made only by a profile or by a command nobody had: the squad route could join, change a role, set a supervisor, and remove a member, but no caller could create and name the squad itself, so the window drew whatever the profile had made and a person could not start a second one. | The squad route's write set gains `create`: it takes a `name`, uses the installation's owner, and calls `squads::add`, so the cap and the duplicate-name sentence are still the store's. The desktop SQUAD panel gains a name field and a **Create squad** button, wired through `hub::create_squad`, and the answer selects the new squad so the bot column, board, and shared workspace reload with it. `a_squad_is_created_and_named_from_the_window` proves the default squad first, two named ones beside it, the new one selected, and the store's duplicate refusal. §7.49.321. | 7.49.321 |
+| 368 | The profile route could set the six toggles and nothing else: the store had `squads::set_cap`, `profiles::promote`, and `profiles::collapse`, and the window had no control for any of them, so an administrator changed the cap and a person promoted or collapsed a squad only from a command line. | `POST /profile` gains three actions. `cap` takes a number and calls `squads::set_cap`; `promote` calls `profiles::promote`; `collapse` takes the planner's name, resolves the first squad, and calls `profiles::collapse`, whose open-task refusal is returned unchanged. Settings → How you work gains a cap field and **Set cap**, **Promote to squads**, and **Collapse to one bot**, wired through `hub::set_squad_cap`, `hub::promote_profile`, and `hub::collapse_profile`; every answer uses one `ProfileChange` and reloads the squad, board, lab, workspace, and bot column. `the_squad_cap_and_promote_and_collapse_are_window_actions` proves the cap and its below-one refusal, promote turning squads and the board on without creating a bot, and collapse with a planner owning the open work. §7.49.322. | 7.49.322 |
+| 369 | §7.26 caps a thread at six hops, stops a reply loop, rate-limits a thread and a mailbox, and keeps ordinary traffic 90 days and an escalated decision a year; the mailbox enforced none of them, so two bots could bounce the same reply forever, one thread could grow without bound, an unread mailbox could fill the disk, and a row with no ttl never left. | Migration `0152` adds `mailbox_messages.hops`; `mailbox::send` stores a reply at its parent's hop plus one, refuses a seventh hop, refuses an identical reply from the same sender within 120 seconds, refuses a 61st message in a thread within an hour, and refuses a message to a mailbox already holding 500 undelivered. Each refusal is a sentence and one `mailbox.limit` audit row naming the thread, the parties, the limit, and no body. `mailbox::retain` deletes ordinary traffic after 90 days and escalations after a year, and `deferred::run` calls both `expire` and `retain` on the serving hub's minute. `a_reply_chain_stops_after_six_hops`, `the_same_reply_inside_the_window_is_a_loop`, `a_thread_stops_at_its_hourly_limit`, `a_mailbox_stops_at_its_depth_limit`, and `ordinary_messages_are_kept_ninety_days_and_escalations_a_year` prove the five rules. Supervisor-mediated routing remains not built; role broadcast is §7.49.324. §7.49.323. | 7.49.323 |
+| 370 | §7.26 lets one bot address a role in its squad — all reviewers, for example — and the tool addressed one bot only; a bot that wanted a second reviewer wrote two messages by hand, with no guarantee the role list was the squad's or that a retry did not duplicate a copy. | `mailbox::broadcast` writes one row per recipient from one base `New`: the copies share the thread and the body, their identifiers are the base followed by `~1`, `~2`, … in sorted recipient order, so a retry re-addresses the same rows. `send_message` gains `to_role`, mutually exclusive with `to`: it validates the role, requires the sender to be in a squad, takes the enabled other members of that role, sorts them, and refuses an empty list before the gate. The gate sees one action naming the role and the recipients, so one card authorises the broadcast. `a_broadcast_writes_one_row_per_recipient_and_a_retry_is_the_same_rows` and `a_role_broadcast_reaches_the_other_members_of_the_role` prove the rows, the idempotent retry, exclusion of another role and the sender, and the empty-role and both-destination refusals. Groups, cross-squad broadcast, and supervisor-mediated routing remain not built. §7.49.324. | 7.49.324 |
+| 371 | §7.15 says an administrator can hide a usage profile from the wizard while a person can still choose Custom; every profile was offered always, because the setting and the offered list did not exist. | One `profiles_hidden` setting and `profiles::hidden\|offered\|set_hidden\|hide\|show`; a hidden profile is filtered from the list, Custom is refused as hideable because it is the escape, and hiding changes no stored profile. `GET /profile` carries `offered` and `hidden`, Settings → How you work draws **Hide**/…/**Show** for them, `POST /profile` takes `hide`/`show`, and `GET /setup` carries the offered list so the first-run wizard draws only those choices; `complete` refuses a hidden profile before writing the owner. `a_hidden_profile_leaves_the_wizard_and_custom_cannot_be_hidden`, `a_hidden_profile_leaves_the_offered_list_and_can_be_shown_again`, and `a_hidden_profile_is_refused_before_the_owner_is_written` prove it. §7.49.325. | 7.49.325 |
+| 372 | A squad workspace kept every version forever: the module said so, and a busy squad's `workspace_versions` grew without a bound while the only write that ever removed a row was a ttl prune no workspace had. | `squad_workspace::retain` deletes versions beyond `KEEP_VERSIONS` (100) per file, never the newest, and `deferred::run` calls it on the serving hub's minute with the memory and mailbox sweeps. The module's immutability sentence now says a row is never updated and only retention deletes, and the guide names the bound. `retention_keeps_the_newest_versions_and_never_the_current_one` writes 102 versions, keeps 100 from version 3, proves the newest and the current text survive, and that a second pass finds nothing. A per-line merge remains not built. §7.49.326. | 7.49.326 |
+| 373 | Two bots editing different lines of one workspace file conflicted: the second stale write was refused even when its change touched nothing the first had touched, so a squad had to serialise edits it could have merged. | `merge_text` computes the line diff between the base and each side with the module's own Myers diff, groups the changes into hunks, accepts disjoint hunks, and treats the same changed range with the same text as one change and a different text as a conflict. `write_merged` reads the base by the caller's `expect` hash, merges `ours` with the current text, and writes through `write` under the **current** hash, so a third writer is still refused. `workspace_write` takes `merge: true` with `expect`, and a conflict names the base line and writes nothing. `a_stale_write_merges_disjoint_changes_and_refuses_overlapping_ones` proves the disjoint merge, the insertion/replacement case, the conflict line, and that a conflict writes no version. A merge inside one line remains not built. §7.49.327. | 7.49.327 |
+| 374 | The supervisor offered unowned board tasks in creation order, so an urgent task added after three normal ones waited behind them even though the loop could have chosen better without a model. | `supervisor::sweep` orders the squad's tasks by `priority_rank` (urgent, high, normal, low), then `created_at`, then the id, before applying the same least-loaded rule and the same `SQUAD_CAP`. `an_urgent_task_is_offered_before_older_normal_work` creates three normal tasks and one urgent, and proves the urgent one is assigned while one normal waits at the cap. A model-driven choice of which task matters remains not built. §7.49.328. | 7.49.328 |
+| 375 | §7.26 makes supervisor-mediated routing the default across roles, and the mailbox had direct delivery and role broadcast only; a child could not send through its supervisor, and a message carried no record of having been relayed. | Migration `0153` adds `mailbox_messages.via`, and `send_message` takes `via_supervisor: true`: it requires the sender and target to be in one squad, requires that squad to have a supervisor, refuses a role broadcast, and writes the target's copy with the real `sender` and the supervisor's name in `via`. The gate card names the relay, `read_messages` prints `via`, and the mailbox route carries it. `a_role_broadcast_reaches_the_other_members_of_the_role` sends a relayed message and proves the sender and supervisor names on the stored row. A supervisor bot that reads and chooses the target is not built. §7.49.329. | 7.49.329 |
+| 376 | §7.15 gives each bot its own budget and scope, and a bot could spend without a cap and work in every project. | Migration `0158` adds `bot_limits` and `bot_projects`; `aerie_store::bot_limits` reads UTC-day tokens and UTC-month cost from `usage_events`, refuses with the cap and spend, and narrows a bot to named projects (no rows means every project). `tools::Loop::run_with` checks the budget and project before the first provider ask; `bot budget` and `bot scope` write audited rows. `a_bot_over_budget_is_refused_before_the_model` and the scope tests prove the refusals; a per-bot capability grant remains by decision. §7.49.330. | 7.49.330 |
+| 377 | §7.26's group message had no group: a bot could address one bot or one role, and a person could not name a set of members. | Migration `0154` adds `mailbox_groups` and `mailbox_group_members`; `crates/store/src/mailbox_groups.rs` scopes a group to one squad and resolves its enabled members. `send_message` gains `to_group`, excludes the sender, refuses an empty or foreign group before the gate, and reuses the idempotent broadcast rows. `GET/POST /groups` is the surface. Store and hub tests cover scope, the empty/foreign refusals, the copies, and a retry. §7.49.331. | 7.49.331 |
+| 378 | A routine whose hub was down for several windows skipped them, even when the person wanted the work caught up. | `missed_run = catch_up` is accepted by the schedule store; `scheduler::tick` fires up to `CATCH_UP_LIMIT` (8) missed routine windows oldest-first, advancing the timing row before each fire, and audits `routine.catch_up_limited` when an outage exceeds the cap. Command schedules treat it as `run_once`. Scheduler tests cover order, the cap, and no replay. §7.49.332. | 7.49.332 |
+| 379 | The lab kept a typed baseline and no record of a snapshot, so a person could not name or compare one, and the guide said restore did not exist. | Migration `0156` adds `lab_snapshots`; `lab::record_snapshot` writes a record and `restore_snapshot` marks one baseline and writes `lab_resources.snapshot_baseline`, both refusing a non-machine or a resource with no access path. `lab snapshot` and `lab restore --label`, the route, and the guide say restore moves a recorded pointer and calls no hypervisor. Store, hub, and desktop tests cover it. The VM-level gap remains by design. §7.49.333. | 7.49.333 |
+| 380 | A connector had one request template and no adapters, so GitHub/Jira/etc. could not be configured without hand-writing one path. | Migration `0157` and `ConnectorOperation` give a connector named operations with a method and path template; legacy rows load as the old operations. `connector presets` and `add --preset` fill GitHub, Azure DevOps, Jira, Linear, ServiceNow, and Zendesk; the route and panel carry operations and presets, and precheck still applies to each operation. FreeScout/email/SIEM/SQL and the signed plugin remain not built. §7.49.334. | 7.49.334 |
+| 381 | The Vue interface had seven routes and none of the Phase 7 surfaces; the desktop panels existed, the web pages did not. | Five pages and typed loopback clients: `/squad`, `/workspace`, `/lab`, `/integrations`, `/packs`, each with a nav entry and mocked-fetch tests. Packs also carries the pack content and signed flag from `GET /packs`. `pnpm test` is 23 files/168 tests, `pnpm build` and `pnpm lint` pass. The Slint desktop remains the primary surface. §7.49.335. | 7.49.335 |
+| 382 | The per-bot budget left the supervisor with nothing to allocate from, and a bot could still ask for any tool the catalogue offered. | Migration `0159` adds `squad_budgets` and `bot_tools`. The squad pool is checked across every bot in the squad, so per-bot caps are allocations under the supervisor's budget; `bot_tools` is a narrowing allowlist enforced in `tools::Loop` before the executor and the gate. `bot squad-budget` and `bot tools` are audited. `a_squad_pool_stops_every_bot_and_tools_narrow_a_bot` and `a_tool_outside_the_bots_allowlist_is_refused_before_the_executor` prove the pool and the refusal. A per-bot capability grant remains by decision. §7.49.336. | 7.49.336 |
+| 383 | A newcomer choosing Small team got two bots and no supervisor, so the board never auto-assigned; the wizard asked for network/team choices a local install does not need, and the vocabulary had no glossary. | Small team now names Coordinator, Implementer, and Verifier, the coordinator is the supervisor, and board-on profiles create the first board. The wizard's network/team steps offer **Use local defaults**, its summary names the supervisor and whether a budget exists, Settings has a glossary card, and empty states offer an action. Store/hub/desktop tests cover the bots, supervisor, setup, and first-run route. §7.49.337. | 7.49.337 |
+| 384 | Budgets, squad pools, project scope, and tool allowlists were CLI-only. | `GET/POST /window/limits` reads and writes bot budgets/spend, squad pools/spend, project lists, and tool lists through the store, loopback-only and audited. Settings → **Budgets and permissions** draws bot and squad selectors, spend, and the four controls; live client tests cover read/save/refusal. §7.49.337. | 7.49.337 |
+| 385 | A signed adapter plugin was the last connector gap. | `connector_adapters` and `crates/hub/src/connector_adapters.rs` install a strict signed REST adapter document with the same detached signature, key-id, canonical hash, and pin rules as packs; it becomes an ordinary connector row with named operations and no new execution path. Bad signature, unknown key, edited-after-signing, and pin mismatch are refused with no row. The MCP plugin-tool catalogue path and non-HTTP adapters remain not built. §7.49.337. | 7.49.337 |
+| 386 | A cross-squad message was either impossible or would have been ungated. | `mailbox_squad_grants` stores a directional live grant between two squads; the store refuses a cross-squad bot send without one, `send_message` records `grant_id`, both squad owners can list it, and `message grant\|revoke\|grants` is the audited surface. Cross-squad role/group broadcast remains not built. §7.49.337. | 7.49.337 |
+| 387 | The product had unit tests but no acceptance path from first run to a supervised board. | `crates/desktop/tests/first_run_to_board.rs` drives the real setup, profile, squad, board, supervisor sweep, tool allowlist, budget refusal, and human relay. Small team itself now produces the supervisor, so the test no longer upgrades profiles. §7.49.337. | 7.49.337 |
+| 388 | Plan and migration rules were checked by hand, and duplicate migrations had already happened. | `scripts/check-plan.py` rejects duplicate versions and dialect drift, checks non-done rows name evidence, warns when a non-done phase has no issue URL, and runs in `scripts/check.sh` with a self-test. It found and closed the Phase 9/12 issue-link gaps. §7.49.337. | 7.49.337 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12311,6 +12334,343 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.337 The Phase 8 acceptance pass
+
+A parallel review pass closed the product gaps that did not need a new security decision:
+`/window/limits` and the Settings **Budgets and permissions** panel; Small team's coordinator and
+supervisor, first boards, the wizard's local-defaults path and summary, the glossary and empty-state
+actions; signed REST adapter manifests; directional cross-squad grants; routine `run`/`run_host`
+proof and catch-up in the add route/form; the first-run-to-board acceptance test; the Vue preview
+label and route drift; and the mechanical plan/migration checker. The gate and dependency failures,
+the commit/PR history, and the remaining by-decision gaps are tracked separately.
+
+#### 7.49.336 The supervisor holds the pool, and a bot may be narrowed to a tool set
+
+The per-bot budget left the supervisor with nothing to allocate from, and a bot could still ask for
+any tool the catalogue offered. Migration `0159` adds two facts.
+
+**A squad pool.** `squad_budgets` holds the supervisor's daily token and monthly cost pool.
+`bot_limits` stays the optional per-bot allocation underneath it. `check` reads the bot's own caps and
+then sums `usage_events` across every bot in the squad against the pool, so allocations cannot add up
+past the supervisor's budget; a bot in no squad has no pool. `bot squad-budget` is the audited
+surface.
+
+**A narrowing tool allowlist.** `bot_tools` is a list of tool names. No rows means every tool the bot
+already had; rows restrict it. `tools::Loop` checks `permits_tool` before the executor and the gate,
+so a refused tool never runs and the model is told it is outside the allowlist. This never grants a
+tool the gate would refuse, and a role still grants nothing (ADR 0028, kept by ADR 0047).
+`bot tools` is the audited surface.
+
+**What proves it.** `a_squad_pool_stops_every_bot_and_tools_narrow_a_bot` proves the pool stops a bot
+whose own limits are absent, that clearing the pool restores it, and the allowlist's narrow/clear
+behaviour. `a_tool_outside_the_bots_allowlist_is_refused_before_the_executor` proves the loop refuses
+the call before the executor runs and records the refusal. A per-bot capability grant — widening a
+bot beyond the gate — remains by decision.
+
+#### 7.49.335 The five missing web pages
+
+The Vue interface had seven routes and none of the Phase 7 surfaces; the native desktop panels
+existed, the web pages did not. Five pages now sit beside the others: `/squad` (members, roles,
+supervisor, board), `/workspace` (file list, text, diff, history, past versions), `/lab` (inventory,
+locks, evidence, non-machine lock text), `/integrations` (connectors, operations, presets, deny list,
+credential presence only), and `/packs` (shipped/installed content, evidence rules, approve/enable).
+Each has a typed loopback client, a nav entry, and fetch-mocked tests. `pnpm test` is 23 files and
+168 tests, with build and lint clean. The Slint desktop stays the primary surface.
+
+#### 7.49.334 A connector carries operations, and six adapters ship
+
+A connector had one request template and no adapters, so GitHub/Jira/etc. could not be configured
+without hand-writing one path. `ConnectorOperation` gives a connector named operations with a
+semantic op, HTTP method, and path template; a legacy row loads as the old template and keeps
+working, and `precheck` applies to every operation. Built-in presets fill host, port, prefixes,
+scope kind, and operations for GitHub, Azure DevOps, Jira, Linear, ServiceNow, and Zendesk;
+`connector presets` and `add --preset` are the surface, and the route/panel carry them. FreeScout,
+email, SIEM, and read-only SQL are not HTTP request/response adapters, and the signed adapter plugin
+(ADR 0052) is not faked; both remain not built.
+
+#### 7.49.333 A lab snapshot is a record, not a hypervisor call
+
+The lab kept a typed baseline and no record of a snapshot, so a person could not name or compare
+one, and the guide said restore did not exist. Migration `0156` adds `lab_snapshots`;
+`record_snapshot` writes a record and `restore_snapshot` marks one baseline, clears the others, and
+writes `lab_resources.snapshot_baseline`. Both refuse a resource that is not a machine or has no
+access path, and restore refuses a label that was never recorded. `lab snapshot`, `lab restore
+--label`, and the route carry it, and the guide says plainly that restore moves a recorded pointer
+and calls no hypervisor. The VM-level gap is still by design, because there is no hypervisor.
+
+#### 7.49.332 A routine can catch up missed windows
+
+A routine whose hub was down for several windows skipped them even when the person wanted the work
+caught up. `missed_run = catch_up` is accepted by the schedule store; `scheduler::tick` fires up to
+`CATCH_UP_LIMIT` (8) missed routine windows oldest-first, advancing the timing row before each fire
+so the run key stays unique, and writes `routine.catch_up_limited` when an outage exceeds the cap.
+Command schedules treat it as `run_once`, because a command-task backfill is a different decision.
+Scheduler tests cover order, the cap, and no replay.
+
+#### 7.49.331 A message can address a squad group
+
+§7.26's group message had no group. Migration `0154` adds `mailbox_groups` and
+`mailbox_group_members`, scoped to one squad. `send_message` gains `to_group`, excludes the sender,
+refuses an empty or foreign group before the gate, and writes one idempotent copy per enabled member
+through the broadcast path. `GET/POST /groups` creates, lists, and changes groups. Cross-squad
+broadcast and a supervisor turn still remain separate decisions.
+
+#### 7.49.330 A bot has a budget and a project scope
+
+§7.15 gives each bot its own budget and scope, and a bot could spend without a cap and work in every
+project. Migration `0158` adds `bot_limits` and `bot_projects`; `bot_limits` sums the existing
+`usage_events` for the UTC day and month, refuses with the cap and spend, and `permits_project`
+allows every project with no rows and only the listed ones otherwise. `tools::Loop::run_with`
+checks both before the first provider ask, so a refused turn never reaches the model. `bot budget`
+and `bot scope` are the audited CLI surface. A per-bot capability grant remains by decision, because
+the operator chose a budget and a narrowing scope rather than a new capability model.
+
+#### 7.49.329 A child can address its supervisor, and the hub carries it
+
+§7.26 makes supervisor-mediated routing the default across roles. The mailbox had direct delivery
+and role broadcast only, so a child had no way to send through its supervisor and a message carried
+no record of having been relayed.
+
+**One column, one flag.** Migration `0153` adds `mailbox_messages.via`; `send_message` takes
+`via_supervisor: true`. It requires the sender to be in a squad, requires the target to be a bot in
+that same squad (or `human`), requires the squad to have a supervisor, and refuses a role broadcast.
+The row keeps the real `sender`, and `via` names the supervisor. The gate card names the relay, the
+tool's read prints `via <name>`, and the mailbox route carries it to the window.
+
+**What this is and is not.** The hub writes the target's copy; the supervisor does not read and choose
+it. That keeps routing deterministic, preserves authorship, and inherits the hop, loop, rate, and
+inbox limits. A supervisor bot that reads a request and chooses the target is still not built, and
+the docs say so.
+
+**What proves it.** The role-broadcast test also sets a supervisor, sends one message with
+`via_supervisor`, and reads the target's row back: the sender is the child and `via` is the
+supervisor. The store's `message` helper carries `via` through `send` and back.
+
+#### 7.49.328 The supervisor offers urgent work first
+
+The supervisor offered unowned tasks in creation order, so an urgent task added after three normal
+ones waited behind them even though the loop could choose better without a model. `supervisor::sweep`
+now orders the squad's tasks by priority (`urgent`, `high`, `normal`, `low`), then `created_at`, then
+the id, before applying the same least-loaded rule and the same cap. The order is deterministic and
+free, and a model-driven choice of which task matters remains not built.
+`an_urgent_task_is_offered_before_older_normal_work` proves the urgent task is assigned while one
+normal task waits at the cap.
+
+#### 7.49.327 A stale write merges the lines it did not share
+
+Two bots editing different parts of one workspace file conflicted: the second stale write was
+refused even when its change touched nothing the first had touched, so a squad serialised edits it
+could have merged.
+
+**The module's own diff is the base.** `merge_text` runs the existing Myers diff for `base → ours`
+and `base → theirs`, groups each side's non-equal operations into hunks over the base's line indices,
+and walks them. Two hunks that do not overlap both apply. The same range with the same replacement
+lines is one change. The same range with different lines is a conflict, and the refusal names the
+base line. An insertion strictly inside another side's replaced range is a conflict; an insertion at
+its boundary is not. The result is assembled from the base in one pass, so no line is silently
+dropped.
+
+**Write through the current hash.** `write_merged` reads the base version by the caller's `expect`
+hash, merges, and then calls `write` with the **current** hash as the expectation. A third writer
+between the merge and the write is still refused; the merge does not become a way to overwrite.
+`workspace_write` exposes it as `merge: true`, which requires `expect` because there is no base
+without one. A conflict returns a sentence and writes no version.
+
+**What proves it.**
+`a_stale_write_merges_disjoint_changes_and_refuses_overlapping_ones` covers two disjoint changes,
+ours equal to base, an insertion beside a replacement, a conflict on line 2, and the store path: a
+version-one hash from worker B merges with worker A's version two and writes version three, while a
+second change to the same line is refused and leaves the history length unchanged. A merge inside one
+line remains not built.
+
+#### 7.49.326 A workspace history has a bound
+
+The shared workspace promised that no version row was ever deleted, and the guide named the cost:
+a busy squad's `workspace_versions` grows without a bound. A record that grows forever is a disk
+that fills with history nobody reads, and retention was the missing half of the sentence.
+
+**Keep the newest hundred per file.** `squad_workspace::retain` finds each `(squad, path)`, reads its
+newest version, and deletes rows at or below `newest - KEEP_VERSIONS`, so the newest version is always
+kept and the file always has its current text plus the version before it. It returns how many went.
+`deferred::run` calls it on the serving hub's minute, beside the memory and mailbox sweeps, so it
+needs no command.
+
+**The promise is narrowed, not broken.** A version row is still never updated, and a write still
+cannot replace one. Retention is the single operation that removes history, and it is bounded to the
+oldest rows beyond the keep window. The module docs and the workspace guide say exactly that.
+
+**What proves it.** `retention_keeps_the_newest_versions_and_never_the_current_one` writes 102
+versions, keeps 100 starting at version 3, checks the newest version and the file's current text,
+and proves a second pass deletes nothing. A per-line merge remains not built.
+
+#### 7.49.325 An administrator can hide a profile from the wizard
+
+§7.15 says an administrator can hide a usage profile while a person can still choose Custom and
+set each surface. Every profile was offered always, because there was no setting for hidden answers
+and no offered list for the wizard to read.
+
+**One setting, one filter.** `profiles_hidden` holds canonical names, and
+`profiles::hidden`/`offered` read it in `PROFILES` order; a value that is not a profile is ignored so
+a typo cannot make the wizard unopenable. Custom is filtered out even if written, and `hide` refuses
+it in a sentence: it is the answer that lets a person choose each surface, so hiding it would hide
+the escape. Hiding changes no stored profile — an installation already using a hidden one keeps it.
+
+**The wizard reads the offered list.** `GET /setup` carries `profiles`, the first-run wizard draws
+only those choices, and an answer that is no longer offered falls back to the first one that is.
+`setup::complete` checks the list again before writing the owner, so a stale page cannot submit a
+hidden answer. `GET /profile` carries both lists, `POST /profile` takes `hide` and `show`, and
+Settings → How you work draws a **Hide** button per offered profile and **Show** per hidden one.
+
+**What proves it.** `a_hidden_profile_leaves_the_wizard_and_custom_cannot_be_hidden` proves the
+store filter, that a hidden profile is still stored, the Custom refusal, and the unknown name;
+`a_hidden_profile_leaves_the_offered_list_and_can_be_shown_again` proves the route and the display
+name; `a_hidden_profile_is_refused_before_the_owner_is_written` proves setup's refusal and that the
+wizard stays open. The Slint binding is compile-checked; this build claims no automated test for a
+Slint property.
+
+#### 7.49.324 A role is a broadcast, and a retry is the same copies
+
+§7.26 lets one bot address a role in its squad — all reviewers, for example — and the tool addressed
+one bot only. A bot wanting a second reader wrote two messages by hand, with no check that the role
+list was its own squad's and no way to retry without writing two more.
+
+**One base, one row per recipient.** `mailbox::broadcast` takes one base [`New`] and a recipient list
+and writes one row per recipient. The rows share the thread and the body; their identifiers are the
+base followed by `~1`, `~2`, and so on in recipient order. A retry with the same base therefore
+re-addresses the same rows, because `send` already treats the identifier as the identity. A duplicate
+recipient, the sender in its own list, and an empty list are refused before anything is written; a
+refusal part way through leaves the rows already written, and the same retry completes the rest.
+
+**The tool resolves the role, the store sends the copies.** `send_message` gains `to_role`, mutually
+exclusive with `to`. It validates the role, requires the sender to be in a squad, takes the enabled
+other members of that role in that squad, sorts them, and refuses an empty list in a sentence that
+names the role. The gate sees one action naming the role and the recipient list, so one card
+authorises the broadcast and the card shows the scope. Cross-squad broadcast and a named group are
+not built, and the description says so.
+
+**What proves it.** `a_broadcast_writes_one_row_per_recipient_and_a_retry_is_the_same_rows` proves
+the derived identifiers, the shared thread, the idempotent retry, and the empty/duplicate/sender
+refusals. `a_role_broadcast_reaches_the_other_members_of_the_role` sets up one squad with two
+reviewers and a worker, sends to `reviewer`, and checks the two copies, the untouched worker and
+sender, the retry, and the empty-role and both-destination refusals.
+
+#### 7.49.323 A thread that loops, floods, or never ends is stopped
+
+§7.26's routing rules name a hop cap, a loop window, a per-thread rate, an inbox depth, and two
+retention ages. The mailbox stored the envelope and enforced none of them: two bots could bounce the
+same reply forever, one thread could grow without bound, an unread mailbox could fill the disk, and a
+message with no ttl never left.
+
+**Hops are a column.** Migration `0152` adds `mailbox_messages.hops`. `0` starts a thread and a reply
+is its parent's count plus one, so the seventh reply is refused with the hop in the sentence. A
+parent retained away does not make an old thread look new: the count lives on the row.
+
+**The other four rules are queries before the insert.** An identical reply — same thread, sender,
+recipient, and body — with a `reply_to` inside 120 seconds is a loop. A thread holding 60 messages in
+the last hour stops at the next one. A mailbox holding 500 undelivered messages stops at the next
+one, and expired rows do not count because a read will not deliver them. Every refusal writes one
+`mailbox.limit` audit row with a reason (`hops`, `loop`, `rate`, `inbox`), the thread, and the two
+parties, and never the body; a notification rule reading the chain can carry that to the person.
+
+**Retention has two ages.** `mailbox::retain` deletes ordinary traffic after 90 days and an escalated
+decision after a year, counted from when the hub received it, so a message with no ttl leaves the
+store eventually. `deferred::run` already ran the memory expiry on its minute; it now also runs the
+ttl prune (`mailbox::expire`) and `retain`, so both happen in the serving hub with no command.
+
+**What proves it.** `a_reply_chain_stops_after_six_hops` builds a six-hop chain, refuses the seventh,
+and counts one `mailbox.limit` row; `the_same_reply_inside_the_window_is_a_loop` refuses the repeated
+reply; `a_thread_stops_at_its_hourly_limit` and `a_mailbox_stops_at_its_depth_limit` fill each bound
+and refuse the next; `ordinary_messages_are_kept_ninety_days_and_escalations_a_year` keeps a
+90-day-old escalation and deletes an ordinary row of the same age and a year-old escalation.
+Supervisor-mediated routing and broadcast are still not built, and this slice does not pretend to
+route a message through a bot that has no turn to forward it.
+
+#### 7.49.322 The cap and the two squad moves are window actions
+
+`profiles::promote` turns squads and the board on without renaming or creating a bot;
+`profiles::collapse` turns them off only after every open task on the squad's board belongs to the
+named planner; `squads::set_cap` sets how many squads a person may have. All three existed in the
+store and none was on a route or in the window, so the only way to use them was a command line that
+this build does not provide either.
+
+**Three actions on the profile route.** `POST /profile` now accepts `cap` with a number, `promote`,
+and `collapse` with a `planner`. Each calls the store function the rule lives in and returns the same
+answer shape a profile change does — the profile, an empty created/present/kept list, a sentence, the
+bots, and the cap — so the window redraws from one body. Every refusal is the store's: a cap below
+one says so, and a collapse names the open tasks that are not the planner's.
+
+**The controls sit beside the profile.** Settings → How you work gains a cap field with **Set cap**,
+and **Promote to squads** with a planner field and **Collapse to one bot**. The desktop client posts
+through `hub::set_squad_cap`, `hub::promote_profile`, and `hub::collapse_profile`, then applies the
+answer through one `apply_profile_change`, which reloads the squad, the board, the lab, the shared
+workspace, and the bot column because each can follow a toggle these actions move. The typed cap is
+shown back from the stored value, so a refused or normalised value is visible.
+
+**What proves it.** `the_squad_cap_and_promote_and_collapse_are_window_actions` sets the cap to five,
+refuses zero with the store's sentence, promotes from solo and sees squads and the board on with no
+bot created, then applies Small team and collapses it with `Implementer` as the planner. The Slint
+binding is compile-checked; this build claims no automated test for a Slint property.
+
+#### 7.49.321 A squad a person can create and name
+
+§7.15's squad is "a named set of bots that share a task board and a workspace", but the squad route
+could only change a squad that already existed: `join`, `role`, `supervisor`, `remove`. A profile
+with squads on made the default one, and a person who wanted a second had no surface for it, so the
+window could draw a squad object but not make one.
+
+**Create is the route's fifth action.** `POST /squad` with `{"action":"create","name":"…"}` uses the
+installation's owner and calls `squads::add`, so the per-person cap and the duplicate-name refusal
+remain the store's sentences. It runs before the squad resolvers, because the squad being created
+does not exist yet; the answer is the read after the write, with the new squad selected.
+
+**The window has one field and one button.** The SQUAD panel gains "a new squad's name" and **Create
+squad**. The desktop client posts the action through `hub::create_squad`, then redraws from the
+answer, so the bot column, the board, and the shared workspace switch to the new squad together. A
+refusal — the cap, or a name the person already used — is drawn in the panel's message line.
+
+**What proves it.** `a_squad_is_created_and_named_from_the_window` starts from a profile that made
+the default squad, creates `alpha` and `beta` beside it, checks that the new one is selected, and
+that `alpha` again is refused with the store's duplicate sentence. The Slint binding is
+compile-checked; this build claims no automated test for a Slint property.
+
+#### 7.49.320 A supervisor dispatches, and it cannot approve
+
+§7.15 gives a squad one supervisor and says it coordinates without granting capability, approving
+R2/R3, or merging. The board had the rules — one owner, a reason for a reassignment, a WIP limit per
+role — but no loop chose who takes unowned work, and a task had no way to say which role it needed.
+[ADR 0053](../../decisions/0053-a-supervisor-assigns-it-never-approves.md) decides the boundary, and
+this is the build.
+
+**The task carries the role.** Migration `0151` adds `board_tasks.required_role`, empty for a task
+any squad member may take. `board::add_task_with_role` stores a role in its canonical spelling (an
+alias is the same role), and the board route's add action and the window's row carry it. A role is a
+label: it decides eligibility for work and changes nothing about what a bot may do.
+
+**The loop is a sort, not a model call.** `crates/hub/src/supervisor.rs` runs every minute beside the
+scheduler. For each squad with a supervisor it reads the squad's first board and, for each unowned
+`open` task, asks the store for the enabled members whose role is the required one, drops anyone at
+their role's WIP limit, and takes the least-loaded remaining member — `assigned` plus `active` tasks,
+with a name to break a tie. It then calls `board::assign` with the supervisor as the mover and
+`supervisor: least-loaded` as the reason, so the task's own history says both who moved it and why.
+The receiver must be in the squad, and the store's `assign` is still the rule.
+
+**Its bounds are code.** At most `SQUAD_CAP` assignments per squad per tick. A task no eligible
+member can take stays open and is audited `supervisor.unfilled` once per task per hour rather than on
+every tick. A squad whose supervisor column is empty runs nothing — that is its pause — and the usage
+profile's `squads` toggle stops every squad. It has no path to approving a card or a review, changing
+a role or binding, granting a privilege, changing a budget, spawning or removing a bot, merging, or
+completing a task.
+
+**What proves it.** `a_task_carries_the_role_it_needs_or_none` proves the canonical role, the empty
+case, and the refusal of a word that is not a role. `unowned_work_goes_to_the_least_loaded_member_of_its_role`
+assigns two worker tasks to two workers in load order and a reviewer task to the reviewer, and reads
+the reason and mover back. `a_task_nobody_can_take_is_left_open_and_reported_once_an_hour` proves the
+task stays open, the audit is written once, and a later pass reports it again.
+`one_tick_assigns_at_most_the_squad_cap` proves the bound and that the next tick takes the rest.
+`a_squad_with_no_supervisor_and_a_profile_with_squads_off_run_nothing` proves both switches. The
+window has no squad-creation control yet, so a person still makes a squad from the profile or the
+route; model-driven prioritisation of *which* task matters is later, and does not decide approval.
 
 #### 7.49.314 The bot proposes the move, the person decides
 

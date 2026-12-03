@@ -1,6 +1,6 @@
 # 0053: A squad supervisor assigns work, and it never approves
 
-Status: draft (Version 2, not in release 1.0).
+Status: accepted. Built in §7.49.320.
 
 Parent: [docs/README.md](../README.md).
 
