@@ -4600,6 +4600,7 @@ notification channel, and where fuzzing runs — are decided in
 | 386 | A cross-squad message was either impossible or would have been ungated. | `mailbox_squad_grants` stores a directional live grant between two squads; the store refuses a cross-squad bot send without one, `send_message` records `grant_id`, both squad owners can list it, and `message grant\|revoke\|grants` is the audited surface. Cross-squad role/group broadcast remains not built. §7.49.337. | 7.49.337 |
 | 387 | The product had unit tests but no acceptance path from first run to a supervised board. | `crates/desktop/tests/first_run_to_board.rs` drives the real setup, profile, squad, board, supervisor sweep, tool allowlist, budget refusal, and human relay. Small team itself now produces the supervisor, so the test no longer upgrades profiles. §7.49.337. | 7.49.337 |
 | 388 | Plan and migration rules were checked by hand, and duplicate migrations had already happened. | `scripts/check-plan.py` rejects duplicate versions and dialect drift, checks non-done rows name evidence, warns when a non-done phase has no issue URL, and runs in `scripts/check.sh` with a self-test. It found and closed the Phase 9/12 issue-link gaps. §7.49.337. | 7.49.337 |
+| 389 | The post-merge backlog still had supervisor routing, subtask visibility/escalation, idle-provider deferred work, project-fit budget signals, MCP plugin tools, and an implicit lab gateway. | `route_message` lets a supervisor choose a queued relay target; `GET /window/subtasks` and a right-rail tree show typed subtasks and a schema failure escalates once to the parent model; deferred work runs on an idle broker; project-fit parks a `budget` signal with room alternatives and the switch target honours bot scope; installed/verified MCP plugins offer R2-carded tools; the lab reports `gateway: none` and refuses execute operations. Account-mapping, secret flow for subtasks, non-HTTP adapters, and a real hypervisor remain not built. §7.49.338. | 7.49.338 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12334,6 +12335,10 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.338 The post-merge backlog closes
+
+The supervisor can now route a queued relay itself with `route_message` (R1, supervisor-only, real sender and `via` preserved); a subtask has a right-rail tree and schema-failure escalation to the parent model; deferred work runs when the broker is idle; project-fit parks a `budget` signal with room alternatives and honours bot project scope; installed, verified MCP plugin tools enter the catalogue at R2 with one card per exact action; and the lab reports `gateway: none` and refuses execute operations rather than implying a hypervisor. Account-to-project mapping, a subtask secret flow, non-HTTP connector adapters, and a real VM gateway remain not built.
 
 #### 7.49.337 The Phase 8 acceptance pass
 
