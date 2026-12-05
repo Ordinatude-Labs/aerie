@@ -34,6 +34,7 @@ fn a_waiting_question_is_listed_and_answered_through_the_window_calls() {
             .unwrap();
         let fit = aerie_store::project_fit::Fit {
             clear: false,
+            signal: aerie_store::project_fit::Signal::Category,
             reason: "Work declares change, not support".to_owned(),
             alternatives: vec!["Personal".to_owned()],
             preference: None,

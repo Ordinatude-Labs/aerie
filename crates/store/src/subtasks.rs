@@ -45,6 +45,8 @@ pub struct Subtask {
     pub parent_conversation: Option<String>,
     /// The subtask that asked for this one, when there is one.
     pub parent_subtask: Option<String>,
+    /// The model the parent conversation was using when it delegated, when one was recorded.
+    pub parent_model: String,
     /// One of [`KINDS`].
     pub kind: String,
     /// The provider that answered.
@@ -88,6 +90,8 @@ pub struct New<'a> {
     pub parent_conversation: Option<&'a str>,
     /// The parent subtask, when a subtask is delegating.
     pub parent_subtask: Option<&'a str>,
+    /// The model the parent conversation was using, when it is known.
+    pub parent_model: Option<&'a str>,
     /// The most it may cost, or zero.
     pub budget_micros: i64,
 }
@@ -97,6 +101,7 @@ fn row_to_subtask(row: &sqlx::any::AnyRow) -> Subtask {
         id: row.get("id"),
         parent_conversation: row.get("parent_conversation"),
         parent_subtask: row.get("parent_subtask"),
+        parent_model: row.get("parent_model"),
         kind: row.get("kind"),
         provider: row.get("provider"),
         model: row.get("model"),
@@ -175,13 +180,14 @@ pub async fn start(pool: &AnyPool, new: &New<'_>) -> Result<Subtask> {
     }
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO subtasks (id, parent_conversation, parent_subtask, kind, input, output_schema, \
-         status, depth, budget_micros, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'running', $7, $8, $9)",
+        "INSERT INTO subtasks (id, parent_conversation, parent_subtask, parent_model, kind, input, \
+         output_schema, status, depth, budget_micros, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', $8, $9, $10)",
     )
     .bind(&id)
     .bind(new.parent_conversation)
     .bind(new.parent_subtask)
+    .bind(new.parent_model.unwrap_or_default().trim())
     .bind(kind)
     .bind(input)
     .bind(output_schema)
@@ -283,6 +289,7 @@ mod tests {
             input,
             parent_conversation: Some("conversation"),
             parent_subtask: None,
+            parent_model: None,
             budget_micros: 0,
             output_schema: None,
         }

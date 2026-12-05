@@ -93,7 +93,7 @@ pub const HUMAN: &str = "human";
 /// with `ColumnNotFound` the first time that read ran. One constant, used by every statement.
 pub const COLUMNS: &str = "message_id, thread_id, sender, recipient, kind, priority, reply_to, \
      correlation_id, origin, deadline, ttl, visibility, body, attachments, created_at, expires_at, \
-     hops, via, grant_id";
+     hops, via, grant_id, relay_request, relay_target";
 
 /// What a message asks of its recipient.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -297,6 +297,10 @@ pub struct Message {
     pub via: String,
     /// The squad grant this message was sent under, or empty inside one squad.
     pub grant_id: String,
+    /// True while this row waits in a supervisor's mailbox for the supervisor to choose a target.
+    pub relay_request: bool,
+    /// The target the sender proposed for a relay request, or empty otherwise.
+    pub relay_target: String,
 }
 
 impl Message {
@@ -342,6 +346,10 @@ pub struct New<'a> {
     pub via: &'a str,
     /// The squad grant this message crosses under, or empty inside one squad.
     pub grant_id: &'a str,
+    /// True for a relay request queued in a supervisor's mailbox.
+    pub relay_request: bool,
+    /// The target the sender proposed for a relay request, or empty otherwise.
+    pub relay_target: &'a str,
 }
 
 /// Refuses a body that is too large or that carries a secret shape.
@@ -413,6 +421,7 @@ fn validate(new: &New<'_>) -> Result<()> {
         ("to", new.to),
         ("via", new.via),
         ("grant_id", new.grant_id),
+        ("relay_target", new.relay_target),
     ] {
         if value.chars().any(char::is_control) {
             return Err(AerieError::Invalid(format!(
@@ -640,9 +649,9 @@ pub async fn send(pool: &AnyPool, new: &New<'_>) -> Result<Message> {
         "INSERT INTO mailbox_messages \
          (message_id, thread_id, sender, recipient, kind, priority, reply_to, correlation_id, \
           origin, deadline, ttl, visibility, body, attachments, created_at, expires_at, hops, via, \
-          grant_id) \
+          grant_id, relay_request, relay_target) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-                 $19)",
+                 $19, $20, $21)",
     )
     .bind(new.message_id)
     .bind(new.thread_id)
@@ -663,6 +672,8 @@ pub async fn send(pool: &AnyPool, new: &New<'_>) -> Result<Message> {
     .bind(hops)
     .bind(new.via)
     .bind(new.grant_id.trim())
+    .bind(i64::from(u8::from(new.relay_request)))
+    .bind(new.relay_target)
     .execute(pool)
     .await;
     if let Err(error) = insert {
@@ -783,6 +794,8 @@ pub async fn broadcast(
             attachments: base.attachments,
             via: base.via,
             grant_id: base.grant_id,
+            relay_request: base.relay_request,
+            relay_target: base.relay_target,
         };
         sent.push(send(pool, &new).await?);
     }
@@ -829,6 +842,8 @@ fn same_message(existing: &Message, new: &New<'_>) -> Result<Message> {
         && existing.origin.as_str() == new.origin.as_str()
         && existing.via == new.via
         && existing.grant_id == new.grant_id.trim()
+        && existing.relay_request == new.relay_request
+        && existing.relay_target == new.relay_target
         && existing.body == new.body
         && existing.attachments == new.attachments;
     if same {
@@ -839,6 +854,19 @@ fn same_message(existing: &Message, new: &New<'_>) -> Result<Message> {
          key and reusing it would make two messages one",
         new.message_id
     )))
+}
+
+/// Reads one row by its identifier.
+///
+/// A relay request is addressed to its supervisor, and the supervisor's `route_message` tool has
+/// the request's identifier rather than a mailbox read. This is that lookup, and it returns the row
+/// only: the caller checks who may act on it before it forwards anything.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn get(pool: &AnyPool, message_id: &str) -> Result<Option<Message>> {
+    fetch(pool, message_id).await
 }
 
 /// Reads one row by its identifier.
@@ -1024,6 +1052,8 @@ fn from_row(row: &sqlx::any::AnyRow) -> Result<Message> {
         hops: row.try_get("hops")?,
         via: row.try_get("via")?,
         grant_id: row.try_get("grant_id")?,
+        relay_request: row.try_get::<i64, _>("relay_request")? != 0,
+        relay_target: row.try_get("relay_target")?,
     })
 }
 
@@ -1049,6 +1079,8 @@ mod tests {
             attachments: &[],
             via: "",
             grant_id: "",
+            relay_request: false,
+            relay_target: "",
         }
     }
 

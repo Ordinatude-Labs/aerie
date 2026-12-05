@@ -61,6 +61,7 @@ pub mod notify_rules;
 pub mod onepassword;
 pub mod packs;
 pub mod planner;
+pub mod plugin_tools;
 pub mod poll;
 pub mod privileges;
 pub mod profile;

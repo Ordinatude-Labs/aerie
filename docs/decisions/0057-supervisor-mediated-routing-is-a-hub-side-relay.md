@@ -1,6 +1,8 @@
 # 0057: Supervisor-mediated routing is a hub-side relay with provenance
 
-Status: accepted. Built in §7.49.329.
+Status: accepted. Built in §7.49.329. Amended by
+[ADR 0060](0060-a-supervisor-chooses-a-relay-target-through-one-gated-tool.md), which adds the
+supervisor's routing choice; the hub-side relay and its provenance below are unchanged.
 
 Parent: [docs/README.md](../README.md).
 

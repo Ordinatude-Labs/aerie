@@ -414,6 +414,8 @@ mod tests {
                 attachments: &[],
                 via: "",
                 grant_id,
+                relay_request: false,
+                relay_target: "",
             }
         }
         let refused = crate::mailbox::send(store.pool(), &message("m-1", ""))

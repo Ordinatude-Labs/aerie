@@ -243,7 +243,8 @@ async fn snapshot(pool: &AnyPool) -> aerie_core::Result<serde_json::Value> {
             "spent_month_micros": spent_month,
         }));
     }
-    let mut tools: Vec<String> = crate::tools::catalogue()
+    let mut tools: Vec<String> = crate::tools::catalogue_with_plugins(pool)
+        .await
         .into_iter()
         .map(|tool| tool.name)
         .collect();

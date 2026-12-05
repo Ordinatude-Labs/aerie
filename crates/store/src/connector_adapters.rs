@@ -536,10 +536,15 @@ mod tests {
 
     #[test]
     fn an_unknown_transport_is_refused() {
-        let mut value = base_value();
-        value["transport"] = json!("smtp");
-        let message = refusal(&value);
-        assert!(message.contains("smtp"), "{message}");
+        // Email (SMTP/IMAP), a SIEM (syslog), and SQL are not HTTP request/response adapters. The
+        // document cannot describe them, so each is a parse refusal rather than a stub that would
+        // pretend a wire protocol exists.
+        for transport in ["smtp", "imap", "syslog", "postgres"] {
+            let mut value = base_value();
+            value["transport"] = json!(transport);
+            let message = refusal(&value);
+            assert!(message.contains(transport), "{transport}: {message}");
+        }
     }
 
     #[test]

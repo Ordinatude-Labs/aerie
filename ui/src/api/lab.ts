@@ -18,6 +18,18 @@ export interface LabLock {
   until: number
 }
 
+/**
+ * Whether a resource has a gateway adapter that can act on its machine.
+ *
+ * This build configures none: `configured` is false, `adapter` is `none`, and `detail` is
+ * "no gateway adapter configured". A snapshot or restore through a gateway is refused.
+ */
+export interface LabGatewayStatus {
+  configured: boolean
+  adapter: string
+  detail: string
+}
+
 /** One lab resource. The route names a vault entry, never a credential. */
 export interface LabResource {
   id: string
@@ -41,6 +53,8 @@ export interface LabResource {
   secret: string
   /** Whether the dispatcher can refuse a job for this resource's machine. */
   enforced: boolean
+  /** Whether a gateway adapter can act on its machine. Optional for an older hub. */
+  gateway?: LabGatewayStatus
   lock: LabLock
 }
 

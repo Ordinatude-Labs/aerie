@@ -2503,6 +2503,13 @@ pub enum LabAction {
         /// The person making the decision. Defaults to the installation's owner.
         #[arg(long)]
         operator: Option<String>,
+        /// Ask a gateway adapter to restore the machine instead of moving a recorded pointer.
+        ///
+        /// This build has no gateway adapter, so the command is refused with "no gateway adapter
+        /// configured" and nothing is attempted. Without this flag a restore is the baseline
+        /// pointer.
+        #[arg(long)]
+        execute: bool,
     },
     /// Record a snapshot value a person wrote down. This takes no snapshot and calls no hypervisor.
     Snapshot {
@@ -2517,6 +2524,21 @@ pub enum LabAction {
         /// The person recording it. Defaults to the installation's owner.
         #[arg(long)]
         operator: Option<String>,
+        /// Ask a gateway adapter to take the snapshot instead of recording a value.
+        ///
+        /// This build has no gateway adapter, so the command is refused with "no gateway adapter
+        /// configured" and nothing is attempted. Without this flag a snapshot is a record.
+        #[arg(long)]
+        execute: bool,
+    },
+    /// Delete a VM, a snapshot, or another user's files through a gateway adapter.
+    ///
+    /// This build has no gateway adapter, so the command is refused with "no gateway adapter
+    /// configured". Retiring a resource is how it leaves the inventory; nothing on the machine is
+    /// deleted.
+    Delete {
+        /// The resource name.
+        name: String,
     },
     /// Print one resource, or the whole lab, with each lock's state.
     Status {
@@ -12705,6 +12727,7 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
             let now = aerie_core::now_unix();
             for resource in aerie_store::lab::list(pool).await? {
                 let state = aerie_store::lab::lock_state(pool, &resource.id, now).await?;
+                let gateway = resource.gateway();
                 if json {
                     let value = serde_json::json!({
                         "id": resource.id,
@@ -12719,6 +12742,11 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
                         "machine": resource.machine_id,
                         "secret": resource.secret_ref,
                         "enforced": resource.enforceable(),
+                        "gateway": {
+                            "configured": gateway.configured,
+                            "adapter": gateway.adapter,
+                            "detail": gateway.detail,
+                        },
                         "lock": state.as_str(),
                         "lock_owner": state.owner(),
                     });
@@ -12795,7 +12823,11 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
             name,
             label,
             operator,
+            execute,
         } => {
+            if execute {
+                return aerie_store::lab::refuse_gateway_operation(pool, &name, "restore").await;
+            }
             if let Some(label) = label {
                 let operator = lab_operator(pool, operator.as_deref()).await?;
                 let snapshot =
@@ -12831,7 +12863,11 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
             label,
             hash,
             operator,
+            execute,
         } => {
+            if execute {
+                return aerie_store::lab::refuse_gateway_operation(pool, &name, "snapshot").await;
+            }
             let operator = lab_operator(pool, operator.as_deref()).await?;
             let id = aerie_store::lab::record_snapshot(
                 pool,
@@ -12850,6 +12886,9 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
             );
             Ok(())
         }
+        LabAction::Delete { name } => {
+            aerie_store::lab::refuse_gateway_operation(pool, &name, "delete").await
+        }
         LabAction::Status { name, json } => {
             let now = aerie_core::now_unix();
             let rows = match name {
@@ -12858,6 +12897,7 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
             };
             for resource in rows {
                 let state = aerie_store::lab::lock_state(pool, &resource.id, now).await?;
+                let gateway = resource.gateway();
                 if json {
                     let value = serde_json::json!({
                         "name": resource.name,
@@ -12871,6 +12911,11 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
                         "machine": resource.machine_id,
                         "secret": resource.secret_ref,
                         "enforced": resource.enforceable(),
+                        "gateway": {
+                            "configured": gateway.configured,
+                            "adapter": gateway.adapter,
+                            "detail": gateway.detail,
+                        },
                         "lock": state.as_str(),
                         "lock_owner": state.owner(),
                     });
@@ -12917,6 +12962,15 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
                     } else {
                         &resource.secret_ref
                     }
+                );
+                println!(
+                    "  gateway    {} ({})",
+                    if gateway.configured {
+                        gateway.adapter
+                    } else {
+                        "none"
+                    },
+                    gateway.detail
                 );
                 match state {
                     aerie_store::lab::LockState::Unlocked => println!("  lock       unlocked"),
@@ -14244,10 +14298,11 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
                 }
                 for decision in decisions {
                     println!(
-                        "{}\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}\t{}",
                         decision.decided_at,
                         decision.project,
                         decision.category,
+                        decision.signal.as_str(),
                         decision.verdict,
                         decision.action
                     );
@@ -14564,6 +14619,9 @@ async fn run_subtask(
                     input: &input,
                     parent_conversation: conversation.as_deref(),
                     parent_subtask: parent.as_deref(),
+                    // The command line has no conversation model to name, so the runner fails a
+                    // schema mismatch rather than escalating. A turn carries one.
+                    parent_model: None,
                     budget_micros,
                     output_schema: (!output_schema.trim().is_empty())
                         .then_some(output_schema.as_str()),

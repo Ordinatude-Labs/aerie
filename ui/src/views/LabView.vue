@@ -237,6 +237,7 @@ onMounted(() => {
                 <th>Config hash</th>
                 <th>Lock</th>
                 <th>Refuses work</th>
+                <th>Gateway</th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -289,6 +290,18 @@ onMounted(() => {
                   data-test="lab-refuses-work"
                 >
                   {{ refusesWork(resource) }}
+                </td>
+                <td
+                  class="text-caption"
+                  data-test="lab-gateway"
+                >
+                  <template v-if="resource.gateway">
+                    <span v-if="resource.gateway.configured">
+                      {{ resource.gateway.adapter }}
+                    </span>
+                    <span v-else>{{ resource.gateway.detail }}</span>
+                  </template>
+                  <span v-else>— (this hub did not say)</span>
                 </td>
                 <td>
                   <div class="d-flex flex-wrap ga-1">

@@ -52,10 +52,12 @@ migrations):
   member that left the squad or was disabled is skipped, and an empty group (or one belonging to
   another squad) is refused before the gate. The copies use the same identifiers and retry rule as a
   role broadcast.
-- **Hub-side supervisor relay.** `send_message` with `via_supervisor: true` and `to` writes the
-  target's copy with the real sender and the supervisor named in `via`. The hub carries it; the
-  supervisor does not decide the target. The sender and target must be in one squad, and the squad
-  must have a supervisor.
+- **Supervisor-mediated relay.** `send_message` with `via_supervisor: true` and `to` queues a relay
+  request in the squad supervisor's mailbox. The sender names the target it proposes, but nothing
+  reaches that target yet. The supervisor chooses with `route_message`, which writes the forwarded
+  copy to a bot in the same squad, keeps the real sender, and names the supervisor in `via`. The
+  sender, the proposed target, and the chosen target must all be in that squad; a squad with no
+  supervisor cannot queue one.
 - **Notify the person.** `to` may be `human`; the window draws the message for the person in front
   of this hub.
 - **Human relay.** The window's relay (`POST /messages`) stores the person's exact words and stamps
@@ -70,11 +72,13 @@ migrations):
 
 **Cannot, on purpose:**
 
-- **No cross-squad broadcast or supervisor turn.** `to_role` and `to_group` reach only the sender's
-  own squad, and `via_supervisor` stays inside the sender's squad even when a cross-squad grant
-  exists: only a direct `to` crosses, and only under a grant. A broadcast across squads and a
-  supervisor bot that reads a relay and chooses the target are not built. `visibility=squad` is
-  recorded because the envelope is §7.26's, and it routes to nobody.
+- **No cross-squad broadcast or automatic supervisor turn.** `to_role` and `to_group` reach only the
+  sender's own squad, and a relay stays inside the sender's squad even when a cross-squad grant
+  exists: only a direct `to` crosses, and only under a grant. The supervisor routes a queued request
+  during its own ordinary model turn; there is no separate background loop that reads relays and
+  calls the model, and no path from routing to approving, changing a role or budget, or speaking as
+  the person. `visibility=squad` is recorded because the envelope is §7.26's, and it routes to
+  nobody.
 - **No delivery receipt or read marker.** A message is waiting until it is read; nothing records that
   it was.
 
@@ -97,10 +101,11 @@ person; the mailbox itself never invents a message.
 
 ## The tools
 
-`send_message` is **R1** and `read_messages` is **R0** in `aerie_policy::tools::risk_of`. Sending is a
-write another bot will act on, so it passes through the same `Gate` a host command does — a standing
-grant, a session grant, the bot's own preference, and otherwise a card — but it is recorded as R1, not
-R2: the message stays inside the mailbox.
+`send_message` and `route_message` are **R1** and `read_messages` is **R0** in
+`aerie_policy::tools::risk_of`. Sending, and a supervisor's routing choice, are writes another bot
+will act on, so they pass through the same `Gate` a host command does — a standing grant, a session
+grant, the bot's own preference, and otherwise a card — but they are recorded as R1, not R2: the
+message stays inside the mailbox.
 
 ```json
 {
@@ -128,6 +133,21 @@ base followed by `~1`, `~2`, and so on, so the same retry does not duplicate the
   "to_group": "reviewers",
   "body": "please review the build",
   "message_id": "build-review-7"
+}
+```
+
+A supervisor reads a queued request with `read_messages` — the line says `relay request for TARGET`
+— and routes it with `route_message`. Only the squad's supervisor may call this tool; it refuses a
+non-supervisor, a message that is not a queued relay request, a sender or target outside the squad,
+an unknown target, the sender itself, and an expired request. The forwarded copy keeps the sender and
+the request's kind, body, thread, and attachments, records the supervisor in `via`, and appends one
+`supervisor.routed` audit row naming the request, the forwarded id, the sender, the chosen target,
+and the target the child proposed. Routing grants no approval and changes no role or budget.
+
+```json
+{
+  "message_id": "b7e2-request-1",
+  "to": "Implementer"
 }
 ```
 
@@ -209,6 +229,7 @@ cargo test -p aerie-store mailbox
 cargo test -p aerie-hub a_message_from_a_bot
 cargo test -p aerie-hub a_cross_squad_message
 cargo test -p aerie-hub a_group_message
+cargo test -p aerie-hub a_supervisor_routes_a_relay
 cargo test -p aerie-hub a_person_makes_a_group
 cargo test -p aerie-hub a_person_relays
 cargo test -p aerie-hub message_grant_actions

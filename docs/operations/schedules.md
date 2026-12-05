@@ -8,6 +8,22 @@ fires while everybody is asleep.
 This page covers what exists. §7.27 of the implementation plan covers the rest of
 what is designed and not built.
 
+## Deferred work
+
+Light, non-urgent work goes to the deferred queue rather than a schedule: a title, a summary, a
+classification, a report draft. A deferred task never writes and never approves. It runs on a
+provider that is **free, local, or under an active discount**; on a `by_time` task whose deadline has
+arrived, because that is why it was queued; or on a paid route **while the hub has no provider call
+in flight**. The last one is the idle trigger: the serving hub and the background runners share one
+in-flight counter, so a deferred task waits while a person's call is running and takes the paid route
+once that call finishes.
+
+The queue is bounded at 200 tasks, a prompt at 16 KiB, and the automatic runner at $5 of provider
+spend per hour. A task whose own cost ceiling is below the cheapest route's estimate fails with a
+sentence instead of being charged. `aerie-hub deferred add|list|run|cancel|promote|remove` and the
+window's queue panel are the surfaces; `run` claims one task under the same rules, and `promote`
+marks one for a person to run themselves.
+
 ## Adding one
 
 ```

@@ -3,8 +3,10 @@
 Status: **partly built** (§7.49.288). The inventory, the labels, the owner, the access path, the
 recorded snapshot baseline, the config hash, the status, and an exclusive lock with a TTL and an owner
 are built. **Snapshot records and a baseline pointer are built; taking, restoring, or deleting a VM
-or a snapshot is not.** No hypervisor is called from this build, and the section that says so is not
-a footnote.
+or a snapshot is not.** Every resource also reports an explicit **gateway status**: this build
+configures no gateway adapter, so a snapshot, restore, or delete through one is refused with
+`no gateway adapter configured`. No hypervisor is called from this build, and the section that says
+so is not a footnote.
 
 The lab is the fifth slice of the resumed Phase 7 track
 ([ADR 0047](../decisions/0047-phase-7-is-resumed.md)): the machines, appliances, and directories a
@@ -20,7 +22,7 @@ Parent: [docs/README.md](../README.md).
 | Each resource has labels, an owner, an access path, a snapshot baseline, a config hash, and a status | **built** | the same row; labels are normalised and sorted, the baseline is **recorded** and not restorable, the config hash is a value a person typed |
 | Exclusive resources use a lock with a TTL and an owner. No bot runs on a locked resource | **built, with one limit named below** | the lock is a lease row (`leases`, migration `0037`) named `lab:<id>`; the dispatcher and the job queue refuse work for a locked resource that is a machine |
 | Snapshot and restore are `R3`. Deleting a VM, a snapshot, or another user's files is denied by default | **the records are built; the hypervisor half is not** | `lab_snapshots` (migration `0154`) stores a label, a hash, an operator, and a time; `lab restore --label` marks one record as the current baseline. No tool takes, restores, or deletes a VM, a snapshot, or another user's files, because there is no such tool to call |
-| Access to lab networks goes through the agent on a gateway machine, with the same policy and approvals. Do not store lab credentials in chat or workspace files | **the credential half is built; the gateway half is the existing agent boundary** | a resource holds the **name** of a vault entry (`secret_ref`) and the store refuses anything that looks like a value; lab work runs through the ordinary agent, gate, and approvals |
+| Access to lab networks goes through the agent on a gateway machine, with the same policy and approvals. Do not store lab credentials in chat or workspace files | **the credential half and the status are built; no adapter executes** | a resource holds the **name** of a vault entry (`secret_ref`) and the store refuses anything that looks like a value; lab work runs through the ordinary agent, gate, and approvals. `GET /lab` and `lab status` report `gateway.configured: false` with `no gateway adapter configured`, and a snapshot/restore/delete through a gateway is refused (see below) |
 | Test evidence is stored as an artifact with provenance: machine, time, command, and operator | **built** | `lab_evidence` references a `verified_artefacts` row; `aerie-hub` has no separate artefact store for it |
 
 **The one limit, stated plainly.** A lock refuses work only where the dispatcher can look, and the
@@ -124,6 +126,8 @@ restore. Use `--label` for the baseline pointer.
 | A snapshot hash is a hash, and not empty | `lab::validate_snapshot_hash` | `a snapshot records a hash of what was there; an empty hash is not a record` |
 | A snapshot label is unique on its resource | `lab::record_snapshot` | `resource <name> already has a snapshot labelled <label>; restore it, or record this one under another label` |
 | Restore names a record that exists | `lab::restore_snapshot` | `snapshot <label> on resource <name>: record it first with …` |
+| A gateway operation needs an adapter | `lab::refuse_gateway_operation` | `no gateway adapter configured: resource <name> has no gateway adapter, because this build declares no adapter protocol and has no hypervisor; <operation> was not attempted and nothing on the machine changed` |
+| A gateway operation is one of three | `lab::GATEWAY_OPERATIONS` | `<operation> is not a gateway operation; the operations are snapshot, restore, delete` |
 
 ## Credentials
 
@@ -154,6 +158,53 @@ it records where a machine is, not what may be done on it.
 What this slice adds to that sentence is the inventory and the reservation, so the person who would
 otherwise "just use the build server" can see that somebody else has it.
 
+### The gateway gap, stated
+
+**This build records no gateway adapter and executes nothing through one.** That is a decision, not
+an omission. A safe adapter needs one of two things, and neither exists here:
+
+- a hypervisor or VM API that defines what a snapshot, a restore, and a delete do and answers with a
+  result the hub can check; or
+- a **declared adapter protocol** — an address, a credential, an operation vocabulary, a response
+  shape, a timeout, and the policy and approval class each operation takes.
+
+An address plus a credential plus "run this command" is not an adapter. It would be a new host-write
+surface with no risk class, no card, and no sandbox question answered, invented to make the word
+"snapshot" true. The product already refuses that shape in [ADR 0056](../decisions/0056-a-lab-restore-moves-a-recorded-baseline-pointer.md),
+and this section keeps the refusal for the gateway half. **No command runner is added.**
+
+A `lab_gateways` row is not written either, for the same reason: an address, an adapter kind, and a
+sealed credential with no consumer would be a secret stored for an execution path that does not
+exist. When a declared protocol exists, the row and the adapter belong together, and the adapter
+belongs at R3 beside the installer tools and behind the same gate and approval card.
+
+Until then, every resource reports the same status:
+
+```json
+"gateway": {
+  "configured": false,
+  "adapter": "none",
+  "detail": "no gateway adapter configured"
+}
+```
+
+`aerie-hub lab status` prints `gateway    none (no gateway adapter configured)` for each resource.
+The three machine operations are refused **by name and without side effects**:
+
+- `aerie-hub lab snapshot <name> --label <label> --hash <hash> --execute` and
+  `POST /lab {"action":"snapshot","execute":true,…}` refuse with
+  `no gateway adapter configured`; without `--execute`, a snapshot is the record described above.
+- `aerie-hub lab restore <name> --label <label> --execute` and
+  `POST /lab {"action":"restore","execute":true,…}` refuse the same way; without `--execute`, a
+  restore is the recorded baseline pointer.
+- `aerie-hub lab delete <name>` and `POST /lab {"action":"delete","name":…}` refuse the same way.
+  `lab retire` is how a resource leaves the inventory; it deletes nothing on the machine.
+
+The refusal says the operation was not attempted and nothing on the machine changed. That is the
+whole gateway surface in this build: a status a person can read, and a refusal a caller cannot
+mistake for an execution. What would unblock it is written down rather than guessed: a declared
+protocol with a risk class and an approval, or a hypervisor whose API the hub can call and verify.
+
 ## The surfaces
 
 - `aerie-hub lab add <name> --kind <kind> --owner <person> --access <path> [--label …] [--snapshot …]
@@ -165,24 +216,36 @@ otherwise "just use the build server" can see that somebody else has it.
 - `aerie-hub lab unlock <name> --owner <person>` releases it.
 - `aerie-hub lab snapshot <name> --label <label> --hash <hash> [--operator <person>]` records a
   snapshot value. It prints the record's identifier and says that no hypervisor was called. The
-  operator defaults to the installation's owner.
+  operator defaults to the installation's owner. `--execute` asks for the machine operation instead
+  and is refused with `no gateway adapter configured`.
 - `aerie-hub lab restore <name> --label <label> [--operator <person>]` marks that record as the
   current baseline and prints the label, hash, and time. It restores nothing on the machine.
-  `lab restore <name>` without `--label` still returns a resource to `ready`.
+  `lab restore <name>` without `--label` still returns a resource to `ready`. `--execute` asks for
+  the machine operation instead and is refused with `no gateway adapter configured`.
+- `aerie-hub lab delete <name>` asks to delete through a gateway adapter and is refused with
+  `no gateway adapter configured`; `lab retire` is how a resource leaves the inventory.
 - `aerie-hub lab status [<name>] [--json]` prints a resource with its baseline, hash, machine, secret
-  **name**, and lock — including `STALE: <owner> took it and it ended at <time>`.
-- `GET /lab[?resource=<name>]` answers the inventory, each resource's lock, the evidence of the named
-  resource, and its snapshot records (`snapshots`, with `baseline` set on the current one).
-  `POST /lab` takes `add`, `lock`, `unlock`, `retire`, `restore`, `snapshot`, or `evidence`.
-  `restore` with a `label` moves the baseline pointer; without one it sets the status to `ready`.
+  **name**, gateway status, and lock — including
+  `STALE: <owner> took it and it ended at <time>` and
+  `gateway    none (no gateway adapter configured)`.
+- `GET /lab[?resource=<name>]` answers the inventory, each resource's lock, gateway status, the
+  evidence of the named resource, and its snapshot records (`snapshots`, with `baseline` set on the
+  current one). Every resource carries
+  `gateway: {configured, adapter, detail}`. `POST /lab` takes `add`, `lock`, `unlock`, `retire`,
+  `restore`, `snapshot`, `delete`, or `evidence`. `restore` with a `label` moves the baseline
+  pointer; without one it sets the status to `ready`. `snapshot` or `restore` with
+  `execute: true`, and `delete`, are refused with `no gateway adapter configured`.
 - The window gains a LAB panel beside the board, drawing the same rows: name, kind, status, the lock,
-  and the buttons a person uses. Its `snapshots` button asks `GET /lab?resource=<name>` and draws
-  each recorded snapshot's label, hash, operator, and time, with `baseline` on the record `restore`
-  last pointed at. The panel carries the line "Restore moves the recorded baseline pointer; no VM was
-  restored." An answer that omits the `snapshots` array says so, rather than drawing "none recorded".
-  The panel is a Slint binding and has **no automated test**; what is proved is the `GET` it is
-  painted from and the `POST` its buttons send, through the window's own client in
-  `crates/desktop/tests/lab.rs`.
+  the gateway status ("no gateway adapter"), and the buttons a person uses. Its `snapshots` button
+  asks `GET /lab?resource=<name>` and draws each recorded snapshot's label, hash, operator, and time,
+  with `baseline` on the record `restore` last pointed at. The panel carries the line "Restore moves
+  the recorded baseline pointer; no VM was restored." An answer that omits the `snapshots` array
+  says so, rather than drawing "none recorded". The panel is a Slint binding and has **no automated
+  test**; what is proved is the `GET` it is painted from and the `POST` its buttons send, through the
+  window's own client in `crates/desktop/tests/lab.rs`.
+- The Vue web preview draws a **Gateway** column with the same `gateway` answer, so a person reading
+  the page cannot mistake an access path for an adapter. The native Slint desktop remains the primary
+  client.
 
 **The profile's `lab` toggle bounds all of it.** With it off a read answers no resources and the
 sentence "The usage profile hides the lab; Settings → How you work turns it back on. Nothing was
@@ -208,10 +271,12 @@ Store (`crates/store/src/lab.rs`): `an_inventory_row_carries_the_six_things_the_
 `a_snapshot_records_a_label_a_hash_a_time_and_an_operator`,
 `a_snapshot_needs_a_hash_a_label_and_a_machine`,
 `a_snapshot_of_a_resource_with_no_access_path_is_refused`,
-`restore_marks_a_recorded_snapshot_as_the_baseline_and_restores_no_machine`.
+`restore_marks_a_recorded_snapshot_as_the_baseline_and_restores_no_machine`,
+`a_resource_has_no_gateway_adapter_and_gateway_operations_are_refused`.
 
-Hub: `a_task_for_a_machine_that_is_a_locked_lab_resource_is_refused_and_stays_pending`,
+Hub: `the_read_names_the_gateway_and_gateway_actions_are_refused`,
+`a_task_for_a_machine_that_is_a_locked_lab_resource_is_refused_and_stays_pending`,
 `a_stale_lock_does_not_refuse_a_task`. Window client:
 `the_lab_route_reads_the_inventory_and_the_lock_the_window_draws`,
-`a_snapshot_is_recorded_and_restore_only_moves_the_baseline_pointer`, and the hidden-lab and
-non-machine-lock tests above.
+`a_snapshot_is_recorded_and_restore_only_moves_the_baseline_pointer` (which also proves the gateway
+snapshot/restore/delete refusals end to end), and the hidden-lab and non-machine-lock tests above.

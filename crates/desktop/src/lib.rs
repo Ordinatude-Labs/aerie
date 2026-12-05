@@ -1362,6 +1362,7 @@ fn open_conversation(
     let address = slot.lock().expect("the address lock").address.clone();
     let weak = window.as_weak();
     let workspace = Arc::clone(workspace);
+    let view_slot = Arc::clone(slot);
     std::thread::spawn(move || {
         let outcome = block_on(hub::conversation(&address, &id));
         let _ = slint::invoke_from_event_loop(move || {
@@ -1402,6 +1403,7 @@ fn open_conversation(
                     window.set_chat_message(slint::SharedString::default());
                     paint_chat(&window, &workspace);
                     paint_context(&window, &workspace);
+                    load_subtasks(&window, &view_slot, &workspace);
                 }
                 Err(error) => window.set_chat_history_message(error.message().into()),
             }
@@ -2059,12 +2061,13 @@ fn run_chat_turn(turn: ChatTurn) {
     } else {
         messages
     };
-    let outcome = block_on(hub::chat_with(
+    let outcome = block_on(hub::chat_in(
         &turn.address,
         &sent,
         &turn.files,
         turn.model.as_deref(),
         &turn.bot,
+        turn.stored.as_deref().unwrap_or_default(),
     ));
     // A finished exchange is the stored turn, and only a finished one. A provider failure leaves
     // nothing here to be read back as an answer the model never gave.
@@ -2148,6 +2151,9 @@ fn apply_chat_turn(
     }
     paint_chat(window, &turn.workspace);
     paint_context(window, &turn.workspace);
+    // A turn may have delegated subtasks; the tree is read again so they appear under the answer
+    // without the person switching tabs to force a redraw.
+    load_subtasks(window, &turn.slot, &turn.workspace);
     // The queue is drained one message at a time, in order, so a person who sent three things sees
     // three answers rather than one that addressed all of them. A **stopped** turn drains nothing:
     // the person asked for silence, and sending the next waiting message on their behalf would undo
@@ -7050,7 +7056,17 @@ fn paint_lab(window: &AppWindow, lab: &hub::LabInfo) {
         .iter()
         .map(|resource| LabRow {
             name: resource.name.clone().into(),
-            detail: format!("{} · {}", resource.kind, resource.status).into(),
+            detail: format!(
+                "{} · {}{}",
+                resource.kind,
+                resource.status,
+                if resource.gateway.configured {
+                    String::new()
+                } else {
+                    " · no gateway adapter".to_owned()
+                }
+            )
+            .into(),
             lock: if resource.lock == "unlocked" {
                 "unlocked".to_owned()
             } else {
@@ -8691,6 +8707,94 @@ fn load_messages(
     }
 }
 
+/// Draws a conversation's subtask tree, with each node indented by its depth.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_subtasks(window: &AppWindow, tasks: &[hub::SubtaskInfo]) {
+    let rows: Vec<SubtaskRow> = tasks
+        .iter()
+        .map(|task| {
+            let provider = if task.provider.is_empty() {
+                "no provider"
+            } else {
+                task.provider.as_str()
+            };
+            let model = if task.model.is_empty() {
+                "no model"
+            } else {
+                task.model.as_str()
+            };
+            let mut detail = String::new();
+            if !task.input_summary.is_empty() {
+                detail.push_str(&task.input_summary);
+            }
+            if !task.answer_summary.is_empty() {
+                if !detail.is_empty() {
+                    detail.push_str(" → ");
+                }
+                detail.push_str(&task.answer_summary);
+            }
+            if !task.result.is_empty() {
+                if !detail.is_empty() {
+                    detail.push_str(" → ");
+                }
+                detail.push_str(&task.result);
+            }
+            let mut terms = Vec::new();
+            if task.tokens > 0 {
+                terms.push(format!("{} tokens", task.tokens));
+            }
+            if task.cost_micros > 0 {
+                terms.push(usd(task.cost_micros));
+            }
+            if !terms.is_empty() {
+                if !detail.is_empty() {
+                    detail.push_str(" · ");
+                }
+                detail.push_str(&terms.join(" · "));
+            }
+            SubtaskRow {
+                title: format!("{} · {} · {provider}/{model}", task.kind, task.state).into(),
+                detail: detail.into(),
+                depth: task.depth,
+            }
+        })
+        .collect();
+    window.set_subtask_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// Reads the selected conversation's subtask tree. A conversation with no stored row has no tree
+/// yet, and a read that fails says so rather than drawing an empty tree that looks like no work.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_subtasks(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    let conversation = {
+        let state = workspace.lock().expect("the workspace lock");
+        let bot = conversation_name(&state);
+        state.current.get(&bot).filter(|id| !id.is_empty()).cloned()
+    };
+    let Some(conversation) = conversation else {
+        window.set_subtask_rows(slint::ModelRc::new(slint::VecModel::from(
+            Vec::<SubtaskRow>::new(),
+        )));
+        window.set_subtask_message(slint::SharedString::default());
+        return;
+    };
+    if address.is_empty() {
+        return;
+    }
+    match block_on(hub::subtasks(&address, &conversation)) {
+        Ok(tasks) => {
+            paint_subtasks(window, &tasks);
+            window.set_subtask_message(slint::SharedString::default());
+        }
+        Err(error) => window.set_subtask_message(error.message().into()),
+    }
+}
+
 /// Reads what belongs to the selected bot: its vault, the files it works from, and the models it may
 /// be asked for.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -8783,6 +8887,7 @@ fn refresh_selected(
     // transcript. Both are reads: nothing here changes the store.
     load_messages(window, slot, workspace);
     refresh_conversations(window, &address, workspace);
+    load_subtasks(window, slot, workspace);
 }
 
 /// Attaches the files a person chose, saying which one could not be read.
