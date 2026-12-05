@@ -129,14 +129,8 @@ pub struct NewSchedule<'a> {
     pub missed_run: &'a str,
 }
 
-/// Adds one schedule, due one interval from now.
-///
-/// # Errors
-///
-/// Returns [`AerieError::Invalid`] when the interval is not positive or the name
-/// is empty, and [`AerieError::Storage`] when the name is taken or the write
-/// fails.
-pub async fn create(pool: &AnyPool, new: &NewSchedule<'_>) -> Result<Schedule> {
+/// Checks every field of a new schedule that does not need the database.
+fn check_new_schedule(new: &NewSchedule<'_>) -> Result<()> {
     if new.name.trim().is_empty() {
         return Err(AerieError::Invalid("a schedule needs a name".to_owned()));
     }
@@ -194,6 +188,18 @@ pub async fn create(pool: &AnyPool, new: &NewSchedule<'_>) -> Result<Schedule> {
             new.window.jitter_secs
         )));
     }
+    Ok(())
+}
+
+/// Adds one schedule, due one interval from now.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the interval is not positive or the name
+/// is empty, and [`AerieError::Storage`] when the name is taken or the write
+/// fails.
+pub async fn create(pool: &AnyPool, new: &NewSchedule<'_>) -> Result<Schedule> {
+    check_new_schedule(new)?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_unix();
     let argv_json = serde_json::to_string(new.argv)

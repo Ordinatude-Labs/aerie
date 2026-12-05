@@ -248,7 +248,8 @@ describe('the squad view', () => {
     )
     const post = calls.find((call) => call.init.method === 'POST')
     expect(post).toBeDefined()
-    expect(JSON.parse(String(post?.init.body))).toEqual({
+    expect(typeof post?.init.body).toBe('string')
+    expect(JSON.parse(post?.init.body as string)).toEqual({
       action: 'create',
       name: 'Gamma',
     })

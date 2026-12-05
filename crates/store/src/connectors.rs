@@ -821,13 +821,34 @@ pub struct RequestRecord {
     pub finished_at: Option<i64>,
 }
 
-/// Adds one connector, refusing a name, a scope, a host, or a credential the rules do not allow.
-///
-/// # Errors
-///
-/// Returns [`AerieError::Invalid`] for a field the rules refuse, and [`AerieError::Storage`] when
-/// the row cannot be written.
-pub async fn add(pool: &AnyPool, new: &NewConnector<'_>) -> Result<Connector> {
+/// The target and operations parsed from a new connector's fields.
+struct ParsedConnector {
+    name: String,
+    scope_id: String,
+    host: String,
+    prefixes: Vec<String>,
+    operations: Vec<ConnectorOperation>,
+    template: String,
+}
+
+/// Checks and parses the target and operations of a new connector.
+fn parse_new_connector(new: &NewConnector<'_>) -> Result<ParsedConnector> {
+    let (name, scope_id, host) = check_target(new)?;
+    let prefixes = path_prefixes(new.path_prefixes)?;
+    let operations = parse_operations(new)?;
+    let template = check_template(new.request_template, &operations)?;
+    Ok(ParsedConnector {
+        name,
+        scope_id,
+        host,
+        prefixes,
+        operations,
+        template,
+    })
+}
+
+/// Checks the name, scope, host, and port of a new connector.
+fn check_target(new: &NewConnector<'_>) -> Result<(String, String, String)> {
     let name = new.name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err(AerieError::Invalid(
@@ -867,8 +888,12 @@ pub async fn add(pool: &AnyPool, new: &NewConnector<'_>) -> Result<Connector> {
             "a connector names a port above zero".to_owned(),
         ));
     }
-    let prefixes = path_prefixes(new.path_prefixes)?;
-    let operations = if new.operations.is_empty() {
+    Ok((name.to_owned(), scope_id.to_owned(), host))
+}
+
+/// Parses the declared operations, or the legacy one-template operation.
+fn parse_operations(new: &NewConnector<'_>) -> Result<Vec<ConnectorOperation>> {
+    if new.operations.is_empty() {
         let template = new.request_template.trim();
         if template.is_empty() || !template.starts_with('/') {
             return Err(AerieError::Invalid(
@@ -879,47 +904,64 @@ pub async fn add(pool: &AnyPool, new: &NewConnector<'_>) -> Result<Connector> {
         }
         // The row before adapters declared operations: one template, used by each interface
         // operation. `read` is first, so it is the default.
-        legacy_operations(template)
-    } else {
-        let mut operations = Vec::with_capacity(new.operations.len());
-        for operation in new.operations {
-            let parsed = ConnectorOperation::parse(
-                operation.name,
-                operation.op,
-                operation.method,
-                operation.template,
-            )?;
-            if operations
-                .iter()
-                .any(|existing: &ConnectorOperation| existing.name == parsed.name)
-            {
-                return Err(AerieError::Invalid(format!(
-                    "the connector declares the operation {:?} twice",
-                    parsed.name
-                )));
-            }
-            operations.push(parsed);
+        return Ok(legacy_operations(template));
+    }
+    let mut operations = Vec::with_capacity(new.operations.len());
+    for operation in new.operations {
+        let parsed = ConnectorOperation::parse(
+            operation.name,
+            operation.op,
+            operation.method,
+            operation.template,
+        )?;
+        if operations
+            .iter()
+            .any(|existing: &ConnectorOperation| existing.name == parsed.name)
+        {
+            return Err(AerieError::Invalid(format!(
+                "the connector declares the operation {:?} twice",
+                parsed.name
+            )));
         }
-        operations
-    };
-    let template = {
-        let given = new.request_template.trim();
-        if !given.is_empty() {
-            if !given.starts_with('/') || given.contains(char::is_control) {
-                return Err(AerieError::Invalid(
-                    "a request template is a path beginning with `/`, with `{name}` placeholders \
-                     for the caller's values"
-                        .to_owned(),
-                ));
-            }
-            given.to_owned()
-        } else {
-            operations
-                .first()
-                .map(|operation| operation.template.clone())
-                .unwrap_or_default()
-        }
-    };
+        operations.push(parsed);
+    }
+    Ok(operations)
+}
+
+/// Resolves the request template: the given one, or the first operation's.
+fn check_template(given: &str, operations: &[ConnectorOperation]) -> Result<String> {
+    let given = given.trim();
+    if given.is_empty() {
+        return Ok(operations
+            .first()
+            .map(|operation| operation.template.clone())
+            .unwrap_or_default());
+    }
+    if !given.starts_with('/') || given.contains(char::is_control) {
+        return Err(AerieError::Invalid(
+            "a request template is a path beginning with `/`, with `{name}` placeholders \
+             for the caller's values"
+                .to_owned(),
+        ));
+    }
+    Ok(given.to_owned())
+}
+
+/// Adds one connector, refusing a name, a scope, a host, or a credential the rules do not allow.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a field the rules refuse, and [`AerieError::Storage`] when
+/// the row cannot be written.
+pub async fn add(pool: &AnyPool, new: &NewConnector<'_>) -> Result<Connector> {
+    let ParsedConnector {
+        name,
+        scope_id,
+        host,
+        prefixes,
+        operations,
+        template,
+    } = parse_new_connector(new)?;
     let operations_json = stored_operations(&operations)?;
     let read = Credential::parse(new.credential)?;
     let write = Credential::parse(new.write_credential)?;

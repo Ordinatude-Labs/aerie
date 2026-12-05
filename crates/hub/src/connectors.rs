@@ -103,158 +103,7 @@ async fn change(pool: &AnyPool, body: &[u8]) -> aerie_core::Result<()> {
     let change = serde_json::from_slice::<Change>(body)
         .map_err(|_| AerieError::Invalid("the body is not a connector change".to_owned()))?;
     match change.action.trim() {
-        "add" => {
-            // A schema with a typo is a sentence here, not a failed request later.
-            crate::connector::validate_schema(&change.schema)?;
-            let built_in = if change.preset.trim().is_empty() {
-                None
-            } else {
-                Some(
-                    aerie_store::connectors::preset(&change.preset).ok_or_else(|| {
-                        AerieError::Invalid(format!(
-                            "{:?} is not a connector preset; list them with `connector presets`",
-                            change.preset.trim()
-                        ))
-                    })?,
-                )
-            };
-            let name = if change.name.trim().is_empty() {
-                built_in
-                    .map(|preset| preset.id.to_owned())
-                    .unwrap_or_default()
-            } else {
-                change.name.trim().to_owned()
-            };
-            let scope_kind = if change.scope_kind.trim().is_empty() {
-                built_in
-                    .map(|preset| preset.scope_kind.to_owned())
-                    .unwrap_or_else(|| "project".to_owned())
-            } else {
-                change.scope_kind.trim().to_owned()
-            };
-            let host = if change.host.trim().is_empty() {
-                built_in
-                    .map(|preset| preset.host.to_owned())
-                    .unwrap_or_default()
-            } else {
-                change.host.trim().to_owned()
-            };
-            let port = if change.port == 0 {
-                built_in.map(|preset| preset.port).unwrap_or_default()
-            } else {
-                change.port
-            };
-            let given_prefixes: Vec<String> = change
-                .path_prefixes
-                .iter()
-                .map(|prefix| prefix.trim().to_owned())
-                .filter(|prefix| !prefix.is_empty())
-                .collect();
-            let path_prefixes = if given_prefixes.is_empty() {
-                built_in
-                    .map(|preset| {
-                        preset
-                            .path_prefixes
-                            .iter()
-                            .map(|prefix| (*prefix).to_owned())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            } else {
-                given_prefixes
-            };
-            let mut operation_rows: Vec<(String, String, String, String)> = change
-                .operations
-                .iter()
-                .map(|operation| {
-                    (
-                        operation.name.clone(),
-                        operation.op.clone(),
-                        operation.method.clone(),
-                        operation.template.clone(),
-                    )
-                })
-                .collect();
-            if operation_rows.is_empty()
-                && let Some(preset) = built_in
-            {
-                operation_rows = preset
-                    .operations
-                    .iter()
-                    .map(|operation| {
-                        (
-                            operation.name.to_owned(),
-                            operation.op.to_owned(),
-                            operation.method.to_owned(),
-                            operation.template.to_owned(),
-                        )
-                    })
-                    .collect();
-            }
-            let operations: Vec<aerie_store::connectors::NewOperation<'_>> = operation_rows
-                .iter()
-                .map(
-                    |(name, op, method, template)| aerie_store::connectors::NewOperation {
-                        name,
-                        op,
-                        method,
-                        template,
-                    },
-                )
-                .collect();
-            let template = if change.template.trim().is_empty() {
-                operation_rows
-                    .first()
-                    .map(|(_, _, _, template)| template.clone())
-                    .unwrap_or_default()
-            } else {
-                change.template.trim().to_owned()
-            };
-            let prefixes = path_prefixes.join("\n");
-            let connector = aerie_store::connectors::add(
-                pool,
-                &aerie_store::connectors::NewConnector {
-                    name: &name,
-                    scope_kind: &scope_kind,
-                    scope_id: &change.scope_id,
-                    host: &host,
-                    port,
-                    path_prefixes: &prefixes,
-                    request_template: &template,
-                    operations: &operations,
-                    response_schema: &change.schema,
-                    credential: &change.credential,
-                    write_credential: &change.write_credential,
-                    allow_private: change.allow_private,
-                    allow_delete: change.allow_delete,
-                    rate_limit: if change.rate_limit > 0 {
-                        change.rate_limit
-                    } else {
-                        30
-                    },
-                    rate_window: if change.rate_window > 0 {
-                        change.rate_window
-                    } else {
-                        60
-                    },
-                    created_by: None,
-                },
-            )
-            .await?;
-            audit(
-                pool,
-                "connector.added",
-                serde_json::json!({
-                    "connector": connector.name,
-                    "connector_id": connector.id,
-                    "preset": change.preset.trim(),
-                    "host": connector.host,
-                    "port": connector.port,
-                    "operations": connector.operations.iter().map(|operation| operation.name.as_str()).collect::<Vec<_>>(),
-                }),
-            )
-            .await;
-        }
+        "add" => add_connector(pool, &change).await?,
         "assign" => {
             aerie_store::connectors::assign(
                 pool,
@@ -296,6 +145,196 @@ async fn change(pool: &AnyPool, body: &[u8]) -> aerie_core::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The target fields a connector add resolves, from the body or its preset.
+struct AddedTarget {
+    name: String,
+    scope_kind: String,
+    host: String,
+    port: u16,
+    path_prefixes: Vec<String>,
+}
+
+/// Adds one connector from a change body and audits it.
+async fn add_connector(pool: &AnyPool, change: &Change) -> aerie_core::Result<()> {
+    // A schema with a typo is a sentence here, not a failed request later.
+    crate::connector::validate_schema(&change.schema)?;
+    let built_in = preset_of(change)?;
+    let target = target_of(change, built_in);
+    let (operation_rows, template) = operations_of(change, built_in);
+    let operations: Vec<aerie_store::connectors::NewOperation<'_>> = operation_rows
+        .iter()
+        .map(
+            |(name, op, method, template)| aerie_store::connectors::NewOperation {
+                name,
+                op,
+                method,
+                template,
+            },
+        )
+        .collect();
+    let prefixes = target.path_prefixes.join("\n");
+    let connector = aerie_store::connectors::add(
+        pool,
+        &aerie_store::connectors::NewConnector {
+            name: &target.name,
+            scope_kind: &target.scope_kind,
+            scope_id: &change.scope_id,
+            host: &target.host,
+            port: target.port,
+            path_prefixes: &prefixes,
+            request_template: &template,
+            operations: &operations,
+            response_schema: &change.schema,
+            credential: &change.credential,
+            write_credential: &change.write_credential,
+            allow_private: change.allow_private,
+            allow_delete: change.allow_delete,
+            rate_limit: if change.rate_limit > 0 {
+                change.rate_limit
+            } else {
+                30
+            },
+            rate_window: if change.rate_window > 0 {
+                change.rate_window
+            } else {
+                60
+            },
+            created_by: None,
+        },
+    )
+    .await?;
+    audit(
+        pool,
+        "connector.added",
+        serde_json::json!({
+            "connector": connector.name,
+            "connector_id": connector.id,
+            "preset": change.preset.trim(),
+            "host": connector.host,
+            "port": connector.port,
+            "operations": connector.operations.iter().map(|operation| operation.name.as_str()).collect::<Vec<_>>(),
+        }),
+    )
+    .await;
+    Ok(())
+}
+
+/// Resolves the preset a change names, or `None` when it names none.
+fn preset_of(
+    change: &Change,
+) -> aerie_core::Result<Option<&'static aerie_store::connectors::Preset>> {
+    if change.preset.trim().is_empty() {
+        return Ok(None);
+    }
+    aerie_store::connectors::preset(&change.preset)
+        .map(Some)
+        .ok_or_else(|| {
+            AerieError::Invalid(format!(
+                "{:?} is not a connector preset; list them with `connector presets`",
+                change.preset.trim()
+            ))
+        })
+}
+
+/// Resolves the target fields from the body, falling back to the preset.
+fn target_of(change: &Change, built_in: Option<&aerie_store::connectors::Preset>) -> AddedTarget {
+    let name = if change.name.trim().is_empty() {
+        built_in
+            .map(|preset| preset.id.to_owned())
+            .unwrap_or_default()
+    } else {
+        change.name.trim().to_owned()
+    };
+    let scope_kind = if change.scope_kind.trim().is_empty() {
+        built_in
+            .map(|preset| preset.scope_kind.to_owned())
+            .unwrap_or_else(|| "project".to_owned())
+    } else {
+        change.scope_kind.trim().to_owned()
+    };
+    let host = if change.host.trim().is_empty() {
+        built_in
+            .map(|preset| preset.host.to_owned())
+            .unwrap_or_default()
+    } else {
+        change.host.trim().to_owned()
+    };
+    let port = if change.port == 0 {
+        built_in.map(|preset| preset.port).unwrap_or_default()
+    } else {
+        change.port
+    };
+    let given: Vec<String> = change
+        .path_prefixes
+        .iter()
+        .map(|prefix| prefix.trim().to_owned())
+        .filter(|prefix| !prefix.is_empty())
+        .collect();
+    let path_prefixes = if given.is_empty() {
+        built_in
+            .map(|preset| {
+                preset
+                    .path_prefixes
+                    .iter()
+                    .map(|prefix| (*prefix).to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        given
+    };
+    AddedTarget {
+        name,
+        scope_kind,
+        host,
+        port,
+        path_prefixes,
+    }
+}
+
+/// Resolves the operation rows and request template from the body or preset.
+fn operations_of(
+    change: &Change,
+    built_in: Option<&aerie_store::connectors::Preset>,
+) -> (Vec<(String, String, String, String)>, String) {
+    let mut rows: Vec<(String, String, String, String)> = change
+        .operations
+        .iter()
+        .map(|operation| {
+            (
+                operation.name.clone(),
+                operation.op.clone(),
+                operation.method.clone(),
+                operation.template.clone(),
+            )
+        })
+        .collect();
+    if rows.is_empty()
+        && let Some(preset) = built_in
+    {
+        rows = preset
+            .operations
+            .iter()
+            .map(|operation| {
+                (
+                    operation.name.to_owned(),
+                    operation.op.to_owned(),
+                    operation.method.to_owned(),
+                    operation.template.to_owned(),
+                )
+            })
+            .collect();
+    }
+    let template = if change.template.trim().is_empty() {
+        rows.first()
+            .map(|(_, _, _, template)| template.clone())
+            .unwrap_or_default()
+    } else {
+        change.template.trim().to_owned()
+    };
+    (rows, template)
 }
 
 /// Writes one audit row, and never the credential.

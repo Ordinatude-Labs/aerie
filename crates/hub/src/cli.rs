@@ -12212,6 +12212,7 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
 /// the assistant's own loop.
 /// Runs one connector action.
 async fn run_connector(pool: &sqlx::AnyPool, action: ConnectorAction) -> Result<()> {
+    // NOSONAR: S3776 the CLI action table keeps preset, adapter, and connector dispatch in one command surface
     match action {
         ConnectorAction::Add(args) => {
             let ConnectorAdd {
@@ -12889,105 +12890,108 @@ async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
         LabAction::Delete { name } => {
             aerie_store::lab::refuse_gateway_operation(pool, &name, "delete").await
         }
-        LabAction::Status { name, json } => {
-            let now = aerie_core::now_unix();
-            let rows = match name {
-                Some(name) => vec![aerie_store::lab::get(pool, &name).await?],
-                None => aerie_store::lab::list(pool).await?,
-            };
-            for resource in rows {
-                let state = aerie_store::lab::lock_state(pool, &resource.id, now).await?;
-                let gateway = resource.gateway();
-                if json {
-                    let value = serde_json::json!({
-                        "name": resource.name,
-                        "kind": resource.kind,
-                        "status": resource.status,
-                        "owner": resource.owner,
-                        "access_path": resource.access_path,
-                        "snapshot_baseline": resource.snapshot_baseline,
-                        "config_hash": resource.config_hash,
-                        "labels": resource.labels,
-                        "machine": resource.machine_id,
-                        "secret": resource.secret_ref,
-                        "enforced": resource.enforceable(),
-                        "gateway": {
-                            "configured": gateway.configured,
-                            "adapter": gateway.adapter,
-                            "detail": gateway.detail,
-                        },
-                        "lock": state.as_str(),
-                        "lock_owner": state.owner(),
-                    });
-                    println!(
-                        "{}",
-                        serde_json::to_string(&value)
-                            .map_err(|e| AerieError::Internal(format!("render the lab: {e}")))?
-                    );
-                    continue;
-                }
-                println!("{} ({})", resource.name, resource.kind);
-                println!("  status     {}", resource.status);
-                println!("  owner      {}", resource.owner);
-                println!("  access     {}", resource.access_path);
-                println!("  labels     {}", resource.labels);
-                println!(
-                    "  baseline   {}   (recorded; nothing restores it)",
-                    if resource.snapshot_baseline.is_empty() {
-                        "-"
-                    } else {
-                        &resource.snapshot_baseline
-                    }
-                );
-                println!(
-                    "  config     {}",
-                    if resource.config_hash.is_empty() {
-                        "-"
-                    } else {
-                        &resource.config_hash
-                    }
-                );
-                println!(
-                    "  machine    {}",
-                    if resource.machine_id.is_empty() {
-                        "- (not a machine; a lock refuses no job)"
-                    } else {
-                        &resource.machine_id
-                    }
-                );
-                println!(
-                    "  secret     {}",
-                    if resource.secret_ref.is_empty() {
-                        "-"
-                    } else {
-                        &resource.secret_ref
-                    }
-                );
-                println!(
-                    "  gateway    {} ({})",
-                    if gateway.configured {
-                        gateway.adapter
-                    } else {
-                        "none"
-                    },
-                    gateway.detail
-                );
-                match state {
-                    aerie_store::lab::LockState::Unlocked => println!("  lock       unlocked"),
-                    aerie_store::lab::LockState::Held { owner, until } => {
-                        println!("  lock       held by {owner} until {until}");
-                    }
-                    aerie_store::lab::LockState::Stale { owner, ended } => {
-                        println!(
-                            "  lock       STALE: {owner} took it and it ended at {ended}; it \
-                             refuses no job and anybody may release it"
-                        );
-                    }
-                }
+        LabAction::Status { name, json } => run_lab_status(pool, name, json).await,
+    }
+}
+
+/// Prints one lab resource, or every resource, as text or JSON.
+async fn run_lab_status(pool: &sqlx::AnyPool, name: Option<String>, json: bool) -> Result<()> {
+    let now = aerie_core::now_unix();
+    let rows = match name {
+        Some(name) => vec![aerie_store::lab::get(pool, &name).await?],
+        None => aerie_store::lab::list(pool).await?,
+    };
+    for resource in rows {
+        let state = aerie_store::lab::lock_state(pool, &resource.id, now).await?;
+        let gateway = resource.gateway();
+        if json {
+            let value = serde_json::json!({
+                "name": resource.name,
+                "kind": resource.kind,
+                "status": resource.status,
+                "owner": resource.owner,
+                "access_path": resource.access_path,
+                "snapshot_baseline": resource.snapshot_baseline,
+                "config_hash": resource.config_hash,
+                "labels": resource.labels,
+                "machine": resource.machine_id,
+                "secret": resource.secret_ref,
+                "enforced": resource.enforceable(),
+                "gateway": {
+                    "configured": gateway.configured,
+                    "adapter": gateway.adapter,
+                    "detail": gateway.detail,
+                },
+                "lock": state.as_str(),
+                "lock_owner": state.owner(),
+            });
+            println!(
+                "{}",
+                serde_json::to_string(&value)
+                    .map_err(|e| AerieError::Internal(format!("render the lab: {e}")))?
+            );
+            continue;
+        }
+        println!("{} ({})", resource.name, resource.kind);
+        println!("  status     {}", resource.status);
+        println!("  owner      {}", resource.owner);
+        println!("  access     {}", resource.access_path);
+        println!("  labels     {}", resource.labels);
+        println!(
+            "  baseline   {}   (recorded; nothing restores it)",
+            if resource.snapshot_baseline.is_empty() {
+                "-"
+            } else {
+                &resource.snapshot_baseline
             }
-            Ok(())
+        );
+        println!(
+            "  config     {}",
+            if resource.config_hash.is_empty() {
+                "-"
+            } else {
+                &resource.config_hash
+            }
+        );
+        println!(
+            "  machine    {}",
+            if resource.machine_id.is_empty() {
+                "- (not a machine; a lock refuses no job)"
+            } else {
+                &resource.machine_id
+            }
+        );
+        println!(
+            "  secret     {}",
+            if resource.secret_ref.is_empty() {
+                "-"
+            } else {
+                &resource.secret_ref
+            }
+        );
+        println!(
+            "  gateway    {} ({})",
+            if gateway.configured {
+                gateway.adapter
+            } else {
+                "none"
+            },
+            gateway.detail
+        );
+        match state {
+            aerie_store::lab::LockState::Unlocked => println!("  lock       unlocked"),
+            aerie_store::lab::LockState::Held { owner, until } => {
+                println!("  lock       held by {owner} until {until}");
+            }
+            aerie_store::lab::LockState::Stale { owner, ended } => {
+                println!(
+                    "  lock       STALE: {owner} took it and it ended at {ended}; it \
+                             refuses no job and anybody may release it"
+                );
+            }
         }
     }
+    Ok(())
 }
 
 async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> {
@@ -14821,6 +14825,45 @@ async fn run_memory(
     }
 }
 
+/// Queues one message for a conversation and reports how many now wait.
+async fn run_message_send(
+    pool: &sqlx::AnyPool,
+    conversation: String,
+    stdin: bool,
+    body: Option<String>,
+    user_id: &str,
+) -> Result<()> {
+    use aerie_store::message_queue;
+    let body = match (stdin, body) {
+        (true, _) => {
+            use std::io::Read as _;
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| AerieError::Invalid(format!("read standard input: {e}")))?;
+            text
+        }
+        (false, Some(body)) => body,
+        (false, None) => {
+            return Err(AerieError::Invalid(
+                "give --stdin or --body; a message from neither is empty".to_owned(),
+            ));
+        }
+    };
+    let id = message_queue::enqueue(pool, &conversation, user_id, &body).await?;
+    let waiting = message_queue::waiting(pool, &conversation).await?;
+    append_audit(
+        pool,
+        Some(user_id),
+        None,
+        "message.queued",
+        &json!({"conversation": conversation, "message": id, "waiting": waiting}),
+    )
+    .await?;
+    println!("{id}\twaiting={waiting}");
+    Ok(())
+}
+
 async fn run_message(pool: &sqlx::AnyPool, action: MessageAction, user_id: &str) -> Result<()> {
     use aerie_store::message_queue;
     match action {
@@ -14828,36 +14871,7 @@ async fn run_message(pool: &sqlx::AnyPool, action: MessageAction, user_id: &str)
             conversation,
             stdin,
             body,
-        } => {
-            let body = match (stdin, body) {
-                (true, _) => {
-                    use std::io::Read as _;
-                    let mut text = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut text)
-                        .map_err(|e| AerieError::Invalid(format!("read standard input: {e}")))?;
-                    text
-                }
-                (false, Some(body)) => body,
-                (false, None) => {
-                    return Err(AerieError::Invalid(
-                        "give --stdin or --body; a message from neither is empty".to_owned(),
-                    ));
-                }
-            };
-            let id = message_queue::enqueue(pool, &conversation, user_id, &body).await?;
-            let waiting = message_queue::waiting(pool, &conversation).await?;
-            append_audit(
-                pool,
-                Some(user_id),
-                None,
-                "message.queued",
-                &json!({"conversation": conversation, "message": id, "waiting": waiting}),
-            )
-            .await?;
-            println!("{id}\twaiting={waiting}");
-            Ok(())
-        }
+        } => run_message_send(pool, conversation, stdin, body, user_id).await,
         MessageAction::List { conversation, all } => {
             let rows = if all {
                 message_queue::all(pool, &conversation, 200).await?

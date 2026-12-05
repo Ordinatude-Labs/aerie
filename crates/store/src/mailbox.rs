@@ -392,6 +392,16 @@ pub fn validate_body(body: &str) -> Result<()> {
 
 /// Checks the parts of a message that do not need the database.
 fn validate(new: &New<'_>) -> Result<()> {
+    validate_addressing(new)?;
+    validate_envelope(new)?;
+    for reference in new.attachments {
+        validate_attachment(reference)?;
+    }
+    validate_body(new.body)
+}
+
+/// Checks the identifiers and addresses the message names.
+fn validate_addressing(new: &New<'_>) -> Result<()> {
     if new.message_id.trim().is_empty() {
         return Err(AerieError::Invalid(
             "a message needs a message_id; it is the idempotency key".to_owned(),
@@ -429,6 +439,11 @@ fn validate(new: &New<'_>) -> Result<()> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Checks the kind, priority, and visibility names.
+fn validate_envelope(new: &New<'_>) -> Result<()> {
     if Kind::parse(new.kind).is_none() {
         return Err(AerieError::Invalid(format!(
             "{:?} is not a message kind; use {}",
@@ -462,22 +477,25 @@ fn validate(new: &New<'_>) -> Result<()> {
                 .join(", ")
         )));
     }
-    for reference in new.attachments {
-        if reference.trim().is_empty() {
-            return Err(AerieError::Invalid(
-                "an attachment reference is empty".to_owned(),
-            ));
-        }
-        if reference
-            .chars()
-            .any(|c| c == '\n' || c == '\r' || c == '\0')
-        {
-            return Err(AerieError::Invalid(
-                "an attachment reference holds a line break or a NUL".to_owned(),
-            ));
-        }
+    Ok(())
+}
+
+/// Checks that one attachment reference is a single non-empty line.
+fn validate_attachment(reference: &str) -> Result<()> {
+    if reference.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "an attachment reference is empty".to_owned(),
+        ));
     }
-    validate_body(new.body)
+    if reference
+        .chars()
+        .any(|c| c == '\n' || c == '\r' || c == '\0')
+    {
+        return Err(AerieError::Invalid(
+            "an attachment reference holds a line break or a NUL".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The squad a sender or recipient belongs to, or `None` for a name with no bot behind it.
@@ -507,6 +525,56 @@ async fn crossing(pool: &AnyPool, new: &New<'_>) -> Result<Option<(String, Strin
     Ok(Some((from_squad, to_squad)))
 }
 
+/// Refuses a cross-squad message without a live grant for that ordered pair.
+///
+/// The grant is checked here as well as in the tool so a second caller cannot reach the store
+/// and skip the permission. Inside one squad, to the person, and a relay have no crossing.
+async fn check_crossing_grant(
+    pool: &AnyPool,
+    new: &New<'_>,
+    crossing: Option<&(String, String)>,
+) -> Result<()> {
+    let Some((from_squad, to_squad)) = crossing else {
+        return Ok(());
+    };
+    let grant_id = new.grant_id.trim();
+    if grant_id.is_empty() {
+        return Err(AerieError::PolicyDenied(format!(
+            "{} is in another squad; a message between squads needs a live grant from squad \
+             {:?} to squad {:?}, made by an owner with `aerie-hub message grant`",
+            new.to, from_squad, to_squad
+        )));
+    }
+    let live = crate::mailbox_grants::live(pool, from_squad, to_squad).await?;
+    if !matches!(live, Some(grant) if grant.id == grant_id) {
+        return Err(AerieError::PolicyDenied(format!(
+            "the grant {grant_id:?} is not live for messages from squad {from_squad:?} to \
+             squad {to_squad:?}; an owner makes a grant with `aerie-hub message grant`"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a reply that would take a thread past its hop limit.
+async fn check_hops(pool: &AnyPool, new: &New<'_>, hops: i64) -> Result<()> {
+    if hops <= MAX_HOPS {
+        return Ok(());
+    }
+    refuse_limit(
+        pool,
+        "hops",
+        new,
+        hops,
+        format!(
+            "this message would be hop {hops} of a thread that stops at {MAX_HOPS}; routing \
+             stopped and the person is told. Continue the work in a new thread or ask the \
+             person to decide."
+        ),
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Stores one message and returns it.
 ///
 /// Repeating the call with the same `message_id` returns the message that is already there, so the
@@ -523,27 +591,8 @@ pub async fn send(pool: &AnyPool, new: &New<'_>) -> Result<Message> {
     if let Some(existing) = fetch(pool, new.message_id).await? {
         return same_message(&existing, new);
     }
-    // A message that crosses from one squad to another needs a live grant for that ordered pair.
-    // The grant is checked here as well as in the tool so a second caller cannot reach the store
-    // and skip the permission. Inside one squad, to the person, and a relay have no crossing.
     let crossing = crossing(pool, new).await?;
-    if let Some((from_squad, to_squad)) = &crossing {
-        let grant_id = new.grant_id.trim();
-        if grant_id.is_empty() {
-            return Err(AerieError::PolicyDenied(format!(
-                "{} is in another squad; a message between squads needs a live grant from squad \
-                 {:?} to squad {:?}, made by an owner with `aerie-hub message grant`",
-                new.to, from_squad, to_squad
-            )));
-        }
-        let live = crate::mailbox_grants::live(pool, from_squad, to_squad).await?;
-        if !matches!(live, Some(grant) if grant.id == grant_id) {
-            return Err(AerieError::PolicyDenied(format!(
-                "the grant {grant_id:?} is not live for messages from squad {from_squad:?} to \
-                 squad {to_squad:?}; an owner makes a grant with `aerie-hub message grant`"
-            )));
-        }
-    }
+    check_crossing_grant(pool, new, crossing.as_ref()).await?;
     let now = now_unix();
     // A reply is one hop deeper than the message it answers. A parent the store no longer holds
     // (pruned by retention) leaves the new row at zero rather than refusing a reply to history.
@@ -554,20 +603,7 @@ pub async fn send(pool: &AnyPool, new: &New<'_>) -> Result<Message> {
     let hops = parent
         .as_ref()
         .map_or(0, |parent| parent.hops.saturating_add(1));
-    if hops > MAX_HOPS {
-        return refuse_limit(
-            pool,
-            "hops",
-            new,
-            hops,
-            format!(
-                "this message would be hop {hops} of a thread that stops at {MAX_HOPS}; routing \
-                 stopped and the person is told. Continue the work in a new thread or ask the \
-                 person to decide."
-            ),
-        )
-        .await;
-    }
+    check_hops(pool, new, hops).await?;
     // An identical reply inside the dedupe window is a reply loop: the same words going back to
     // the same bot. A different answer, or the same words after the window, is a new message.
     if new.reply_to.is_some() {

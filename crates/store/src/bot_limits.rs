@@ -132,70 +132,118 @@ pub async fn spent_month(pool: &AnyPool, bot: &str, now: i64) -> Result<i64> {
 pub async fn check(pool: &AnyPool, bot: &str, now: i64) -> Result<()> {
     let bot = crate::bots::resolve(pool, bot).await?;
     let limits = limits_of(pool, &bot.id).await?;
-    if limits.daily_tokens > 0 {
-        let spent =
-            tokens_between(pool, &bot.id, day_start(now), day_start(now) + SECS_PER_DAY).await?;
-        if spent >= limits.daily_tokens {
-            return Err(AerieError::PolicyDenied(format!(
-                "the bot {} has spent {spent} of its {} daily tokens; the cap is reached and the \
-                 turn was refused",
-                bot.name, limits.daily_tokens
-            )));
-        }
-    }
-    if limits.monthly_cost_micros > 0 {
-        let spent = cost_between(
-            pool,
-            &bot.id,
-            month_start(now),
-            month_start(month_start(now) + 32 * SECS_PER_DAY),
-        )
-        .await?;
-        if spent >= limits.monthly_cost_micros {
-            return Err(AerieError::PolicyDenied(format!(
-                "the bot {} has spent {spent} of its {} monthly cost micro-units; the cap is \
-                 reached and the turn was refused",
-                bot.name, limits.monthly_cost_micros
-            )));
-        }
-    }
+    check_daily_tokens(pool, &bot, &limits, now).await?;
+    check_monthly_cost(pool, &bot, &limits, now).await?;
     // The squad pool is the supervisor's budget. It is checked over every bot in
     // the squad, so the per-bot limits are allocations under it and not a way past
     // it. A bot in no squad has no pool.
     if !bot.squad.is_empty() {
         let squad = squad_limits_of(pool, &bot.squad).await?;
-        if squad.daily_tokens > 0 {
-            let spent = squad_tokens_between(
-                pool,
-                &bot.squad,
-                day_start(now),
-                day_start(now) + SECS_PER_DAY,
-            )
-            .await?;
-            if spent >= squad.daily_tokens {
-                return Err(AerieError::PolicyDenied(format!(
-                    "the squad has spent {spent} of its {} daily tokens; the supervisor's pool is \
-                     reached and the turn was refused",
-                    squad.daily_tokens
-                )));
-            }
-        }
-        if squad.monthly_cost_micros > 0 {
-            let spent = squad_cost_between(
-                pool,
-                &bot.squad,
-                month_start(now),
-                month_start(month_start(now) + 32 * SECS_PER_DAY),
-            )
-            .await?;
-            if spent >= squad.monthly_cost_micros {
-                return Err(AerieError::PolicyDenied(format!(
-                    "the squad has spent {spent} of its {} monthly cost micro-units; the \
-                     supervisor's pool is reached and the turn was refused",
-                    squad.monthly_cost_micros
-                )));
-            }
-        }
+        check_squad_daily_tokens(pool, &bot, &squad, now).await?;
+        check_squad_monthly_cost(pool, &bot, &squad, now).await?;
+    }
+    Ok(())
+}
+
+/// Refuses the turn when the bot's daily token cap is reached.
+async fn check_daily_tokens(
+    pool: &AnyPool,
+    bot: &crate::bots::Bot,
+    limits: &Limits,
+    now: i64,
+) -> Result<()> {
+    if limits.daily_tokens <= 0 {
+        return Ok(());
+    }
+    let spent =
+        tokens_between(pool, &bot.id, day_start(now), day_start(now) + SECS_PER_DAY).await?;
+    if spent >= limits.daily_tokens {
+        return Err(AerieError::PolicyDenied(format!(
+            "the bot {} has spent {spent} of its {} daily tokens; the cap is reached and the \
+             turn was refused",
+            bot.name, limits.daily_tokens
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses the turn when the bot's monthly cost cap is reached.
+async fn check_monthly_cost(
+    pool: &AnyPool,
+    bot: &crate::bots::Bot,
+    limits: &Limits,
+    now: i64,
+) -> Result<()> {
+    if limits.monthly_cost_micros <= 0 {
+        return Ok(());
+    }
+    let spent = cost_between(
+        pool,
+        &bot.id,
+        month_start(now),
+        month_start(month_start(now) + 32 * SECS_PER_DAY),
+    )
+    .await?;
+    if spent >= limits.monthly_cost_micros {
+        return Err(AerieError::PolicyDenied(format!(
+            "the bot {} has spent {spent} of its {} monthly cost micro-units; the cap is \
+             reached and the turn was refused",
+            bot.name, limits.monthly_cost_micros
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses the turn when the squad's daily token pool is reached.
+async fn check_squad_daily_tokens(
+    pool: &AnyPool,
+    bot: &crate::bots::Bot,
+    squad: &Limits,
+    now: i64,
+) -> Result<()> {
+    if squad.daily_tokens <= 0 {
+        return Ok(());
+    }
+    let spent = squad_tokens_between(
+        pool,
+        &bot.squad,
+        day_start(now),
+        day_start(now) + SECS_PER_DAY,
+    )
+    .await?;
+    if spent >= squad.daily_tokens {
+        return Err(AerieError::PolicyDenied(format!(
+            "the squad has spent {spent} of its {} daily tokens; the supervisor's pool is \
+             reached and the turn was refused",
+            squad.daily_tokens
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses the turn when the squad's monthly cost pool is reached.
+async fn check_squad_monthly_cost(
+    pool: &AnyPool,
+    bot: &crate::bots::Bot,
+    squad: &Limits,
+    now: i64,
+) -> Result<()> {
+    if squad.monthly_cost_micros <= 0 {
+        return Ok(());
+    }
+    let spent = squad_cost_between(
+        pool,
+        &bot.squad,
+        month_start(now),
+        month_start(month_start(now) + 32 * SECS_PER_DAY),
+    )
+    .await?;
+    if spent >= squad.monthly_cost_micros {
+        return Err(AerieError::PolicyDenied(format!(
+            "the squad has spent {spent} of its {} monthly cost micro-units; the \
+             supervisor's pool is reached and the turn was refused",
+            squad.monthly_cost_micros
+        )));
     }
     Ok(())
 }

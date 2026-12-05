@@ -226,6 +226,23 @@ impl Adapter {
 
     /// Checks every rule that the parser does not cover.
     fn check(&self) -> Result<()> {
+        self.check_fields()?;
+        self.check_identity()?;
+        self.check_version()?;
+        ScopeKind::parse(&self.scope_kind)?;
+        self.check_host()?;
+        self.check_prefixes()?;
+        self.check_operations()?;
+        if !self.response_schema.trim().is_empty() {
+            serde_json::from_str::<Value>(&self.response_schema).map_err(|error| {
+                AerieError::Invalid(format!("the adapter response schema is not JSON: {error}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Checks that every required manifest field is present.
+    fn check_fields(&self) -> Result<()> {
         let fields = [
             ("id", &self.id),
             ("name", &self.name),
@@ -250,6 +267,11 @@ impl Adapter {
                 "the adapter manifest field homepage is empty".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    /// Checks that the adapter id is a lowercase slug.
+    fn check_identity(&self) -> Result<()> {
         for character in self.id.chars() {
             if !(character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-') {
                 return Err(AerieError::Invalid(format!(
@@ -259,6 +281,11 @@ impl Adapter {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Checks that the version is an exact major.minor.patch.
+    fn check_version(&self) -> Result<()> {
         let parts: Vec<&str> = self.version.split('.').collect();
         let exact = parts.len() == 3
             && parts
@@ -270,7 +297,11 @@ impl Adapter {
                 self.version
             )));
         }
-        ScopeKind::parse(&self.scope_kind)?;
+        Ok(())
+    }
+
+    /// Checks the host and port are one host and a positive port.
+    fn check_host(&self) -> Result<()> {
         if self.port == 0 {
             return Err(AerieError::Invalid(
                 "an adapter names a port above zero".to_owned(),
@@ -287,6 +318,11 @@ impl Adapter {
                  path, or a port belongs in the port field"
             )));
         }
+        Ok(())
+    }
+
+    /// Checks that every path prefix is scoped to a path.
+    fn check_prefixes(&self) -> Result<()> {
         if self.path_prefixes.is_empty() {
             return Err(AerieError::Invalid(
                 "an adapter names at least one path prefix; an adapter with no prefix could reach \
@@ -304,6 +340,11 @@ impl Adapter {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Checks that the operations parse and have unique names.
+    fn check_operations(&self) -> Result<()> {
         if self.operations.is_empty() {
             return Err(AerieError::Invalid(
                 "an adapter declares at least one operation; an adapter with none offers no call"
@@ -319,11 +360,6 @@ impl Adapter {
                 )));
             }
             names.push(operation.name);
-        }
-        if !self.response_schema.trim().is_empty() {
-            serde_json::from_str::<Value>(&self.response_schema).map_err(|error| {
-                AerieError::Invalid(format!("the adapter response schema is not JSON: {error}"))
-            })?;
         }
         Ok(())
     }

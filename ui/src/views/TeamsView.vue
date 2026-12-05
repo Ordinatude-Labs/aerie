@@ -54,8 +54,8 @@ async function load(): Promise<void> {
   try {
     teams.value = await reader.teams()
     loaded.value = true
-  } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : 'the teams read failed'
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'the teams read failed'
   } finally {
     busy.value = false
   }
@@ -189,9 +189,9 @@ onMounted(load)
           >
             <thead>
               <tr>
-                <th>Member</th>
-                <th>Status</th>
-                <th>Joined</th>
+                <th scope="col">Member</th>
+                <th scope="col">Status</th>
+                <th scope="col">Joined</th>
               </tr>
             </thead>
             <tbody>
@@ -233,10 +233,10 @@ onMounted(load)
           >
             <thead>
               <tr>
-                <th>State</th>
-                <th>Role</th>
-                <th>Scope</th>
-                <th>Expires</th>
+                <th scope="col">State</th>
+                <th scope="col">Role</th>
+                <th scope="col">Scope</th>
+                <th scope="col">Expires</th>
               </tr>
             </thead>
             <tbody>
@@ -262,9 +262,9 @@ onMounted(load)
           >
             <thead>
               <tr>
-                <th>Role</th>
-                <th>Source</th>
-                <th>Permissions</th>
+                <th scope="col">Role</th>
+                <th scope="col">Source</th>
+                <th scope="col">Permissions</th>
               </tr>
             </thead>
             <tbody>

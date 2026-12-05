@@ -96,54 +96,80 @@ pub async fn sweep(pool: &AnyPool, now: i64) -> Result<Summary> {
                 continue;
             }
             let Some(chosen) = choose(pool, &squad.id, &task.required_role).await? else {
-                let already = unfilled_reported(pool, &task.id, now - UNFILLED_WINDOW).await?;
-                if !already {
-                    aerie_store::append_audit(
-                        pool,
-                        None,
-                        None,
-                        "supervisor.unfilled",
-                        &json!({
-                            "squad": squad.id,
-                            "task": task.id,
-                            "title": task.title,
-                            "role": task.required_role,
-                        }),
-                    )
-                    .await?;
+                if report_unfilled(pool, &squad.id, &task, now).await? {
                     summary.unfilled += 1;
                 }
                 continue;
             };
-            // The store's `assign` is the rule: it refuses a non-member, a closed task, the current
-            // owner, and an empty reason. This module only chooses the receiver.
-            match aerie_store::board::assign(pool, &task.id, &chosen.id, &supervisor, REASON).await
-            {
-                Ok(task) => {
-                    aerie_store::append_audit(
-                        pool,
-                        None,
-                        None,
-                        "supervisor.assigned",
-                        &json!({
-                            "squad": squad.id,
-                            "task": task.id,
-                            "to": chosen.name,
-                            "role": task.required_role,
-                            "strategy": REASON,
-                        }),
-                    )
-                    .await?;
-                    assigned_here += 1;
-                    summary.assigned += 1;
-                }
-                // Another writer changed the task between the read and the assignment. It is not an
-                // unfilled task and not a failure of the pass: the next tick reads it again.
-                Err(_) => continue,
+            if assign_one(pool, &squad.id, &supervisor, &task, &chosen).await? {
+                assigned_here += 1;
+                summary.assigned += 1;
             }
         }
     }
     Ok(summary)
+}
+
+/// Audits a task nobody can take, at most once per task per hour.
+///
+/// Returns true when this pass wrote the row.
+async fn report_unfilled(
+    pool: &AnyPool,
+    squad: &str,
+    task: &aerie_store::board::Task,
+    now: i64,
+) -> Result<bool> {
+    if unfilled_reported(pool, &task.id, now - UNFILLED_WINDOW).await? {
+        return Ok(false);
+    }
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "supervisor.unfilled",
+        &json!({
+            "squad": squad,
+            "task": task.id,
+            "title": task.title,
+            "role": task.required_role,
+        }),
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Assigns one task, returning false when another writer changed it first.
+async fn assign_one(
+    pool: &AnyPool,
+    squad: &str,
+    supervisor: &str,
+    task: &aerie_store::board::Task,
+    chosen: &Candidate,
+) -> Result<bool> {
+    // The store's `assign` is the rule: it refuses a non-member, a closed task, the current
+    // owner, and an empty reason. This module only chooses the receiver.
+    let Ok(assigned) =
+        aerie_store::board::assign(pool, &task.id, &chosen.id, supervisor, REASON).await
+    else {
+        // Another writer changed the task between the read and the assignment. It is not an
+        // unfilled task and not a failure of the pass: the next tick reads it again.
+        return Ok(false);
+    };
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "supervisor.assigned",
+        &json!({
+            "squad": squad,
+            "task": assigned.id,
+            "to": chosen.name,
+            "role": assigned.required_role,
+            "strategy": REASON,
+        }),
+    )
+    .await?;
+    Ok(true)
 }
 
 /// The order the supervisor offers unowned work: urgent first, then high, normal, low.

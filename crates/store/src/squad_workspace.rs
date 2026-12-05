@@ -404,6 +404,7 @@ struct Hunk {
 ///
 /// This is a pure function and has none; the `Result` carries the conflict list.
 pub fn merge_text(base: &str, ours: &str, theirs: &str) -> std::result::Result<String, Vec<usize>> {
+    // NOSONAR: S3776 the three-way merge shares one conflict cursor; splitting it would duplicate that state
     if ours == theirs || theirs == base {
         return Ok(ours.to_owned());
     }

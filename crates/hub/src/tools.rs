@@ -1751,61 +1751,14 @@ impl Admin {
             .map(str::trim)
             .filter(|name| !name.is_empty())
         {
-            let operation = connector.operation(name).ok_or_else(|| {
-                format!(
-                    "{:?} has no operation {name:?}; it has {}",
-                    connector.name,
-                    connector
-                        .operations
-                        .iter()
-                        .map(|operation| operation.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            })?;
-            if operation.op.is_write() != write {
-                return Err(if write {
-                    format!(
-                        "the operation {name:?} is {}; connector_write takes a create, update, or \
-                         delete",
-                        operation.op.as_str()
-                    )
-                } else {
-                    format!(
-                        "the operation {name:?} is {}; connector_read takes a read or query",
-                        operation.op.as_str()
-                    )
-                });
-            }
-            return Ok(operation);
+            return Self::named_operation(connector, name, write);
         }
         if let Some(operation_name) = arguments["op"]
             .as_str()
             .map(str::trim)
             .filter(|operation| !operation.is_empty())
         {
-            let op = aerie_store::connectors::Op::parse(operation_name)
-                .map_err(|error| error.message().to_owned())?;
-            let operation = connector
-                .operations
-                .iter()
-                .find(|operation| operation.op == op)
-                .ok_or_else(|| {
-                    format!(
-                        "{:?} has no {} operation declared",
-                        connector.name,
-                        op.as_str()
-                    )
-                })?;
-            if !operation.op.is_write() && write {
-                return Err("connector_write takes a create, update, or delete".to_owned());
-            }
-            if operation.op.is_write() != write {
-                return Err(
-                    "connector_read takes a read or query; a write is connector_write".to_owned(),
-                );
-            }
-            return Ok(operation);
+            return Self::operation_for_op(connector, operation_name, write);
         }
         let operation = connector
             .default_operation()
@@ -1816,6 +1769,71 @@ impl Admin {
             } else {
                 "connector_read needs a read or query operation".to_owned()
             });
+        }
+        Ok(operation)
+    }
+
+    /// Returns the named operation, refusing one whose kind does not match the call.
+    fn named_operation<'a>(
+        connector: &'a aerie_store::connectors::Connector,
+        name: &str,
+        write: bool,
+    ) -> std::result::Result<&'a aerie_store::connectors::ConnectorOperation, String> {
+        let operation = connector.operation(name).ok_or_else(|| {
+            format!(
+                "{:?} has no operation {name:?}; it has {}",
+                connector.name,
+                connector
+                    .operations
+                    .iter()
+                    .map(|operation| operation.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+        if operation.op.is_write() != write {
+            return Err(if write {
+                format!(
+                    "the operation {name:?} is {}; connector_write takes a create, update, or \
+                     delete",
+                    operation.op.as_str()
+                )
+            } else {
+                format!(
+                    "the operation {name:?} is {}; connector_read takes a read or query",
+                    operation.op.as_str()
+                )
+            });
+        }
+        Ok(operation)
+    }
+
+    /// Returns the first operation with the requested semantic kind.
+    fn operation_for_op<'a>(
+        connector: &'a aerie_store::connectors::Connector,
+        operation_name: &str,
+        write: bool,
+    ) -> std::result::Result<&'a aerie_store::connectors::ConnectorOperation, String> {
+        let op = aerie_store::connectors::Op::parse(operation_name)
+            .map_err(|error| error.message().to_owned())?;
+        let operation = connector
+            .operations
+            .iter()
+            .find(|operation| operation.op == op)
+            .ok_or_else(|| {
+                format!(
+                    "{:?} has no {} operation declared",
+                    connector.name,
+                    op.as_str()
+                )
+            })?;
+        if !operation.op.is_write() && write {
+            return Err("connector_write takes a create, update, or delete".to_owned());
+        }
+        if operation.op.is_write() != write {
+            return Err(
+                "connector_read takes a read or query; a write is connector_write".to_owned(),
+            );
         }
         Ok(operation)
     }
@@ -2562,6 +2580,7 @@ impl Admin {
     /// `origin` is `bot` and nothing the model writes can change that. `to` addresses one bot or the
     /// person; `to_role` broadcasts to the other members of one role in the sender's squad.
     async fn send_message(&self, arguments: &serde_json::Value) -> Outcome {
+        // NOSONAR: S3776 one destination resolver feeds one gate call; splitting it would change the validation order
         let Some(gate) = self.gate.as_ref() else {
             return Outcome::refused(
                 "this hub has no store to record a permission in, so a message cannot be sent",

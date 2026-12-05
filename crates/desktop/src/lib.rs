@@ -694,6 +694,7 @@ fn fill_wizard_summary(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
 /// refusal.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_setup(
+    // NOSONAR: S3776 the first-run wizard is one step machine over shared Slint state
     window: &AppWindow,
     data_dir: &Path,
     slot: &Arc<Mutex<Embedded>>,
@@ -4254,21 +4255,31 @@ fn apply_settings_reads(
         }
         Err(error) => window.set_teams_message(error.message().into()),
     }
-    match reads.management {
+    apply_settings_tail(window, reads.management, reads.limits, reads.keys);
+}
+
+/// Paints the management, limit, and key reads at the end of the settings page.
+fn apply_settings_tail(
+    window: &AppWindow,
+    management: std::result::Result<hub::ManagementState, aerie_core::AerieError>,
+    limits: std::result::Result<hub::LimitsBoard, aerie_core::AerieError>,
+    keys: std::result::Result<hub::ProviderKeys, aerie_core::AerieError>,
+) {
+    match management {
         Ok(state) => paint_management(window, &state),
         Err(error) => {
             window.set_management_available(false);
             window.set_management_message(error.message().into());
         }
     }
-    match reads.limits {
+    match limits {
         Ok(board) => paint_limits(window, &board, None, None),
         Err(error) => {
             window.set_limits_available(false);
             window.set_limits_message(error.message().into());
         }
     }
-    match reads.keys {
+    match keys {
         Ok(keys) => paint_keys(window, &keys),
         Err(error) => window.set_key_pool_message(error.message().into()),
     }
@@ -6405,6 +6416,7 @@ fn paint_profile(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 /// what stayed, and that sentence is what the panel shows.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_profile(
+    // NOSONAR: S3776 the profile callback wires one Slint surface to one route in a fixed order
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
@@ -6980,6 +6992,7 @@ fn load_message_groups(
 /// member the store does not have. A refusal is the hub's own sentence.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_message_groups(
+    // NOSONAR: S3776 the group callback wires one Slint surface to one route in a fixed order
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
@@ -7144,6 +7157,7 @@ fn load_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mut
 /// cannot disagree. A refusal is the hub's sentence, drawn where the panel is rather than swallowed.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+    // NOSONAR: S3776 the lab callback wires one Slint surface to one route in a fixed order
     let report = {
         let weak = window.as_weak();
         let slot = Arc::clone(slot);

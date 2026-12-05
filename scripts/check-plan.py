@@ -129,6 +129,52 @@ def sections(text: str) -> list[tuple[str, int, list[str]]]:
     return found
 
 
+def table_findings(
+    path: Path, header: list[str], rows: list[tuple[int, list[str]]]
+) -> tuple[list[str], list[tuple[int, str]], int]:
+    """Returns (problems, non-done rows, checked row count) for one phase table."""
+    package = column(header, "work package")
+    state = column(header, "state")
+    evidence = column(header, "evidence")
+    if package is None or state is None:
+        return [], [], 0
+    problems: list[str] = []
+    non_done: list[tuple[int, str]] = []
+    checked = 0
+    for line, cells in rows:
+        if state >= len(cells) or package >= len(cells):
+            problems.append(f"{path}:{line}: a phase status row is shorter than its header")
+            continue
+        checked += 1
+        if is_done_enough(cells[state]):
+            continue
+        name = cells[package] or "(unnamed row)"
+        non_done.append((line, name))
+        proof = cells[evidence].strip() if evidence is not None and evidence < len(cells) else ""
+        if not proof:
+            problems.append(f"{path}:{line}: `{name}` is `{cells[state]}` with no evidence")
+        elif not REFERENCE.search(proof):
+            problems.append(
+                f"{path}:{line}: `{name}` is `{cells[state]}` with no named"
+                f" evidence or issue reference: {proof[:120]}"
+            )
+    return problems, non_done, checked
+
+
+def phase_warning(
+    path: Path, title: str, heading_line: int, body: str, non_done: list[tuple[int, str]]
+) -> str | None:
+    """Returns the warning for a phase section whose open rows name no issue."""
+    if not non_done or not PHASE_HEADING.match(title) or ISSUE_URL.search(body):
+        return None
+    lines_named = ", ".join(str(line) for line, _ in non_done[:5])
+    more = "" if len(non_done) <= 5 else f" and {len(non_done) - 5} more"
+    return (
+        f"{path}:{heading_line}: `{title}` has {len(non_done)} non-done"
+        f" row(s) at line(s) {lines_named}{more} but names no issue URL"
+    )
+
+
 def plan_findings(path: Path) -> tuple[list[str], list[str], int]:
     """Returns (problems, warnings, checked row count) for the phase tables."""
     text = path.read_text(encoding="utf-8", errors="replace")
@@ -138,41 +184,13 @@ def plan_findings(path: Path) -> tuple[list[str], list[str], int]:
     for title, heading_line, lines in sections(text):
         non_done: list[tuple[int, str]] = []
         for header_line, header, rows in tables(lines, heading_line):
-            package = column(header, "work package")
-            state = column(header, "state")
-            evidence = column(header, "evidence")
-            if package is None or state is None:
-                continue
-            for line, cells in rows:
-                if state >= len(cells) or package >= len(cells):
-                    problems.append(
-                        f"{path}:{line}: a phase status row is shorter than its header"
-                    )
-                    continue
-                checked_rows += 1
-                if is_done_enough(cells[state]):
-                    continue
-                name = cells[package] or "(unnamed row)"
-                non_done.append((line, name))
-                proof = cells[evidence].strip() if evidence is not None and evidence < len(cells) else ""
-                if not proof:
-                    problems.append(
-                        f"{path}:{line}: `{name}` is `{cells[state]}` with no evidence"
-                    )
-                elif not REFERENCE.search(proof):
-                    problems.append(
-                        f"{path}:{line}: `{name}` is `{cells[state]}` with no named"
-                        f" evidence or issue reference: {proof[:120]}"
-                    )
-        if non_done and PHASE_HEADING.match(title):
-            body = "\n".join(lines)
-            if not ISSUE_URL.search(body):
-                lines_named = ", ".join(str(line) for line, _ in non_done[:5])
-                more = "" if len(non_done) <= 5 else f" and {len(non_done) - 5} more"
-                warnings.append(
-                    f"{path}:{heading_line}: `{title}` has {len(non_done)} non-done"
-                    f" row(s) at line(s) {lines_named}{more} but names no issue URL"
-                )
+            found, open_rows, checked = table_findings(path, header, rows)
+            problems.extend(found)
+            non_done.extend(open_rows)
+            checked_rows += checked
+        warning = phase_warning(path, title, heading_line, "\n".join(lines), non_done)
+        if warning is not None:
+            warnings.append(warning)
     return problems, warnings, checked_rows
 
 

@@ -174,7 +174,12 @@ describe('the shared workspace page', () => {
   it('shows the selected file\'s text, diff, and history, and walks back a version', async () => {
     const requests: string[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url
       requests.push(url)
       if (url.includes('version=1')) {
         return json(workspace({
