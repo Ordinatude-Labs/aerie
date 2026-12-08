@@ -19443,3 +19443,187 @@ mod budget_tests {
         store.close().await;
     }
 }
+
+#[cfg(test)]
+mod lab_tests {
+    use super::*;
+    use aerie_store::Store;
+
+    fn resource(name: &str) -> Box<LabAdd> {
+        Box::new(LabAdd {
+            name: name.to_owned(),
+            kind: "build_server".to_owned(),
+            owner: "Ada".to_owned(),
+            access_path: "ssh build01.lab".to_owned(),
+            labels: vec!["prod".to_owned()],
+            snapshot: Some("a1".repeat(32)),
+            config_hash: None,
+            status: None,
+            machine: None,
+            secret: None,
+        })
+    }
+
+    fn share(name: &str) -> Box<LabAdd> {
+        Box::new(LabAdd {
+            name: name.to_owned(),
+            kind: "shared_directory".to_owned(),
+            owner: "Ada".to_owned(),
+            access_path: "/srv/share".to_owned(),
+            labels: Vec::new(),
+            snapshot: None,
+            config_hash: None,
+            status: None,
+            machine: None,
+            secret: None,
+        })
+    }
+
+    fn hash() -> String {
+        format!("sha256:{}", "b2".repeat(32))
+    }
+
+    /// Drives every lab action against a real store, so the command surface and its
+    /// refusals are exercised rather than only the store functions behind them.
+    #[tokio::test]
+    async fn every_lab_action_records_or_refuses_with_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let pool = store.pool();
+
+        run_lab(pool, LabAction::Add(resource("build01")))
+            .await
+            .unwrap();
+        run_lab(pool, LabAction::Add(share("shared")))
+            .await
+            .unwrap();
+        run_lab(pool, LabAction::List { json: false })
+            .await
+            .unwrap();
+        run_lab(pool, LabAction::List { json: true }).await.unwrap();
+        run_lab(
+            pool,
+            LabAction::Lock {
+                name: "shared".to_owned(),
+                owner: "Ada".to_owned(),
+                ttl_secs: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+        run_lab(
+            pool,
+            LabAction::Unlock {
+                name: "shared".to_owned(),
+                owner: "Ada".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        // A second unlock says that no lock was set, rather than failing.
+        run_lab(
+            pool,
+            LabAction::Unlock {
+                name: "shared".to_owned(),
+                owner: "Ada".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        run_lab(
+            pool,
+            LabAction::Snapshot {
+                name: "build01".to_owned(),
+                label: "before".to_owned(),
+                hash: hash(),
+                operator: None,
+                execute: false,
+            },
+        )
+        .await
+        .unwrap();
+        run_lab(
+            pool,
+            LabAction::Restore {
+                name: "build01".to_owned(),
+                label: Some("before".to_owned()),
+                operator: None,
+                execute: false,
+            },
+        )
+        .await
+        .unwrap();
+        run_lab(
+            pool,
+            LabAction::Restore {
+                name: "build01".to_owned(),
+                label: None,
+                operator: Some("Ada".to_owned()),
+                execute: false,
+            },
+        )
+        .await
+        .unwrap();
+        run_lab(
+            pool,
+            LabAction::Retire {
+                name: "build01".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        run_lab(
+            pool,
+            LabAction::Retire {
+                name: "build01".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        run_lab(
+            pool,
+            LabAction::Status {
+                name: Some("build01".to_owned()),
+                json: false,
+            },
+        )
+        .await
+        .unwrap();
+        run_lab(
+            pool,
+            LabAction::Status {
+                name: None,
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+        // The operations a gateway would perform are refused, and each refusal names
+        // what was not attempted.
+        for action in [
+            LabAction::Delete {
+                name: "build01".to_owned(),
+            },
+            LabAction::Snapshot {
+                name: "build01".to_owned(),
+                label: "again".to_owned(),
+                hash: hash(),
+                operator: None,
+                execute: true,
+            },
+            LabAction::Restore {
+                name: "build01".to_owned(),
+                label: None,
+                operator: None,
+                execute: true,
+            },
+        ] {
+            let error = run_lab(pool, action).await.unwrap_err();
+            assert!(error.message().contains("gateway"), "{}", error.message());
+        }
+        store.close().await;
+    }
+}
