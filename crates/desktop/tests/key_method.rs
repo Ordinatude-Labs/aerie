@@ -52,7 +52,13 @@ fn key_plan(file: bool, envelope: bool, sealed: u64, usable: bool) -> KeyPlan {
 #[cfg(feature = "keystore")]
 fn the_first_run_follows_this_machine_and_says_which_method_it_used() {
     // The choice is made by the machine, not by this test, so the assertion is the pair: exactly one
-    // of the two places holds the key afterwards, and the name matches where it is.
+    // of the two places holds the key afterwards, and the name matches where it is. A machine with
+    // no session bus has no platform store, and the file branch it takes instead is the matrix
+    // above, so skip rather than fail on the machine's shape.
+    if !hub::platform_store_usable() {
+        eprintln!("skipped: this machine has no usable platform store");
+        return;
+    }
     let scratch = Scratch::new("first-run");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
