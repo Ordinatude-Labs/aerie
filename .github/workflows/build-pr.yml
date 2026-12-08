@@ -49,6 +49,16 @@ jobs:
         # the same workspace tests as CI, so it is the real suite and not a subset.
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
         timeout-minutes: 40
+      - name: Keep the coverage report
+        # Sonar reads this report; keeping it lets a reader name the exact lines a
+        # coverage failure counts, without running the suite again on a laptop.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-lcov
+          path: lcov.info
+          if-no-files-found: warn
+          retention-days: 7
       - uses: SonarSource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602 # v6.0.0
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
