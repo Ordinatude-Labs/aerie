@@ -77,37 +77,56 @@ pub async fn sweep(pool: &AnyPool, now: i64) -> Result<Summary> {
         let Some(board) = aerie_store::board::first_board(pool, &squad.id).await? else {
             continue;
         };
-        let mut assigned_here = 0usize;
-        let mut tasks = aerie_store::board::tasks(pool, &board.id).await?;
-        // Deterministic priority: an urgent task is offered before a normal one, then the oldest.
-        // The board's creation order returns after the same priority, and the id breaks a same-second
-        // tie so two runs choose the same task.
-        tasks.sort_by(|left, right| {
-            priority_rank(&left.priority)
-                .cmp(&priority_rank(&right.priority))
-                .then(left.created_at.cmp(&right.created_at))
-                .then(left.id.cmp(&right.id))
-        });
-        for task in tasks {
-            if assigned_here >= SQUAD_CAP {
-                break;
-            }
-            if task.owner.is_some() || task.state != aerie_store::board::OPEN {
-                continue;
-            }
-            let Some(chosen) = choose(pool, &squad.id, &task.required_role).await? else {
-                if report_unfilled(pool, &squad.id, &task, now).await? {
-                    summary.unfilled += 1;
-                }
-                continue;
-            };
-            if assign_one(pool, &squad.id, &supervisor, &task, &chosen).await? {
-                assigned_here += 1;
-                summary.assigned += 1;
-            }
-        }
+        assign_board(pool, &squad.id, &board.id, &supervisor, now, &mut summary).await?;
     }
     Ok(summary)
+}
+
+/// Assigns the open, unowned tasks of one board, up to the squad's cap.
+async fn assign_board(
+    pool: &AnyPool,
+    squad: &str,
+    board: &str,
+    supervisor: &str,
+    now: i64,
+    summary: &mut Summary,
+) -> Result<()> {
+    let mut assigned_here = 0usize;
+    let mut tasks = aerie_store::board::tasks(pool, board).await?;
+    tasks.sort_by(priority_order);
+    for task in tasks {
+        if assigned_here >= SQUAD_CAP {
+            break;
+        }
+        if task.owner.is_some() || task.state != aerie_store::board::OPEN {
+            continue;
+        }
+        let Some(chosen) = choose(pool, squad, &task.required_role).await? else {
+            if report_unfilled(pool, squad, &task, now).await? {
+                summary.unfilled += 1;
+            }
+            continue;
+        };
+        if assign_one(pool, squad, supervisor, &task, &chosen).await? {
+            assigned_here += 1;
+            summary.assigned += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic priority: an urgent task is offered before a normal one, then the oldest.
+///
+/// The board's creation order returns after the same priority, and the id breaks a same-second
+/// tie so two runs choose the same task.
+fn priority_order(
+    left: &aerie_store::board::Task,
+    right: &aerie_store::board::Task,
+) -> std::cmp::Ordering {
+    priority_rank(&left.priority)
+        .cmp(&priority_rank(&right.priority))
+        .then(left.created_at.cmp(&right.created_at))
+        .then(left.id.cmp(&right.id))
 }
 
 /// Audits a task nobody can take, at most once per task per hour.

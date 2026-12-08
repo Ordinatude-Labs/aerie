@@ -42,7 +42,6 @@ prefer extracting a helper when the function can be split without changing its o
 |---|---|---|
 | `crates/store/src/squad_workspace.rs` `merge_text` | `rust:S3776` | A three-way merge shares one conflict cursor across the base/ours/theirs walk. Splitting it would duplicate that mutable state and make the conflict line numbers harder to follow. |
 | `crates/hub/src/scheduler.rs` `tick` | `rust:S3776` | One tick deliberately sequences the failure, missed-window, overlap, routine, and command paths in that order. Extracting them would hide the order that decides whether a run is skipped or fired. |
-| `crates/hub/src/tools.rs` `send_message` | `rust:S3776` | One destination resolver (`to`, `to_role`, `to_group`) feeds one gate call. Splitting the resolver would change the validation order before the permission check. |
 | `crates/hub/src/cli.rs` `run_connector` | `rust:S3776` | The CLI action table keeps preset, adapter, and connector dispatch in one command surface so the commands and their audit rows stay together. |
 | `crates/desktop/src/lib.rs` `wire_setup` | `rust:S3776` | The first-run wizard is one step machine over shared Slint state; the steps and their error messages are intentionally in one callback. |
 | `crates/desktop/src/lib.rs` `wire_profile` | `rust:S3776` | The profile callback wires one Slint surface to one route in a fixed order, including the redraw after each answer. |
@@ -53,8 +52,12 @@ The functions below were split rather than suppressed: `bot_limits::check`,
 `mailbox::validate`, `mailbox::send`, `schedules::create`, `profiles::apply`,
 `connectors::add`, `connector_adapters::check`, `supervisor::sweep`,
 `connectors::change`, `tools::connector_operation`, `cli::run_lab`,
-`cli::run_message`, and `desktop::apply_settings_reads`, plus
-`plan_findings` in `scripts/check-plan.py`.
+`cli::run_message`, `tools::send_message`, `tools::propose_project_switch`,
+`tools::route_message`, `subtask::run`, `schedules::check_new_schedule`,
+`desktop::paint_subtasks`, and `api::chat`, plus
+`plan_findings` in `scripts/check-plan.py`. `supervisor::sweep` and
+`cli::run_lab` needed a second split when the first left them over the
+threshold.
 
 ## Remaining local limits
 

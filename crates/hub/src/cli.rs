@@ -12690,208 +12690,249 @@ async fn lab_operator(pool: &sqlx::AnyPool, named: Option<&str>) -> Result<Strin
 
 async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
     match action {
-        LabAction::Add(args) => {
-            let LabAdd {
-                name,
-                kind,
-                owner,
-                access_path,
-                labels,
-                snapshot,
-                config_hash,
-                status,
-                machine,
-                secret,
-            } = *args;
-            let labels = labels.join(",");
-            let id = aerie_store::lab::add(
-                pool,
-                &aerie_store::lab::NewResource {
-                    kind: &kind,
-                    name: &name,
-                    labels: &labels,
-                    owner: &owner,
-                    access_path: &access_path,
-                    snapshot_baseline: snapshot.as_deref().unwrap_or_default(),
-                    config_hash: config_hash.as_deref().unwrap_or_default(),
-                    status: status.as_deref().unwrap_or_default(),
-                    machine_id: machine.as_deref().unwrap_or_default(),
-                    secret_ref: secret.as_deref().unwrap_or_default(),
-                },
-            )
-            .await?;
-            println!("{id}");
-            tracing::info!(resource = %name, id = %id, "lab resource inventoried");
-            Ok(())
-        }
-        LabAction::List { json } => {
-            let now = aerie_core::now_unix();
-            for resource in aerie_store::lab::list(pool).await? {
-                let state = aerie_store::lab::lock_state(pool, &resource.id, now).await?;
-                let gateway = resource.gateway();
-                if json {
-                    let value = serde_json::json!({
-                        "id": resource.id,
-                        "name": resource.name,
-                        "kind": resource.kind,
-                        "labels": resource.labels,
-                        "owner": resource.owner,
-                        "access_path": resource.access_path,
-                        "snapshot_baseline": resource.snapshot_baseline,
-                        "config_hash": resource.config_hash,
-                        "status": resource.status,
-                        "machine": resource.machine_id,
-                        "secret": resource.secret_ref,
-                        "enforced": resource.enforceable(),
-                        "gateway": {
-                            "configured": gateway.configured,
-                            "adapter": gateway.adapter,
-                            "detail": gateway.detail,
-                        },
-                        "lock": state.as_str(),
-                        "lock_owner": state.owner(),
-                    });
-                    println!(
-                        "{}",
-                        serde_json::to_string(&value)
-                            .map_err(|e| AerieError::Internal(format!("render the lab: {e}")))?
-                    );
-                } else {
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}\t{}",
-                        resource.name,
-                        resource.kind,
-                        resource.status,
-                        state.as_str(),
-                        state.owner(),
-                        resource.machine_id
-                    );
-                }
-            }
-            Ok(())
-        }
+        LabAction::Add(args) => add_lab_resource(pool, *args).await,
+        LabAction::List { json } => print_lab_resources(pool, json).await,
         LabAction::Lock {
             name,
             owner,
             ttl_secs,
-        } => {
-            let ttl = ttl_secs.unwrap_or(aerie_store::lab::DEFAULT_TTL_SECS);
-            let lock = aerie_store::lab::lock(pool, &name, &owner, ttl).await?;
-            println!("{}\t{}\t{}", lock.name, lock.owner, lock.until);
-            if !lock.enforced {
-                tracing::info!(
-                    resource = %lock.name,
-                    "the lock is recorded, and it refuses no job: this resource is not a machine"
-                );
-                println!(
-                    "note: {} is not an enrolled machine, so this lock refuses no dispatched job; \
-                     it records who is using the resource and until when",
-                    lock.name
-                );
-            }
-            Ok(())
-        }
-        LabAction::Unlock { name, owner } => {
-            if aerie_store::lab::unlock(pool, &name, &owner).await? {
-                tracing::info!(resource = %name, "lab lock released");
-            } else {
-                tracing::info!(resource = %name, "no lab lock was set");
-                println!("no lock was set on {name}");
-            }
-            Ok(())
-        }
-        LabAction::Retire { name } => {
-            let changed = aerie_store::lab::set_status(pool, &name, "retired").await?;
-            append_audit(
-                pool,
-                None,
-                None,
-                "lab.retired",
-                &json!({"resource": name, "changed": changed}),
-            )
-            .await?;
-            println!(
-                "{name}\t{}",
-                if changed {
-                    "retired"
-                } else {
-                    "already retired"
-                }
-            );
-            Ok(())
-        }
+        } => lock_lab_resource(pool, &name, &owner, ttl_secs).await,
+        LabAction::Unlock { name, owner } => unlock_lab_resource(pool, &name, &owner).await,
+        LabAction::Retire { name } => retire_lab_resource(pool, &name).await,
         LabAction::Restore {
             name,
             label,
             operator,
             execute,
-        } => {
-            if execute {
-                return aerie_store::lab::refuse_gateway_operation(pool, &name, "restore").await;
-            }
-            if let Some(label) = label {
-                let operator = lab_operator(pool, operator.as_deref()).await?;
-                let snapshot =
-                    aerie_store::lab::restore_snapshot(pool, &name, &label, &operator).await?;
-                println!(
-                    "{}\t{}\t{}",
-                    snapshot.label, snapshot.hash, snapshot.baseline_at
-                );
-                println!(
-                    "note: {} is now the recorded baseline of {}; no hypervisor was called and \
-                     nothing on the machine changed",
-                    snapshot.label, name
-                );
-                return Ok(());
-            }
-            let changed = aerie_store::lab::set_status(pool, &name, "ready").await?;
-            append_audit(
-                pool,
-                None,
-                None,
-                "lab.restored",
-                &json!({"resource": name, "changed": changed}),
-            )
-            .await?;
-            println!(
-                "{name}\t{}",
-                if changed { "ready" } else { "already ready" }
-            );
-            Ok(())
-        }
+        } => restore_lab_resource(pool, &name, label, operator.as_deref(), execute).await,
         LabAction::Snapshot {
             name,
             label,
             hash,
             operator,
             execute,
-        } => {
-            if execute {
-                return aerie_store::lab::refuse_gateway_operation(pool, &name, "snapshot").await;
-            }
-            let operator = lab_operator(pool, operator.as_deref()).await?;
-            let id = aerie_store::lab::record_snapshot(
-                pool,
-                &aerie_store::lab::NewSnapshot {
-                    resource: &name,
-                    label: &label,
-                    hash: &hash,
-                    operator: &operator,
-                },
-            )
-            .await?;
-            println!("{id}");
-            println!(
-                "note: {} records {label} for {name}; it took no snapshot and called no hypervisor",
-                hash.trim()
-            );
-            Ok(())
-        }
-        LabAction::Delete { name } => {
-            aerie_store::lab::refuse_gateway_operation(pool, &name, "delete").await
-        }
+        } => snapshot_lab_resource(pool, &name, &label, &hash, operator.as_deref(), execute).await,
+        LabAction::Delete { name } => delete_lab_resource(pool, &name).await,
         LabAction::Status { name, json } => run_lab_status(pool, name, json).await,
     }
+}
+
+/// Records a lab lock and prints it, with the note for a resource that refuses no job.
+async fn lock_lab_resource(
+    pool: &sqlx::AnyPool,
+    name: &str,
+    owner: &str,
+    ttl_secs: Option<i64>,
+) -> Result<()> {
+    let ttl = ttl_secs.unwrap_or(aerie_store::lab::DEFAULT_TTL_SECS);
+    let lock = aerie_store::lab::lock(pool, name, owner, ttl).await?;
+    println!("{}\t{}\t{}", lock.name, lock.owner, lock.until);
+    if !lock.enforced {
+        tracing::info!(
+            resource = %lock.name,
+            "the lock is recorded, and it refuses no job: this resource is not a machine"
+        );
+        println!(
+            "note: {} is not an enrolled machine, so this lock refuses no dispatched job; \
+             it records who is using the resource and until when",
+            lock.name
+        );
+    }
+    Ok(())
+}
+
+/// Releases a lab lock, or says that none was set.
+async fn unlock_lab_resource(pool: &sqlx::AnyPool, name: &str, owner: &str) -> Result<()> {
+    if aerie_store::lab::unlock(pool, name, owner).await? {
+        tracing::info!(resource = %name, "lab lock released");
+    } else {
+        tracing::info!(resource = %name, "no lab lock was set");
+        println!("no lock was set on {name}");
+    }
+    Ok(())
+}
+
+/// Retires a lab resource and audits the change.
+async fn retire_lab_resource(pool: &sqlx::AnyPool, name: &str) -> Result<()> {
+    let changed = aerie_store::lab::set_status(pool, name, "retired").await?;
+    append_audit(
+        pool,
+        None,
+        None,
+        "lab.retired",
+        &json!({"resource": name, "changed": changed}),
+    )
+    .await?;
+    println!(
+        "{name}\t{}",
+        if changed {
+            "retired"
+        } else {
+            "already retired"
+        }
+    );
+    Ok(())
+}
+
+/// Records a restore as the resource's baseline, or marks a resource ready.
+async fn restore_lab_resource(
+    pool: &sqlx::AnyPool,
+    name: &str,
+    label: Option<String>,
+    operator: Option<&str>,
+    execute: bool,
+) -> Result<()> {
+    if execute {
+        return aerie_store::lab::refuse_gateway_operation(pool, name, "restore").await;
+    }
+    let Some(label) = label else {
+        let changed = aerie_store::lab::set_status(pool, name, "ready").await?;
+        append_audit(
+            pool,
+            None,
+            None,
+            "lab.restored",
+            &json!({"resource": name, "changed": changed}),
+        )
+        .await?;
+        println!(
+            "{name}\t{}",
+            if changed { "ready" } else { "already ready" }
+        );
+        return Ok(());
+    };
+    let operator = lab_operator(pool, operator).await?;
+    let snapshot = aerie_store::lab::restore_snapshot(pool, name, &label, &operator).await?;
+    println!(
+        "{}\t{}\t{}",
+        snapshot.label, snapshot.hash, snapshot.baseline_at
+    );
+    println!(
+        "note: {} is now the recorded baseline of {}; no hypervisor was called and \
+         nothing on the machine changed",
+        snapshot.label, name
+    );
+    Ok(())
+}
+
+/// Records a snapshot promise and prints it.
+async fn snapshot_lab_resource(
+    pool: &sqlx::AnyPool,
+    name: &str,
+    label: &str,
+    hash: &str,
+    operator: Option<&str>,
+    execute: bool,
+) -> Result<()> {
+    if execute {
+        return aerie_store::lab::refuse_gateway_operation(pool, name, "snapshot").await;
+    }
+    let operator = lab_operator(pool, operator).await?;
+    let id = aerie_store::lab::record_snapshot(
+        pool,
+        &aerie_store::lab::NewSnapshot {
+            resource: name,
+            label,
+            hash,
+            operator: &operator,
+        },
+    )
+    .await?;
+    println!("{id}");
+    println!(
+        "note: {} records {label} for {name}; it took no snapshot and called no hypervisor",
+        hash.trim()
+    );
+    Ok(())
+}
+
+/// Refuses a delete: the gateway has no operation to back it.
+async fn delete_lab_resource(pool: &sqlx::AnyPool, name: &str) -> Result<()> {
+    aerie_store::lab::refuse_gateway_operation(pool, name, "delete").await
+}
+
+/// Inventories one lab resource and prints its identifier.
+async fn add_lab_resource(pool: &sqlx::AnyPool, args: LabAdd) -> Result<()> {
+    let LabAdd {
+        name,
+        kind,
+        owner,
+        access_path,
+        labels,
+        snapshot,
+        config_hash,
+        status,
+        machine,
+        secret,
+    } = args;
+    let labels = labels.join(",");
+    let id = aerie_store::lab::add(
+        pool,
+        &aerie_store::lab::NewResource {
+            kind: &kind,
+            name: &name,
+            labels: &labels,
+            owner: &owner,
+            access_path: &access_path,
+            snapshot_baseline: snapshot.as_deref().unwrap_or_default(),
+            config_hash: config_hash.as_deref().unwrap_or_default(),
+            status: status.as_deref().unwrap_or_default(),
+            machine_id: machine.as_deref().unwrap_or_default(),
+            secret_ref: secret.as_deref().unwrap_or_default(),
+        },
+    )
+    .await?;
+    println!("{id}");
+    tracing::info!(resource = %name, id = %id, "lab resource inventoried");
+    Ok(())
+}
+
+/// Prints every lab resource, as text or JSON.
+async fn print_lab_resources(pool: &sqlx::AnyPool, json: bool) -> Result<()> {
+    let now = aerie_core::now_unix();
+    for resource in aerie_store::lab::list(pool).await? {
+        let state = aerie_store::lab::lock_state(pool, &resource.id, now).await?;
+        let gateway = resource.gateway();
+        if json {
+            let value = serde_json::json!({
+                "id": resource.id,
+                "name": resource.name,
+                "kind": resource.kind,
+                "labels": resource.labels,
+                "owner": resource.owner,
+                "access_path": resource.access_path,
+                "snapshot_baseline": resource.snapshot_baseline,
+                "config_hash": resource.config_hash,
+                "status": resource.status,
+                "machine": resource.machine_id,
+                "secret": resource.secret_ref,
+                "enforced": resource.enforceable(),
+                "gateway": {
+                    "configured": gateway.configured,
+                    "adapter": gateway.adapter,
+                    "detail": gateway.detail,
+                },
+                "lock": state.as_str(),
+                "lock_owner": state.owner(),
+            });
+            println!(
+                "{}",
+                serde_json::to_string(&value)
+                    .map_err(|e| AerieError::Internal(format!("render the lab: {e}")))?
+            );
+        } else {
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                resource.name,
+                resource.kind,
+                resource.status,
+                state.as_str(),
+                state.owner(),
+                resource.machine_id
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Prints one lab resource, or every resource, as text or JSON.

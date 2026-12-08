@@ -5466,88 +5466,21 @@ async fn chat<A: Api>(
         Ok(triple) => triple,
         Err(response) => return response,
     };
+    let day = crate::cli::utc_day(aerie_core::now_unix());
     // The project is resolved first, because both modes attribute the request to one
     // and both are held to its budget. An unattributed pass-through request would be
     // work the owner cannot see the cost of.
-    let mut project = match projects_known(state).await {
-        Ok(known) => match project_of(&caller, headers, &known) {
-            Ok(project) => project,
-            Err(response) => return response,
-        },
-        Err(_) => caller.project.clone(),
-    };
-    let day = crate::cli::utc_day(aerie_core::now_unix());
-    let mut row = match project_outcome(state, project.as_deref()).await {
-        ProjectOutcome::Ready(row) => row,
-        ProjectOutcome::Refused(response) => return response,
-        ProjectOutcome::Budget(blocked, fit) => {
-            let Some(pool) = state.pool() else {
-                return error_response(
-                    ApiErrorCode::Internal,
-                    "the project budget could not be read",
-                );
-            };
-            let current = project.clone().unwrap_or_default();
-            // A budget question has no category of its own; the request's stated one is kept when
-            // there is one so a switch still means the same work.
-            let category = header_value(headers, CATEGORY_HEADER).unwrap_or("budget");
-            match await_project_fit_answer(pool, &current, category, &fit).await {
-                Ok(FitOutcome::Continue) => Some(blocked),
-                Ok(FitOutcome::Switch(target)) => {
-                    if let Some(bound) = caller.project.as_deref()
-                        && bound != target
-                    {
-                        return error_response(
-                            ApiErrorCode::PolicyDenied,
-                            format!("this API key is bound to the project {bound}, not {target}"),
-                        );
-                    }
-                    project = Some(target);
-                    match project_row(state, project.as_deref()).await {
-                        Ok(row) => row,
-                        Err(response) => return response,
-                    }
-                }
-                Err(response) => return response,
-            }
-        }
+    let (mut project, mut row) = match chat_project(state, &caller, headers).await {
+        Ok(project) => project,
+        Err(response) => return response,
     };
     // Does the work look like the project it names? The signal is the category the caller states
     // and the categories the project declares. A misfit raises a question that waits for a person:
     // the window's card answers it, the command line answers it, and a request nobody answers is
     // closed as expired rather than refused on the spot.
-    if let (Some(current), Some(category), Some(pool)) = (
-        project.clone(),
-        header_value(headers, CATEGORY_HEADER),
-        state.pool(),
-    ) {
-        match aerie_store::project_fit::evaluate(pool, &current, category).await {
-            Ok(fit) if fit.clear => {}
-            Ok(fit) => match await_project_fit_answer(pool, &current, category, &fit).await {
-                Ok(FitOutcome::Continue) => {}
-                Ok(FitOutcome::Switch(target)) => {
-                    // A bound key cannot be switched: the binding is the key's rule and a card is
-                    // not a second way to change it.
-                    if let Some(bound) = caller.project.as_deref()
-                        && bound != target
-                    {
-                        return error_response(
-                            ApiErrorCode::PolicyDenied,
-                            format!("this API key is bound to the project {bound}, not {target}"),
-                        );
-                    }
-                    project = Some(target);
-                    row = match project_row(state, project.as_deref()).await {
-                        Ok(row) => row,
-                        Err(response) => return response,
-                    };
-                }
-                Err(response) => return response,
-            },
-            Err(error) => {
-                return error_response(ApiErrorCode::InvalidRequest, error.message());
-            }
-        }
+    if let Err(response) = apply_project_fit(state, &caller, headers, &mut project, &mut row).await
+    {
+        return response;
     }
     // The key's model scope is checked before the provider is reached, so a key that
     // may not use a model never spends a token on it.
@@ -5562,83 +5495,16 @@ async fn chat<A: Api>(
     // key never picks a destination. The machine header does not apply: the hub runs
     // nothing here, so there is no machine to narrow.
     let response = if options.pass_through {
-        // The window's picker travels in a header of its own, and only this machine may use it.
-        let pin_header = header_value(headers, PIN_HEADER).map(str::to_owned);
-        // The bot header is the same rule: the window on this machine names the bot, and a remote
-        // peer's word for it is ignored rather than refused. Ignoring degrades the call to plain
-        // pass-through — a conversation that can talk and cannot act — which is the honest fallback
-        // this hub already documents; refusing would break a client that always sends the header.
-        let bot = named_bot(headers, peer.ip().is_loopback());
-        // The window names the stored conversation this turn belongs to, so a subtask the turn
-        // delegates is filed under it. The body is OpenAI's and has no room for the identifier.
-        let conversation = named_conversation(headers, peer.ip().is_loopback());
-        // A routed destination may have a pool, and a key the provider refuses is the pool's
-        // question: quarantine it and ask the router for another key. A destination with no pool key
-        // (the configured provider's own credential) has nothing to try. A streamed refusal is safe
-        // to retry as well: the reply has not been returned, so nothing was written to the client, and
-        // dropping the reply closes its channel and stops the sender.
-        let mut skip: Vec<String> = Vec::new();
-        let mut answered: Option<Response> = None;
-        for attempt in 0..crate::route::MAX_KEY_ATTEMPTS {
-            let destination = match destination(
-                state,
-                &caller,
-                body,
-                peer.ip().is_loopback(),
-                pin_header.as_deref(),
-                &skip,
-            )
-            .await
-            {
-                Ok(destination) => destination,
-                Err(refusal) => {
-                    answered = Some(refusal);
-                    break;
-                }
-            };
-            // A window that names a bot is asking for a bot that can act. When this hub has a
-            // machine to run on and a workspace for that bot, the turn goes through the tool
-            // loop — the model is offered the catalogue, and what it asks for runs in the bot's
-            // container. Anything missing falls back to the plain pass-through, which is a
-            // conversation that can talk and cannot do: the honest degradation, and the same
-            // answer this hub gave before tools existed.
-            let forwarded = tools_turn(
-                state,
-                options.data_dir.as_deref(),
-                &caller.user_id,
-                project.as_deref(),
-                &destination,
-                bot.as_deref(),
-                conversation.as_deref(),
-                body,
-            )
-            .await;
-            let (reply, was_forwarded) = match forwarded {
-                Some(response) => (response, false),
-                None => (forward(&destination, body).await, true),
-            };
-            if was_forwarded
-                && matches!(reply.status, 401 | 403 | 429)
-                && let (Some(pool), Some(key_id)) = (state.pool(), destination.key_id.as_deref())
-            {
-                let reason = format!(
-                    "the provider answered HTTP {} on a pass-through request",
-                    reply.status
-                );
-                crate::route::retire_key(pool, key_id, &reason, &mut skip).await;
-                if attempt + 1 < crate::route::MAX_KEY_ATTEMPTS {
-                    continue;
-                }
-            }
-            answered = Some(reply);
-            break;
-        }
-        answered.unwrap_or_else(|| {
-            error_response(
-                ApiErrorCode::Internal,
-                "the provider keys were all refused on this pass-through request",
-            )
-        })
+        pass_through(
+            state,
+            &caller,
+            headers,
+            body,
+            peer,
+            project.as_deref(),
+            options,
+        )
+        .await
     } else {
         if let Err(response) = machine_scope(&caller, headers) {
             return response;
@@ -5646,8 +5512,8 @@ async fn chat<A: Api>(
         turn(state, &caller.user_id, project.as_deref(), body).await
     };
     let user_id = caller.user_id.as_str();
-    if let Some(row) = row {
-        spend_after(state, &row, &day, tokens_of(&response.body)).await;
+    if let Some(row) = &row {
+        spend_after(state, row, &day, tokens_of(&response.body)).await;
     }
     // `api_keys::verify` returns only the user id, so the key row identifier is
     // not available here. The key id needs a small change to the verify
@@ -5669,6 +5535,188 @@ async fn chat<A: Api>(
     )
     .await;
     response
+}
+
+/// Resolves the request's project and budget, asking a person when the budget cannot fit.
+async fn chat_project<A: Api>(
+    state: &A,
+    caller: &Caller,
+    headers: &[&str],
+) -> std::result::Result<(Option<String>, Option<aerie_store::projects::Project>), Response> {
+    let mut project = match projects_known(state).await {
+        Ok(known) => match project_of(caller, headers, &known) {
+            Ok(project) => project,
+            Err(response) => return Err(response),
+        },
+        Err(_) => caller.project.clone(),
+    };
+    let row = match project_outcome(state, project.as_deref()).await {
+        ProjectOutcome::Ready(row) => row,
+        ProjectOutcome::Refused(response) => return Err(response),
+        ProjectOutcome::Budget(blocked, fit) => {
+            let Some(pool) = state.pool() else {
+                return Err(error_response(
+                    ApiErrorCode::Internal,
+                    "the project budget could not be read",
+                ));
+            };
+            let current = project.clone().unwrap_or_default();
+            // A budget question has no category of its own; the request's stated one is kept when
+            // there is one so a switch still means the same work.
+            let category = header_value(headers, CATEGORY_HEADER).unwrap_or("budget");
+            match await_project_fit_answer(pool, &current, category, &fit).await {
+                Ok(FitOutcome::Continue) => Some(blocked),
+                Ok(FitOutcome::Switch(target)) => {
+                    if let Some(bound) = caller.project.as_deref()
+                        && bound != target
+                    {
+                        return Err(error_response(
+                            ApiErrorCode::PolicyDenied,
+                            format!("this API key is bound to the project {bound}, not {target}"),
+                        ));
+                    }
+                    project = Some(target);
+                    match project_row(state, project.as_deref()).await {
+                        Ok(row) => row,
+                        Err(response) => return Err(response),
+                    }
+                }
+                Err(response) => return Err(response),
+            }
+        }
+    };
+    Ok((project, row))
+}
+
+/// Offers a person the switch when the category does not fit the project the request names.
+async fn apply_project_fit<A: Api>(
+    state: &A,
+    caller: &Caller,
+    headers: &[&str],
+    project: &mut Option<String>,
+    row: &mut Option<aerie_store::projects::Project>,
+) -> std::result::Result<(), Response> {
+    let (Some(current), Some(category), Some(pool)) = (
+        project.clone(),
+        header_value(headers, CATEGORY_HEADER),
+        state.pool(),
+    ) else {
+        return Ok(());
+    };
+    let fit = match aerie_store::project_fit::evaluate(pool, &current, category).await {
+        Ok(fit) => fit,
+        Err(error) => {
+            return Err(error_response(
+                ApiErrorCode::InvalidRequest,
+                error.message(),
+            ));
+        }
+    };
+    if fit.clear {
+        return Ok(());
+    }
+    match await_project_fit_answer(pool, &current, category, &fit).await {
+        Ok(FitOutcome::Continue) => Ok(()),
+        Ok(FitOutcome::Switch(target)) => {
+            // A bound key cannot be switched: the binding is the key's rule and a card is
+            // not a second way to change it.
+            if let Some(bound) = caller.project.as_deref()
+                && bound != target
+            {
+                return Err(error_response(
+                    ApiErrorCode::PolicyDenied,
+                    format!("this API key is bound to the project {bound}, not {target}"),
+                ));
+            }
+            *project = Some(target);
+            *row = project_row(state, project.as_deref()).await?;
+            Ok(())
+        }
+        Err(response) => Err(response),
+    }
+}
+
+/// Forwards one pass-through request, trying another pool key when the provider refuses one.
+async fn pass_through<A: Api>(
+    state: &A,
+    caller: &Caller,
+    headers: &[&str],
+    body: &[u8],
+    peer: SocketAddr,
+    project: Option<&str>,
+    options: &Options,
+) -> Response {
+    // The window's picker travels in a header of its own, and only this machine may use it.
+    let pin_header = header_value(headers, PIN_HEADER).map(str::to_owned);
+    // The bot header is the same rule: the window on this machine names the bot, and a remote
+    // peer's word for it is ignored rather than refused. Ignoring degrades the call to plain
+    // pass-through — a conversation that can talk and cannot act — which is the honest fallback
+    // this hub already documents; refusing would break a client that always sends the header.
+    let bot = named_bot(headers, peer.ip().is_loopback());
+    // The window names the stored conversation this turn belongs to, so a subtask the turn
+    // delegates is filed under it. The body is OpenAI's and has no room for the identifier.
+    let conversation = named_conversation(headers, peer.ip().is_loopback());
+    // A routed destination may have a pool, and a key the provider refuses is the pool's
+    // question: quarantine it and ask the router for another key. A destination with no pool key
+    // (the configured provider's own credential) has nothing to try. A streamed refusal is safe
+    // to retry as well: the reply has not been returned, so nothing was written to the client, and
+    // dropping the reply closes its channel and stops the sender.
+    let mut skip: Vec<String> = Vec::new();
+    let mut answered: Option<Response> = None;
+    for attempt in 0..crate::route::MAX_KEY_ATTEMPTS {
+        let destination = match destination(
+            state,
+            caller,
+            body,
+            peer.ip().is_loopback(),
+            pin_header.as_deref(),
+            &skip,
+        )
+        .await
+        {
+            Ok(destination) => destination,
+            Err(refusal) => {
+                answered = Some(refusal);
+                break;
+            }
+        };
+        let (reply, was_forwarded) = match tools_turn(
+            state,
+            options.data_dir.as_deref(),
+            &caller.user_id,
+            project,
+            &destination,
+            bot.as_deref(),
+            conversation.as_deref(),
+            body,
+        )
+        .await
+        {
+            Some(response) => (response, false),
+            None => (forward(&destination, body).await, true),
+        };
+        if was_forwarded
+            && matches!(reply.status, 401 | 403 | 429)
+            && let (Some(pool), Some(key_id)) = (state.pool(), destination.key_id.as_deref())
+        {
+            let reason = format!(
+                "the provider answered HTTP {} on a pass-through request",
+                reply.status
+            );
+            crate::route::retire_key(pool, key_id, &reason, &mut skip).await;
+            if attempt + 1 < crate::route::MAX_KEY_ATTEMPTS {
+                continue;
+            }
+        }
+        answered = Some(reply);
+        break;
+    }
+    answered.unwrap_or_else(|| {
+        error_response(
+            ApiErrorCode::Internal,
+            "the provider keys were all refused on this pass-through request",
+        )
+    })
 }
 
 /// Answers one queue request: list, enqueue, steer, or cancel.

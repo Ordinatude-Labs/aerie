@@ -8721,58 +8721,56 @@ fn load_messages(
     }
 }
 
+/// One subtask tree row: its labels, its summaries, and its spend, in the order they read.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn subtask_row(task: &hub::SubtaskInfo) -> SubtaskRow {
+    let provider = if task.provider.is_empty() {
+        "no provider"
+    } else {
+        task.provider.as_str()
+    };
+    let model = if task.model.is_empty() {
+        "no model"
+    } else {
+        task.model.as_str()
+    };
+    let mut detail = String::new();
+    push_summary(&mut detail, &task.input_summary, " → ");
+    push_summary(&mut detail, &task.answer_summary, " → ");
+    push_summary(&mut detail, &task.result, " → ");
+    let mut terms = Vec::new();
+    if task.tokens > 0 {
+        terms.push(format!("{} tokens", task.tokens));
+    }
+    if task.cost_micros > 0 {
+        terms.push(usd(task.cost_micros));
+    }
+    if !terms.is_empty() {
+        push_summary(&mut detail, &terms.join(" · "), " · ");
+    }
+    SubtaskRow {
+        title: format!("{} · {} · {provider}/{model}", task.kind, task.state).into(),
+        detail: detail.into(),
+        depth: task.depth,
+    }
+}
+
+/// Appends one part to a row's detail, with the separator only when a part is already there.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn push_summary(detail: &mut String, part: &str, separator: &str) {
+    if part.is_empty() {
+        return;
+    }
+    if !detail.is_empty() {
+        detail.push_str(separator);
+    }
+    detail.push_str(part);
+}
+
 /// Draws a conversation's subtask tree, with each node indented by its depth.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_subtasks(window: &AppWindow, tasks: &[hub::SubtaskInfo]) {
-    let rows: Vec<SubtaskRow> = tasks
-        .iter()
-        .map(|task| {
-            let provider = if task.provider.is_empty() {
-                "no provider"
-            } else {
-                task.provider.as_str()
-            };
-            let model = if task.model.is_empty() {
-                "no model"
-            } else {
-                task.model.as_str()
-            };
-            let mut detail = String::new();
-            if !task.input_summary.is_empty() {
-                detail.push_str(&task.input_summary);
-            }
-            if !task.answer_summary.is_empty() {
-                if !detail.is_empty() {
-                    detail.push_str(" → ");
-                }
-                detail.push_str(&task.answer_summary);
-            }
-            if !task.result.is_empty() {
-                if !detail.is_empty() {
-                    detail.push_str(" → ");
-                }
-                detail.push_str(&task.result);
-            }
-            let mut terms = Vec::new();
-            if task.tokens > 0 {
-                terms.push(format!("{} tokens", task.tokens));
-            }
-            if task.cost_micros > 0 {
-                terms.push(usd(task.cost_micros));
-            }
-            if !terms.is_empty() {
-                if !detail.is_empty() {
-                    detail.push_str(" · ");
-                }
-                detail.push_str(&terms.join(" · "));
-            }
-            SubtaskRow {
-                title: format!("{} · {} · {provider}/{model}", task.kind, task.state).into(),
-                detail: detail.into(),
-                depth: task.depth,
-            }
-        })
-        .collect();
+    let rows: Vec<SubtaskRow> = tasks.iter().map(subtask_row).collect();
     window.set_subtask_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
 }
 

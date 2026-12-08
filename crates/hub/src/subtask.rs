@@ -181,6 +181,103 @@ async fn record_spend(pool: &AnyPool, attempt: &Attempt, day: &str) -> (i64, i64
     (input.saturating_add(output), cost)
 }
 
+/// Checks the answer against the task's schema, retrying once on the parent's model.
+///
+/// Returns the attempt to store with its running spend, or `None` when the task was already failed
+/// and written with the reason.
+#[allow(clippy::too_many_arguments)]
+async fn match_schema_or_escalate(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    owner_id: &str,
+    day: &str,
+    limits: &aerie_store::routing::Limits,
+    task: &aerie_store::subtasks::Subtask,
+    messages: &[Message],
+    used: Attempt,
+    mut tokens: i64,
+    mut cost: i64,
+) -> Result<Option<(Attempt, i64, i64)>> {
+    let schema: serde_json::Value = serde_json::from_str(&task.output_schema).unwrap_or_default();
+    if matches_schema_text(&used.reply, &schema) {
+        return Ok(Some((used, tokens, cost)));
+    }
+    let parent_model = task.parent_model.trim().to_owned();
+    if parent_model.is_empty() {
+        aerie_store::subtasks::fail(pool, &task.id, "the answer did not match the output schema")
+            .await?;
+        return Ok(None);
+    }
+    let first_tokens = tokens;
+    let first_cost = cost;
+    if let Err(error) = aerie_store::append_audit(
+        pool,
+        Some(owner_id),
+        None,
+        "subtask.escalated",
+        &serde_json::json!({
+            "subtask": task.id,
+            "kind": task.kind,
+            "depth": task.depth,
+            "from_provider": used.provider_name,
+            "from_model": used.model,
+            "to_model": parent_model,
+            "reason": "the answer did not match the output schema",
+            "tokens": first_tokens,
+            "cost_micros": first_cost,
+        }),
+    )
+    .await
+    {
+        tracing::warn!(%error, "cannot write the subtask escalation audit row");
+    }
+    let escalated = match call_once(
+        pool,
+        data_dir,
+        owner_id,
+        day,
+        limits,
+        Some(&parent_model),
+        task.budget_micros,
+        messages,
+    )
+    .await
+    {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            aerie_store::subtasks::fail(
+                pool,
+                &task.id,
+                &format!(
+                    "escalating to the parent's model failed: {}",
+                    error.message()
+                ),
+            )
+            .await?;
+            return Ok(None);
+        }
+    };
+    let (second_tokens, second_cost) = record_spend(pool, &escalated, day).await;
+    tokens = tokens.saturating_add(second_tokens);
+    cost = cost.saturating_add(second_cost);
+    if !matches_schema_text(&escalated.reply, &schema) {
+        aerie_store::subtasks::fail(
+            pool,
+            &task.id,
+            "the answer did not match the output schema on the parent's model",
+        )
+        .await?;
+        return Ok(None);
+    }
+    Ok(Some((escalated, tokens, cost)))
+}
+
+/// Returns true when the reply is JSON that matches the schema.
+fn matches_schema_text(reply: &str, schema: &serde_json::Value) -> bool {
+    serde_json::from_str::<serde_json::Value>(reply)
+        .is_ok_and(|value| matches_schema(&value, schema))
+}
+
 /// Runs one subtask, stores the answer, and returns the row.
 ///
 /// A subtask whose answer does not match its output schema is retried once on the model the parent
@@ -199,14 +296,9 @@ pub async fn run(
     new: &aerie_store::subtasks::New<'_>,
 ) -> Result<aerie_store::subtasks::Subtask> {
     let task = aerie_store::subtasks::start(pool, new).await?;
-    let owner = match aerie_store::bootstrap::current_owner(pool).await {
-        Ok(owner) => owner,
-        Err(error) => {
-            aerie_store::subtasks::fail(pool, &task.id, error.message()).await?;
-            return aerie_store::subtasks::get(pool, &task.id).await;
-        }
+    let Some(owner_id) = task_owner(pool, &task).await? else {
+        return aerie_store::subtasks::get(pool, &task.id).await;
     };
-    let owner_id = owner.user_id.to_string();
     let day = crate::cli::utc_day(now_unix());
     let limits = aerie_store::routing::limits_for(&task.input);
     let messages = [
@@ -217,109 +309,84 @@ pub async fn run(
             content: task.input.clone(),
         },
     ];
-    let mut used = match call_once(
-        pool,
-        data_dir,
-        &owner_id,
-        &day,
-        &limits,
-        None,
-        task.budget_micros,
-        &messages,
-    )
-    .await
-    {
-        Ok(attempt) => attempt,
-        Err(error) => {
-            aerie_store::subtasks::fail(pool, &task.id, error.message()).await?;
-            return aerie_store::subtasks::get(pool, &task.id).await;
-        }
+    let Some(mut used) =
+        first_attempt(pool, data_dir, &owner_id, &day, &limits, &task, &messages).await?
+    else {
+        return aerie_store::subtasks::get(pool, &task.id).await;
     };
     let (mut tokens, mut cost) = record_spend(pool, &used, &day).await;
     // The answer has to be the shape the task promised. A mismatch is retried once on the parent's
     // model when one was recorded; otherwise it fails with a sentence.
     if !task.output_schema.is_empty() {
-        let schema: serde_json::Value =
-            serde_json::from_str(&task.output_schema).unwrap_or_default();
-        let matches = serde_json::from_str::<serde_json::Value>(&used.reply)
-            .is_ok_and(|value| matches_schema(&value, &schema));
-        if !matches {
-            let parent_model = task.parent_model.trim().to_owned();
-            if parent_model.is_empty() {
-                aerie_store::subtasks::fail(
-                    pool,
-                    &task.id,
-                    "the answer did not match the output schema",
-                )
-                .await?;
-                return aerie_store::subtasks::get(pool, &task.id).await;
-            }
-            let first_tokens = tokens;
-            let first_cost = cost;
-            if let Err(error) = aerie_store::append_audit(
-                pool,
-                Some(&owner_id),
-                None,
-                "subtask.escalated",
-                &serde_json::json!({
-                    "subtask": task.id,
-                    "kind": task.kind,
-                    "depth": task.depth,
-                    "from_provider": used.provider_name,
-                    "from_model": used.model,
-                    "to_model": parent_model,
-                    "reason": "the answer did not match the output schema",
-                    "tokens": first_tokens,
-                    "cost_micros": first_cost,
-                }),
-            )
-            .await
-            {
-                tracing::warn!(%error, "cannot write the subtask escalation audit row");
-            }
-            let escalated = match call_once(
-                pool,
-                data_dir,
-                &owner_id,
-                &day,
-                &limits,
-                Some(&parent_model),
-                task.budget_micros,
-                &messages,
-            )
-            .await
-            {
-                Ok(attempt) => attempt,
-                Err(error) => {
-                    aerie_store::subtasks::fail(
-                        pool,
-                        &task.id,
-                        &format!(
-                            "escalating to the parent's model failed: {}",
-                            error.message()
-                        ),
-                    )
-                    .await?;
-                    return aerie_store::subtasks::get(pool, &task.id).await;
-                }
-            };
-            let (second_tokens, second_cost) = record_spend(pool, &escalated, &day).await;
-            tokens = tokens.saturating_add(second_tokens);
-            cost = cost.saturating_add(second_cost);
-            let matches = serde_json::from_str::<serde_json::Value>(&escalated.reply)
-                .is_ok_and(|value| matches_schema(&value, &schema));
-            if !matches {
-                aerie_store::subtasks::fail(
-                    pool,
-                    &task.id,
-                    "the answer did not match the output schema on the parent's model",
-                )
-                .await?;
-                return aerie_store::subtasks::get(pool, &task.id).await;
-            }
-            used = escalated;
+        let Some((matched, matched_tokens, matched_cost)) = match_schema_or_escalate(
+            pool, data_dir, &owner_id, &day, &limits, &task, &messages, used, tokens, cost,
+        )
+        .await?
+        else {
+            return aerie_store::subtasks::get(pool, &task.id).await;
+        };
+        used = matched;
+        tokens = matched_tokens;
+        cost = matched_cost;
+    }
+    finish_and_audit(pool, &owner_id, &task, &used, tokens, cost).await?;
+    aerie_store::subtasks::get(pool, &task.id).await
+}
+
+/// Reads the owner that pays for the call, failing the task with the reason when it cannot.
+async fn task_owner(
+    pool: &AnyPool,
+    task: &aerie_store::subtasks::Subtask,
+) -> Result<Option<String>> {
+    match aerie_store::bootstrap::current_owner(pool).await {
+        Ok(owner) => Ok(Some(owner.user_id.to_string())),
+        Err(error) => {
+            aerie_store::subtasks::fail(pool, &task.id, error.message()).await?;
+            Ok(None)
         }
     }
+}
+
+/// Makes the first call, failing the task with the reason when the route refuses it.
+#[allow(clippy::too_many_arguments)]
+async fn first_attempt(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    owner_id: &str,
+    day: &str,
+    limits: &aerie_store::routing::Limits,
+    task: &aerie_store::subtasks::Subtask,
+    messages: &[Message],
+) -> Result<Option<Attempt>> {
+    match call_once(
+        pool,
+        data_dir,
+        owner_id,
+        day,
+        limits,
+        None,
+        task.budget_micros,
+        messages,
+    )
+    .await
+    {
+        Ok(attempt) => Ok(Some(attempt)),
+        Err(error) => {
+            aerie_store::subtasks::fail(pool, &task.id, error.message()).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Stores the answer and its spend, then audits the run.
+async fn finish_and_audit(
+    pool: &AnyPool,
+    owner_id: &str,
+    task: &aerie_store::subtasks::Subtask,
+    used: &Attempt,
+    tokens: i64,
+    cost: i64,
+) -> Result<()> {
     let provider_name = used.provider_name.clone();
     let model = used.model.clone();
     let reply = used.reply.clone();
@@ -327,7 +394,7 @@ pub async fn run(
         .await?;
     if let Err(error) = aerie_store::append_audit(
         pool,
-        Some(&owner_id),
+        Some(owner_id),
         None,
         "subtask.ran",
         &serde_json::json!({
@@ -344,7 +411,7 @@ pub async fn run(
     {
         tracing::warn!(%error, "cannot write the subtask audit row");
     }
-    aerie_store::subtasks::get(pool, &task.id).await
+    Ok(())
 }
 
 /// Returns true when `value` matches the subset of JSON Schema a subtask's output uses.
