@@ -28,7 +28,9 @@ before the scan. `cargo llvm-cov` is installed with the pinned
 so the report is real line coverage and not a subset chosen to raise the number.
 
 The Python operator scripts under `scripts/` are outside line coverage
-(`sonar.coverage.exclusions=scripts/**`). They are checked by their own `--self-test` runs in
+(`sonar.coverage.exclusions=scripts/**`), and so is `crates/hub/src/cli.rs`: the CLI is run by
+the smoke, drill, failover, and container scripts, not by the unit suite, so its coverage number
+is structurally zero and would fail every CLI refactor. They are checked by their own `--self-test` runs in
 `scripts/check.sh` and `scripts/sonar-to-issues.py --self-test`, not by a Python test harness, so
 a coverage number for them would be zero and would fail every script-only change. Their issues are
 still analysed; only the coverage condition ignores them.
