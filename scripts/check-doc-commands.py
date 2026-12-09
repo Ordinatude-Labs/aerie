@@ -35,6 +35,31 @@ DEFAULT_PATHS = [
 ]
 
 
+def command_word(line: str) -> str | None:
+    """The command name on one line of a Commands section, or None when the section ends."""
+    if not line.strip() or not line.startswith(" "):
+        return None
+    return line.strip().split(" ", 1)[0]
+
+
+def command_names(out: str) -> list[str]:
+    """The command names in a `--help` listing's Commands section."""
+    names: list[str] = []
+    collecting = False
+    for line in out.splitlines():
+        if line.startswith("Commands:"):
+            collecting = True
+            continue
+        if not collecting:
+            continue
+        word = command_word(line)
+        if word is None:
+            break
+        if word and word != "help":
+            names.append(word)
+    return names
+
+
 def subcommands(binary: str, path: list[str]) -> list[str]:
     """The subcommands one command has, as the binary lists them."""
     try:
@@ -47,21 +72,7 @@ def subcommands(binary: str, path: list[str]) -> list[str]:
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return []
-    names: list[str] = []
-    collecting = False
-    for line in out.splitlines():
-        if line.startswith("Commands:"):
-            collecting = True
-            continue
-        if collecting:
-            if not line.strip():
-                break
-            if not line.startswith(" "):
-                break
-            word = line.strip().split(" ", 1)[0]
-            if word and word != "help":
-                names.append(word)
-    return names
+    return command_names(out)
 
 
 def tree(binary: str) -> dict[tuple[str, ...], list[str]]:
@@ -105,6 +116,42 @@ def spans_in(text: str, markdown: bool) -> list[str]:
     return pieces
 
 
+def paths_of_span(
+    span: str, known: dict[tuple[str, ...], list[str]], everywhere: set[str]
+) -> list[tuple[str, ...]]:
+    """The command paths one inline span or line names."""
+    words = [word.strip("$ ") for word in span.split()]
+    words = [word for word in words if word]
+    if not words or words[0] != "aerie-hub":
+        return []
+    rest = words[1:]
+    if not rest:
+        return [()]
+    # An option, not a command: `aerie-hub --data-dir ...` names the program and a flag.
+    if not WORD.match(rest[0]):
+        return []
+    path: tuple[str, ...] = (rest[0],)
+    found = [path]
+    for word in rest[1:]:
+        # A word that ends a command word of its own ends the path; anything else is an option,
+        # a name, or prose that follows the command.
+        if not WORD.match(word):
+            break
+        names = known.get(path, [])
+        if word in names:
+            path = (*path, word)
+            found.append(path)
+        elif word in everywhere:
+            # A word the binary uses as a subcommand somewhere, but not here: a guide that names
+            # the wrong command, which is what this check exists to find.
+            found.append((*path, word))
+            break
+        else:
+            # An argument the command takes, such as the name `schedule add` is given.
+            break
+    return found
+
+
 def paths_in(
     text: str, known: dict[tuple[str, ...], list[str]], markdown: bool = True
 ) -> list[tuple[str, ...]]:
@@ -112,40 +159,12 @@ def paths_in(
     everywhere = {word for names in known.values() for word in names}
     found: list[tuple[str, ...]] = []
     for span in spans_in(text, markdown):
-        words = [word.strip("$ ") for word in span.split()]
-        words = [word for word in words if word]
-        if not words or words[0] != "aerie-hub":
-            continue
-        rest = words[1:]
-        if not rest:
-            found.append(())
-            continue
-        # An option, not a command: `aerie-hub --data-dir ...` names the program and a flag.
-        if not WORD.match(rest[0]):
-            continue
-        path: tuple[str, ...] = (rest[0],)
-        found.append(path)
-        for word in rest[1:]:
-            # A word that ends a command word of its own ends the path; anything else is an option,
-            # a name, or prose that follows the command.
-            if not WORD.match(word):
-                break
-            names = known.get(path, [])
-            if word in names:
-                path = (*path, word)
-                found.append(path)
-            elif word in everywhere:
-                # A word the binary uses as a subcommand somewhere, but not here: a guide that names
-                # the wrong command, which is what this check exists to find.
-                found.append((*path, word))
-                break
-            else:
-                # An argument the command takes, such as the name `schedule add` is given.
-                break
+        found.extend(paths_of_span(span, known, everywhere))
     return found
 
 
-def main(argv: list[str]) -> int:
+def arguments(argv: list[str]) -> tuple[str, list[str]]:
+    """The binary to ask, and the paths to check, from the command line."""
     binary = str(ROOT / "target" / "debug" / "aerie-hub")
     paths = []
     args = list(argv)
@@ -155,19 +174,30 @@ def main(argv: list[str]) -> int:
             binary = args.pop(0)
         else:
             paths.append(arg)
+    return binary, paths
+
+
+def documents(paths: list[str]) -> list[Path]:
+    """The files to check, expanding the arguments and the defaults."""
+    found: list[Path] = []
+    for entry in paths or DEFAULT_PATHS:
+        target = ROOT / entry
+        if target.is_dir():
+            found.extend(sorted(target.rglob("*.md")))
+        elif target.is_file():
+            found.append(target)
+    return found
+
+
+def main(argv: list[str]) -> int:
+    binary, paths = arguments(argv)
     if not Path(binary).is_file():
         print(f"{binary} is not built; run `cargo build -p aerie-hub` first", file=sys.stderr)
         return 2
     known = tree(binary)
-    documents: list[Path] = []
-    for entry in paths or DEFAULT_PATHS:
-        target = ROOT / entry
-        if target.is_dir():
-            documents.extend(sorted(target.rglob("*.md")))
-        elif target.is_file():
-            documents.append(target)
+    selected = documents(paths)
     wrong: list[tuple[Path, tuple[str, ...]]] = []
-    for document in documents:
+    for document in selected:
         markdown = document.suffix == ".md"
         text = document.read_text(encoding="utf-8", errors="replace")
         for path in paths_in(text, known, markdown):
@@ -183,7 +213,7 @@ def main(argv: list[str]) -> int:
     if wrong:
         print(f"{len(set(wrong))} documented command(s) the binary does not have", file=sys.stderr)
         return 1
-    print(f"{len(documents)} documents, every aerie-hub command they name exists")
+    print(f"{len(selected)} documents, every aerie-hub command they name exists")
     return 0
 
 

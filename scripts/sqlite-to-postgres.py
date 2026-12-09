@@ -142,9 +142,9 @@ HAND_WRITTEN = {
 }
 
 
-def build() -> dict[str, str]:
+def build() -> dict[str, str | None]:
     """Returns the PostgreSQL migration set, keyed by file name."""
-    built = {}
+    built: dict[str, str | None] = {}
     for path in sorted(SOURCE.glob("*.sql")):
         if path.name in HAND_WRITTEN:
             # Authored by hand; the source file is what names it.
@@ -157,26 +157,30 @@ def build() -> dict[str, str]:
     return built
 
 
+def process(name: str, text: str | None, check: bool) -> int:
+    """Writes or checks one migration, and returns how many problems it found."""
+    path = TARGET / name
+    if text is None:
+        # Authored by hand; the source file is what names it.
+        if not path.exists():
+            print(f"sqlite-to-postgres: {name} is hand-written and is missing")
+            return 1
+        return 0
+    if not check:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return 0
+    current = path.read_text(encoding="utf-8") if path.exists() else None
+    if current != text:
+        print(f"sqlite-to-postgres: {name} is out of date; regenerate it")
+        return 1
+    return 0
+
+
 def main(argv: list[str]) -> int:
     check = "--check" in argv[1:]
     wanted = build()
-    problems = 0
-
-    for name, text in wanted.items():
-        path = TARGET / name
-        if text is None:
-            if not path.exists():
-                print(f"sqlite-to-postgres: {name} is hand-written and is missing")
-                problems += 1
-            continue
-        if check:
-            current = path.read_text(encoding="utf-8") if path.exists() else None
-            if current != text:
-                print(f"sqlite-to-postgres: {name} is out of date; regenerate it")
-                problems += 1
-            continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+    problems = sum(process(name, text, check) for name, text in wanted.items())
 
     if not check:
         print(f"sqlite-to-postgres: wrote {len(wanted)} files to {TARGET}")
