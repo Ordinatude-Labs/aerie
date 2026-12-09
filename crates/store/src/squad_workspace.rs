@@ -1026,16 +1026,8 @@ fn myers_forward(
         let mut k = -d;
         while k <= d {
             let index = (k + shift) as usize;
-            let mut x = if k == -d || (k != d && v[index - 1] < v[index + 1]) {
-                v[index + 1]
-            } else {
-                v[index - 1] + 1
-            };
-            let mut y = x - k;
-            while x < n && y < m && old[x as usize] == new[y as usize] {
-                x += 1;
-                y += 1;
-            }
+            let x = next_x(&v, index, k, d);
+            let (x, y) = snake(old, new, n, m, x, x - k);
             v[index] = x;
             if x >= n && y >= m {
                 return (trace, shift, d);
@@ -1045,6 +1037,31 @@ fn myers_forward(
     }
     // The loop above always returns on the last step; this keeps the type honest.
     (trace, shift, max as isize)
+}
+
+/// The x a forward step reaches before the snake, from the two neighbours on that diagonal.
+fn next_x(v: &[isize], index: usize, k: isize, d: isize) -> isize {
+    if k == -d || (k != d && v[index - 1] < v[index + 1]) {
+        v[index + 1]
+    } else {
+        v[index - 1] + 1
+    }
+}
+
+/// Follows equal lines from `(x, y)` to the end of the snake.
+fn snake(
+    old: &[&str],
+    new: &[&str],
+    n: isize,
+    m: isize,
+    mut x: isize,
+    mut y: isize,
+) -> (isize, isize) {
+    while x < n && y < m && old[x as usize] == new[y as usize] {
+        x += 1;
+        y += 1;
+    }
+    (x, y)
 }
 
 /// Walks back through the recorded trace, one edit per step, and the snakes in between.
