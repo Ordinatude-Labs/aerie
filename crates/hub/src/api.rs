@@ -5753,119 +5753,139 @@ async fn queue<A: Api>(
         .strip_prefix(QUEUE_ITEM_PREFIX)
         .filter(|rest| !rest.is_empty());
     match (method, item) {
-        ("GET", None) => {
-            let Some(conversation) = query_value(query, "conversation") else {
-                return error_response(
-                    ApiErrorCode::InvalidRequest,
-                    "name the conversation: /v1/queue?conversation=...",
-                );
-            };
-            match aerie_store::message_queue::open(pool, conversation).await {
-                Ok(rows) => json_response(
-                    200,
-                    &json!({
-                        "waiting": rows.len(),
-                        "messages": rows
-                            .iter()
-                            .map(|row| json!({
-                                "id": row.id,
-                                "state": row.state.as_str(),
-                                "created_at": row.created_at,
-                                "body": row.body,
-                            }))
-                            .collect::<Vec<_>>(),
-                    }),
-                ),
-                Err(error) => error_response(ApiErrorCode::Internal, error.message()),
-            }
-        }
-        ("POST", None) => {
-            let body = &raw[end..];
-            let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
-                return error_response(ApiErrorCode::InvalidRequest, "the body is not JSON");
-            };
-            let conversation = value
-                .get("conversation")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default();
-            let message = value
-                .get("message")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default();
-            match aerie_store::message_queue::enqueue(pool, conversation, &caller.user_id, message)
-                .await
-            {
-                Ok(id) => {
-                    let waiting = aerie_store::message_queue::waiting(pool, conversation.trim())
-                        .await
-                        .unwrap_or(0);
-                    record(
-                        state,
-                        Some(&caller.user_id),
-                        "message.queued",
-                        &json!({"conversation": conversation, "message": id}),
-                    )
-                    .await;
-                    json_response(200, &json!({"id": id, "waiting": waiting}))
-                }
-                Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
-            }
-        }
-        ("POST", Some(id)) => {
-            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw[end..]) else {
-                return error_response(ApiErrorCode::InvalidRequest, "the body is not JSON");
-            };
-            let conversation = value
-                .get("conversation")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .to_owned();
-            let action = value
-                .get("action")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default();
-            // `/v1/queue/next` is the claim a turn makes: it takes the first waiting message and
-            // marks it sent, so the same message is not read twice. It is a path rather than an
-            // action because it returns a message and the others return a state.
-            if id == "next" && action.is_empty() {
-                return match aerie_store::message_queue::take_next(pool, &conversation).await {
-                    Ok(Some(row)) => json_response(
-                        200,
-                        &json!({"id": row.id, "body": row.body, "user_id": row.user_id}),
-                    ),
-                    Ok(None) => json_response(200, &json!({"id": serde_json::Value::Null})),
-                    Err(error) => error_response(ApiErrorCode::Internal, error.message()),
-                };
-            }
-            let result = match action {
-                "steer" => aerie_store::message_queue::steer(pool, &conversation, id).await,
-                "cancel" => aerie_store::message_queue::cancel(pool, &conversation, id).await,
-                other => Err(AerieError::Invalid(format!(
-                    "{other:?} is not an action; use steer or cancel"
-                ))),
-            };
-            match result {
-                Ok(()) => {
-                    record(
-                        state,
-                        Some(&caller.user_id),
-                        if action == "steer" {
-                            "message.steered"
-                        } else {
-                            "message.cancelled"
-                        },
-                        &json!({"conversation": conversation, "message": id}),
-                    )
-                    .await;
-                    json_response(200, &json!({"id": id, "action": action}))
-                }
-                Err(error) if error.code() == "not_found" => {
-                    error_response(ApiErrorCode::NotFound, error.message())
-                }
-                Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
-            }
-        }
+        ("GET", None) => queue_list(pool, query).await,
+        ("POST", None) => queue_enqueue(state, &caller, pool, raw, end).await,
+        ("POST", Some(id)) => queue_item(state, &caller, pool, raw, end, id).await,
         _ => method_not_allowed("use GET or POST for the queue"),
+    }
+}
+
+/// Lists the waiting messages of one conversation.
+async fn queue_list(pool: &AnyPool, query: &str) -> Response {
+    let Some(conversation) = query_value(query, "conversation") else {
+        return error_response(
+            ApiErrorCode::InvalidRequest,
+            "name the conversation: /v1/queue?conversation=...",
+        );
+    };
+    match aerie_store::message_queue::open(pool, conversation).await {
+        Ok(rows) => json_response(
+            200,
+            &json!({
+                "waiting": rows.len(),
+                "messages": rows
+                    .iter()
+                    .map(|row| json!({
+                        "id": row.id,
+                        "state": row.state.as_str(),
+                        "created_at": row.created_at,
+                        "body": row.body,
+                    }))
+                    .collect::<Vec<_>>(),
+            }),
+        ),
+        Err(error) => error_response(ApiErrorCode::Internal, error.message()),
+    }
+}
+
+/// Enqueues one message a person said while the assistant was working.
+async fn queue_enqueue<A: Api>(
+    state: &A,
+    caller: &Caller,
+    pool: &AnyPool,
+    raw: &[u8],
+    end: usize,
+) -> Response {
+    let body = &raw[end..];
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return error_response(ApiErrorCode::InvalidRequest, "the body is not JSON");
+    };
+    let conversation = value
+        .get("conversation")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let message = value
+        .get("message")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    match aerie_store::message_queue::enqueue(pool, conversation, &caller.user_id, message).await {
+        Ok(id) => {
+            let waiting = aerie_store::message_queue::waiting(pool, conversation.trim())
+                .await
+                .unwrap_or(0);
+            record(
+                state,
+                Some(&caller.user_id),
+                "message.queued",
+                &json!({"conversation": conversation, "message": id}),
+            )
+            .await;
+            json_response(200, &json!({"id": id, "waiting": waiting}))
+        }
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
+/// Steers, cancels, or claims one queued message.
+async fn queue_item<A: Api>(
+    state: &A,
+    caller: &Caller,
+    pool: &AnyPool,
+    raw: &[u8],
+    end: usize,
+    id: &str,
+) -> Response {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw[end..]) else {
+        return error_response(ApiErrorCode::InvalidRequest, "the body is not JSON");
+    };
+    let conversation = value
+        .get("conversation")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let action = value
+        .get("action")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    // `/v1/queue/next` is the claim a turn makes: it takes the first waiting message and
+    // marks it sent, so the same message is not read twice. It is a path rather than an
+    // action because it returns a message and the others return a state.
+    if id == "next" && action.is_empty() {
+        return match aerie_store::message_queue::take_next(pool, &conversation).await {
+            Ok(Some(row)) => json_response(
+                200,
+                &json!({"id": row.id, "body": row.body, "user_id": row.user_id}),
+            ),
+            Ok(None) => json_response(200, &json!({"id": serde_json::Value::Null})),
+            Err(error) => error_response(ApiErrorCode::Internal, error.message()),
+        };
+    }
+    let result = match action {
+        "steer" => aerie_store::message_queue::steer(pool, &conversation, id).await,
+        "cancel" => aerie_store::message_queue::cancel(pool, &conversation, id).await,
+        other => Err(AerieError::Invalid(format!(
+            "{other:?} is not an action; use steer or cancel"
+        ))),
+    };
+    match result {
+        Ok(()) => {
+            record(
+                state,
+                Some(&caller.user_id),
+                if action == "steer" {
+                    "message.steered"
+                } else {
+                    "message.cancelled"
+                },
+                &json!({"conversation": conversation, "message": id}),
+            )
+            .await;
+            json_response(200, &json!({"id": id, "action": action}))
+        }
+        Err(error) if error.code() == "not_found" => {
+            error_response(ApiErrorCode::NotFound, error.message())
+        }
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
     }
 }
 
@@ -8140,6 +8160,91 @@ mod tests {
         let request = String::from_utf8(request).unwrap();
         let (status, _, body) = raw(address, &request).await;
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// Reads one request head and the body its `Content-Length` names.
+    async fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while let Ok(count) = stream.read(&mut chunk).await {
+            if count == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..count]);
+            if let Some(end) = head_end(&buffer) {
+                let length = content_length(&buffer[..end]).unwrap_or(0);
+                if buffer.len() >= end + length {
+                    break;
+                }
+            }
+        }
+        buffer
+    }
+
+    /// Answers the next `replies.len()` connections with the replies, in order, recording each
+    /// request as lower-case text.
+    fn spawn_scripted_provider(
+        provider: TcpListener,
+        replies: Vec<String>,
+        seen: Arc<Mutex<Vec<String>>>,
+    ) {
+        tokio::spawn(async move {
+            for reply in replies {
+                let Ok((mut stream, _)) = provider.accept().await else {
+                    return;
+                };
+                let buffer = read_request(&mut stream).await;
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).to_ascii_lowercase());
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+    }
+
+    /// Creates the store, provider, two pool keys, and the issued key a pass-through test needs.
+    async fn two_key_credentials(
+        dir: &std::path::Path,
+        provider_address: SocketAddr,
+        master_byte: u8,
+    ) -> (aerie_store::Store, String, String) {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let user = owner.user_id.to_string();
+        let master = aerie_store::secret_store::MasterKey::from_bytes([master_byte; 32]);
+        master.write_new(&dir.join("master.key")).unwrap();
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        let provider_id = aerie_store::providers::add(
+            store.pool(),
+            Some(&user),
+            "laptop",
+            aerie_store::providers::Kind::OpenAICompatible,
+            &format!("http://{provider_address}"),
+            &sealer.seal("the-provider-key").unwrap(),
+            &["llama".to_owned()],
+        )
+        .await
+        .unwrap();
+        for (label, secret) in [("one", "first-pool-key"), ("two", "second-pool-key")] {
+            aerie_store::provider_keys::add(
+                store.pool(),
+                &provider_id,
+                label,
+                &sealer.seal(secret).unwrap(),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        }
+        let issued = aerie_store::api_keys::issue_with(store.pool(), &user, "window", false)
+            .await
+            .unwrap();
+        (store, provider_id, issued.token)
     }
 
     /// A store with one team and one paired peer, and the key that peer signs with.
@@ -11574,88 +11679,23 @@ mod tests {
         let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider_address = provider.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-        let recorded = Arc::clone(&seen);
-        tokio::spawn(async move {
-            for attempt in 0..2 {
-                let Ok((mut stream, _)) = provider.accept().await else {
-                    return;
-                };
-                let mut buffer = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while let Ok(count) = stream.read(&mut chunk).await {
-                    if count == 0 {
-                        break;
-                    }
-                    buffer.extend_from_slice(&chunk[..count]);
-                    if let Some(end) = head_end(&buffer) {
-                        let length = content_length(&buffer[..end]).unwrap_or(0);
-                        if buffer.len() >= end + length {
-                            break;
-                        }
-                    }
-                }
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&buffer).to_ascii_lowercase());
-                let (status, body) = if attempt == 0 {
-                    (
-                        "401 Unauthorized",
-                        r#"{"error":{"message":"bad key"}}"#.to_owned(),
-                    )
-                } else {
-                    (
-                        "200 OK",
-                        r#"{"id":"second-key","choices":[{"index":0,"message":{"role":"assistant","content":"from the second key"}}]}"#
-                            .to_owned(),
-                    )
-                };
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: \
-                     {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.flush().await;
-            }
-        });
+        let refused = r#"{"error":{"message":"bad key"}}"#;
+        let answered = r#"{"id":"second-key","choices":[{"index":0,"message":{"role":"assistant","content":"from the second key"}}]}"#;
+        let first = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: \
+             {}\r\nConnection: close\r\n\r\n{refused}",
+            refused.len()
+        );
+        let second = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+             {}\r\nConnection: close\r\n\r\n{answered}",
+            answered.len()
+        );
+        spawn_scripted_provider(provider, vec![first, second], Arc::clone(&seen));
 
         let dir = tempfile::tempdir().unwrap();
-        let store = aerie_store::Store::open_memory().await.unwrap();
-        let owner =
-            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
-                .await
-                .unwrap();
-        let user = owner.user_id.to_string();
-        let master = aerie_store::secret_store::MasterKey::from_bytes([41u8; 32]);
-        master.write_new(&dir.path().join("master.key")).unwrap();
-        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
-        let provider_id = aerie_store::providers::add(
-            store.pool(),
-            Some(&user),
-            "laptop",
-            aerie_store::providers::Kind::OpenAICompatible,
-            &format!("http://{provider_address}"),
-            &sealer.seal("the-provider-key").unwrap(),
-            &["llama".to_owned()],
-        )
-        .await
-        .unwrap();
-        for (label, secret) in [("one", "first-pool-key"), ("two", "second-pool-key")] {
-            aerie_store::provider_keys::add(
-                store.pool(),
-                &provider_id,
-                label,
-                &sealer.seal(secret).unwrap(),
-                0,
-                0,
-            )
-            .await
-            .unwrap();
-        }
-        let issued = aerie_store::api_keys::issue_with(store.pool(), &user, "window", false)
-            .await
-            .unwrap();
+        let (store, provider_id, token) =
+            two_key_credentials(dir.path(), provider_address, 41).await;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -11679,7 +11719,7 @@ mod tests {
             br#"{"model":"auto","messages":[{"role":"user","content":"which model answers?"}]}"#;
         let (status, answer) = send(
             address,
-            &head("POST", CHAT_PATH, Some(&issued.token), body.len()),
+            &head("POST", CHAT_PATH, Some(&token), body.len()),
             body,
         )
         .await;
@@ -11717,86 +11757,20 @@ mod tests {
         let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider_address = provider.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-        let recorded = Arc::clone(&seen);
-        tokio::spawn(async move {
-            for attempt in 0..2 {
-                let Ok((mut stream, _)) = provider.accept().await else {
-                    return;
-                };
-                let mut buffer = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while let Ok(count) = stream.read(&mut chunk).await {
-                    if count == 0 {
-                        break;
-                    }
-                    buffer.extend_from_slice(&chunk[..count]);
-                    if let Some(end) = head_end(&buffer) {
-                        let length = content_length(&buffer[..end]).unwrap_or(0);
-                        if buffer.len() >= end + length {
-                            break;
-                        }
-                    }
-                }
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&buffer).to_ascii_lowercase());
-                if attempt == 0 {
-                    let body = r#"{"error":{"message":"bad key"}}"#;
-                    let response = format!(
-                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                } else {
-                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
-                                Transfer-Encoding: chunked\r\n\r\n";
-                    let _ = stream.write_all(head.as_bytes()).await;
-                    let _ = stream
-                        .write_all(b"19\r\ndata: second-key-answer\n\n\r\n0\r\n\r\n")
-                        .await;
-                    let _ = stream.flush().await;
-                }
-            }
-        });
+        let refused = r#"{"error":{"message":"bad key"}}"#;
+        let first = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{refused}",
+            refused.len()
+        );
+        let second = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n19\r\ndata: second-key-answer\n\n\r\n0\r\n\r\n"
+            .to_owned();
+        spawn_scripted_provider(provider, vec![first, second], Arc::clone(&seen));
 
         let dir = tempfile::tempdir().unwrap();
-        let store = aerie_store::Store::open_memory().await.unwrap();
-        let owner =
-            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
-                .await
-                .unwrap();
-        let user = owner.user_id.to_string();
-        let master = aerie_store::secret_store::MasterKey::from_bytes([43u8; 32]);
-        master.write_new(&dir.path().join("master.key")).unwrap();
-        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
-        let provider_id = aerie_store::providers::add(
-            store.pool(),
-            Some(&user),
-            "laptop",
-            aerie_store::providers::Kind::OpenAICompatible,
-            &format!("http://{provider_address}"),
-            &sealer.seal("the-provider-key").unwrap(),
-            &["llama".to_owned()],
-        )
-        .await
-        .unwrap();
-        for (label, secret) in [("one", "first-pool-key"), ("two", "second-pool-key")] {
-            aerie_store::provider_keys::add(
-                store.pool(),
-                &provider_id,
-                label,
-                &sealer.seal(secret).unwrap(),
-                0,
-                0,
-            )
-            .await
-            .unwrap();
-        }
-        let issued = aerie_store::api_keys::issue_with(store.pool(), &user, "window", false)
-            .await
-            .unwrap();
+        let (store, provider_id, token) =
+            two_key_credentials(dir.path(), provider_address, 43).await;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -11818,7 +11792,7 @@ mod tests {
 
         let body = br#"{"model":"auto","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
         let mut client = TcpStream::connect(address).await.unwrap();
-        let mut request = head("POST", CHAT_PATH, Some(&issued.token), body.len()).into_bytes();
+        let mut request = head("POST", CHAT_PATH, Some(&token), body.len()).into_bytes();
         request.extend_from_slice(body);
         client.write_all(&request).await.unwrap();
         let answer = tokio::time::timeout(std::time::Duration::from_secs(3), async {

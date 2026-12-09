@@ -1016,6 +1016,70 @@ pub struct Admin {
     pub conversation: Option<String>,
 }
 
+/// Checks a model-supplied path lexically, before it is joined to the workspace.
+///
+/// An absolute path, a `..` component, or a Windows drive prefix is refused by name, so `../..`
+/// cannot walk out even if the filesystem check below has nothing to canonicalise yet.
+fn relative_path(path: &str) -> std::result::Result<&std::path::Path, String> {
+    let relative = std::path::Path::new(path.trim());
+    if relative.is_absolute() {
+        return Err(format!(
+            "{path:?} is absolute; a path is relative to the bot's workspace"
+        ));
+    }
+    if relative
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(format!("{path:?} goes up and out of the bot's workspace"));
+    }
+    if let Some(part) = relative
+        .components()
+        .find(|part| matches!(part, std::path::Component::Prefix(_)))
+    {
+        return Err(format!(
+            "{part:?} is a drive, which this machine has no use for"
+        ));
+    }
+    Ok(relative)
+}
+
+/// Checks the joined path against the real filesystem.
+///
+/// A missing workspace (a first run before anything has been created) has nothing to canonicalise
+/// and keeps the lexical answer; every existing ancestor must resolve inside the root.
+fn check_real_path(
+    workspace: &std::path::Path,
+    joined: &std::path::Path,
+    path: &str,
+) -> std::result::Result<(), String> {
+    let Ok(root) = workspace.canonicalize() else {
+        return Ok(());
+    };
+    let mut ancestor = joined;
+    let existing = loop {
+        if ancestor.exists() {
+            break Some(ancestor);
+        }
+        match ancestor.parent() {
+            Some(parent) if parent != ancestor => ancestor = parent,
+            _ => break None,
+        }
+    };
+    if let Some(existing) = existing {
+        let real = existing
+            .canonicalize()
+            .map_err(|e| format!("{} could not be resolved: {e}", existing.display()))?;
+        if !real.starts_with(&root) {
+            return Err(format!(
+                "{path:?} resolves to {}, which is outside the bot's workspace",
+                real.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Admin {
     /// Returns a copy, for a test that has to move one into a task while keeping the settings.
     #[cfg(test)]
@@ -1051,53 +1115,9 @@ impl Admin {
     /// the path (TOCTOU), and a link below a directory this process cannot see — both need write
     /// access inside the workspace to begin with.
     fn resolve(&self, path: &str) -> std::result::Result<std::path::PathBuf, String> {
-        let relative = std::path::Path::new(path.trim());
-        if relative.is_absolute() {
-            return Err(format!(
-                "{path:?} is absolute; a path is relative to the bot's workspace"
-            ));
-        }
-        if relative
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-        {
-            return Err(format!("{path:?} goes up and out of the bot's workspace"));
-        }
-        if let Some(part) = relative
-            .components()
-            .find(|part| matches!(part, std::path::Component::Prefix(_)))
-        {
-            return Err(format!(
-                "{part:?} is a drive, which this machine has no use for"
-            ));
-        }
+        let relative = relative_path(path)?;
         let joined = self.workspace.join(relative);
-        // The check is on the filesystem, not on the string. A missing workspace (a first run
-        // before anything has been created) has nothing to canonicalise and keeps the lexical
-        // answer; every existing ancestor must resolve inside the root.
-        if let Ok(root) = self.workspace.canonicalize() {
-            let mut ancestor = joined.as_path();
-            let existing = loop {
-                if ancestor.exists() {
-                    break Some(ancestor);
-                }
-                match ancestor.parent() {
-                    Some(parent) if parent != ancestor => ancestor = parent,
-                    _ => break None,
-                }
-            };
-            if let Some(existing) = existing {
-                let real = existing
-                    .canonicalize()
-                    .map_err(|e| format!("{} could not be resolved: {e}", existing.display()))?;
-                if !real.starts_with(&root) {
-                    return Err(format!(
-                        "{path:?} resolves to {}, which is outside the bot's workspace",
-                        real.display()
-                    ));
-                }
-            }
-        }
+        check_real_path(&self.workspace, &joined, path)?;
         Ok(joined)
     }
 
@@ -3603,28 +3623,14 @@ impl Admin {
                 return Outcome::refused("the machine did not answer with a job state".to_owned());
             };
             if aerie_store::jobs::is_terminal(&status) {
-                let mut text = String::new();
-                if let Some(code) = exit_code {
-                    text.push_str(&format!("exit {code}\n"));
-                } else if let Some(reason) = reason {
-                    text.push_str(&format!("{status}: {reason}\n"));
-                } else {
-                    text.push_str(&format!("{status}\n"));
-                }
-                if !stdout.is_empty() {
-                    text.push_str(&stdout);
-                    if !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                }
-                if !stderr.is_empty() {
-                    text.push_str("stderr: ");
-                    text.push_str(&stderr);
-                }
-                if output_gap {
-                    text.push_str("\n(the output was longer than the machine kept)");
-                }
-                return Outcome::ran(text);
+                return Outcome::ran(render_job(
+                    &status,
+                    exit_code,
+                    &stdout,
+                    &stderr,
+                    output_gap,
+                    reason.as_deref(),
+                ));
             }
             if std::time::Instant::now() >= deadline {
                 return Outcome::ran(format!(
@@ -3689,6 +3695,39 @@ impl Admin {
             other => other,
         }
     }
+}
+
+/// Renders one terminal job state as the text a tool result carries.
+fn render_job(
+    status: &str,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    output_gap: bool,
+    reason: Option<&str>,
+) -> String {
+    let mut text = String::new();
+    if let Some(code) = exit_code {
+        text.push_str(&format!("exit {code}\n"));
+    } else if let Some(reason) = reason {
+        text.push_str(&format!("{status}: {reason}\n"));
+    } else {
+        text.push_str(&format!("{status}\n"));
+    }
+    if !stdout.is_empty() {
+        text.push_str(stdout);
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    if !stderr.is_empty() {
+        text.push_str("stderr: ");
+        text.push_str(stderr);
+    }
+    if output_gap {
+        text.push_str("\n(the output was longer than the machine kept)");
+    }
+    text
 }
 
 /// Where a host call asks for permission, and waits for the answer.
@@ -3807,26 +3846,52 @@ impl Gate {
         action: &serde_json::Value,
         risk: &str,
     ) -> Outcome {
-        let class = match risk {
-            "R0" => aerie_policy::RiskClass::R0,
-            "R1" => aerie_policy::RiskClass::R1,
-            "R2" => aerie_policy::RiskClass::R2,
-            // An unreadable class is treated as the most careful one, exactly as an unclassified
-            // tool is.
-            _ => aerie_policy::RiskClass::R3,
-        };
+        let class = risk_class(risk);
         let why = aerie_policy::tools::Why {
             class,
             reason: aerie_policy::tools::risk_of(&call.name).reason,
         };
-        let refused = |reason: String| Outcome::refused(reason).with_risk(risk);
         // A bot that answers its own requests is not asked — for an action the policy crate says does
         // not need a person. That is a preference, not a grant: a refusal is still a refusal, and the
         // network and the sandbox are untouched (ADR 0044, amended).
         let bot = match aerie_store::bots::resolve(&self.pool, &self.subject).await {
             Ok(bot) => bot,
-            Err(error) => return refused(error.message().to_owned()),
+            Err(error) => return Outcome::refused(error.message().to_owned()).with_risk(risk),
         };
+        if let Some(outcome) = self.standing_cover(call, action, risk).await {
+            return outcome;
+        }
+        let hash = aerie_store::privileges::action_hash(action).unwrap_or_default();
+        if let Some(outcome) = self.session_cover(call, action, risk, &hash).await {
+            return outcome;
+        }
+        // The bot's own preference answers its requests for the ordinary work. It does **not** answer
+        // for a class that always needs a person: `RiskClass::always_needs_approval` says no policy
+        // mode changes that, and `Why::needs_a_person` is the same rule asked about this action. An
+        // R2 or R3 host action still raises the card for a full bot.
+        if bot.is_full() && !why.needs_a_person() {
+            crate::privileges::audit_use(
+                &self.pool,
+                &self.subject,
+                &call.name,
+                action,
+                "full",
+                risk,
+            )
+            .await;
+            return Outcome::ran(String::new()).with_risk(risk);
+        }
+        // Nothing covers it, so the card goes up and the loop waits.
+        self.ask_a_person(call, action, risk).await
+    }
+
+    /// Settles a call with a standing grant, if one covers it.
+    async fn standing_cover(
+        &self,
+        call: &ToolCall,
+        action: &serde_json::Value,
+        risk: &str,
+    ) -> Option<Outcome> {
         match aerie_store::privileges::standing(&self.pool, &self.subject, &call.name, action).await
         {
             Ok(Some(answer)) => {
@@ -3854,16 +3919,23 @@ impl Gate {
                                 risk,
                             )
                             .await;
-                            return Outcome::ran(String::new()).with_risk(risk);
+                            return Some(Outcome::ran(String::new()).with_risk(risk));
                         }
                         Ok(false) => {
-                            return refused(
-                                "that single-use grant was spent by another call a moment ago; \
-                                 nothing ran, and a new card is needed for another attempt"
-                                    .to_owned(),
+                            return Some(
+                                Outcome::refused(
+                                    "that single-use grant was spent by another call a moment ago; \
+                                     nothing ran, and a new card is needed for another attempt"
+                                        .to_owned(),
+                                )
+                                .with_risk(risk),
                             );
                         }
-                        Err(error) => return refused(error.message().to_owned()),
+                        Err(error) => {
+                            return Some(
+                                Outcome::refused(error.message().to_owned()).with_risk(risk),
+                            );
+                        }
                     }
                 }
                 crate::privileges::audit_use(
@@ -3875,13 +3947,22 @@ impl Gate {
                     risk,
                 )
                 .await;
-                return Outcome::ran(String::new()).with_risk(risk);
+                Some(Outcome::ran(String::new()).with_risk(risk))
             }
-            Ok(None) => {}
-            Err(error) => return refused(error.message().to_owned()),
+            Ok(None) => None,
+            Err(error) => Some(Outcome::refused(error.message().to_owned()).with_risk(risk)),
         }
-        let hash = aerie_store::privileges::action_hash(action).unwrap_or_default();
-        match crate::privileges::allowed_in_session(&self.subject, &call.name, &hash) {
+    }
+
+    /// Settles a call with a grant allowed for this session, if one covers it.
+    async fn session_cover(
+        &self,
+        call: &ToolCall,
+        action: &serde_json::Value,
+        risk: &str,
+        hash: &str,
+    ) -> Option<Outcome> {
+        match crate::privileges::allowed_in_session(&self.subject, &call.name, hash) {
             Ok(true) => {
                 crate::privileges::audit_use(
                     &self.pool,
@@ -3892,28 +3973,21 @@ impl Gate {
                     risk,
                 )
                 .await;
-                return Outcome::ran(String::new()).with_risk(risk);
+                Some(Outcome::ran(String::new()).with_risk(risk))
             }
-            Ok(false) => {}
-            Err(error) => return refused(error.message().to_owned()),
+            Ok(false) => None,
+            Err(error) => Some(Outcome::refused(error.message().to_owned()).with_risk(risk)),
         }
-        // The bot's own preference answers its requests for the ordinary work. It does **not** answer
-        // for a class that always needs a person: `RiskClass::always_needs_approval` says no policy
-        // mode changes that, and `Why::needs_a_person` is the same rule asked about this action. An
-        // R2 or R3 host action still raises the card for a full bot.
-        if bot.is_full() && !why.needs_a_person() {
-            crate::privileges::audit_use(
-                &self.pool,
-                &self.subject,
-                &call.name,
-                action,
-                "full",
-                risk,
-            )
-            .await;
-            return Outcome::ran(String::new()).with_risk(risk);
-        }
-        // Nothing covers it, so the card goes up and the loop waits.
+    }
+
+    /// Raises the permission card, and waits for a person to answer it.
+    async fn ask_a_person(
+        &self,
+        call: &ToolCall,
+        action: &serde_json::Value,
+        risk: &str,
+    ) -> Outcome {
+        let refused = |reason: String| Outcome::refused(reason).with_risk(risk);
         let id = match aerie_store::privileges::request_under(
             &self.pool,
             &self.subject,
@@ -4077,6 +4151,18 @@ fn action_risk(call: &ToolCall, action: &serde_json::Value) -> aerie_policy::Ris
         return class.max(aerie_policy::tools::risk_of(&call.name).class);
     }
     class
+}
+
+/// Maps the classifier's name for a risk class onto the policy crate's class.
+///
+/// An unreadable class is treated as the most careful one, exactly as an unclassified tool is.
+fn risk_class(risk: &str) -> aerie_policy::RiskClass {
+    match risk {
+        "R0" => aerie_policy::RiskClass::R0,
+        "R1" => aerie_policy::RiskClass::R1,
+        "R2" => aerie_policy::RiskClass::R2,
+        _ => aerie_policy::RiskClass::R3,
+    }
 }
 
 /// What has become of one request.
