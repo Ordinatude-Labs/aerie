@@ -694,7 +694,6 @@ fn fill_wizard_summary(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
 /// refusal.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_setup(
-    // NOSONAR: S3776 the first-run wizard is one step machine over shared Slint state
     window: &AppWindow,
     data_dir: &Path,
     slot: &Arc<Mutex<Embedded>>,
@@ -716,20 +715,7 @@ fn wire_setup(
     // because a list fetched from another endpoint is not a list this one serves.
     window.on_setup_preset({
         let weak = window.as_weak();
-        move |name| {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            let Some(preset) = aerie_store::providers::preset(name.as_str()) else {
-                return;
-            };
-            window.set_setup_base_url(preset.base_url.into());
-            window.set_setup_provider_mode("provider".into());
-            window.set_setup_models(slint::SharedString::default());
-            if !preset.needs_key {
-                window.set_setup_api_key(slint::SharedString::default());
-            }
-        }
+        move |name| setup_preset(weak.clone(), name)
     });
 
     // Moving between steps is the window's own business: nothing is sent to the hub until the last
@@ -737,73 +723,16 @@ fn wire_setup(
     window.on_setup_next({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        move || {
-            if let Some(window) = weak.upgrade() {
-                let step = window.get_wizard_step();
-                if step < 6 {
-                    window.set_wizard_step(step + 1);
-                    if step == 5 {
-                        fill_wizard_summary(&window, &slot);
-                    }
-                }
-                window.set_wizard_message(slint::SharedString::default());
-                window.set_wizard_hint(slint::SharedString::default());
-            }
-        }
+        move || setup_next(weak.clone(), &slot)
     });
     window.on_setup_back({
         let weak = window.as_weak();
-        move || {
-            if let Some(window) = weak.upgrade() {
-                let step = window.get_wizard_step();
-                if step > 0 {
-                    window.set_wizard_step(step - 1);
-                }
-                window.set_wizard_message(slint::SharedString::default());
-                window.set_wizard_hint(slint::SharedString::default());
-            }
-        }
+        move || setup_back(weak.clone())
     });
     window.on_setup_skip({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        move || {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            // Skipping is choosing the step's own "none": the answer is recorded, so the summary says
-            // what was skipped rather than leaving a blank that looks unfinished.
-            // The step numbers moved by one when "How do you work?" became step 2. The profile step
-            // is skippable and its skip is Solo, the default product: `skip` records the step's own
-            // "none", and this step's "none" is one planner.
-            match window.get_wizard_step() {
-                2 => {
-                    let chosen = if window.get_setup_profile_solo() {
-                        "solo"
-                    } else if window.get_setup_profile_small_team() {
-                        "small_team"
-                    } else if window.get_setup_profile_release_squad() {
-                        "release_squad"
-                    } else {
-                        "custom"
-                    };
-                    window.set_setup_profile(chosen.into());
-                }
-                3 => window.set_setup_provider_mode("none".into()),
-                4 => window.set_setup_network_mode("skip".into()),
-                5 => window.set_setup_team_mode("skip".into()),
-                _ => {}
-            }
-            let step = window.get_wizard_step();
-            if step < 6 {
-                window.set_wizard_step(step + 1);
-                if step == 5 {
-                    fill_wizard_summary(&window, &slot);
-                }
-            }
-            window.set_wizard_message(slint::SharedString::default());
-            window.set_wizard_hint(slint::SharedString::default());
-        }
+        move || setup_skip(weak.clone(), &slot)
     });
 
     // The local single-user path: record the two optional steps' own "none" and go to the summary.
@@ -812,58 +741,14 @@ fn wire_setup(
     window.on_setup_quick_start({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        move || {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            window.set_setup_network_mode("skip".into());
-            window.set_setup_team_mode("skip".into());
-            window.set_wizard_step(6);
-            fill_wizard_summary(&window, &slot);
-            window.set_wizard_message(slint::SharedString::default());
-            window.set_wizard_hint(slint::SharedString::default());
-        }
+        move || setup_quick_start(weak.clone(), &slot)
     });
 
     // Asking an endpoint for its models, from the Models step.
     window.on_setup_discover_models({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
-        move |base_url, api_key| {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            window.set_wizard_busy(true);
-            window.set_wizard_hint("Asking the endpoint for its models…".into());
-            let address = slot.lock().expect("the address lock").address.clone();
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let answer = block_on(hub::discover_models(
-                    &address,
-                    "",
-                    base_url.as_str(),
-                    api_key.as_str(),
-                ));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    window.set_wizard_busy(false);
-                    match answer {
-                        Ok(models) => {
-                            window.set_setup_models(models.join(", ").into());
-                            window
-                                .set_wizard_hint(format!("Found {} models.", models.len()).into());
-                            window.set_wizard_message(slint::SharedString::default());
-                        }
-                        Err(error) => {
-                            window.set_wizard_message(error.message().into());
-                            window.set_wizard_hint(slint::SharedString::default());
-                        }
-                    }
-                });
-            });
-        }
+        move |base_url, api_key| setup_discover_models(weak.clone(), &slot, base_url, api_key)
     });
 
     // Checking a network answer: a credential is verified by recording it, and a join code is checked
@@ -872,75 +757,7 @@ fn wire_setup(
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         move |mode, dns_name, credential, join_code| {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            let mode = mode.to_string();
-            if mode == "join" {
-                // Nothing is sent to the hub: the code joins a machine to a network, and the hub is
-                // not the thing that joins it. The command is what the person runs.
-                let code = join_code.to_string();
-                let command = format!("tailscale up --auth-key={}", code.trim());
-                window.set_setup_join_command(command.into());
-                window.set_wizard_message(if code.trim().starts_with("tskey-") {
-                    slint::SharedString::default()
-                } else {
-                    "a Tailscale join code starts with tskey-".into()
-                });
-                return;
-            }
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            window.set_wizard_busy(true);
-            window.set_wizard_hint("Asking Tailscale about this credential…".into());
-            let weak = weak.clone();
-            let dns = dns_name.to_string();
-            let credential = credential.to_string();
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::save_network(
-                    &address,
-                    "configure",
-                    &hub::NetworkFields {
-                        secret: credential.clone(),
-                        dns_name: dns.clone(),
-                        ..hub::NetworkFields::default()
-                    },
-                ));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    window.set_wizard_busy(false);
-                    match outcome {
-                        Ok(changed) => {
-                            // The suffix is derived when the field was left empty, so the sentence
-                            // names what the hub recorded rather than what was typed.
-                            let recorded = if changed.dns_name.is_empty() {
-                                dns.clone()
-                            } else {
-                                changed.dns_name.clone()
-                            };
-                            window.set_setup_tailnet_dns(recorded.clone().into());
-                            window.set_setup_network_hint(
-                                format!("Credential recorded for {recorded}.").into(),
-                            );
-                            window.set_wizard_hint(
-                                "Recorded. Your own devices can reach each other through it; a team gets a network of its own."
-                                    .into(),
-                            );
-                            window.set_wizard_message(slint::SharedString::default());
-                        }
-                        Err(error) => {
-                            window.set_wizard_message(error.message().into());
-                            window.set_wizard_hint(
-                                "You can skip this and add it later in Settings.".into(),
-                            );
-                        }
-                    }
-                });
-            });
+            setup_check_network(weak.clone(), &slot, mode, dns_name, credential, join_code);
         }
     });
 
@@ -952,139 +769,7 @@ fn wire_setup(
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
         let packs = packs.clone();
-        move || {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            // The pack the person chose. Generic is the first entry, so an index nobody moved is
-            // the default product rather than an empty answer.
-            let pack = window
-                .get_setup_pack_index()
-                .try_into()
-                .ok()
-                .and_then(|index: usize| packs.get(index))
-                .map_or_else(String::new, |(id, _)| (*id).to_owned());
-            let form = hub::SetupForm {
-                name: window.get_setup_name().to_string(),
-                owner: window.get_setup_owner().to_string(),
-                password: window.get_setup_password().to_string(),
-                // The "no provider" answer is an empty base URL, which is the hub's own way of
-                // saying it answers no model request.
-                base_url: if window.get_setup_provider_mode() == "none" {
-                    String::new()
-                } else {
-                    window.get_setup_base_url().to_string()
-                },
-                api_key: window.get_setup_api_key().to_string(),
-                models: window.get_setup_models().to_string(),
-                // The answer to "How do you work?" (§7.15). The hub applies it as part of the first
-                // run, through the same store call Settings uses afterwards.
-                profile: window.get_setup_profile().to_string(),
-                pack,
-            };
-            let network_mode = window.get_setup_network_mode().to_string();
-            let tailnet_dns = window.get_setup_tailnet_dns().to_string();
-            let credential = window.get_setup_tailscale_credential().to_string();
-            let join_code = window.get_setup_join_code().to_string();
-            let team_mode = window.get_setup_team_mode().to_string();
-            let team_name = window.get_setup_team_name().to_string();
-            let team_invite = window.get_setup_team_invite().to_string();
-            window.set_wizard_busy(true);
-            window.set_wizard_hint("The hub is writing the owner and the settings.".into());
-            let weak = weak.clone();
-            let dir = dir.clone();
-            let slot = Arc::clone(&slot);
-            // The first pass with the workspace happens on the event loop after the hub is set up,
-            // so the worker gets a clone and the handler keeps the handle it was given.
-            let workspace_after = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(async {
-                    let address = slot.lock().expect("the address lock").address.clone();
-                    let token = hub::first_run_token(&dir, "the application").await?;
-                    hub::complete_setup(&address, &token, &form).await?;
-                    // The hub exists now, so everything after this is a change a person could also
-                    // make in Settings. Each refusal is collected rather than thrown away: a network
-                    // that could not be recorded must not undo an owner.
-                    let mut notes: Vec<String> = Vec::new();
-                    if network_mode == "credential" {
-                        if let Err(error) = hub::save_network(
-                            &address,
-                            "configure",
-                            &hub::NetworkFields {
-                                secret: credential.clone(),
-                                dns_name: tailnet_dns.clone(),
-                                ..hub::NetworkFields::default()
-                            },
-                        )
-                        .await
-                        {
-                            notes.push(format!(
-                                "the network was not configured: {}",
-                                error.message()
-                            ));
-                        }
-                    } else if network_mode == "join"
-                        && !join_code.trim().is_empty()
-                        && let Err(error) = hub::save_network(
-                            &address,
-                            "join",
-                            &hub::NetworkFields {
-                                dns_name: tailnet_dns.clone(),
-                                code: join_code.clone(),
-                                ..hub::NetworkFields::default()
-                            },
-                        )
-                        .await
-                    {
-                        notes.push(format!(
-                            "the join code was not recorded: {}",
-                            error.message()
-                        ));
-                    }
-                    match team_mode.as_str() {
-                        "create" => {
-                            if let Err(error) =
-                                hub::save_team(&address, "create", "", "", &team_name).await
-                            {
-                                notes
-                                    .push(format!("the team was not created: {}", error.message()));
-                            }
-                        }
-                        "join" => {
-                            if let Err(error) = hub::accept_invitation(&address, &team_invite).await
-                            {
-                                notes.push(format!(
-                                    "the invite was not accepted: {}",
-                                    error.message()
-                                ));
-                            }
-                        }
-                        _ => {}
-                    }
-                    Ok::<_, aerie_core::AerieError>(notes)
-                });
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    window.set_wizard_busy(false);
-                    match outcome {
-                        Ok(notes) => {
-                            // The wizard closes only when the hub exists. What could not be done is
-                            // said on the line under it, where the person lands.
-                            window.set_setup_message(notes.join("; ").into());
-                            window.set_wizard_open(false);
-                            refresh(&window, &slot, &dir, &workspace_after);
-                        }
-                        Err(error) => {
-                            // A refusal keeps the card open on the last step, with the sentence.
-                            window.set_wizard_message(error.message().into());
-                            window.set_wizard_hint(slint::SharedString::default());
-                        }
-                    }
-                });
-            });
-        }
+        move || setup_finish(weak.clone(), &dir, &slot, &workspace, &packs)
     });
 
     window.on_rename({
@@ -1092,18 +777,434 @@ fn wire_setup(
         let dir = data_dir.to_path_buf();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |name| {
-            let address = slot.lock().expect("the address lock").address.clone();
-            let outcome = block_on(hub::rename(&address, name.as_str()));
-            if let Some(window) = weak.upgrade() {
-                match outcome {
-                    Ok(stored) => window.set_setup_message(format!("Now called {stored}.").into()),
-                    Err(error) => window.set_setup_message(error.message().into()),
-                }
-                refresh(&window, &slot, &dir, &workspace);
-            }
-        }
+        move |name| setup_rename(weak.clone(), &dir, &slot, &workspace, &name)
     });
+}
+
+/// Fills the provider form from one of the store's presets; nothing is written.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_preset(weak: slint::Weak<AppWindow>, name: slint::SharedString) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let Some(preset) = aerie_store::providers::preset(name.as_str()) else {
+        return;
+    };
+    window.set_setup_base_url(preset.base_url.into());
+    window.set_setup_provider_mode("provider".into());
+    window.set_setup_models(slint::SharedString::default());
+    if !preset.needs_key {
+        window.set_setup_api_key(slint::SharedString::default());
+    }
+}
+
+/// Moves the wizard one step forward, and clears the line the last step may have written.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wizard_advance(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    let step = window.get_wizard_step();
+    if step < 6 {
+        window.set_wizard_step(step + 1);
+        if step == 5 {
+            fill_wizard_summary(window, slot);
+        }
+    }
+    window.set_wizard_message(slint::SharedString::default());
+    window.set_wizard_hint(slint::SharedString::default());
+}
+
+/// The Next control: one step forward, so nothing is sent to the hub yet.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_next(weak: slint::Weak<AppWindow>, slot: &Arc<Mutex<Embedded>>) {
+    if let Some(window) = weak.upgrade() {
+        wizard_advance(&window, slot);
+    }
+}
+
+/// The Back control: one step back, losing no answer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_back(weak: slint::Weak<AppWindow>) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let step = window.get_wizard_step();
+    if step > 0 {
+        window.set_wizard_step(step - 1);
+    }
+    window.set_wizard_message(slint::SharedString::default());
+    window.set_wizard_hint(slint::SharedString::default());
+}
+
+/// The Skip control: records the step's own "none", then moves on.
+///
+/// Skipping is choosing the step's own "none": the answer is recorded, so the summary says what was
+/// skipped rather than leaving a blank that looks unfinished. The step numbers moved by one when
+/// "How do you work?" became step 2. The profile step is skippable and its skip is Solo, the default
+/// product: `skip` records the step's own "none", and this step's "none" is one planner.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_skip(weak: slint::Weak<AppWindow>, slot: &Arc<Mutex<Embedded>>) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    match window.get_wizard_step() {
+        2 => window.set_setup_profile(chosen_profile(&window)),
+        3 => window.set_setup_provider_mode("none".into()),
+        4 => window.set_setup_network_mode("skip".into()),
+        5 => window.set_setup_team_mode("skip".into()),
+        _ => {}
+    }
+    wizard_advance(&window, slot);
+}
+
+/// The profile the profile step's own answers name.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn chosen_profile(window: &AppWindow) -> slint::SharedString {
+    if window.get_setup_profile_solo() {
+        "solo".into()
+    } else if window.get_setup_profile_small_team() {
+        "small_team".into()
+    } else if window.get_setup_profile_release_squad() {
+        "release_squad".into()
+    } else {
+        "custom".into()
+    }
+}
+
+/// The single-user shortcut: the two optional steps' own "none", then the summary.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_quick_start(weak: slint::Weak<AppWindow>, slot: &Arc<Mutex<Embedded>>) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    window.set_setup_network_mode("skip".into());
+    window.set_setup_team_mode("skip".into());
+    window.set_wizard_step(6);
+    fill_wizard_summary(&window, slot);
+    window.set_wizard_message(slint::SharedString::default());
+    window.set_wizard_hint(slint::SharedString::default());
+}
+
+/// Asks the endpoint for its models, off the event loop, and paints the answer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_discover_models(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    base_url: slint::SharedString,
+    api_key: slint::SharedString,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    window.set_wizard_busy(true);
+    window.set_wizard_hint("Asking the endpoint for its models…".into());
+    let address = slot.lock().expect("the address lock").address.clone();
+    std::thread::spawn(move || {
+        let answer = block_on(hub::discover_models(
+            &address,
+            "",
+            base_url.as_str(),
+            api_key.as_str(),
+        ));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            window.set_wizard_busy(false);
+            match answer {
+                Ok(models) => {
+                    window.set_setup_models(models.join(", ").into());
+                    window.set_wizard_hint(format!("Found {} models.", models.len()).into());
+                    window.set_wizard_message(slint::SharedString::default());
+                }
+                Err(error) => {
+                    window.set_wizard_message(error.message().into());
+                    window.set_wizard_hint(slint::SharedString::default());
+                }
+            }
+        });
+    });
+}
+
+/// Checks a network answer: a join code is checked for its shape, a credential by recording it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_check_network(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    mode: slint::SharedString,
+    dns_name: slint::SharedString,
+    credential: slint::SharedString,
+    join_code: slint::SharedString,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    // Nothing is sent to the hub for a join code: the code joins a machine to a network, and the hub
+    // is not the thing that joins it. The command is what the person runs.
+    if mode.as_str() == "join" {
+        let code = join_code.to_string();
+        let command = format!("tailscale up --auth-key={}", code.trim());
+        window.set_setup_join_command(command.into());
+        window.set_wizard_message(if code.trim().starts_with("tskey-") {
+            slint::SharedString::default()
+        } else {
+            "a Tailscale join code starts with tskey-".into()
+        });
+        return;
+    }
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    window.set_wizard_busy(true);
+    window.set_wizard_hint("Asking Tailscale about this credential…".into());
+    let dns = dns_name.to_string();
+    let credential = credential.to_string();
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::save_network(
+            &address,
+            "configure",
+            &hub::NetworkFields {
+                secret: credential.clone(),
+                dns_name: dns.clone(),
+                ..hub::NetworkFields::default()
+            },
+        ));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            window.set_wizard_busy(false);
+            match outcome {
+                Ok(changed) => {
+                    // The suffix is derived when the field was left empty, so the sentence names
+                    // what the hub recorded rather than what was typed.
+                    let recorded = if changed.dns_name.is_empty() {
+                        dns.clone()
+                    } else {
+                        changed.dns_name.clone()
+                    };
+                    window.set_setup_tailnet_dns(recorded.clone().into());
+                    window.set_setup_network_hint(
+                        format!("Credential recorded for {recorded}.").into(),
+                    );
+                    window.set_wizard_hint(
+                        "Recorded. Your own devices can reach each other through it; a team gets a network of its own."
+                            .into(),
+                    );
+                    window.set_wizard_message(slint::SharedString::default());
+                }
+                Err(error) => {
+                    window.set_wizard_message(error.message().into());
+                    window
+                        .set_wizard_hint("You can skip this and add it later in Settings.".into());
+                }
+            }
+        });
+    });
+}
+
+/// The optional answers the first run records after the owner and provider are written.
+struct SetupAnswers {
+    /// `credential`, `join`, or anything else for a step that was skipped.
+    network_mode: String,
+    /// The network name, or what the hub should derive it from.
+    tailnet_dns: String,
+    /// The Tailscale credential, when the network step recorded one.
+    credential: String,
+    /// The join code, when the network step joined a network instead.
+    join_code: String,
+    /// `create`, `join`, or anything else for a team that is not set up in the wizard.
+    team_mode: String,
+    /// The name the new team takes.
+    team_name: String,
+    /// The invitation the join answer accepts.
+    team_invite: String,
+}
+
+/// The form the finish step submits, from what the window and the pack list hold.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_form(window: &AppWindow, packs: &[(&'static str, String)]) -> hub::SetupForm {
+    // The pack the person chose. Generic is the first entry, so an index nobody moved is the
+    // default product rather than an empty answer.
+    let pack = window
+        .get_setup_pack_index()
+        .try_into()
+        .ok()
+        .and_then(|index: usize| packs.get(index))
+        .map_or_else(String::new, |(id, _)| (*id).to_owned());
+    hub::SetupForm {
+        name: window.get_setup_name().to_string(),
+        owner: window.get_setup_owner().to_string(),
+        password: window.get_setup_password().to_string(),
+        // The "no provider" answer is an empty base URL, which is the hub's own way of saying it
+        // answers no model request.
+        base_url: if window.get_setup_provider_mode() == "none" {
+            String::new()
+        } else {
+            window.get_setup_base_url().to_string()
+        },
+        api_key: window.get_setup_api_key().to_string(),
+        models: window.get_setup_models().to_string(),
+        // The answer to "How do you work?" (§7.15). The hub applies it as part of the first run,
+        // through the same store call Settings uses afterwards.
+        profile: window.get_setup_profile().to_string(),
+        pack,
+    }
+}
+
+/// The optional answers the finish step submits, read from the window.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_answers(window: &AppWindow) -> SetupAnswers {
+    SetupAnswers {
+        network_mode: window.get_setup_network_mode().to_string(),
+        tailnet_dns: window.get_setup_tailnet_dns().to_string(),
+        credential: window.get_setup_tailscale_credential().to_string(),
+        join_code: window.get_setup_join_code().to_string(),
+        team_mode: window.get_setup_team_mode().to_string(),
+        team_name: window.get_setup_team_name().to_string(),
+        team_invite: window.get_setup_team_invite().to_string(),
+    }
+}
+
+/// The finish control: the owner and provider first, then the optional parts, off the event loop.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_finish(
+    weak: slint::Weak<AppWindow>,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    packs: &[(&'static str, String)],
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let form = setup_form(&window, packs);
+    let answers = setup_answers(&window);
+    window.set_wizard_busy(true);
+    window.set_wizard_hint("The hub is writing the owner and the settings.".into());
+    let dir = data_dir.to_path_buf();
+    let slot = Arc::clone(slot);
+    // The first pass with the workspace happens on the event loop after the hub is set up, so the
+    // worker gets a clone and the handler keeps the handle it was given.
+    let workspace_after = Arc::clone(workspace);
+    std::thread::spawn(move || {
+        let outcome = block_on(async {
+            let address = slot.lock().expect("the address lock").address.clone();
+            let token = hub::first_run_token(&dir, "the application").await?;
+            hub::complete_setup(&address, &token, &form).await?;
+            // The hub exists now, so everything after this is a change a person could also make in
+            // Settings. Each refusal is collected rather than thrown away: a network that could not
+            // be recorded must not undo an owner.
+            Ok::<_, aerie_core::AerieError>(finish_optional(&address, &answers).await)
+        });
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            window.set_wizard_busy(false);
+            match outcome {
+                Ok(notes) => {
+                    // The wizard closes only when the hub exists. What could not be done is said on
+                    // the line under it, where the person lands.
+                    window.set_setup_message(notes.join("; ").into());
+                    window.set_wizard_open(false);
+                    refresh(&window, &slot, &dir, &workspace_after);
+                }
+                Err(error) => {
+                    // A refusal keeps the card open on the last step, with the sentence.
+                    window.set_wizard_message(error.message().into());
+                    window.set_wizard_hint(slint::SharedString::default());
+                }
+            }
+        });
+    });
+}
+
+/// Records the optional answers, collecting each refusal as its own note.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn finish_optional(address: &str, answers: &SetupAnswers) -> Vec<String> {
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(note) = network_note(address, answers).await {
+        notes.push(note);
+    }
+    if let Some(note) = team_note(address, answers).await {
+        notes.push(note);
+    }
+    notes
+}
+
+/// Records the network answer, or says why it was not recorded.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn network_note(address: &str, answers: &SetupAnswers) -> Option<String> {
+    if answers.network_mode == "credential" {
+        return hub::save_network(
+            address,
+            "configure",
+            &hub::NetworkFields {
+                secret: answers.credential.clone(),
+                dns_name: answers.tailnet_dns.clone(),
+                ..hub::NetworkFields::default()
+            },
+        )
+        .await
+        .err()
+        .map(|error| format!("the network was not configured: {}", error.message()));
+    }
+    if answers.network_mode == "join" && !answers.join_code.trim().is_empty() {
+        let recorded = hub::save_network(
+            address,
+            "join",
+            &hub::NetworkFields {
+                dns_name: answers.tailnet_dns.clone(),
+                code: answers.join_code.clone(),
+                ..hub::NetworkFields::default()
+            },
+        )
+        .await;
+        if let Err(error) = recorded {
+            return Some(format!(
+                "the join code was not recorded: {}",
+                error.message()
+            ));
+        }
+    }
+    None
+}
+
+/// Sets up the team answer, or says why it was not set up.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn team_note(address: &str, answers: &SetupAnswers) -> Option<String> {
+    match answers.team_mode.as_str() {
+        "create" => hub::save_team(address, "create", "", "", &answers.team_name)
+            .await
+            .err()
+            .map(|error| format!("the team was not created: {}", error.message())),
+        "join" => hub::accept_invitation(address, &answers.team_invite)
+            .await
+            .err()
+            .map(|error| format!("the invite was not accepted: {}", error.message())),
+        _ => None,
+    }
+}
+
+/// The rename control: renames the installation and re-reads what the hub says.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_rename(
+    weak: slint::Weak<AppWindow>,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    name: &slint::SharedString,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    let outcome = block_on(hub::rename(&address, name.as_str()));
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    match outcome {
+        Ok(stored) => window.set_setup_message(format!("Now called {stored}.").into()),
+        Err(error) => window.set_setup_message(error.message().into()),
+    }
+    refresh(&window, slot, data_dir, workspace);
 }
 
 /// Re-reads the setup route and paints what the hub now says.
@@ -6440,7 +6541,6 @@ fn paint_profile(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 /// what stayed, and that sentence is what the panel shows.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_profile(
-    // NOSONAR: S3776 the profile callback wires one Slint surface to one route in a fixed order
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
@@ -6449,243 +6549,247 @@ fn wire_profile(
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |name| {
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let weak = weak.clone();
-            let slot = Arc::clone(&slot);
-            let workspace = Arc::clone(&workspace);
-            let name = name.to_string();
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::save_profile(&address, &name, None));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(change) => {
-                            {
-                                let mut state = workspace.lock().expect("the workspace lock");
-                                state.profile = change.profile;
-                            }
-                            window.set_profile_message(change.message.into());
-                            paint_profile(&window, &workspace);
-                            // A profile with squads on may have created a squad and put its bots
-                            // in it, so the squad is read before the board and the column that
-                            // draw it.
-                            load_squad(&window, &slot, &workspace);
-                            // The board is bound by the toggle that just changed, so it is redrawn
-                            // from the same answer the toggle came from.
-                            load_board(&window, &slot, &workspace);
-                            // The lab is bound by the toggle that just changed, so it is redrawn
-                            // from the same answer the toggle came from.
-                            load_lab(&window, &slot, &workspace);
-                            // The shared workspace is bound by its own toggle, which may have
-                            // just changed, so it is read from the same answer.
-                            load_shared_workspace(&window, &slot, &workspace);
-                            // A profile that names bots created them, so the column is re-read
-                            // rather than guessed at.
-                            load_bots(&window, &slot, &workspace);
-                        }
-                        Err(error) => window.set_profile_message(error.message().into()),
-                    }
-                });
-            });
-        }
+        move |name| profile_chosen(weak.clone(), &slot, &workspace, name)
     });
 
     window.on_profile_toggle({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |surface, on| {
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let mut toggles = {
-                let state = workspace.lock().expect("the workspace lock");
-                state.profile.clone()
-            };
-            match surface.as_str() {
-                "squads" => toggles.squads = on,
-                "board" => toggles.board = on,
-                "routines" => toggles.routines = on,
-                "workspace" => toggles.workspace = on,
-                "lab" => toggles.lab = on,
-                "integrations" => toggles.integrations = on,
-                // A surface this build does not know is not one the window drew.
-                _ => return,
-            }
-            let weak = weak.clone();
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::save_profile(
-                    &address,
-                    aerie_store::profiles::CUSTOM,
-                    Some(&toggles),
-                ));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(change) => {
-                            {
-                                let mut state = workspace.lock().expect("the workspace lock");
-                                state.profile = change.profile;
-                            }
-                            window.set_profile_message(change.message.into());
-                            paint_profile(&window, &workspace);
-                            paint_bots(&window, &workspace);
-                        }
-                        Err(error) => window.set_profile_message(error.message().into()),
-                    }
-                });
-            });
-        }
+        move |surface, on| profile_toggle(weak.clone(), &slot, &workspace, surface, on)
     });
 
     window.on_profile_cap_set({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |value| {
-            let Ok(cap) = value.trim().parse::<i64>() else {
-                if let Some(window) = weak.upgrade() {
-                    window.set_profile_message(
-                        "The squad cap is a whole number of one or more.".into(),
-                    );
-                }
-                return;
-            };
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let weak = weak.clone();
-            let slot = Arc::clone(&slot);
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::set_squad_cap(&address, cap));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    apply_profile_change(&window, &slot, &workspace, outcome);
-                });
-            });
-        }
+        move |value| profile_cap_set(weak.clone(), &slot, &workspace, &value)
     });
 
     window.on_profile_hide({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |name| {
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let name = name.to_string();
-            let weak = weak.clone();
-            let slot = Arc::clone(&slot);
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::hide_profile(&address, &name));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    apply_profile_change(&window, &slot, &workspace, outcome);
-                });
-            });
-        }
+        move |name| profile_hide(weak.clone(), &slot, &workspace, name)
     });
 
     window.on_profile_show({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |name| {
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let name = name.to_string();
-            let weak = weak.clone();
-            let slot = Arc::clone(&slot);
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::show_profile(&address, &name));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    apply_profile_change(&window, &slot, &workspace, outcome);
-                });
-            });
-        }
+        move |name| profile_show(weak.clone(), &slot, &workspace, name)
     });
 
     window.on_profile_promote({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move || {
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let weak = weak.clone();
-            let slot = Arc::clone(&slot);
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::promote_profile(&address));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    apply_profile_change(&window, &slot, &workspace, outcome);
-                });
-            });
-        }
+        move || profile_promote(weak.clone(), &slot, &workspace)
     });
 
     window.on_profile_collapse({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |planner| {
-            let planner = planner.trim().to_owned();
-            if planner.is_empty() {
-                if let Some(window) = weak.upgrade() {
-                    window.set_profile_message(
-                        "Collapse needs the planner's name; the open work must already be its own."
-                            .into(),
-                    );
-                }
+        move |planner| profile_collapse(weak.clone(), &slot, &workspace, &planner)
+    });
+}
+
+/// Runs one profile write off the event loop, and applies its answer on the loop.
+///
+/// Every control on the panel is the same shape: nothing happens without a hub address, the write
+/// is a blocking call, and the answer is one profile. The write itself is the argument.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn run_profile_write<F>(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    write: F,
+) where
+    F: FnOnce(&str) -> aerie_core::Result<hub::ProfileChange> + Send + 'static,
+{
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let slot = Arc::clone(slot);
+    let workspace = Arc::clone(workspace);
+    std::thread::spawn(move || {
+        let outcome = write(&address);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
                 return;
-            }
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
+            };
+            apply_profile_change(&window, &slot, &workspace, outcome);
+        });
+    });
+}
+
+/// The profile picker: copies the template the hub names and redraws what it changed.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn profile_chosen(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    name: slint::SharedString,
+) {
+    let name = name.to_string();
+    run_profile_write(weak, slot, workspace, move |address| {
+        block_on(hub::save_profile(address, &name, None))
+    });
+}
+
+/// The surface toggles: one switch moves one section, and the custom profile is saved with it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn profile_toggle(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    surface: slint::SharedString,
+    on: bool,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let mut toggles = {
+        let state = workspace.lock().expect("the workspace lock");
+        state.profile.clone()
+    };
+    if !toggle_surface(&mut toggles, surface.as_str(), on) {
+        return;
+    }
+    let workspace = Arc::clone(workspace);
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::save_profile(
+            &address,
+            aerie_store::profiles::CUSTOM,
+            Some(&toggles),
+        ));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
                 return;
+            };
+            apply_profile_toggle(&window, &workspace, outcome);
+        });
+    });
+}
+
+/// Moves one named toggle on the profile; false when this build did not draw that surface.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn toggle_surface(toggles: &mut hub::ProfileInfo, surface: &str, on: bool) -> bool {
+    match surface {
+        "squads" => toggles.squads = on,
+        "board" => toggles.board = on,
+        "routines" => toggles.routines = on,
+        "workspace" => toggles.workspace = on,
+        "lab" => toggles.lab = on,
+        "integrations" => toggles.integrations = on,
+        // A surface this build does not know is not one the window drew.
+        _ => return false,
+    }
+    true
+}
+
+/// Applies one toggle's answer: the profile, and the two surfaces a switch redraws directly.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn apply_profile_toggle(
+    window: &AppWindow,
+    workspace: &Arc<Mutex<Workspace>>,
+    outcome: aerie_core::Result<hub::ProfileChange>,
+) {
+    match outcome {
+        Ok(change) => {
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.profile = change.profile;
             }
-            let weak = weak.clone();
-            let slot = Arc::clone(&slot);
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::collapse_profile(&address, &planner));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    apply_profile_change(&window, &slot, &workspace, outcome);
-                });
-            });
+            window.set_profile_message(change.message.into());
+            paint_profile(window, workspace);
+            paint_bots(window, workspace);
         }
+        Err(error) => window.set_profile_message(error.message().into()),
+    }
+}
+
+/// The squad cap control: a whole number, or a sentence saying what the field wants.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn profile_cap_set(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    value: &slint::SharedString,
+) {
+    let Ok(cap) = value.trim().parse::<i64>() else {
+        if let Some(window) = weak.upgrade() {
+            window.set_profile_message("The squad cap is a whole number of one or more.".into());
+        }
+        return;
+    };
+    run_profile_write(weak, slot, workspace, move |address| {
+        block_on(hub::set_squad_cap(address, cap))
+    });
+}
+
+/// The hide control: one profile out of the offered list.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn profile_hide(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    name: slint::SharedString,
+) {
+    let name = name.to_string();
+    run_profile_write(weak, slot, workspace, move |address| {
+        block_on(hub::hide_profile(address, &name))
+    });
+}
+
+/// The show control: one hidden profile back into the offered list.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn profile_show(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    name: slint::SharedString,
+) {
+    let name = name.to_string();
+    run_profile_write(weak, slot, workspace, move |address| {
+        block_on(hub::show_profile(address, &name))
+    });
+}
+
+/// The promote control: the stored custom profile becomes a named one.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn profile_promote(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    run_profile_write(weak, slot, workspace, |address| {
+        block_on(hub::promote_profile(address))
+    });
+}
+
+/// The collapse control: the planner's open work is folded back into it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn profile_collapse(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    planner: &slint::SharedString,
+) {
+    let planner = planner.trim().to_owned();
+    if planner.is_empty() {
+        if let Some(window) = weak.upgrade() {
+            window.set_profile_message(
+                "Collapse needs the planner's name; the open work must already be its own.".into(),
+            );
+        }
+        return;
+    }
+    run_profile_write(weak, slot, workspace, move |address| {
+        block_on(hub::collapse_profile(address, &planner))
     });
 }
 
