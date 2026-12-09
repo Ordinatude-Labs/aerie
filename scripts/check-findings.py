@@ -140,6 +140,20 @@ def self_test() -> int:
     return 0
 
 
+def commit_problems(sha: str, body: str, rows: set[int]) -> list[str]:
+    """Reports a commit that reports a defect without a valid plan row."""
+    if not DEFECT.search(body):
+        return []
+    references = REFERENCE.findall(body)
+    if not references:
+        return [f"{sha}: reports a defect but names no plan row"]
+    return [
+        f"{sha}: names 7.49.2 #{number}, which is not a row"
+        for number in references
+        if int(number) not in rows
+    ]
+
+
 def main() -> int:
     if sys.argv[1:2] == ["--self-test"]:
         return self_test()
@@ -147,15 +161,7 @@ def main() -> int:
     rows = row_numbers()
     problems = []
     for sha, body in commits(git_range):
-        if not DEFECT.search(body):
-            continue
-        references = REFERENCE.findall(body)
-        if not references:
-            problems.append(f"{sha}: reports a defect but names no plan row")
-            continue
-        for number in references:
-            if int(number) not in rows:
-                problems.append(f"{sha}: names 7.49.2 #{number}, which is not a row")
+        problems.extend(commit_problems(sha, body, rows))
     for path in (PLAN, ROOT / "docs" / "plan" / "phases.md"):
         problems.extend(table_problems(path))
     if problems:
