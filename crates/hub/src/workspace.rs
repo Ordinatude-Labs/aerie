@@ -521,76 +521,7 @@ pub async fn messages(pool: &AnyPool, query: &str, body: Option<&[u8]>) -> Resul
     // mailbox before the column still finds the bot the window is about.
     aerie_store::bots::default_bot(pool).await?;
     if let Some(body) = body {
-        let Ok(request) = serde_json::from_slice::<MessageRequest>(body) else {
-            return Err(AerieError::Invalid(
-                "the body is not a message: it needs a recipient and a body".to_owned(),
-            ));
-        };
-        let to = request.to.trim();
-        if to != aerie_store::mailbox::HUMAN {
-            // One bot, and it has to exist. The refusal is the scope sentence: there is no squad to
-            // route to in this build.
-            aerie_store::bots::resolve(pool, to).await.map_err(|_| {
-                AerieError::Invalid(format!(
-                    "there is no bot named {to:?} on this hub; a message names one bot or \"human\""
-                ))
-            })?;
-        }
-        // The text is stored exactly as it was typed. It is checked, not rewritten.
-        aerie_store::mailbox::validate_body(&request.body)?;
-        let actor = actor(pool).await?;
-        let from = aerie_store::users::get_by_id(pool, &actor)
-            .await?
-            .map(|user| user.username)
-            .unwrap_or_else(|| aerie_store::mailbox::HUMAN.to_owned());
-        let message_id = uuid::Uuid::new_v4().to_string();
-        let thread_id = if request.thread_id.trim().is_empty() {
-            match request.reply_to.as_deref() {
-                Some(parent) => aerie_store::mailbox::thread_of(pool, parent)
-                    .await?
-                    .unwrap_or_else(|| message_id.clone()),
-                None => message_id.clone(),
-            }
-        } else {
-            request.thread_id.trim().to_owned()
-        };
-        let row = aerie_store::mailbox::send(
-            pool,
-            &aerie_store::mailbox::New {
-                message_id: &message_id,
-                thread_id: &thread_id,
-                from: &from,
-                to,
-                kind: if request.kind.trim().is_empty() {
-                    "relay"
-                } else {
-                    request.kind.trim()
-                },
-                priority: if request.priority.trim().is_empty() {
-                    "normal"
-                } else {
-                    request.priority.trim()
-                },
-                reply_to: request.reply_to.as_deref(),
-                correlation_id: None,
-                // The hub witnessed the person type this. No caller field can change it.
-                origin: aerie_store::mailbox::Origin::Human,
-                deadline: None,
-                ttl: request.ttl_secs,
-                visibility: "human_visible",
-                body: &request.body,
-                attachments: &[],
-                via: "",
-                grant_id: "",
-                relay_request: false,
-                relay_target: "",
-            },
-        )
-        .await?;
-        return Ok(Answer {
-            status: 200,
-            body: serde_json::json!({ "message": message_json(&row) }),
-        });
+        return send_message(pool, body).await;
     }
     let bot = match value_of(query, "bot") {
         Some(name) => aerie_store::bots::resolve(pool, &name).await?,
@@ -603,6 +534,80 @@ pub async fn messages(pool: &AnyPool, query: &str, body: Option<&[u8]>) -> Resul
             "bot": { "id": bot.id, "name": bot.name },
             "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
         }),
+    })
+}
+
+/// Stores one message from the human and returns it.
+async fn send_message(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
+    let Ok(request) = serde_json::from_slice::<MessageRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a message: it needs a recipient and a body".to_owned(),
+        ));
+    };
+    let to = request.to.trim();
+    if to != aerie_store::mailbox::HUMAN {
+        // One bot, and it has to exist. The refusal is the scope sentence: there is no squad to
+        // route to in this build.
+        aerie_store::bots::resolve(pool, to).await.map_err(|_| {
+            AerieError::Invalid(format!(
+                "there is no bot named {to:?} on this hub; a message names one bot or \"human\""
+            ))
+        })?;
+    }
+    // The text is stored exactly as it was typed. It is checked, not rewritten.
+    aerie_store::mailbox::validate_body(&request.body)?;
+    let actor = actor(pool).await?;
+    let from = aerie_store::users::get_by_id(pool, &actor)
+        .await?
+        .map(|user| user.username)
+        .unwrap_or_else(|| aerie_store::mailbox::HUMAN.to_owned());
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let thread_id = if request.thread_id.trim().is_empty() {
+        match request.reply_to.as_deref() {
+            Some(parent) => aerie_store::mailbox::thread_of(pool, parent)
+                .await?
+                .unwrap_or_else(|| message_id.clone()),
+            None => message_id.clone(),
+        }
+    } else {
+        request.thread_id.trim().to_owned()
+    };
+    let row = aerie_store::mailbox::send(
+        pool,
+        &aerie_store::mailbox::New {
+            message_id: &message_id,
+            thread_id: &thread_id,
+            from: &from,
+            to,
+            kind: if request.kind.trim().is_empty() {
+                "relay"
+            } else {
+                request.kind.trim()
+            },
+            priority: if request.priority.trim().is_empty() {
+                "normal"
+            } else {
+                request.priority.trim()
+            },
+            reply_to: request.reply_to.as_deref(),
+            correlation_id: None,
+            // The hub witnessed the person type this. No caller field can change it.
+            origin: aerie_store::mailbox::Origin::Human,
+            deadline: None,
+            ttl: request.ttl_secs,
+            visibility: "human_visible",
+            body: &request.body,
+            attachments: &[],
+            via: "",
+            grant_id: "",
+            relay_request: false,
+            relay_target: "",
+        },
+    )
+    .await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({ "message": message_json(&row) }),
     })
 }
 
@@ -966,69 +971,98 @@ pub async fn reconcile(
     }
     let mut answered = false;
     for bot in awake {
-        if bot.container_id.trim().is_empty() {
-            // An `awake` row with no identifier contradicts itself, and no machine can be asked
-            // about a container that was never named.
-            if aerie_store::bots::stop_missing_computer(pool, &bot.name, "").await? {
-                changed += 1;
-            }
-            answered = true;
-            continue;
+        let (bot_changed, bot_answered) = reconcile_bot(pool, data_dir, &machines, &bot).await?;
+        if bot_changed {
+            changed += 1;
         }
-        let mut running = false;
-        let mut any = false;
-        let mut unknown = false;
-        for machine in &machines {
-            let answer = crate::admin::call(
-                data_dir,
-                &Request::ContainerCheck {
-                    machine: machine.id.clone(),
-                    container: bot.container_id.clone(),
-                },
-            )
-            .await;
-            match answer {
-                Ok(Response::Container { running: true, .. }) => {
-                    running = true;
-                    any = true;
-                    break;
-                }
-                Ok(Response::Container { running: false, .. }) => any = true,
-                Ok(Response::Rejected { code, message }) => {
-                    // A machine with no open session cannot answer for its containers, and a
-                    // refusal is not a "no": both leave the row as it is.
-                    tracing::warn!(bot = %bot.name, machine = %machine.id, code, %message, "the container check was refused");
-                    unknown = true;
-                }
-                Ok(other) => {
-                    tracing::warn!(bot = %bot.name, machine = %machine.id, answer = ?other, "unexpected container check answer");
-                    unknown = true;
-                }
-                Err(error) => {
-                    tracing::warn!(bot = %bot.name, machine = %machine.id, %error, "the container check could not be made");
-                    unknown = true;
-                }
-            }
-        }
-        if running {
-            answered = true;
-            continue;
-        }
-        if any && !unknown {
-            // The update is conditioned on the identifier that was checked, so a computer started
-            // meanwhile is not stopped by this answer.
-            if aerie_store::bots::stop_missing_computer(pool, &bot.name, &bot.container_id).await? {
-                tracing::warn!(
-                    bot = %bot.name,
-                    container = %bot.container_id,
-                    "an awake computer whose container is gone was recorded as stopped"
-                );
-                changed += 1;
-            }
+        if bot_answered {
             answered = true;
         }
     }
     Ok(Reconciliation { changed, answered })
+}
+
+/// Reconciles one awake computer against the machines' container answers.
+///
+/// Returns whether the row changed and whether a machine answered for it.
+async fn reconcile_bot(
+    pool: &AnyPool,
+    data_dir: &Path,
+    machines: &[aerie_store::jobs::MachineRow],
+    bot: &aerie_store::bots::Bot,
+) -> Result<(bool, bool)> {
+    if bot.container_id.trim().is_empty() {
+        // An `awake` row with no identifier contradicts itself, and no machine can be asked
+        // about a container that was never named.
+        let stopped = aerie_store::bots::stop_missing_computer(pool, &bot.name, "").await?;
+        return Ok((stopped, true));
+    }
+    let (running, any, unknown) = container_state(data_dir, machines, bot).await;
+    if running {
+        return Ok((false, true));
+    }
+    if any && !unknown {
+        // The update is conditioned on the identifier that was checked, so a computer started
+        // meanwhile is not stopped by this answer.
+        let stopped =
+            aerie_store::bots::stop_missing_computer(pool, &bot.name, &bot.container_id).await?;
+        if stopped {
+            tracing::warn!(
+                bot = %bot.name,
+                container = %bot.container_id,
+                "an awake computer whose container is gone was recorded as stopped"
+            );
+        }
+        return Ok((stopped, true));
+    }
+    Ok((false, false))
+}
+
+/// Checks one container on every machine.
+///
+/// Returns whether it is running, whether any machine answered for it, and whether any answer
+/// was refused or failed.
+async fn container_state(
+    data_dir: &Path,
+    machines: &[aerie_store::jobs::MachineRow],
+    bot: &aerie_store::bots::Bot,
+) -> (bool, bool, bool) {
+    let mut running = false;
+    let mut any = false;
+    let mut unknown = false;
+    for machine in machines {
+        let answer = crate::admin::call(
+            data_dir,
+            &Request::ContainerCheck {
+                machine: machine.id.clone(),
+                container: bot.container_id.clone(),
+            },
+        )
+        .await;
+        match answer {
+            Ok(Response::Container { running: true, .. }) => {
+                running = true;
+                any = true;
+                break;
+            }
+            Ok(Response::Container { running: false, .. }) => any = true,
+            Ok(Response::Rejected { code, message }) => {
+                // A machine with no open session cannot answer for its containers, and a
+                // refusal is not a "no": both leave the row as it is.
+                tracing::warn!(bot = %bot.name, machine = %machine.id, code, %message, "the container check was refused");
+                unknown = true;
+            }
+            Ok(other) => {
+                tracing::warn!(bot = %bot.name, machine = %machine.id, answer = ?other, "unexpected container check answer");
+                unknown = true;
+            }
+            Err(error) => {
+                tracing::warn!(bot = %bot.name, machine = %machine.id, %error, "the container check could not be made");
+                unknown = true;
+            }
+        }
+    }
+    (running, any, unknown)
 }
 
 /// Reconciles once a machine has answered, and gives up quietly after the wait.
@@ -1152,76 +1186,7 @@ async fn change_schedule(pool: &AnyPool, body: &[u8]) -> Result<()> {
         ));
     };
     match request.action.as_str() {
-        "create" => {
-            let name = request.name.trim();
-            if name.is_empty() {
-                return Err(AerieError::Invalid("a schedule needs a name".to_owned()));
-            }
-            if request.argv.is_empty() {
-                return Err(AerieError::Invalid(
-                    "a schedule needs a command; there is nothing to run".to_owned(),
-                ));
-            }
-            // A bot that does not exist would be a schedule with no transcript and no owner.
-            if !request.bot.trim().is_empty() {
-                aerie_store::bots::resolve(pool, &request.bot).await?;
-            }
-            let (spec, interval) = match request.kind.trim() {
-                "cron" => (
-                    aerie_store::schedules::Spec::Cron {
-                        text: request.cron.clone(),
-                        timezone: request.timezone.clone(),
-                    },
-                    0,
-                ),
-                // `once` is one run, and `every` with no interval is a schedule that fires once an
-                // hour by default rather than one that never fires.
-                "once" => (
-                    aerie_store::schedules::Spec::Every {
-                        interval_secs: request.interval_secs.max(60),
-                    },
-                    request.interval_secs.max(60),
-                ),
-                _ => {
-                    let interval = request.interval_secs.max(60);
-                    (
-                        aerie_store::schedules::Spec::Every {
-                            interval_secs: interval,
-                        },
-                        interval,
-                    )
-                }
-            };
-            let now = aerie_core::now_unix();
-            let next_run_at = if interval > 0 {
-                now + interval
-            } else {
-                now + 60
-            };
-            let one_shot = request.kind.trim() == "once";
-            aerie_store::schedules::create(
-                pool,
-                &aerie_store::schedules::NewSchedule {
-                    name,
-                    bot: request.bot.trim(),
-                    machine_id: None,
-                    argv: &request.argv,
-                    cwd: if request.cwd.trim().is_empty() {
-                        "."
-                    } else {
-                        request.cwd.trim()
-                    },
-                    spec,
-                    window: aerie_store::schedules::Window::default(),
-                    next_run_at,
-                    container: None,
-                    max_runs: one_shot.then_some(1),
-                    missed_run: "skip",
-                },
-            )
-            .await?;
-            Ok(())
-        }
+        "create" => create_schedule(pool, &request).await,
         "pause" | "resume" => {
             let state = if request.action == "pause" {
                 "paused"
@@ -1241,6 +1206,83 @@ async fn change_schedule(pool: &AnyPool, body: &[u8]) -> Result<()> {
         other => Err(AerieError::Invalid(format!(
             "{other:?} is not a schedule action; use create, pause, resume, or run"
         ))),
+    }
+}
+
+/// Creates one schedule.
+async fn create_schedule(pool: &AnyPool, request: &ScheduleRequest) -> Result<()> {
+    let name = request.name.trim();
+    if name.is_empty() {
+        return Err(AerieError::Invalid("a schedule needs a name".to_owned()));
+    }
+    if request.argv.is_empty() {
+        return Err(AerieError::Invalid(
+            "a schedule needs a command; there is nothing to run".to_owned(),
+        ));
+    }
+    // A bot that does not exist would be a schedule with no transcript and no owner.
+    if !request.bot.trim().is_empty() {
+        aerie_store::bots::resolve(pool, &request.bot).await?;
+    }
+    let (spec, interval) = schedule_spec(request);
+    let now = aerie_core::now_unix();
+    let next_run_at = if interval > 0 {
+        now + interval
+    } else {
+        now + 60
+    };
+    let one_shot = request.kind.trim() == "once";
+    aerie_store::schedules::create(
+        pool,
+        &aerie_store::schedules::NewSchedule {
+            name,
+            bot: request.bot.trim(),
+            machine_id: None,
+            argv: &request.argv,
+            cwd: if request.cwd.trim().is_empty() {
+                "."
+            } else {
+                request.cwd.trim()
+            },
+            spec,
+            window: aerie_store::schedules::Window::default(),
+            next_run_at,
+            container: None,
+            max_runs: one_shot.then_some(1),
+            missed_run: "skip",
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Builds the spec and the interval of one schedule.
+fn schedule_spec(request: &ScheduleRequest) -> (aerie_store::schedules::Spec, i64) {
+    match request.kind.trim() {
+        "cron" => (
+            aerie_store::schedules::Spec::Cron {
+                text: request.cron.clone(),
+                timezone: request.timezone.clone(),
+            },
+            0,
+        ),
+        // `once` is one run, and `every` with no interval is a schedule that fires once an
+        // hour by default rather than one that never fires.
+        "once" => (
+            aerie_store::schedules::Spec::Every {
+                interval_secs: request.interval_secs.max(60),
+            },
+            request.interval_secs.max(60),
+        ),
+        _ => {
+            let interval = request.interval_secs.max(60);
+            (
+                aerie_store::schedules::Spec::Every {
+                    interval_secs: interval,
+                },
+                interval,
+            )
+        }
     }
 }
 
