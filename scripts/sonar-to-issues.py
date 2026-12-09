@@ -157,6 +157,31 @@ def ensure_label() -> None:
     )
 
 
+def self_test() -> int:
+    """Checks the dedup rules and exits without a token."""
+    markers, titles = findings_in(
+        [
+            {
+                "title": "Sonar rust:S3776 · plan.rs:539",
+                "body": "<!-- sonar-key:one -->",
+            },
+            {
+                "title": "Sonar rust:S3776 · plan.rs:539",
+                "body": "<!-- sonar-key:two -->",
+            },
+            {
+                "title": "Sonar rust:S3776 · apply.rs:48",
+                "body": "<!-- sonar-finding:rust:S3776:crates/x/apply.rs:48 -->",
+            },
+        ]
+    )
+    assert len(titles) == 2, titles
+    assert "<!-- sonar-key:one -->" in markers
+    assert "<!-- sonar-finding:rust:S3776:crates/x/apply.rs:48 -->" in markers
+    print("sonar-to-issues: the title absorbs a changed key, and both markers parse")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pr", help="read this pull request's analysis instead of the branch")
@@ -164,27 +189,7 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true", help="check the dedup rules and exit")
     args = parser.parse_args()
     if args.self_test:
-        markers, titles = findings_in(
-            [
-                {
-                    "title": "Sonar rust:S3776 · plan.rs:539",
-                    "body": "<!-- sonar-key:one -->",
-                },
-                {
-                    "title": "Sonar rust:S3776 · plan.rs:539",
-                    "body": "<!-- sonar-key:two -->",
-                },
-                {
-                    "title": "Sonar rust:S3776 · apply.rs:48",
-                    "body": "<!-- sonar-finding:rust:S3776:crates/x/apply.rs:48 -->",
-                },
-            ]
-        )
-        assert len(titles) == 2, titles
-        assert "<!-- sonar-key:one -->" in markers
-        assert "<!-- sonar-finding:rust:S3776:crates/x/apply.rs:48 -->" in markers
-        print("sonar-to-issues: the title absorbs a changed key, and both markers parse")
-        return 0
+        return self_test()
 
     token = os.environ.get("SONAR_TOKEN", "").strip()
     if not token:

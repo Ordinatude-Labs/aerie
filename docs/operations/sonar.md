@@ -11,8 +11,9 @@ This page records what the Sonar analysis looks at, how coverage is supplied, an
 `docs/architecture/assets/**`. They are drawings, not product code, and their contrast and
 ARIA findings are review notes for a designer.
 
-No source directory and no rule is excluded. A finding is fixed or suppressed at the
-declaration it belongs to, with the reason written beside it.
+No source directory and no rule is excluded from analysis. A finding is fixed or suppressed at
+the declaration it belongs to, with the reason written beside it. (`sonar.coverage.exclusions`
+takes the operator scripts out of the coverage condition only; see Coverage.)
 
 ## Coverage
 
@@ -25,6 +26,12 @@ cargo llvm-cov --workspace --lcov --output-path lcov.info
 before the scan. `cargo llvm-cov` is installed with the pinned
 `taiki-e/install-action` commit. This is the same `cargo test --workspace` suite CI runs,
 so the report is real line coverage and not a subset chosen to raise the number.
+
+The Python operator scripts under `scripts/` are outside line coverage
+(`sonar.coverage.exclusions=scripts/**`). They are checked by their own `--self-test` runs in
+`scripts/check.sh` and `scripts/sonar-to-issues.py --self-test`, not by a Python test harness, so
+a coverage number for them would be zero and would fail every script-only change. Their issues are
+still analysed; only the coverage condition ignores them.
 
 There is no TypeScript/Vue coverage in the gate yet. The UI tests in `ui/` run under
 Vitest but the project does not install a coverage provider or write an LCOV report, so
