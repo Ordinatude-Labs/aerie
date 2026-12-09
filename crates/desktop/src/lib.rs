@@ -6157,125 +6157,23 @@ fn provider_grant_terms(grant: &hub::ProviderGrantInfo, now: i64) -> String {
 /// Draws the teams, and the members of the chosen one.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
-    let rows: Vec<TeamRow> = teams
-        .iter()
-        .map(|team| TeamRow {
-            name: team.name.clone().into(),
-            detail: {
-                let active = team
-                    .members
-                    .iter()
-                    .filter(|(_, status)| status != "left")
-                    .count();
-                let mut parts = vec![team.slug.clone()];
-                if !team.tailnet.is_empty() {
-                    parts.push(format!("on {}", team.tailnet));
-                }
-                parts.push(if active == 1 {
-                    "1 member".to_owned()
-                } else {
-                    format!("{active} members")
-                });
-                parts.push(if team.invitations.len() == 1 {
-                    "1 invitation".to_owned()
-                } else {
-                    format!("{} invitations", team.invitations.len())
-                });
-                parts.join(" · ")
-            }
-            .into(),
-        })
-        .collect();
+    let rows: Vec<TeamRow> = teams.iter().map(team_row).collect();
     let index = selected.min(teams.len().saturating_sub(1));
-    let members: Vec<MemberRow> = teams
-        .get(index)
-        .map(|team| {
-            team.members
-                .iter()
-                .map(|(name, status)| MemberRow {
-                    name: name.clone().into(),
-                    status: status.clone().into(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let invitations: Vec<PanelRow> = teams
-        .get(index)
-        .map(|team| {
-            team.invitations
-                .iter()
-                .map(|(id, role, expires_at)| {
-                    // How long it still works, in the largest unit that is still useful: a person
-                    // deciding whether to send a link cares whether it is days or minutes.
-                    let left = (*expires_at - aerie_core::now_unix()).max(0);
-                    let when = if left >= 172_800 {
-                        format!("{} days", left / 86_400)
-                    } else if left >= 3_600 {
-                        format!("{} hours", left / 3_600)
-                    } else {
-                        format!("{} minutes", (left / 60).max(1))
-                    };
-                    PanelRow {
-                        title: format!("{role}, {when} left").into(),
-                        // The identifier the revoke sends is carried out of sight: it is not a
-                        // thing a person reads, and the row's action needs it.
-                        detail: id.clone().into(),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let chosen = teams.get(index);
+    let members: Vec<MemberRow> = chosen.map(team_members).unwrap_or_default();
+    let invitations: Vec<PanelRow> = chosen.map(team_invitations).unwrap_or_default();
     // The team's own network, which is one node shared with each person (ADR 0041).
-    let place = teams
-        .get(index)
-        .map(hub::TeamInfo::network)
-        .unwrap_or_default();
+    let place = chosen.map(hub::TeamInfo::network).unwrap_or_default();
     let shares: Vec<PanelRow> = place
         .shares
         .iter()
-        .map(|(email, accepted)| PanelRow {
-            // A share with no address is a link: Tailscale emailed nobody, and the link was shown
-            // once for the person to send themselves.
-            title: if email.is_empty() {
-                "a link you sent".into()
-            } else {
-                email.clone().into()
-            },
-            detail: if *accepted {
-                "accepted".into()
-            } else {
-                "waiting for them".into()
-            },
-        })
+        .map(|(email, accepted)| share_row(email, *accepted))
         .collect();
-    let roles: Vec<slint::SharedString> = teams
-        .get(index)
+    let roles: Vec<slint::SharedString> = chosen
         .map(|team| team.roles.iter().map(|role| role.clone().into()).collect())
         .unwrap_or_default();
-    let member_names: Vec<slint::SharedString> = teams
-        .get(index)
-        .map(|team| {
-            team.members
-                .iter()
-                .filter(|(_, status)| status != "left")
-                .map(|(name, _)| name.clone().into())
-                .collect()
-        })
-        .unwrap_or_default();
-    let bindings: Vec<TeamBindingRow> = teams
-        .get(index)
-        .map(|team| {
-            team.bindings
-                .iter()
-                .map(|binding| TeamBindingRow {
-                    id: binding.id.clone().into(),
-                    member: binding.member.clone().into(),
-                    role: binding.role.clone().into(),
-                    scope: format!("{} · {}", binding.scope_type, binding.scope_name).into(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let member_names: Vec<slint::SharedString> = chosen.map(team_member_names).unwrap_or_default();
+    let bindings: Vec<TeamBindingRow> = chosen.map(team_bindings).unwrap_or_default();
     window.set_team_roles(slint::ModelRc::new(slint::VecModel::from(roles)));
     window.set_team_member_names(slint::ModelRc::new(slint::VecModel::from(member_names)));
     window.set_team_bindings(slint::ModelRc::new(slint::VecModel::from(bindings)));
@@ -6292,6 +6190,132 @@ fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
     window.set_team_index(i32::try_from(index).unwrap_or(0));
     window.set_team_members(slint::ModelRc::new(slint::VecModel::from(members)));
     window.set_team_invitations(slint::ModelRc::new(slint::VecModel::from(invitations)));
+}
+
+/// One row of the team list: the name and a summary of who is in it.
+fn team_row(team: &hub::TeamInfo) -> TeamRow {
+    TeamRow {
+        name: team.name.clone().into(),
+        detail: team_detail(team).into(),
+    }
+}
+
+/// The team's summary line: its slug, its network, and its two counts.
+fn team_detail(team: &hub::TeamInfo) -> String {
+    let active = team
+        .members
+        .iter()
+        .filter(|(_, status)| status != "left")
+        .count();
+    let mut parts = vec![team.slug.clone()];
+    if !team.tailnet.is_empty() {
+        parts.push(format!("on {}", team.tailnet));
+    }
+    parts.push(members_label(active));
+    parts.push(invitations_label(team.invitations.len()));
+    parts.join(" · ")
+}
+
+/// "1 member" or "N members", the way the row reads.
+fn members_label(active: usize) -> String {
+    if active == 1 {
+        "1 member".to_owned()
+    } else {
+        format!("{active} members")
+    }
+}
+
+/// "1 invitation" or "N invitations", the way the row reads.
+fn invitations_label(count: usize) -> String {
+    if count == 1 {
+        "1 invitation".to_owned()
+    } else {
+        format!("{count} invitations")
+    }
+}
+
+/// The members of the chosen team, as the list draws them.
+fn team_members(team: &hub::TeamInfo) -> Vec<MemberRow> {
+    team.members
+        .iter()
+        .map(|(name, status)| MemberRow {
+            name: name.clone().into(),
+            status: status.clone().into(),
+        })
+        .collect()
+}
+
+/// The invitations of the chosen team, as the list draws them.
+fn team_invitations(team: &hub::TeamInfo) -> Vec<PanelRow> {
+    let now = aerie_core::now_unix();
+    team.invitations
+        .iter()
+        .map(|(id, role, expires_at)| invitation_row(role, id, *expires_at, now))
+        .collect()
+}
+
+/// One invitation: its role, how long it still works, and the identifier a revoke sends.
+fn invitation_row(role: &str, id: &str, expires_at: i64, now: i64) -> PanelRow {
+    // How long it still works, in the largest unit that is still useful: a person deciding whether
+    // to send a link cares whether it is days or minutes.
+    let left = (expires_at - now).max(0);
+    PanelRow {
+        title: format!("{role}, {} left", invitation_when(left)).into(),
+        // The identifier the revoke sends is carried out of sight: it is not a thing a person
+        // reads, and the row's action needs it.
+        detail: id.into(),
+    }
+}
+
+/// How long an invitation has left, in the largest unit that is still useful.
+fn invitation_when(left: i64) -> String {
+    if left >= 172_800 {
+        format!("{} days", left / 86_400)
+    } else if left >= 3_600 {
+        format!("{} hours", left / 3_600)
+    } else {
+        format!("{} minutes", (left / 60).max(1))
+    }
+}
+
+/// One share of the team's node, which is either an address or a link.
+fn share_row(email: &str, accepted: bool) -> PanelRow {
+    PanelRow {
+        // A share with no address is a link: Tailscale emailed nobody, and the link was shown once
+        // for the person to send themselves.
+        title: if email.is_empty() {
+            "a link you sent".into()
+        } else {
+            email.into()
+        },
+        detail: if accepted {
+            "accepted".into()
+        } else {
+            "waiting for them".into()
+        },
+    }
+}
+
+/// The names a member picker offers, which is everyone who has not left.
+fn team_member_names(team: &hub::TeamInfo) -> Vec<slint::SharedString> {
+    team.members
+        .iter()
+        .filter(|(_, status)| status != "left")
+        .map(|(name, _)| name.clone().into())
+        .collect()
+}
+
+/// The role bindings of the chosen team, as the list draws them.
+fn team_bindings(team: &hub::TeamInfo) -> Vec<TeamBindingRow> {
+    team.bindings
+        .iter()
+        .map(|binding| TeamBindingRow {
+            id: binding.id.clone().into(),
+            member: binding.member.clone().into(),
+            role: binding.role.clone().into(),
+            scope: format!("{} · {}", binding.scope_type, binding.scope_name).into(),
+        })
+        .collect()
 }
 
 /// Draws the network's state: what is configured, this machine's name, and how many teams have a node.
@@ -8960,49 +8984,68 @@ fn wire_watch(slot: &Arc<Mutex<Embedded>>) {
     let slot = Arc::clone(slot);
     std::thread::Builder::new()
         .name("aerie-watch".to_owned())
-        .spawn(move || {
-            let mut seen: Option<watch::Snapshot> = None;
-            // The rows a `desktop` channel delivered are announced once each and then forgotten by
-            // this set, not by the hub: the hub keeps them for a day so a window that starts late
-            // still shows them (ADR 0034).
-            let mut announced: std::collections::HashSet<String> = std::collections::HashSet::new();
-            loop {
-                // The first snapshot is the baseline and the one that matters most: a request that
-                // arrives before it is taken would never be announced. So the watcher waits only a
-                // moment until the hub has answered once, and a minute after that.
-                std::thread::sleep(watch_interval(seen.is_some()));
-                let address = slot.lock().expect("the address lock").address.clone();
-                if address.is_empty() {
-                    continue;
-                }
-                // A refused read is not news and not an error worth a message: the hub may be
-                // restarting, and the next pass will say whether anything changed.
-                let (Ok(status), Ok(secrets), Ok(approvals)) = block_on(async {
-                    (
-                        hub::window_view(&address, "status").await,
-                        hub::window_view(&address, "secrets").await,
-                        hub::window_view(&address, "approvals").await,
-                    )
-                }) else {
-                    continue;
-                };
-                if let Ok(delivered) = block_on(hub::window_view(&address, "notifications")) {
-                    for (id, title, body) in watch::delivered(&delivered) {
-                        if announced.insert(id) {
-                            notify::send(&title, &body);
-                        }
-                    }
-                }
-                let next = watch::snapshot(&status, &secrets, &approvals);
-                if let Some(previous) = &seen {
-                    for notice in watch::notices(previous, &next) {
-                        notify::send(&notice.summary, &notice.body);
-                    }
-                }
-                seen = Some(next);
-            }
-        })
+        .spawn(move || watch_loop(&slot))
         .ok();
+}
+
+/// The watcher's loop: the first pass is the baseline, and every pass after it says what changed.
+fn watch_loop(slot: &Arc<Mutex<Embedded>>) {
+    let mut seen: Option<watch::Snapshot> = None;
+    // The rows a `desktop` channel delivered are announced once each and then forgotten by this
+    // set, not by the hub: the hub keeps them for a day so a window that starts late still shows
+    // them (ADR 0034).
+    let mut announced: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        // The first snapshot is the baseline and the one that matters most: a request that arrives
+        // before it is taken would never be announced. So the watcher waits only a moment until the
+        // hub has answered once, and a minute after that.
+        std::thread::sleep(watch_interval(seen.is_some()));
+        let address = slot.lock().expect("the address lock").address.clone();
+        if address.is_empty() {
+            continue;
+        }
+        let Some(next) = watch_read(&address, &mut announced) else {
+            continue;
+        };
+        if let Some(previous) = &seen {
+            for notice in watch::notices(previous, &next) {
+                notify::send(&notice.summary, &notice.body);
+            }
+        }
+        seen = Some(next);
+    }
+}
+
+/// One pass over the hub: the delivered rows are announced, and the snapshot is the new baseline.
+///
+/// A refused read is not news and not an error worth a message: the hub may be restarting, and the
+/// next pass will say whether anything changed.
+fn watch_read(
+    address: &str,
+    announced: &mut std::collections::HashSet<String>,
+) -> Option<watch::Snapshot> {
+    let (Ok(status), Ok(secrets), Ok(approvals)) = block_on(async {
+        (
+            hub::window_view(address, "status").await,
+            hub::window_view(address, "secrets").await,
+            hub::window_view(address, "approvals").await,
+        )
+    }) else {
+        return None;
+    };
+    if let Ok(delivered) = block_on(hub::window_view(address, "notifications")) {
+        announce(&delivered, announced);
+    }
+    Some(watch::snapshot(&status, &secrets, &approvals))
+}
+
+/// Announces each delivered row once, remembering the ones already said.
+fn announce(delivered: &serde_json::Value, announced: &mut std::collections::HashSet<String>) {
+    for (id, title, body) in watch::delivered(delivered) {
+        if announced.insert(id) {
+            notify::send(&title, &body);
+        }
+    }
 }
 
 /// How often the watcher asks the hub whether anything needs a person.
