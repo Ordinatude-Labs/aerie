@@ -6350,6 +6350,11 @@ async fn run_provider_rows(
     action: ProviderAction,
     actor: &str,
 ) -> Result<()> {
+    let ctx = ProviderCtx {
+        data_dir,
+        pool,
+        actor,
+    };
     match action {
         ProviderAction::Add {
             name,
@@ -6357,50 +6362,7 @@ async fn run_provider_rows(
             base_url,
             models,
             credential_stdin,
-        } => {
-            let kind = aerie_store::providers::Kind::parse(&kind).ok_or_else(|| {
-                AerieError::Invalid(format!(
-                    "{kind:?} is not a provider kind; use {}",
-                    aerie_store::providers::Kind::names()
-                ))
-            })?;
-            let sealed = if credential_stdin {
-                let master = open_master_key(data_dir)?;
-                let mut credential = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut credential)
-                    .map_err(|e| AerieError::Invalid(format!("read the credential: {e}")))?;
-                let trimmed = credential.trim();
-                if trimmed.is_empty() {
-                    return Err(AerieError::Invalid(
-                        "the credential is empty; pipe it on standard input".to_owned(),
-                    ));
-                }
-                aerie_store::secret_store::SecretStore::new(&master)?.seal(trimmed)?
-            } else {
-                String::new()
-            };
-            let id = aerie_store::providers::add(
-                pool,
-                Some(actor),
-                &name,
-                kind,
-                &base_url,
-                &sealed,
-                &models,
-            )
-            .await?;
-            append_audit(
-                pool,
-                Some(actor),
-                None,
-                "provider.added",
-                &json!({"provider": name, "provider_id": id, "kind": kind.as_str()}),
-            )
-            .await?;
-            println!("{id}\t{name}");
-            Ok(())
-        }
+        } => provider_rows_add(&ctx, name, kind, base_url, models, credential_stdin).await,
         ProviderAction::List => {
             for provider in aerie_store::providers::list(pool, Some(actor)).await? {
                 println!(
@@ -6442,86 +6404,23 @@ async fn run_provider_rows(
             micros_per_month,
             lifetime,
         } => {
-            let mut purposes_parsed = Vec::new();
-            for purpose in &purposes {
-                purposes_parsed.push(aerie_store::grants::Purpose::parse(purpose).ok_or_else(
-                    || {
-                        AerieError::Invalid(format!(
-                            "{purpose:?} is not a purpose; use verification, cheap-subtask, \
-                             summarization, or general"
-                        ))
-                    },
-                )?);
-            }
-            let grantee = match (team.as_deref(), member.as_deref()) {
-                (Some(team), None) => aerie_store::grants::Grantee::Team(
-                    &aerie_store::teams::resolve(pool, team).await?,
-                ),
-                (None, Some(member)) => {
-                    aerie_store::grants::Grantee::Member(&resolve_any_member(pool, member).await?)
-                }
-                _ => {
-                    return Err(AerieError::Invalid(
-                        "name a team or a member, and only one".to_owned(),
-                    ));
-                }
-            };
-            let caps = aerie_store::grants::Caps {
-                tokens_per_day,
-                tokens_per_month,
-                micros_per_month,
-            };
-            let id = aerie_store::grants::grant(
-                pool,
-                &aerie_store::grants::NewGrant {
-                    grantor: actor,
-                    provider_name: &name,
-                    grantee,
-                    models: &models,
-                    purposes: &purposes_parsed,
-                    caps,
-                    expires_at: aerie_core::now_unix() + lifetime,
+            provider_rows_grant(
+                &ctx,
+                ProviderGrant {
+                    name,
+                    team,
+                    member,
+                    models,
+                    purposes,
+                    tokens_per_day,
+                    tokens_per_month,
+                    micros_per_month,
+                    lifetime,
                 },
             )
-            .await?;
-            append_audit(
-                pool,
-                Some(actor),
-                None,
-                "provider.granted",
-                &json!({
-                    "provider": name,
-                    "grant": id,
-                    "models": models,
-                    "purposes": purposes,
-                }),
-            )
-            .await?;
-            println!("{id}\t{name}");
-            Ok(())
+            .await
         }
-        ProviderAction::Ledger { month } => {
-            let month = match month {
-                Some(month) => month,
-                None => chrono_month(aerie_core::now_unix()),
-            };
-            if !is_month(&month) {
-                return Err(AerieError::Invalid(format!(
-                    "{month:?} is not a month; use YYYY-MM"
-                )));
-            }
-            let rows = aerie_store::grants::reconcile(pool, &format!("{month}-01")).await?;
-            if rows.is_empty() {
-                println!("no call was charged in {month}");
-            }
-            for row in rows {
-                println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}",
-                    row.caller, row.provider, row.model, row.calls, row.tokens, row.cost_micros
-                );
-            }
-            Ok(())
-        }
+        ProviderAction::Ledger { month } => provider_rows_ledger(&ctx, month).await,
         ProviderAction::Grants => {
             for grant in aerie_store::grants::granted(pool, actor).await? {
                 println!(
@@ -6560,552 +6459,31 @@ async fn run_provider_rows(
             source,
             confidence,
         } => {
-            let confidence =
-                aerie_store::prices::Confidence::parse(&confidence).ok_or_else(|| {
-                    AerieError::Invalid(format!(
-                        "{confidence:?} is not a confidence; use reported, published, or unknown"
-                    ))
-                })?;
-            let provider = aerie_store::providers::resolve(pool, Some(actor), &name).await?;
-            aerie_store::prices::set(
-                pool,
-                &provider.id,
-                &model,
-                aerie_store::prices::Price {
+            provider_rows_price(
+                &ctx,
+                ProviderPrice {
+                    name,
+                    model,
                     input_micros_per_million,
                     output_micros_per_million,
                     discount_percent,
-                    free,
                     discount_until,
-                    source: source.clone(),
+                    free,
+                    source,
                     confidence,
                 },
             )
-            .await?;
-            append_audit(
-                pool,
-                Some(actor),
-                None,
-                "provider.priced",
-                &json!({
-                    "provider": name,
-                    "model": model,
-                    "input_micros_per_million": input_micros_per_million,
-                    "output_micros_per_million": output_micros_per_million,
-                    "discount_percent": discount_percent,
-                    "discount_until": discount_until,
-                    "free": free,
-                    "confidence": confidence.as_str(),
-                }),
-            )
-            .await?;
-            println!("{name}\t{model}\tpriced");
-            Ok(())
+            .await
         }
-        ProviderAction::Requirement { action } => match action {
-            RequirementAction::Set {
-                region,
-                no_training,
-                capabilities,
-                min_quality,
-            } => {
-                let policy = aerie_store::settings::RequirementPolicy {
-                    region,
-                    no_training,
-                    capabilities,
-                    min_quality,
-                };
-                aerie_store::settings::set_requirement(pool, &policy).await?;
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "provider.requirement",
-                    &policy.to_json(),
-                )
-                .await?;
-                println!("{}", policy.to_json());
-                Ok(())
-            }
-            RequirementAction::Show => {
-                let policy = aerie_store::settings::requirement(pool).await?;
-                println!("{}", policy.to_json());
-                Ok(())
-            }
-            RequirementAction::Clear => {
-                let empty = aerie_store::settings::RequirementPolicy::default();
-                aerie_store::settings::set_requirement(pool, &empty).await?;
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "provider.requirement",
-                    &empty.to_json(),
-                )
-                .await?;
-                println!("cleared");
-                Ok(())
-            }
-        },
-        ProviderAction::Traits { action } => match action {
-            TraitsAction::Set {
-                provider,
-                model,
-                capabilities,
-                quality,
-                latency,
-            } => {
-                let row = aerie_store::providers::resolve(pool, Some(actor), &provider).await?;
-                let latency =
-                    aerie_store::model_fit::Latency::parse(&latency).ok_or_else(|| {
-                        AerieError::Invalid(format!(
-                            "{latency:?} is not a latency class; use fast, standard, or slow"
-                        ))
-                    })?;
-                aerie_store::model_fit::set_traits(
-                    pool,
-                    &row.id,
-                    &model,
-                    &aerie_store::model_fit::Traits {
-                        capabilities: capabilities.clone(),
-                        quality,
-                        latency,
-                    },
-                )
-                .await?;
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "provider.traits_recorded",
-                    &json!({
-                        "provider": provider,
-                        "model": model,
-                        "capabilities": capabilities,
-                        "quality": quality,
-                        "latency": latency.as_str(),
-                    }),
-                )
-                .await?;
-                println!("{provider}\t{model}\trecorded");
-                Ok(())
-            }
-            TraitsAction::Show { provider, model } => {
-                let row = aerie_store::providers::resolve(pool, Some(actor), &provider).await?;
-                match aerie_store::model_fit::traits_of(pool, &row.id, &model).await? {
-                    Some(traits) => println!(
-                        "{provider}\t{model}\t{}\t{}\t{}",
-                        traits.quality,
-                        traits.latency.as_str(),
-                        traits.capabilities.join(",")
-                    ),
-                    None => println!("{provider}\t{model}\tnone\tno traits recorded"),
-                }
-                Ok(())
-            }
-            TraitsAction::List => {
-                for (provider, model, quality, capabilities, latency) in
-                    aerie_store::model_fit::all_traits(pool).await?
-                {
-                    println!("{provider}\t{model}\t{quality}\t{latency}\t{capabilities}");
-                }
-                Ok(())
-            }
-        },
-        ProviderAction::Fit { action } => match action {
-            FitAction::Pin {
-                scope,
-                scope_id,
-                provider,
-                model,
-            } => {
-                let scope = aerie_store::model_fit::Scope::parse(&scope).ok_or_else(|| {
-                    AerieError::Invalid(format!(
-                        "{scope:?} is not a scope; use installation, user, or project"
-                    ))
-                })?;
-                let scope_id = match (scope, scope_id.as_deref()) {
-                    (aerie_store::model_fit::Scope::Installation, _) => String::new(),
-                    (_, Some(id)) => id.to_owned(),
-                    (_, None) => {
-                        return Err(AerieError::Invalid(
-                            "name the scope identifier for a user or project pin".to_owned(),
-                        ));
-                    }
-                };
-                aerie_store::model_fit::set_pin(pool, scope, &scope_id, &provider, &model).await?;
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "provider.pinned",
-                    &json!({
-                        "scope": scope.as_str(),
-                        "scope_id": scope_id,
-                        "provider": provider,
-                        "model": model,
-                    }),
-                )
-                .await?;
-                println!("{}\t{scope_id}\t{provider}\t{model}", scope.as_str());
-                Ok(())
-            }
-            FitAction::Pins => {
-                for (scope, scope_id, pin) in aerie_store::model_fit::pins(pool).await? {
-                    println!("{scope}\t{scope_id}\t{}\t{}", pin.provider, pin.model);
-                }
-                Ok(())
-            }
-            FitAction::Unpin { scope, scope_id } => {
-                let scope = aerie_store::model_fit::Scope::parse(&scope).ok_or_else(|| {
-                    AerieError::Invalid(format!(
-                        "{scope:?} is not a scope; use installation, user, or project"
-                    ))
-                })?;
-                let scope_id = match (scope, scope_id.as_deref()) {
-                    (aerie_store::model_fit::Scope::Installation, _) => "",
-                    (_, Some(id)) => id,
-                    (_, None) => {
-                        return Err(AerieError::Invalid(
-                            "name the scope identifier for a user or project pin".to_owned(),
-                        ));
-                    }
-                };
-                aerie_store::model_fit::clear_pin(pool, scope, scope_id).await?;
-                println!("{}\t{scope_id}\tunpinned", scope.as_str());
-                Ok(())
-            }
-            FitAction::Prefer {
-                scope,
-                scope_id,
-                task_class,
-                decision,
-            } => {
-                let scope = aerie_store::model_fit::Scope::parse(&scope).ok_or_else(|| {
-                    AerieError::Invalid(format!(
-                        "{scope:?} is not a scope; use installation, user, or project"
-                    ))
-                })?;
-                let decision =
-                    aerie_store::model_fit::Preference::parse(&decision).ok_or_else(|| {
-                        AerieError::Invalid(format!(
-                            "{decision:?} is not an answer; use allow, allow-always, deny, or \
-                             deny-always"
-                        ))
-                    })?;
-                let scope_id = match (scope, scope_id.as_deref()) {
-                    (aerie_store::model_fit::Scope::Installation, _) => String::new(),
-                    (_, Some(id)) => id.to_owned(),
-                    (_, None) => actor.to_owned(),
-                };
-                aerie_store::model_fit::remember(pool, scope, &scope_id, &task_class, decision)
-                    .await?;
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "provider.preference",
-                    &json!({
-                        "scope": scope.as_str(),
-                        "scope_id": scope_id,
-                        "task_class": task_class,
-                        "decision": decision.as_str(),
-                    }),
-                )
-                .await?;
-                println!("{task_class}\t{}", decision.as_str());
-                Ok(())
-            }
-            FitAction::Preference { task_class } => {
-                let preference =
-                    aerie_store::model_fit::preference_for(pool, actor, None, &task_class).await?;
-                match preference {
-                    Some(preference) => println!("{task_class}\t{}", preference.as_str()),
-                    None => println!("{task_class}\tnone"),
-                }
-                Ok(())
-            }
-        },
+        ProviderAction::Requirement { action } => provider_rows_requirement(&ctx, action).await,
+        ProviderAction::Traits { action } => provider_rows_traits(&ctx, action).await,
+        ProviderAction::Fit { action } => provider_rows_fit(&ctx, action).await,
         ProviderAction::Anomalies { day, record } => {
-            let day = day.unwrap_or_else(|| utc_day(aerie_core::now_unix()));
-            if record {
-                for anomaly in aerie_store::cost_anomaly::sweep(pool, &day).await? {
-                    append_audit(
-                        pool,
-                        Some(actor),
-                        None,
-                        "cost.anomaly",
-                        &json!({
-                            "provider": anomaly.provider,
-                            "day": anomaly.day,
-                            "spent_micros": anomaly.spent_micros,
-                            "baseline_micros": anomaly.baseline_micros,
-                            "ratio_percent": anomaly.ratio_percent,
-                        }),
-                    )
-                    .await?;
-                    println!("{}", anomaly.summary());
-                }
-                return Ok(());
-            }
-            let rows = aerie_store::cost_anomaly::reports(pool, &day).await?;
-            if rows.is_empty() {
-                println!("no cost anomaly is recorded for {day}");
-            }
-            for row in rows {
-                println!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    row.day, row.provider, row.spent_micros, row.baseline_micros, row.ratio_percent
-                );
-            }
-            Ok(())
+            provider_rows_anomalies(&ctx, day, record).await
         }
-        ProviderAction::Role { action } => match action {
-            RoleAction::Set {
-                role,
-                provider,
-                model,
-            } => {
-                let role = aerie_store::model_roles::Role::parse(&role).ok_or_else(|| {
-                    AerieError::Invalid(format!(
-                        "{role:?} is not a role; use planner, worker, or utility"
-                    ))
-                })?;
-                aerie_store::model_roles::set(pool, role, &provider, &model).await?;
-                println!("{} is {provider}/{model}", role.as_str());
-                Ok(())
-            }
-            RoleAction::List => {
-                let roles = aerie_store::model_roles::list(pool).await?;
-                if roles.is_empty() {
-                    println!("no model role is chosen; the router decides every call");
-                }
-                for assignment in roles {
-                    println!(
-                        "{}\t{}\t{}",
-                        assignment.role.as_str(),
-                        assignment.provider,
-                        assignment.model
-                    );
-                }
-                Ok(())
-            }
-            RoleAction::Clear { role } => {
-                let role = aerie_store::model_roles::Role::parse(&role).ok_or_else(|| {
-                    AerieError::Invalid(format!(
-                        "{role:?} is not a role; use planner, worker, or utility"
-                    ))
-                })?;
-                if aerie_store::model_roles::clear(pool, role).await? {
-                    println!("{} is cleared; the router decides it again", role.as_str());
-                } else {
-                    println!("{} had no choice to clear", role.as_str());
-                }
-                Ok(())
-            }
-        },
-        ProviderAction::Header { action } => match action {
-            HeaderAction::Set {
-                provider,
-                header,
-                value_stdin,
-            } => {
-                if !value_stdin {
-                    return Err(AerieError::Invalid(
-                        "pipe the value on standard input with --value-stdin".to_owned(),
-                    ));
-                }
-                let mut value = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut value)
-                    .map_err(|e| AerieError::Invalid(format!("read the header value: {e}")))?;
-                let value = value.trim_end_matches(['\r', '\n']);
-                if value.is_empty() {
-                    return Err(AerieError::Invalid(
-                        "the header value is empty; pipe it on standard input".to_owned(),
-                    ));
-                }
-                let row = aerie_store::providers::resolve(pool, None, &provider).await?;
-                let sealed =
-                    aerie_store::secret_store::SecretStore::new(&open_master_key(data_dir)?)?
-                        .seal(value)?;
-                aerie_store::provider_headers::put(pool, &row.id, header.trim(), &sealed).await?;
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "provider.header_set",
-                    &json!({"provider": provider, "header": header.trim()}),
-                )
-                .await?;
-                println!("{} carries the header {header}", row.name);
-                Ok(())
-            }
-            HeaderAction::List { provider } => {
-                let row = aerie_store::providers::resolve(pool, None, &provider).await?;
-                let names = aerie_store::provider_headers::list(pool, &row.id).await?;
-                if names.is_empty() {
-                    println!("{} carries no extra headers", row.name);
-                }
-                for name in names {
-                    println!("{name}");
-                }
-                Ok(())
-            }
-            HeaderAction::Remove { provider, header } => {
-                let row = aerie_store::providers::resolve(pool, None, &provider).await?;
-                if aerie_store::provider_headers::remove(pool, &row.id, header.trim()).await? {
-                    append_audit(
-                        pool,
-                        Some(actor),
-                        None,
-                        "provider.header_removed",
-                        &json!({"provider": provider, "header": header.trim()}),
-                    )
-                    .await?;
-                    println!("{} no longer carries the header {header}", row.name);
-                } else {
-                    println!("{} had no header {header}", row.name);
-                }
-                Ok(())
-            }
-        },
-        ProviderAction::Key { action } => match action {
-            KeyPoolAction::Add {
-                provider,
-                label,
-                credential_stdin,
-                tokens_per_day,
-                micros_per_month,
-            } => {
-                if !credential_stdin {
-                    return Err(AerieError::Invalid(
-                        "pipe the credential on standard input with --credential-stdin".to_owned(),
-                    ));
-                }
-                let row = aerie_store::providers::resolve(pool, None, &provider).await?;
-                let mut credential = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut credential)
-                    .map_err(|e| AerieError::Invalid(format!("read the credential: {e}")))?;
-                let credential = credential.trim();
-                if credential.is_empty() {
-                    return Err(AerieError::Invalid(
-                        "the credential is empty; pipe it on standard input".to_owned(),
-                    ));
-                }
-                let sealed =
-                    aerie_store::secret_store::SecretStore::new(&open_master_key(data_dir)?)?
-                        .seal(credential)?;
-                let key = aerie_store::provider_keys::add(
-                    pool,
-                    &row.id,
-                    &label,
-                    &sealed,
-                    tokens_per_day,
-                    micros_per_month,
-                )
-                .await?;
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "provider.key_added",
-                    &json!({
-                        "provider": provider,
-                        "key": key.id,
-                        "label": key.label,
-                        "tokens_per_day": key.tokens_per_day,
-                        "micros_per_month": key.micros_per_month,
-                    }),
-                )
-                .await?;
-                println!("{} now has the key {:?} ({})", row.name, key.label, key.id);
-                Ok(())
-            }
-            KeyPoolAction::List { provider } => {
-                let row = aerie_store::providers::resolve(pool, None, &provider).await?;
-                let keys = aerie_store::provider_keys::list(pool, &row.id).await?;
-                if keys.is_empty() {
-                    println!("{} uses its own credential; it has no key pool", row.name);
-                }
-                for key in keys {
-                    let state = if !key.enabled {
-                        "disabled".to_owned()
-                    } else if key.quarantined_until.is_some() {
-                        format!(
-                            "quarantined: {}",
-                            key.last_error.as_deref().unwrap_or("no reason recorded")
-                        )
-                    } else {
-                        "enabled".to_owned()
-                    };
-                    println!(
-                        "{}\t{}\t{}\t{} tokens/day\t{} micros/month",
-                        key.id, key.label, state, key.tokens_per_day, key.micros_per_month
-                    );
-                }
-                Ok(())
-            }
-            KeyPoolAction::Enable { id } => {
-                let key = aerie_store::provider_keys::set_enabled(pool, &id, true).await?;
-                println!("{} is enabled", key.label);
-                Ok(())
-            }
-            KeyPoolAction::Disable { id } => {
-                let key = aerie_store::provider_keys::set_enabled(pool, &id, false).await?;
-                println!("{} is disabled and kept", key.label);
-                Ok(())
-            }
-            KeyPoolAction::Quarantine {
-                id,
-                seconds,
-                reason,
-            } => {
-                let key =
-                    aerie_store::provider_keys::quarantine(pool, &id, seconds, &reason).await?;
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "provider.key_quarantined",
-                    &json!({"key": key.id, "seconds": seconds, "reason": reason}),
-                )
-                .await?;
-                println!("{} is quarantined for {seconds} seconds", key.label);
-                Ok(())
-            }
-            KeyPoolAction::Clear { id } => {
-                let key = aerie_store::provider_keys::clear_quarantine(pool, &id).await?;
-                println!("{} is out of quarantine", key.label);
-                Ok(())
-            }
-            KeyPoolAction::Remove { id } => {
-                if aerie_store::provider_keys::remove(pool, &id).await? {
-                    append_audit(
-                        pool,
-                        Some(actor),
-                        None,
-                        "provider.key_removed",
-                        &json!({"key": id}),
-                    )
-                    .await?;
-                    println!("the key {id} was removed; its usage rows are kept");
-                } else {
-                    println!("no key {id}");
-                }
-                Ok(())
-            }
-            KeyPoolAction::Usage { id, day } => {
-                let day = day.unwrap_or_else(|| utc_day(aerie_core::now_unix()));
-                let used = aerie_store::provider_keys::used(pool, &id, &day).await?;
-                println!(
-                    "{}\t{} calls\t{} in\t{} out\t{} micros",
-                    day, used.calls, used.input_tokens, used.output_tokens, used.cost_micros
-                );
-                Ok(())
-            }
-        },
+        ProviderAction::Role { action } => provider_rows_role(&ctx, action).await,
+        ProviderAction::Header { action } => provider_rows_header(&ctx, action).await,
+        ProviderAction::Key { action } => provider_rows_key(&ctx, action).await,
         ProviderAction::Rightsize {
             model,
             provider,
@@ -7114,161 +6492,12 @@ async fn run_provider_rows(
             tokens_out,
             task_class,
         } => {
-            let purpose = aerie_store::grants::Purpose::parse(&purpose).ok_or_else(|| {
-                AerieError::Invalid(format!(
-                    "{purpose:?} is not a purpose; use verification, cheap-subtask, \
-                     summarization, or general"
-                ))
-            })?;
-            let day = utc_day(aerie_core::now_unix());
-            // A remembered "never" is an answer to the question, so it is answered before any
-            // model is compared: suggesting one after the person said never is the behaviour that
-            // makes a person stop reading suggestions.
-            if let Some(class) = task_class.as_deref() {
-                let remembered =
-                    aerie_store::model_fit::preference_for(pool, actor, None, class).await?;
-                if remembered == Some(aerie_store::model_fit::Preference::DenyAlways) {
-                    return Err(AerieError::PolicyDenied(format!(
-                        "the operator answered deny-always for {class}; no suggestion is made"
-                    )));
-                }
-            }
-            let admitted = aerie_store::routing::admitted(pool, actor, purpose, &day).await?;
-            let provider = match provider {
-                Some(name) => name,
-                None => {
-                    // The current model's provider, when only one serves it.
-                    let mut serving = admitted
-                        .candidates
-                        .iter()
-                        .filter(|candidate| candidate.model == model)
-                        .map(|candidate| candidate.provider.clone());
-                    match (serving.next(), serving.next()) {
-                        (Some(name), None) => name,
-                        _ => {
-                            return Err(AerieError::Invalid(format!(
-                                "more than one provider serves {model:?}; name one with --provider"
-                            )));
-                        }
-                    }
-                }
-            };
-            let limits = aerie_store::routing::Limits {
-                input_tokens: tokens_in,
-                output_tokens: tokens_out,
-                ..aeriestore_limits()
-            };
-            match aerie_store::routing::suggest(
-                &admitted.candidates,
-                &limits,
-                &admitted.disabled,
-                (&provider, &model),
-            ) {
-                Some(suggestion) => {
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}\t{}",
-                        suggestion.provider,
-                        suggestion.model,
-                        suggestion.estimate_micros.unwrap_or(-1),
-                        suggestion.current_micros.unwrap_or(-1),
-                        suggestion.saving_micros().unwrap_or(-1),
-                        suggestion.reason.as_str()
-                    );
-                    Ok(())
-                }
-                None => {
-                    println!("no cheaper model can do this work");
-                    Ok(())
-                }
-            }
+            provider_rows_rightsize(
+                &ctx, model, provider, purpose, tokens_in, tokens_out, task_class,
+            )
+            .await
         }
-        ProviderAction::Residency { action } => match action {
-            ResidencyAction::Set {
-                name,
-                region,
-                no_training,
-                retention,
-                source,
-            } => {
-                let provider = aerie_store::providers::resolve(pool, Some(actor), &name).await?;
-                aerie_store::residency::set(
-                    pool,
-                    &provider.id,
-                    &aerie_store::residency::Record {
-                        region: region.clone(),
-                        no_training,
-                        retention_hint: retention,
-                        source: source.clone(),
-                    },
-                )
-                .await?;
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "provider.residency_recorded",
-                    &json!({
-                        "provider": name,
-                        "region": region,
-                        "no_training": no_training,
-                        "source": source,
-                    }),
-                )
-                .await?;
-                println!("{name}\t{region}\trecorded");
-                Ok(())
-            }
-            ResidencyAction::Show { name } => {
-                let provider = aerie_store::providers::resolve(pool, Some(actor), &name).await?;
-                match aerie_store::residency::get(pool, &provider.id).await? {
-                    Some(record) => {
-                        println!(
-                            "{}\t{}\t{}\t{}",
-                            name,
-                            record.region,
-                            if record.no_training {
-                                "no-training"
-                            } else {
-                                "trains"
-                            },
-                            record.retention_hint.as_deref().unwrap_or("-")
-                        );
-                    }
-                    None => println!("{name}\tnone\tno residency record"),
-                }
-                Ok(())
-            }
-            ResidencyAction::List => {
-                for (name, record) in aerie_store::residency::list(pool).await? {
-                    println!(
-                        "{}\t{}\t{}\t{}",
-                        name,
-                        record.region,
-                        if record.no_training {
-                            "no-training"
-                        } else {
-                            "trains"
-                        },
-                        record.retention_hint.as_deref().unwrap_or("-")
-                    );
-                }
-                Ok(())
-            }
-            ResidencyAction::Clear { name } => {
-                let provider = aerie_store::providers::resolve(pool, Some(actor), &name).await?;
-                aerie_store::residency::clear(pool, &provider.id).await?;
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "provider.residency_cleared",
-                    &json!({"provider": name}),
-                )
-                .await?;
-                println!("{name}\tcleared");
-                Ok(())
-            }
-        },
+        ProviderAction::Residency { action } => provider_rows_residency(&ctx, action).await,
         ProviderAction::Route {
             purpose,
             tokens_in,
@@ -7280,115 +6509,1218 @@ async fn run_provider_rows(
             latency,
             no_pin,
         } => {
-            let max_latency = match latency {
-                Some(text) => Some(aerie_store::model_fit::Latency::parse(&text).ok_or_else(
-                    || {
-                        AerieError::Invalid(format!(
-                            "{text:?} is not a latency class; use fast, standard, or slow"
-                        ))
-                    },
-                )?),
-                None => None,
-            };
-            let purpose = aerie_store::grants::Purpose::parse(&purpose).ok_or_else(|| {
-                AerieError::Invalid(format!(
-                    "{purpose:?} is not a purpose; use verification, cheap-subtask, \
-                     summarization, or general"
-                ))
-            })?;
-            if tokens_in < 0 || tokens_out < 0 {
-                return Err(AerieError::Invalid(
-                    "the token counts of a call cannot be negative".to_owned(),
-                ));
-            }
-            let day = utc_day(aerie_core::now_unix());
-            let admitted = aerie_store::routing::admitted(pool, actor, purpose, &day).await?;
-            // The installation's policy applies here exactly as it does to a chat call, and the
-            // flags narrow it. This composition is why the command answers the same question the
-            // product answers: a policy set with `provider requirement` and a route run without
-            // flags must agree (plan §7.49.239).
-            let policy = aerie_store::settings::requirement(pool).await?;
-            let mut required = policy.capabilities.clone();
-            for capability in &capabilities {
-                if !required.contains(capability) {
-                    required.push(capability.clone());
-                }
-            }
-            // A pin is the scope's request standing in front of the price comparison. It is read
-            // here rather than passed, because the caller of a route is the person the pin applies
-            // to and a flag would let a script disagree with the row.
-            let pin = if no_pin {
-                None
-            } else {
-                aerie_store::model_fit::pin_for(pool, actor, None).await?
-            };
-            let limits = aerie_store::routing::Limits {
-                input_tokens: tokens_in,
-                output_tokens: tokens_out,
-                requirement: aerie_store::residency::Requirement {
-                    // A region is a place, not a list: a second one is not a narrower requirement,
-                    // it is an impossible one. The flag replaces the policy rather than joining it.
-                    region: region.clone().or(policy.region.clone()),
-                    no_training: no_training || policy.no_training,
+            provider_rows_route(
+                &ctx,
+                ProviderRoute {
+                    purpose,
+                    tokens_in,
+                    tokens_out,
+                    region,
+                    no_training,
+                    capabilities,
+                    min_quality,
+                    latency,
+                    no_pin,
                 },
-                capabilities: required,
-                min_quality: min_quality.max(policy.min_quality),
-                max_latency,
-                pin,
-            };
-            let choice = match aerie_store::routing::choose(
-                &admitted.candidates,
-                &limits,
-                &admitted.disabled,
-            ) {
-                Ok(choice) => choice,
-                // A refusal that lists only what the choice excluded would hide the models the
-                // grants refused before the choice was reached.
-                Err(error) if admitted.refused.is_empty() => return Err(error),
-                Err(error) => {
-                    return Err(AerieError::PolicyDenied(format!(
-                        "{}; {}",
-                        error.message(),
-                        admitted.refused.join("; ")
-                    )));
-                }
-            };
-            append_audit(
-                pool,
-                Some(actor),
-                None,
-                "routing.decided",
-                &json!({
-                    "purpose": purpose.as_str(),
-                    "provider": choice.provider,
-                    "model": choice.model,
-                    "estimate_micros": choice.estimate_micros,
-                    "reason": choice.reason.as_str(),
-                    "input_tokens": tokens_in,
-                    "output_tokens": tokens_out,
-                    "refused": admitted.refused,
-                }),
             )
-            .await?;
-            for line in &admitted.refused {
-                eprintln!("refused\t{line}");
-            }
-            println!(
-                "{}\t{}\t{}\t{}",
-                choice.provider,
-                choice.model,
-                match choice.estimate_micros {
-                    Some(micros) => micros.to_string(),
-                    None => "unpriced".to_owned(),
-                },
-                choice.reason.as_str()
-            );
-            Ok(())
+            .await
         }
         ProviderAction::Test { .. } => Err(AerieError::Invalid(
             "a provider test opens no store".to_owned(),
         )),
     }
+}
+
+/// The three values every provider action reaches for.
+struct ProviderCtx<'a> {
+    data_dir: &'a std::path::Path,
+    pool: &'a sqlx::AnyPool,
+    actor: &'a str,
+}
+
+async fn provider_rows_add(
+    ctx: &ProviderCtx<'_>,
+    name: String,
+    kind: String,
+    base_url: String,
+    models: Vec<String>,
+    credential_stdin: bool,
+) -> Result<()> {
+    let kind = aerie_store::providers::Kind::parse(&kind).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{kind:?} is not a provider kind; use {}",
+            aerie_store::providers::Kind::names()
+        ))
+    })?;
+    let sealed = if credential_stdin {
+        let master = open_master_key(ctx.data_dir)?;
+        let mut credential = String::new();
+        std::io::stdin()
+            .read_to_string(&mut credential)
+            .map_err(|e| AerieError::Invalid(format!("read the credential: {e}")))?;
+        let trimmed = credential.trim();
+        if trimmed.is_empty() {
+            return Err(AerieError::Invalid(
+                "the credential is empty; pipe it on standard input".to_owned(),
+            ));
+        }
+        aerie_store::secret_store::SecretStore::new(&master)?.seal(trimmed)?
+    } else {
+        String::new()
+    };
+    let id = aerie_store::providers::add(
+        ctx.pool,
+        Some(ctx.actor),
+        &name,
+        kind,
+        &base_url,
+        &sealed,
+        &models,
+    )
+    .await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.added",
+        &json!({"provider": name, "provider_id": id, "kind": kind.as_str()}),
+    )
+    .await?;
+    println!("{id}\t{name}");
+    Ok(())
+}
+
+/// The fields of `provider grant`, gathered so the arm passes one value.
+struct ProviderGrant {
+    name: String,
+    team: Option<String>,
+    member: Option<String>,
+    models: Vec<String>,
+    purposes: Vec<String>,
+    tokens_per_day: Option<i64>,
+    tokens_per_month: Option<i64>,
+    micros_per_month: Option<i64>,
+    lifetime: i64,
+}
+
+async fn provider_rows_grant(ctx: &ProviderCtx<'_>, grant: ProviderGrant) -> Result<()> {
+    let ProviderGrant {
+        name,
+        team,
+        member,
+        models,
+        purposes,
+        tokens_per_day,
+        tokens_per_month,
+        micros_per_month,
+        lifetime,
+    } = grant;
+    let mut purposes_parsed = Vec::new();
+    for purpose in &purposes {
+        purposes_parsed.push(aerie_store::grants::Purpose::parse(purpose).ok_or_else(|| {
+            AerieError::Invalid(format!(
+                "{purpose:?} is not a purpose; use verification, cheap-subtask, \
+                     summarization, or general"
+            ))
+        })?);
+    }
+    let grantee = match (team.as_deref(), member.as_deref()) {
+        (Some(team), None) => {
+            aerie_store::grants::Grantee::Team(&aerie_store::teams::resolve(ctx.pool, team).await?)
+        }
+        (None, Some(member)) => {
+            aerie_store::grants::Grantee::Member(&resolve_any_member(ctx.pool, member).await?)
+        }
+        _ => {
+            return Err(AerieError::Invalid(
+                "name a team or a member, and only one".to_owned(),
+            ));
+        }
+    };
+    let caps = aerie_store::grants::Caps {
+        tokens_per_day,
+        tokens_per_month,
+        micros_per_month,
+    };
+    let id = aerie_store::grants::grant(
+        ctx.pool,
+        &aerie_store::grants::NewGrant {
+            grantor: ctx.actor,
+            provider_name: &name,
+            grantee,
+            models: &models,
+            purposes: &purposes_parsed,
+            caps,
+            expires_at: aerie_core::now_unix() + lifetime,
+        },
+    )
+    .await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.granted",
+        &json!({
+            "provider": name,
+            "grant": id,
+            "models": models,
+            "purposes": purposes,
+        }),
+    )
+    .await?;
+    println!("{id}\t{name}");
+    Ok(())
+}
+
+async fn provider_rows_ledger(ctx: &ProviderCtx<'_>, month: Option<String>) -> Result<()> {
+    let month = match month {
+        Some(month) => month,
+        None => chrono_month(aerie_core::now_unix()),
+    };
+    if !is_month(&month) {
+        return Err(AerieError::Invalid(format!(
+            "{month:?} is not a month; use YYYY-MM"
+        )));
+    }
+    let rows = aerie_store::grants::reconcile(ctx.pool, &format!("{month}-01")).await?;
+    if rows.is_empty() {
+        println!("no call was charged in {month}");
+    }
+    for row in rows {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            row.caller, row.provider, row.model, row.calls, row.tokens, row.cost_micros
+        );
+    }
+    Ok(())
+}
+
+/// The fields of `provider price`, gathered so the arm passes one value.
+struct ProviderPrice {
+    name: String,
+    model: String,
+    input_micros_per_million: i64,
+    output_micros_per_million: i64,
+    discount_percent: i64,
+    discount_until: Option<i64>,
+    free: bool,
+    source: Option<String>,
+    confidence: String,
+}
+
+async fn provider_rows_price(ctx: &ProviderCtx<'_>, price: ProviderPrice) -> Result<()> {
+    let ProviderPrice {
+        name,
+        model,
+        input_micros_per_million,
+        output_micros_per_million,
+        discount_percent,
+        discount_until,
+        free,
+        source,
+        confidence,
+    } = price;
+    let confidence = aerie_store::prices::Confidence::parse(&confidence).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{confidence:?} is not a confidence; use reported, published, or unknown"
+        ))
+    })?;
+    let provider = aerie_store::providers::resolve(ctx.pool, Some(ctx.actor), &name).await?;
+    aerie_store::prices::set(
+        ctx.pool,
+        &provider.id,
+        &model,
+        aerie_store::prices::Price {
+            input_micros_per_million,
+            output_micros_per_million,
+            discount_percent,
+            free,
+            discount_until,
+            source: source.clone(),
+            confidence,
+        },
+    )
+    .await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.priced",
+        &json!({
+            "provider": name,
+            "model": model,
+            "input_micros_per_million": input_micros_per_million,
+            "output_micros_per_million": output_micros_per_million,
+            "discount_percent": discount_percent,
+            "discount_until": discount_until,
+            "free": free,
+            "confidence": confidence.as_str(),
+        }),
+    )
+    .await?;
+    println!("{name}\t{model}\tpriced");
+    Ok(())
+}
+
+async fn provider_rows_requirement(ctx: &ProviderCtx<'_>, action: RequirementAction) -> Result<()> {
+    match action {
+        RequirementAction::Set {
+            region,
+            no_training,
+            capabilities,
+            min_quality,
+        } => {
+            provider_rows_requirement_set(ctx, region, no_training, capabilities, min_quality).await
+        }
+        RequirementAction::Show => provider_rows_requirement_show(ctx).await,
+        RequirementAction::Clear => provider_rows_requirement_clear(ctx).await,
+    }
+}
+
+async fn provider_rows_requirement_set(
+    ctx: &ProviderCtx<'_>,
+    region: Option<String>,
+    no_training: bool,
+    capabilities: Vec<String>,
+    min_quality: i64,
+) -> Result<()> {
+    let policy = aerie_store::settings::RequirementPolicy {
+        region,
+        no_training,
+        capabilities,
+        min_quality,
+    };
+    aerie_store::settings::set_requirement(ctx.pool, &policy).await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.requirement",
+        &policy.to_json(),
+    )
+    .await?;
+    println!("{}", policy.to_json());
+    Ok(())
+}
+
+async fn provider_rows_requirement_show(ctx: &ProviderCtx<'_>) -> Result<()> {
+    let policy = aerie_store::settings::requirement(ctx.pool).await?;
+    println!("{}", policy.to_json());
+    Ok(())
+}
+
+async fn provider_rows_requirement_clear(ctx: &ProviderCtx<'_>) -> Result<()> {
+    let empty = aerie_store::settings::RequirementPolicy::default();
+    aerie_store::settings::set_requirement(ctx.pool, &empty).await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.requirement",
+        &empty.to_json(),
+    )
+    .await?;
+    println!("cleared");
+    Ok(())
+}
+
+async fn provider_rows_traits(ctx: &ProviderCtx<'_>, action: TraitsAction) -> Result<()> {
+    match action {
+        TraitsAction::Set {
+            provider,
+            model,
+            capabilities,
+            quality,
+            latency,
+        } => provider_rows_traits_set(ctx, provider, model, capabilities, quality, latency).await,
+        TraitsAction::Show { provider, model } => {
+            provider_rows_traits_show(ctx, provider, model).await
+        }
+        TraitsAction::List => provider_rows_traits_list(ctx).await,
+    }
+}
+
+async fn provider_rows_traits_set(
+    ctx: &ProviderCtx<'_>,
+    provider: String,
+    model: String,
+    capabilities: Vec<String>,
+    quality: i64,
+    latency: String,
+) -> Result<()> {
+    let row = aerie_store::providers::resolve(ctx.pool, Some(ctx.actor), &provider).await?;
+    let latency = aerie_store::model_fit::Latency::parse(&latency).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{latency:?} is not a latency class; use fast, standard, or slow"
+        ))
+    })?;
+    aerie_store::model_fit::set_traits(
+        ctx.pool,
+        &row.id,
+        &model,
+        &aerie_store::model_fit::Traits {
+            capabilities: capabilities.clone(),
+            quality,
+            latency,
+        },
+    )
+    .await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.traits_recorded",
+        &json!({
+            "provider": provider,
+            "model": model,
+            "capabilities": capabilities,
+            "quality": quality,
+            "latency": latency.as_str(),
+        }),
+    )
+    .await?;
+    println!("{provider}\t{model}\trecorded");
+    Ok(())
+}
+
+async fn provider_rows_traits_show(
+    ctx: &ProviderCtx<'_>,
+    provider: String,
+    model: String,
+) -> Result<()> {
+    let row = aerie_store::providers::resolve(ctx.pool, Some(ctx.actor), &provider).await?;
+    match aerie_store::model_fit::traits_of(ctx.pool, &row.id, &model).await? {
+        Some(traits) => println!(
+            "{provider}\t{model}\t{}\t{}\t{}",
+            traits.quality,
+            traits.latency.as_str(),
+            traits.capabilities.join(",")
+        ),
+        None => println!("{provider}\t{model}\tnone\tno traits recorded"),
+    }
+    Ok(())
+}
+
+async fn provider_rows_traits_list(ctx: &ProviderCtx<'_>) -> Result<()> {
+    for (provider, model, quality, capabilities, latency) in
+        aerie_store::model_fit::all_traits(ctx.pool).await?
+    {
+        println!("{provider}\t{model}\t{quality}\t{latency}\t{capabilities}");
+    }
+    Ok(())
+}
+
+async fn provider_rows_fit(ctx: &ProviderCtx<'_>, action: FitAction) -> Result<()> {
+    match action {
+        FitAction::Pin {
+            scope,
+            scope_id,
+            provider,
+            model,
+        } => provider_rows_fit_pin(ctx, scope, scope_id, provider, model).await,
+        FitAction::Pins => provider_rows_fit_pins(ctx).await,
+        FitAction::Unpin { scope, scope_id } => provider_rows_fit_unpin(ctx, scope, scope_id).await,
+        FitAction::Prefer {
+            scope,
+            scope_id,
+            task_class,
+            decision,
+        } => provider_rows_fit_prefer(ctx, scope, scope_id, task_class, decision).await,
+        FitAction::Preference { task_class } => provider_rows_fit_preference(ctx, task_class).await,
+    }
+}
+
+async fn provider_rows_fit_pin(
+    ctx: &ProviderCtx<'_>,
+    scope: String,
+    scope_id: Option<String>,
+    provider: String,
+    model: String,
+) -> Result<()> {
+    let scope = aerie_store::model_fit::Scope::parse(&scope).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{scope:?} is not a scope; use installation, user, or project"
+        ))
+    })?;
+    let scope_id = match (scope, scope_id.as_deref()) {
+        (aerie_store::model_fit::Scope::Installation, _) => String::new(),
+        (_, Some(id)) => id.to_owned(),
+        (_, None) => {
+            return Err(AerieError::Invalid(
+                "name the scope identifier for a user or project pin".to_owned(),
+            ));
+        }
+    };
+    aerie_store::model_fit::set_pin(ctx.pool, scope, &scope_id, &provider, &model).await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.pinned",
+        &json!({
+            "scope": scope.as_str(),
+            "scope_id": scope_id,
+            "provider": provider,
+            "model": model,
+        }),
+    )
+    .await?;
+    println!("{}\t{scope_id}\t{provider}\t{model}", scope.as_str());
+    Ok(())
+}
+
+async fn provider_rows_fit_pins(ctx: &ProviderCtx<'_>) -> Result<()> {
+    for (scope, scope_id, pin) in aerie_store::model_fit::pins(ctx.pool).await? {
+        println!("{scope}\t{scope_id}\t{}\t{}", pin.provider, pin.model);
+    }
+    Ok(())
+}
+
+async fn provider_rows_fit_unpin(
+    ctx: &ProviderCtx<'_>,
+    scope: String,
+    scope_id: Option<String>,
+) -> Result<()> {
+    let scope = aerie_store::model_fit::Scope::parse(&scope).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{scope:?} is not a scope; use installation, user, or project"
+        ))
+    })?;
+    let scope_id = match (scope, scope_id.as_deref()) {
+        (aerie_store::model_fit::Scope::Installation, _) => "",
+        (_, Some(id)) => id,
+        (_, None) => {
+            return Err(AerieError::Invalid(
+                "name the scope identifier for a user or project pin".to_owned(),
+            ));
+        }
+    };
+    aerie_store::model_fit::clear_pin(ctx.pool, scope, scope_id).await?;
+    println!("{}\t{scope_id}\tunpinned", scope.as_str());
+    Ok(())
+}
+
+async fn provider_rows_fit_prefer(
+    ctx: &ProviderCtx<'_>,
+    scope: String,
+    scope_id: Option<String>,
+    task_class: String,
+    decision: String,
+) -> Result<()> {
+    let scope = aerie_store::model_fit::Scope::parse(&scope).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{scope:?} is not a scope; use installation, user, or project"
+        ))
+    })?;
+    let decision = aerie_store::model_fit::Preference::parse(&decision).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{decision:?} is not an answer; use allow, allow-always, deny, or \
+             deny-always"
+        ))
+    })?;
+    let scope_id = match (scope, scope_id.as_deref()) {
+        (aerie_store::model_fit::Scope::Installation, _) => String::new(),
+        (_, Some(id)) => id.to_owned(),
+        (_, None) => ctx.actor.to_owned(),
+    };
+    aerie_store::model_fit::remember(ctx.pool, scope, &scope_id, &task_class, decision).await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.preference",
+        &json!({
+            "scope": scope.as_str(),
+            "scope_id": scope_id,
+            "task_class": task_class,
+            "decision": decision.as_str(),
+        }),
+    )
+    .await?;
+    println!("{task_class}\t{}", decision.as_str());
+    Ok(())
+}
+
+async fn provider_rows_fit_preference(ctx: &ProviderCtx<'_>, task_class: String) -> Result<()> {
+    let preference =
+        aerie_store::model_fit::preference_for(ctx.pool, ctx.actor, None, &task_class).await?;
+    match preference {
+        Some(preference) => println!("{task_class}\t{}", preference.as_str()),
+        None => println!("{task_class}\tnone"),
+    }
+    Ok(())
+}
+
+async fn provider_rows_anomalies(
+    ctx: &ProviderCtx<'_>,
+    day: Option<String>,
+    record: bool,
+) -> Result<()> {
+    let day = day.unwrap_or_else(|| utc_day(aerie_core::now_unix()));
+    if record {
+        for anomaly in aerie_store::cost_anomaly::sweep(ctx.pool, &day).await? {
+            append_audit(
+                ctx.pool,
+                Some(ctx.actor),
+                None,
+                "cost.anomaly",
+                &json!({
+                    "provider": anomaly.provider,
+                    "day": anomaly.day,
+                    "spent_micros": anomaly.spent_micros,
+                    "baseline_micros": anomaly.baseline_micros,
+                    "ratio_percent": anomaly.ratio_percent,
+                }),
+            )
+            .await?;
+            println!("{}", anomaly.summary());
+        }
+        return Ok(());
+    }
+    let rows = aerie_store::cost_anomaly::reports(ctx.pool, &day).await?;
+    if rows.is_empty() {
+        println!("no cost anomaly is recorded for {day}");
+    }
+    for row in rows {
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            row.day, row.provider, row.spent_micros, row.baseline_micros, row.ratio_percent
+        );
+    }
+    Ok(())
+}
+
+async fn provider_rows_role(ctx: &ProviderCtx<'_>, action: RoleAction) -> Result<()> {
+    match action {
+        RoleAction::Set {
+            role,
+            provider,
+            model,
+        } => provider_rows_role_set(ctx, role, provider, model).await,
+        RoleAction::List => provider_rows_role_list(ctx).await,
+        RoleAction::Clear { role } => provider_rows_role_clear(ctx, role).await,
+    }
+}
+
+async fn provider_rows_role_set(
+    ctx: &ProviderCtx<'_>,
+    role: String,
+    provider: String,
+    model: String,
+) -> Result<()> {
+    let role = aerie_store::model_roles::Role::parse(&role).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{role:?} is not a role; use planner, worker, or utility"
+        ))
+    })?;
+    aerie_store::model_roles::set(ctx.pool, role, &provider, &model).await?;
+    println!("{} is {provider}/{model}", role.as_str());
+    Ok(())
+}
+
+async fn provider_rows_role_list(ctx: &ProviderCtx<'_>) -> Result<()> {
+    let roles = aerie_store::model_roles::list(ctx.pool).await?;
+    if roles.is_empty() {
+        println!("no model role is chosen; the router decides every call");
+    }
+    for assignment in roles {
+        println!(
+            "{}\t{}\t{}",
+            assignment.role.as_str(),
+            assignment.provider,
+            assignment.model
+        );
+    }
+    Ok(())
+}
+
+async fn provider_rows_role_clear(ctx: &ProviderCtx<'_>, role: String) -> Result<()> {
+    let role = aerie_store::model_roles::Role::parse(&role).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{role:?} is not a role; use planner, worker, or utility"
+        ))
+    })?;
+    if aerie_store::model_roles::clear(ctx.pool, role).await? {
+        println!("{} is cleared; the router decides it again", role.as_str());
+    } else {
+        println!("{} had no choice to clear", role.as_str());
+    }
+    Ok(())
+}
+
+async fn provider_rows_header(ctx: &ProviderCtx<'_>, action: HeaderAction) -> Result<()> {
+    match action {
+        HeaderAction::Set {
+            provider,
+            header,
+            value_stdin,
+        } => provider_rows_header_set(ctx, provider, header, value_stdin).await,
+        HeaderAction::List { provider } => provider_rows_header_list(ctx, provider).await,
+        HeaderAction::Remove { provider, header } => {
+            provider_rows_header_remove(ctx, provider, header).await
+        }
+    }
+}
+
+async fn provider_rows_header_set(
+    ctx: &ProviderCtx<'_>,
+    provider: String,
+    header: String,
+    value_stdin: bool,
+) -> Result<()> {
+    if !value_stdin {
+        return Err(AerieError::Invalid(
+            "pipe the value on standard input with --value-stdin".to_owned(),
+        ));
+    }
+    let mut value = String::new();
+    std::io::stdin()
+        .read_to_string(&mut value)
+        .map_err(|e| AerieError::Invalid(format!("read the header value: {e}")))?;
+    let value = value.trim_end_matches(['\r', '\n']);
+    if value.is_empty() {
+        return Err(AerieError::Invalid(
+            "the header value is empty; pipe it on standard input".to_owned(),
+        ));
+    }
+    let row = aerie_store::providers::resolve(ctx.pool, None, &provider).await?;
+    let sealed = aerie_store::secret_store::SecretStore::new(&open_master_key(ctx.data_dir)?)?
+        .seal(value)?;
+    aerie_store::provider_headers::put(ctx.pool, &row.id, header.trim(), &sealed).await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.header_set",
+        &json!({"provider": provider, "header": header.trim()}),
+    )
+    .await?;
+    println!("{} carries the header {header}", row.name);
+    Ok(())
+}
+
+async fn provider_rows_header_list(ctx: &ProviderCtx<'_>, provider: String) -> Result<()> {
+    let row = aerie_store::providers::resolve(ctx.pool, None, &provider).await?;
+    let names = aerie_store::provider_headers::list(ctx.pool, &row.id).await?;
+    if names.is_empty() {
+        println!("{} carries no extra headers", row.name);
+    }
+    for name in names {
+        println!("{name}");
+    }
+    Ok(())
+}
+
+async fn provider_rows_header_remove(
+    ctx: &ProviderCtx<'_>,
+    provider: String,
+    header: String,
+) -> Result<()> {
+    let row = aerie_store::providers::resolve(ctx.pool, None, &provider).await?;
+    if aerie_store::provider_headers::remove(ctx.pool, &row.id, header.trim()).await? {
+        append_audit(
+            ctx.pool,
+            Some(ctx.actor),
+            None,
+            "provider.header_removed",
+            &json!({"provider": provider, "header": header.trim()}),
+        )
+        .await?;
+        println!("{} no longer carries the header {header}", row.name);
+    } else {
+        println!("{} had no header {header}", row.name);
+    }
+    Ok(())
+}
+
+async fn provider_rows_key(ctx: &ProviderCtx<'_>, action: KeyPoolAction) -> Result<()> {
+    match action {
+        KeyPoolAction::Add {
+            provider,
+            label,
+            credential_stdin,
+            tokens_per_day,
+            micros_per_month,
+        } => {
+            provider_rows_key_add(
+                ctx,
+                provider,
+                label,
+                credential_stdin,
+                tokens_per_day,
+                micros_per_month,
+            )
+            .await
+        }
+        KeyPoolAction::List { provider } => provider_rows_key_list(ctx, provider).await,
+        KeyPoolAction::Enable { id } => provider_rows_key_enable(ctx, id).await,
+        KeyPoolAction::Disable { id } => provider_rows_key_disable(ctx, id).await,
+        KeyPoolAction::Quarantine {
+            id,
+            seconds,
+            reason,
+        } => provider_rows_key_quarantine(ctx, id, seconds, reason).await,
+        KeyPoolAction::Clear { id } => provider_rows_key_clear(ctx, id).await,
+        KeyPoolAction::Remove { id } => provider_rows_key_remove(ctx, id).await,
+        KeyPoolAction::Usage { id, day } => provider_rows_key_usage(ctx, id, day).await,
+    }
+}
+
+async fn provider_rows_key_add(
+    ctx: &ProviderCtx<'_>,
+    provider: String,
+    label: String,
+    credential_stdin: bool,
+    tokens_per_day: i64,
+    micros_per_month: i64,
+) -> Result<()> {
+    if !credential_stdin {
+        return Err(AerieError::Invalid(
+            "pipe the credential on standard input with --credential-stdin".to_owned(),
+        ));
+    }
+    let row = aerie_store::providers::resolve(ctx.pool, None, &provider).await?;
+    let mut credential = String::new();
+    std::io::stdin()
+        .read_to_string(&mut credential)
+        .map_err(|e| AerieError::Invalid(format!("read the credential: {e}")))?;
+    let credential = credential.trim();
+    if credential.is_empty() {
+        return Err(AerieError::Invalid(
+            "the credential is empty; pipe it on standard input".to_owned(),
+        ));
+    }
+    let sealed = aerie_store::secret_store::SecretStore::new(&open_master_key(ctx.data_dir)?)?
+        .seal(credential)?;
+    let key = aerie_store::provider_keys::add(
+        ctx.pool,
+        &row.id,
+        &label,
+        &sealed,
+        tokens_per_day,
+        micros_per_month,
+    )
+    .await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.key_added",
+        &json!({
+            "provider": provider,
+            "key": key.id,
+            "label": key.label,
+            "tokens_per_day": key.tokens_per_day,
+            "micros_per_month": key.micros_per_month,
+        }),
+    )
+    .await?;
+    println!("{} now has the key {:?} ({})", row.name, key.label, key.id);
+    Ok(())
+}
+
+async fn provider_rows_key_list(ctx: &ProviderCtx<'_>, provider: String) -> Result<()> {
+    let row = aerie_store::providers::resolve(ctx.pool, None, &provider).await?;
+    let keys = aerie_store::provider_keys::list(ctx.pool, &row.id).await?;
+    if keys.is_empty() {
+        println!("{} uses its own credential; it has no key pool", row.name);
+    }
+    for key in keys {
+        let state = if !key.enabled {
+            "disabled".to_owned()
+        } else if key.quarantined_until.is_some() {
+            format!(
+                "quarantined: {}",
+                key.last_error.as_deref().unwrap_or("no reason recorded")
+            )
+        } else {
+            "enabled".to_owned()
+        };
+        println!(
+            "{}\t{}\t{}\t{} tokens/day\t{} micros/month",
+            key.id, key.label, state, key.tokens_per_day, key.micros_per_month
+        );
+    }
+    Ok(())
+}
+
+async fn provider_rows_key_enable(ctx: &ProviderCtx<'_>, id: String) -> Result<()> {
+    let key = aerie_store::provider_keys::set_enabled(ctx.pool, &id, true).await?;
+    println!("{} is enabled", key.label);
+    Ok(())
+}
+
+async fn provider_rows_key_disable(ctx: &ProviderCtx<'_>, id: String) -> Result<()> {
+    let key = aerie_store::provider_keys::set_enabled(ctx.pool, &id, false).await?;
+    println!("{} is disabled and kept", key.label);
+    Ok(())
+}
+
+async fn provider_rows_key_quarantine(
+    ctx: &ProviderCtx<'_>,
+    id: String,
+    seconds: i64,
+    reason: String,
+) -> Result<()> {
+    let key = aerie_store::provider_keys::quarantine(ctx.pool, &id, seconds, &reason).await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.key_quarantined",
+        &json!({"key": key.id, "seconds": seconds, "reason": reason}),
+    )
+    .await?;
+    println!("{} is quarantined for {seconds} seconds", key.label);
+    Ok(())
+}
+
+async fn provider_rows_key_clear(ctx: &ProviderCtx<'_>, id: String) -> Result<()> {
+    let key = aerie_store::provider_keys::clear_quarantine(ctx.pool, &id).await?;
+    println!("{} is out of quarantine", key.label);
+    Ok(())
+}
+
+async fn provider_rows_key_remove(ctx: &ProviderCtx<'_>, id: String) -> Result<()> {
+    if aerie_store::provider_keys::remove(ctx.pool, &id).await? {
+        append_audit(
+            ctx.pool,
+            Some(ctx.actor),
+            None,
+            "provider.key_removed",
+            &json!({"key": id}),
+        )
+        .await?;
+        println!("the key {id} was removed; its usage rows are kept");
+    } else {
+        println!("no key {id}");
+    }
+    Ok(())
+}
+
+async fn provider_rows_key_usage(
+    ctx: &ProviderCtx<'_>,
+    id: String,
+    day: Option<String>,
+) -> Result<()> {
+    let day = day.unwrap_or_else(|| utc_day(aerie_core::now_unix()));
+    let used = aerie_store::provider_keys::used(ctx.pool, &id, &day).await?;
+    println!(
+        "{}\t{} calls\t{} in\t{} out\t{} micros",
+        day, used.calls, used.input_tokens, used.output_tokens, used.cost_micros
+    );
+    Ok(())
+}
+
+async fn provider_rows_rightsize(
+    ctx: &ProviderCtx<'_>,
+    model: String,
+    provider: Option<String>,
+    purpose: String,
+    tokens_in: i64,
+    tokens_out: i64,
+    task_class: Option<String>,
+) -> Result<()> {
+    let purpose = aerie_store::grants::Purpose::parse(&purpose).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{purpose:?} is not a purpose; use verification, cheap-subtask, \
+             summarization, or general"
+        ))
+    })?;
+    let day = utc_day(aerie_core::now_unix());
+    // A remembered "never" is an answer to the question, so it is answered before any
+    // model is compared: suggesting one after the person said never is the behaviour that
+    // makes a person stop reading suggestions.
+    if let Some(class) = task_class.as_deref() {
+        let remembered =
+            aerie_store::model_fit::preference_for(ctx.pool, ctx.actor, None, class).await?;
+        if remembered == Some(aerie_store::model_fit::Preference::DenyAlways) {
+            return Err(AerieError::PolicyDenied(format!(
+                "the operator answered deny-always for {class}; no suggestion is made"
+            )));
+        }
+    }
+    let admitted = aerie_store::routing::admitted(ctx.pool, ctx.actor, purpose, &day).await?;
+    let provider = match provider {
+        Some(name) => name,
+        None => {
+            // The current model's provider, when only one serves it.
+            let mut serving = admitted
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.model == model)
+                .map(|candidate| candidate.provider.clone());
+            match (serving.next(), serving.next()) {
+                (Some(name), None) => name,
+                _ => {
+                    return Err(AerieError::Invalid(format!(
+                        "more than one provider serves {model:?}; name one with --provider"
+                    )));
+                }
+            }
+        }
+    };
+    let limits = aerie_store::routing::Limits {
+        input_tokens: tokens_in,
+        output_tokens: tokens_out,
+        ..aeriestore_limits()
+    };
+    match aerie_store::routing::suggest(
+        &admitted.candidates,
+        &limits,
+        &admitted.disabled,
+        (&provider, &model),
+    ) {
+        Some(suggestion) => {
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                suggestion.provider,
+                suggestion.model,
+                suggestion.estimate_micros.unwrap_or(-1),
+                suggestion.current_micros.unwrap_or(-1),
+                suggestion.saving_micros().unwrap_or(-1),
+                suggestion.reason.as_str()
+            );
+            Ok(())
+        }
+        None => {
+            println!("no cheaper model can do this work");
+            Ok(())
+        }
+    }
+}
+
+async fn provider_rows_residency(ctx: &ProviderCtx<'_>, action: ResidencyAction) -> Result<()> {
+    match action {
+        ResidencyAction::Set {
+            name,
+            region,
+            no_training,
+            retention,
+            source,
+        } => provider_rows_residency_set(ctx, name, region, no_training, retention, source).await,
+        ResidencyAction::Show { name } => provider_rows_residency_show(ctx, name).await,
+        ResidencyAction::List => provider_rows_residency_list(ctx).await,
+        ResidencyAction::Clear { name } => provider_rows_residency_clear(ctx, name).await,
+    }
+}
+
+async fn provider_rows_residency_set(
+    ctx: &ProviderCtx<'_>,
+    name: String,
+    region: String,
+    no_training: bool,
+    retention: Option<String>,
+    source: Option<String>,
+) -> Result<()> {
+    let provider = aerie_store::providers::resolve(ctx.pool, Some(ctx.actor), &name).await?;
+    aerie_store::residency::set(
+        ctx.pool,
+        &provider.id,
+        &aerie_store::residency::Record {
+            region: region.clone(),
+            no_training,
+            retention_hint: retention,
+            source: source.clone(),
+        },
+    )
+    .await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.residency_recorded",
+        &json!({
+            "provider": name,
+            "region": region,
+            "no_training": no_training,
+            "source": source,
+        }),
+    )
+    .await?;
+    println!("{name}\t{region}\trecorded");
+    Ok(())
+}
+
+async fn provider_rows_residency_show(ctx: &ProviderCtx<'_>, name: String) -> Result<()> {
+    let provider = aerie_store::providers::resolve(ctx.pool, Some(ctx.actor), &name).await?;
+    match aerie_store::residency::get(ctx.pool, &provider.id).await? {
+        Some(record) => {
+            println!(
+                "{}\t{}\t{}\t{}",
+                name,
+                record.region,
+                if record.no_training {
+                    "no-training"
+                } else {
+                    "trains"
+                },
+                record.retention_hint.as_deref().unwrap_or("-")
+            );
+        }
+        None => println!("{name}\tnone\tno residency record"),
+    }
+    Ok(())
+}
+
+async fn provider_rows_residency_list(ctx: &ProviderCtx<'_>) -> Result<()> {
+    for (name, record) in aerie_store::residency::list(ctx.pool).await? {
+        println!(
+            "{}\t{}\t{}\t{}",
+            name,
+            record.region,
+            if record.no_training {
+                "no-training"
+            } else {
+                "trains"
+            },
+            record.retention_hint.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+async fn provider_rows_residency_clear(ctx: &ProviderCtx<'_>, name: String) -> Result<()> {
+    let provider = aerie_store::providers::resolve(ctx.pool, Some(ctx.actor), &name).await?;
+    aerie_store::residency::clear(ctx.pool, &provider.id).await?;
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "provider.residency_cleared",
+        &json!({"provider": name}),
+    )
+    .await?;
+    println!("{name}\tcleared");
+    Ok(())
+}
+
+/// The fields of `provider route`, gathered so the arm passes one value.
+struct ProviderRoute {
+    purpose: String,
+    tokens_in: i64,
+    tokens_out: i64,
+    region: Option<String>,
+    no_training: bool,
+    capabilities: Vec<String>,
+    min_quality: i64,
+    latency: Option<String>,
+    no_pin: bool,
+}
+
+async fn provider_rows_route(ctx: &ProviderCtx<'_>, route: ProviderRoute) -> Result<()> {
+    let ProviderRoute {
+        purpose,
+        tokens_in,
+        tokens_out,
+        region,
+        no_training,
+        capabilities,
+        min_quality,
+        latency,
+        no_pin,
+    } = route;
+    let max_latency = match latency {
+        Some(text) => Some(
+            aerie_store::model_fit::Latency::parse(&text).ok_or_else(|| {
+                AerieError::Invalid(format!(
+                    "{text:?} is not a latency class; use fast, standard, or slow"
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    let purpose = aerie_store::grants::Purpose::parse(&purpose).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{purpose:?} is not a purpose; use verification, cheap-subtask, \
+             summarization, or general"
+        ))
+    })?;
+    if tokens_in < 0 || tokens_out < 0 {
+        return Err(AerieError::Invalid(
+            "the token counts of a call cannot be negative".to_owned(),
+        ));
+    }
+    let day = utc_day(aerie_core::now_unix());
+    let admitted = aerie_store::routing::admitted(ctx.pool, ctx.actor, purpose, &day).await?;
+    // The installation's policy applies here exactly as it does to a chat call, and the
+    // flags narrow it. This composition is why the command answers the same question the
+    // product answers: a policy set with `provider requirement` and a route run without
+    // flags must agree (plan §7.49.239).
+    let policy = aerie_store::settings::requirement(ctx.pool).await?;
+    let mut required = policy.capabilities.clone();
+    for capability in &capabilities {
+        if !required.contains(capability) {
+            required.push(capability.clone());
+        }
+    }
+    // A pin is the scope's request standing in front of the price comparison. It is read
+    // here rather than passed, because the caller of a route is the person the pin applies
+    // to and a flag would let a script disagree with the row.
+    let pin = if no_pin {
+        None
+    } else {
+        aerie_store::model_fit::pin_for(ctx.pool, ctx.actor, None).await?
+    };
+    let limits = aerie_store::routing::Limits {
+        input_tokens: tokens_in,
+        output_tokens: tokens_out,
+        requirement: aerie_store::residency::Requirement {
+            // A region is a place, not a list: a second one is not a narrower requirement,
+            // it is an impossible one. The flag replaces the policy rather than joining it.
+            region: region.clone().or(policy.region.clone()),
+            no_training: no_training || policy.no_training,
+        },
+        capabilities: required,
+        min_quality: min_quality.max(policy.min_quality),
+        max_latency,
+        pin,
+    };
+    let choice =
+        match aerie_store::routing::choose(&admitted.candidates, &limits, &admitted.disabled) {
+            Ok(choice) => choice,
+            // A refusal that lists only what the choice excluded would hide the models the
+            // grants refused before the choice was reached.
+            Err(error) if admitted.refused.is_empty() => return Err(error),
+            Err(error) => {
+                return Err(AerieError::PolicyDenied(format!(
+                    "{}; {}",
+                    error.message(),
+                    admitted.refused.join("; ")
+                )));
+            }
+        };
+    append_audit(
+        ctx.pool,
+        Some(ctx.actor),
+        None,
+        "routing.decided",
+        &json!({
+            "purpose": purpose.as_str(),
+            "provider": choice.provider,
+            "model": choice.model,
+            "estimate_micros": choice.estimate_micros,
+            "reason": choice.reason.as_str(),
+            "input_tokens": tokens_in,
+            "output_tokens": tokens_out,
+            "refused": admitted.refused,
+        }),
+    )
+    .await?;
+    for line in &admitted.refused {
+        eprintln!("refused\t{line}");
+    }
+    println!(
+        "{}\t{}\t{}\t{}",
+        choice.provider,
+        choice.model,
+        match choice.estimate_micros {
+            Some(micros) => micros.to_string(),
+            None => "unpriced".to_owned(),
+        },
+        choice.reason.as_str()
+    );
+    Ok(())
 }
 
 /// Sends one request to a provider and prints the reply.
@@ -8481,7 +8813,6 @@ async fn list_approvals(pool: &sqlx::AnyPool, machine: Option<String>) -> Result
 /// Returns whatever the action returns: an invalid field, a failed delivery, or a
 /// storage error.
 async fn run_notify(data_dir: &Path, pool: &sqlx::AnyPool, action: NotifyAction) -> Result<()> {
-    use std::io::Read as _;
     match action {
         NotifyAction::Send {
             event,
@@ -8492,37 +8823,20 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::AnyPool, action: NotifyAction)
             secret_stdin,
             channel,
         } => {
-            let Some(channel) = channel else {
-                return notify(
-                    pool,
-                    &event,
-                    &severity,
-                    &summary,
-                    link.as_deref(),
-                    url.as_deref(),
+            notify_send(
+                data_dir,
+                pool,
+                NotifySend {
+                    event,
+                    severity,
+                    summary,
+                    link,
+                    url,
                     secret_stdin,
-                )
-                .await;
-            };
-            if url.is_some() || secret_stdin {
-                return Err(AerieError::Invalid(
-                    "a notification goes to --channel or to --url, and the channel already \
-                     holds the address and the secret"
-                        .to_owned(),
-                ));
-            }
-            let severity = crate::notify::Severity::parse(&severity)?;
-            let note =
-                crate::notify::Notification::new(&event, severity, &summary, link.as_deref())?;
-            let found = aerie_store::notification_channels::get(pool, &channel).await?;
-            if crate::notify_rules::deliver_channel(pool, data_dir, &found.id, &note, None).await? {
-                println!("sent");
-                Ok(())
-            } else {
-                Err(AerieError::Storage(format!(
-                    "the channel {channel:?} did not accept the notification"
-                )))
-            }
+                    channel,
+                },
+            )
+            .await
         }
         NotifyAction::Rule { action } => match action {
             RuleAction::Add {
@@ -8538,133 +8852,29 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::AnyPool, action: NotifyAction)
                 digest,
                 channel,
             } => {
-                if filter.as_deref().is_some_and(|text| !text.contains('=')) {
-                    return Err(AerieError::Invalid(
-                        "a filter is `path=value`, for example status=failed".to_owned(),
-                    ));
-                }
-                let severity = crate::notify::Severity::parse(&severity)?;
-                let sealed = if target == "local" {
-                    None
-                } else {
-                    if !secret_stdin {
-                        return Err(AerieError::Invalid(
-                            "a webhook rule needs --secret-stdin; the secret never goes in an argument"
-                                .to_owned(),
-                        ));
-                    }
-                    let mut secret = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut secret)
-                        .map_err(|e| AerieError::Storage(format!("read the secret: {e}")))?;
-                    let secret = secret.trim_end_matches(['\r', '\n']);
-                    if secret.is_empty() {
-                        return Err(AerieError::Invalid(
-                            "the shared secret on standard input is empty".to_owned(),
-                        ));
-                    }
-                    let master = open_master_key(data_dir)?;
-                    Some(aerie_store::secret_store::SecretStore::new(&master)?.seal(secret)?)
-                };
-                let quiet = quiet_from(&quiet)?;
-                let digest_at = digest_from(&digest)?;
-                // A rule that names a channel takes its kind and address from that row, so
-                // the target and the secret belong to the channel and not to this copy.
-                let channel_id = match channel.as_deref() {
-                    Some(name) => {
-                        let found = aerie_store::notification_channels::get(pool, name).await?;
-                        if !found.enabled {
-                            return Err(AerieError::Invalid(format!(
-                                "the channel {name:?} is disabled, so a rule that names it would \
-                                 never deliver"
-                            )));
-                        }
-                        Some(found.id)
-                    }
-                    None => None,
-                };
-                let sealed = if channel_id.is_some() { None } else { sealed };
-                let target = if channel_id.is_some() {
-                    "channel".to_owned()
-                } else {
-                    target.clone()
-                };
-                let id = aerie_store::notification_rules::add(
+                notify_rule_add(
+                    data_dir,
                     pool,
-                    &aerie_store::notification_rules::NewRule {
-                        name: &name,
-                        action: &action,
-                        filter: filter.as_deref(),
-                        severity: severity.as_str(),
-                        target: &target,
-                        secret_encrypted: sealed.as_deref(),
-                        cooldown_secs: cooldown,
-                        quiet: quiet.map(|(start, end)| (start, end, timezone.as_str())),
-                        digest_at,
-                        channel_id: channel_id.as_deref(),
+                    RuleAdd {
+                        name,
+                        action,
+                        filter,
+                        severity,
+                        target,
+                        secret_stdin,
+                        cooldown,
+                        quiet,
+                        timezone,
+                        digest,
+                        channel,
                     },
                 )
-                .await?;
-                let owner = current_owner(pool).await?;
-                append_audit(
-                    pool,
-                    Some(&owner.user_id.to_string()),
-                    None,
-                    "notification_rule.added",
-                    &json!({
-                        "rule_id": id,
-                        "name": name,
-                        "action": action,
-                        "filter": filter,
-                        "severity": severity.as_str(),
-                        "target": target,
-                        "cooldown_secs": cooldown,
-                        "quiet": quiet.map(|(start, end)| format!("{start}-{end}")),
-                        "timezone": timezone,
-                        "channel": channel,
-                    }),
-                )
-                .await?;
-                println!("{id}");
-                Ok(())
+                .await
             }
-            RuleAction::List => {
-                let rules = aerie_store::notification_rules::list(pool).await?;
-                if rules.is_empty() {
-                    tracing::info!("no notification rule");
-                    return Ok(());
-                }
-                for rule in rules {
-                    println!(
-                        "{} {} {} {} target={} cooldown={} last_sent={} filter={}",
-                        rule.name,
-                        if rule.enabled { "enabled" } else { "disabled" },
-                        rule.action,
-                        rule.severity,
-                        rule.target,
-                        rule.cooldown_secs,
-                        rule.last_sent_at
-                            .map_or_else(|| "-".to_owned(), |value| value.to_string()),
-                        rule.filter.as_deref().unwrap_or("-"),
-                    );
-                }
-                Ok(())
-            }
+            RuleAction::List => notify_rule_list(pool).await,
             RuleAction::Disable { name } => set_rule_enabled(pool, &name, false).await,
             RuleAction::Enable { name } => set_rule_enabled(pool, &name, true).await,
-            RuleAction::Flush { name } => {
-                let rule = aerie_store::notification_rules::get(pool, &name)
-                    .await?
-                    .ok_or_else(|| AerieError::Invalid(format!("no rule named {name}")))?;
-                // The command line and the reader call the same function, so the
-                // two cannot disagree about what a digest says.
-                if crate::notify_rules::flush(pool, data_dir, &rule).await? {
-                    println!("sent");
-                } else {
-                    println!("nothing held");
-                }
-                Ok(())
-            }
+            RuleAction::Flush { name } => notify_rule_flush(data_dir, pool, &name).await,
             RuleAction::Remove { name } => {
                 aerie_store::notification_rules::remove(pool, &name).await?;
                 let owner = current_owner(pool).await?;
@@ -8681,6 +8891,217 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::AnyPool, action: NotifyAction)
         },
         NotifyAction::Channel { action } => run_notify_channel(data_dir, pool, action).await,
     }
+}
+
+struct NotifySend {
+    event: String,
+    severity: String,
+    summary: String,
+    link: Option<String>,
+    url: Option<String>,
+    secret_stdin: bool,
+    channel: Option<String>,
+}
+
+async fn notify_send(data_dir: &Path, pool: &sqlx::AnyPool, send: NotifySend) -> Result<()> {
+    let NotifySend {
+        event,
+        severity,
+        summary,
+        link,
+        url,
+        secret_stdin,
+        channel,
+    } = send;
+
+    let Some(channel) = channel else {
+        return notify(
+            pool,
+            &event,
+            &severity,
+            &summary,
+            link.as_deref(),
+            url.as_deref(),
+            secret_stdin,
+        )
+        .await;
+    };
+    if url.is_some() || secret_stdin {
+        return Err(AerieError::Invalid(
+            "a notification goes to --channel or to --url, and the channel already \
+             holds the address and the secret"
+                .to_owned(),
+        ));
+    }
+    let severity = crate::notify::Severity::parse(&severity)?;
+    let note = crate::notify::Notification::new(&event, severity, &summary, link.as_deref())?;
+    let found = aerie_store::notification_channels::get(pool, &channel).await?;
+    if crate::notify_rules::deliver_channel(pool, data_dir, &found.id, &note, None).await? {
+        println!("sent");
+        Ok(())
+    } else {
+        Err(AerieError::Storage(format!(
+            "the channel {channel:?} did not accept the notification"
+        )))
+    }
+}
+
+struct RuleAdd {
+    name: String,
+    action: String,
+    filter: Option<String>,
+    severity: String,
+    target: String,
+    secret_stdin: bool,
+    cooldown: i64,
+    quiet: Option<String>,
+    timezone: String,
+    digest: Option<String>,
+    channel: Option<String>,
+}
+
+async fn notify_rule_add(data_dir: &Path, pool: &sqlx::AnyPool, add: RuleAdd) -> Result<()> {
+    use std::io::Read as _;
+    let RuleAdd {
+        name,
+        action,
+        filter,
+        severity,
+        target,
+        secret_stdin,
+        cooldown,
+        quiet,
+        timezone,
+        digest,
+        channel,
+    } = add;
+
+    if filter.as_deref().is_some_and(|text| !text.contains('=')) {
+        return Err(AerieError::Invalid(
+            "a filter is `path=value`, for example status=failed".to_owned(),
+        ));
+    }
+    let severity = crate::notify::Severity::parse(&severity)?;
+    let sealed = if target == "local" {
+        None
+    } else {
+        if !secret_stdin {
+            return Err(AerieError::Invalid(
+                "a webhook rule needs --secret-stdin; the secret never goes in an argument"
+                    .to_owned(),
+            ));
+        }
+        let mut secret = String::new();
+        std::io::stdin()
+            .read_to_string(&mut secret)
+            .map_err(|e| AerieError::Storage(format!("read the secret: {e}")))?;
+        let secret = secret.trim_end_matches(['\r', '\n']);
+        if secret.is_empty() {
+            return Err(AerieError::Invalid(
+                "the shared secret on standard input is empty".to_owned(),
+            ));
+        }
+        let master = open_master_key(data_dir)?;
+        Some(aerie_store::secret_store::SecretStore::new(&master)?.seal(secret)?)
+    };
+    let quiet = quiet_from(&quiet)?;
+    let digest_at = digest_from(&digest)?;
+    // A rule that names a channel takes its kind and address from that row, so
+    // the target and the secret belong to the channel and not to this copy.
+    let channel_id = match channel.as_deref() {
+        Some(name) => {
+            let found = aerie_store::notification_channels::get(pool, name).await?;
+            if !found.enabled {
+                return Err(AerieError::Invalid(format!(
+                    "the channel {name:?} is disabled, so a rule that names it would \
+                     never deliver"
+                )));
+            }
+            Some(found.id)
+        }
+        None => None,
+    };
+    let sealed = if channel_id.is_some() { None } else { sealed };
+    let target = if channel_id.is_some() {
+        "channel".to_owned()
+    } else {
+        target.clone()
+    };
+    let id = aerie_store::notification_rules::add(
+        pool,
+        &aerie_store::notification_rules::NewRule {
+            name: &name,
+            action: &action,
+            filter: filter.as_deref(),
+            severity: severity.as_str(),
+            target: &target,
+            secret_encrypted: sealed.as_deref(),
+            cooldown_secs: cooldown,
+            quiet: quiet.map(|(start, end)| (start, end, timezone.as_str())),
+            digest_at,
+            channel_id: channel_id.as_deref(),
+        },
+    )
+    .await?;
+    let owner = current_owner(pool).await?;
+    append_audit(
+        pool,
+        Some(&owner.user_id.to_string()),
+        None,
+        "notification_rule.added",
+        &json!({
+            "rule_id": id,
+            "name": name,
+            "action": action,
+            "filter": filter,
+            "severity": severity.as_str(),
+            "target": target,
+            "cooldown_secs": cooldown,
+            "quiet": quiet.map(|(start, end)| format!("{start}-{end}")),
+            "timezone": timezone,
+            "channel": channel,
+        }),
+    )
+    .await?;
+    println!("{id}");
+    Ok(())
+}
+
+async fn notify_rule_list(pool: &sqlx::AnyPool) -> Result<()> {
+    let rules = aerie_store::notification_rules::list(pool).await?;
+    if rules.is_empty() {
+        tracing::info!("no notification rule");
+        return Ok(());
+    }
+    for rule in rules {
+        println!(
+            "{} {} {} {} target={} cooldown={} last_sent={} filter={}",
+            rule.name,
+            if rule.enabled { "enabled" } else { "disabled" },
+            rule.action,
+            rule.severity,
+            rule.target,
+            rule.cooldown_secs,
+            rule.last_sent_at
+                .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+            rule.filter.as_deref().unwrap_or("-"),
+        );
+    }
+    Ok(())
+}
+
+async fn notify_rule_flush(data_dir: &Path, pool: &sqlx::AnyPool, name: &str) -> Result<()> {
+    let rule = aerie_store::notification_rules::get(pool, name)
+        .await?
+        .ok_or_else(|| AerieError::Invalid(format!("no rule named {name}")))?;
+    // The command line and the reader call the same function, so the
+    // two cannot disagree about what a digest says.
+    if crate::notify_rules::flush(pool, data_dir, &rule).await? {
+        println!("sent");
+    } else {
+        println!("nothing held");
+    }
+    Ok(())
 }
 
 /// Adds, lists, enables, disables, or removes one notification channel.
@@ -9057,36 +9478,7 @@ async fn run_task(data_dir: &Path, pool: &sqlx::AnyPool, action: TaskAction) -> 
             cwd,
             container,
             argv,
-        } => {
-            let owner = current_owner(pool).await?;
-            let requested_by = owner.user_id.to_string();
-            if argv.is_empty() {
-                eprintln!(
-                    "note: this task names no command, so `task dispatch` will refuse it until one is set"
-                );
-            }
-            let payload =
-                json!({ "machine": machine, "argv": argv, "cwd": cwd, "container": container })
-                    .to_string();
-            let id = aerie_store::tasks::create(
-                pool,
-                &title,
-                parent.as_deref(),
-                &requested_by,
-                &payload,
-            )
-            .await?;
-            append_audit(
-                pool,
-                Some(&requested_by),
-                None,
-                "task.created",
-                &json!({"task_id": &id, "parent": &parent}),
-            )
-            .await?;
-            println!("{id}");
-            Ok(())
-        }
+        } => task_add(pool, title, parent, machine, cwd, container, argv).await,
         TaskAction::List {
             parent,
             state,
@@ -9114,71 +9506,8 @@ async fn run_task(data_dir: &Path, pool: &sqlx::AnyPool, action: TaskAction) -> 
             tracing::info!(task_id = %id, count, "task cancelled");
             Ok(())
         }
-        TaskAction::Dispatch { id } => {
-            let task = aerie_store::tasks::get(pool, &id).await?;
-            if task.state != "pending" {
-                println!("{}", task.state);
-                return Err(AerieError::PolicyDenied(format!(
-                    "task {id} is {}; only a pending task can be dispatched",
-                    task.state
-                )));
-            }
-            let response = crate::admin::call(
-                data_dir,
-                &crate::admin::Request::TaskDispatch { task: id.clone() },
-            )
-            .await?;
-            match response {
-                crate::admin::Response::Accepted { job_id } => {
-                    println!("{job_id}");
-                    let task = aerie_store::tasks::get(pool, &id).await?;
-                    println!("{}", task.state);
-                    Ok(())
-                }
-                crate::admin::Response::Rejected { code, message } => {
-                    Err(rejection(&code, &message))
-                }
-                other => Err(AerieError::Protocol(format!(
-                    "the listener sent an unexpected answer: {other:?}"
-                ))),
-            }
-        }
-        TaskAction::Collect { id } => {
-            let response =
-                crate::admin::call(data_dir, &crate::admin::Request::TaskCollect { task: id })
-                    .await?;
-            match response {
-                crate::admin::Response::Task {
-                    state,
-                    exit_code,
-                    stdout_tail,
-                    stderr_tail,
-                    reason,
-                } => {
-                    println!("{state}");
-                    if let Some(code) = exit_code {
-                        println!("exit={code}");
-                    }
-                    if let Some(reason) = reason {
-                        println!("reason: {reason}");
-                    }
-                    print!("{stdout_tail}");
-                    // Standard error is labelled, so a reader can tell which
-                    // stream a line came from without guessing.
-                    if !stderr_tail.is_empty() {
-                        println!("stderr:");
-                        print!("{stderr_tail}");
-                    }
-                    Ok(())
-                }
-                crate::admin::Response::Rejected { code, message } => {
-                    Err(rejection(&code, &message))
-                }
-                other => Err(AerieError::Protocol(format!(
-                    "the listener sent an unexpected answer: {other:?}"
-                ))),
-            }
-        }
+        TaskAction::Dispatch { id } => task_dispatch(data_dir, pool, &id).await,
+        TaskAction::Collect { id } => task_collect(data_dir, &id).await,
         TaskAction::Reconcile => {
             let report = aerie_store::tasks::reconcile(pool).await?;
             for reverted in &report.reverted {
@@ -9194,39 +9523,140 @@ async fn run_task(data_dir: &Path, pool: &sqlx::AnyPool, action: TaskAction) -> 
             );
             Ok(())
         }
-        TaskAction::Release { parent } => {
-            let response = crate::admin::call(
-                data_dir,
-                &crate::admin::Request::TaskRelease {
-                    parent: parent.clone(),
-                },
-            )
-            .await?;
-            match response {
-                crate::admin::Response::Released { job_ids } => {
-                    for job_id in &job_ids {
-                        println!("{job_id}");
-                    }
-                    if job_ids.is_empty() {
-                        let task = aerie_store::tasks::get(pool, &parent).await?;
-                        if task.state != "done" {
-                            eprintln!(
-                                "task {parent} is {}, so it did not succeed and no child was \
-                                 released",
-                                task.state
-                            );
-                        }
-                    }
-                    Ok(())
-                }
-                crate::admin::Response::Rejected { code, message } => {
-                    Err(rejection(&code, &message))
-                }
-                other => Err(AerieError::Protocol(format!(
-                    "the listener sent an unexpected answer: {other:?}"
-                ))),
-            }
+        TaskAction::Release { parent } => task_release(data_dir, pool, &parent).await,
+    }
+}
+
+async fn task_add(
+    pool: &sqlx::AnyPool,
+    title: String,
+    parent: Option<String>,
+    machine: Option<String>,
+    cwd: Option<String>,
+    container: Option<String>,
+    argv: Vec<String>,
+) -> Result<()> {
+    let owner = current_owner(pool).await?;
+    let requested_by = owner.user_id.to_string();
+    if argv.is_empty() {
+        eprintln!(
+            "note: this task names no command, so `task dispatch` will refuse it until one is set"
+        );
+    }
+    let payload =
+        json!({ "machine": machine, "argv": argv, "cwd": cwd, "container": container }).to_string();
+    let id = aerie_store::tasks::create(pool, &title, parent.as_deref(), &requested_by, &payload)
+        .await?;
+    append_audit(
+        pool,
+        Some(&requested_by),
+        None,
+        "task.created",
+        &json!({"task_id": &id, "parent": &parent}),
+    )
+    .await?;
+    println!("{id}");
+    Ok(())
+}
+
+async fn task_dispatch(data_dir: &Path, pool: &sqlx::AnyPool, id: &str) -> Result<()> {
+    let task = aerie_store::tasks::get(pool, id).await?;
+    if task.state != "pending" {
+        println!("{}", task.state);
+        return Err(AerieError::PolicyDenied(format!(
+            "task {id} is {}; only a pending task can be dispatched",
+            task.state
+        )));
+    }
+    let response = crate::admin::call(
+        data_dir,
+        &crate::admin::Request::TaskDispatch {
+            task: id.to_owned(),
+        },
+    )
+    .await?;
+    match response {
+        crate::admin::Response::Accepted { job_id } => {
+            println!("{job_id}");
+            let task = aerie_store::tasks::get(pool, id).await?;
+            println!("{}", task.state);
+            Ok(())
         }
+        crate::admin::Response::Rejected { code, message } => Err(rejection(&code, &message)),
+        other => Err(AerieError::Protocol(format!(
+            "the listener sent an unexpected answer: {other:?}"
+        ))),
+    }
+}
+
+async fn task_collect(data_dir: &Path, id: &str) -> Result<()> {
+    let response = crate::admin::call(
+        data_dir,
+        &crate::admin::Request::TaskCollect {
+            task: id.to_owned(),
+        },
+    )
+    .await?;
+    match response {
+        crate::admin::Response::Task {
+            state,
+            exit_code,
+            stdout_tail,
+            stderr_tail,
+            reason,
+        } => {
+            println!("{state}");
+            if let Some(code) = exit_code {
+                println!("exit={code}");
+            }
+            if let Some(reason) = reason {
+                println!("reason: {reason}");
+            }
+            print!("{stdout_tail}");
+            // Standard error is labelled, so a reader can tell which
+            // stream a line came from without guessing.
+            if !stderr_tail.is_empty() {
+                println!("stderr:");
+                print!("{stderr_tail}");
+            }
+            Ok(())
+        }
+        crate::admin::Response::Rejected { code, message } => Err(rejection(&code, &message)),
+        other => Err(AerieError::Protocol(format!(
+            "the listener sent an unexpected answer: {other:?}"
+        ))),
+    }
+}
+
+async fn task_release(data_dir: &Path, pool: &sqlx::AnyPool, parent: &str) -> Result<()> {
+    let response = crate::admin::call(
+        data_dir,
+        &crate::admin::Request::TaskRelease {
+            parent: parent.to_owned(),
+        },
+    )
+    .await?;
+    match response {
+        crate::admin::Response::Released { job_ids } => {
+            for job_id in &job_ids {
+                println!("{job_id}");
+            }
+            if job_ids.is_empty() {
+                let task = aerie_store::tasks::get(pool, parent).await?;
+                if task.state != "done" {
+                    eprintln!(
+                        "task {parent} is {}, so it did not succeed and no child was \
+                         released",
+                        task.state
+                    );
+                }
+            }
+            Ok(())
+        }
+        crate::admin::Response::Rejected { code, message } => Err(rejection(&code, &message)),
+        other => Err(AerieError::Protocol(format!(
+            "the listener sent an unexpected answer: {other:?}"
+        ))),
     }
 }
 
@@ -10928,11 +11358,39 @@ fn rejection(code: &str, message: &str) -> AerieError {
 
 /// Runs the checks that need no secret and change nothing.
 async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Result<()> {
-    use aerie_installer::doctor::{Finding, Report};
+    use aerie_installer::doctor::Report;
 
     let mut report = Report::new();
     let pool = store.pool();
 
+    doctor_schema(&mut report, store).await;
+    doctor_owner(&mut report, pool).await;
+    doctor_master_key(&mut report, data_dir);
+    doctor_recovery(&mut report, pool).await;
+    doctor_audit_chain(&mut report, pool).await;
+    doctor_policy_bundle(&mut report, pool).await;
+    doctor_admin_channel(&mut report, data_dir);
+    doctor_backup(&mut report, pool).await;
+    doctor_fleet(&mut report, pool).await;
+    doctor_machines(&mut report, pool).await;
+    doctor_tailscale(&mut report);
+
+    if as_json {
+        println!("{}", report.to_json()?);
+    } else {
+        print!("{}", report.render());
+    }
+    if report.failed() {
+        return Err(AerieError::Internal(format!(
+            "{} checks failed",
+            report.failures()
+        )));
+    }
+    Ok(())
+}
+
+async fn doctor_schema(report: &mut aerie_installer::doctor::Report, store: &Store) {
+    use aerie_installer::doctor::Finding;
     match store.schema_version().await {
         Ok(version) => report.push(Finding::pass(
             "schema",
@@ -10944,7 +11402,10 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
             "check that the data directory is writable",
         )),
     }
+}
 
+async fn doctor_owner(report: &mut aerie_installer::doctor::Report, pool: &sqlx::AnyPool) {
+    use aerie_installer::doctor::Finding;
     match current_owner(pool).await {
         Ok(owner) => report.push(Finding::pass(
             "owner",
@@ -10956,7 +11417,10 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
             "run `aerie-hub store init --password-stdin`",
         )),
     }
+}
 
+fn doctor_master_key(report: &mut aerie_installer::doctor::Report, data_dir: &std::path::Path) {
+    use aerie_installer::doctor::Finding;
     let method = aerie_store::master_key::select_from_env(data_dir);
     match &method {
         Ok(method) => match method.availability() {
@@ -10973,7 +11437,10 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
             "set the unlock method, or restore the key from the recovery key",
         )),
     }
+}
 
+async fn doctor_recovery(report: &mut aerie_installer::doctor::Report, pool: &sqlx::AnyPool) {
+    use aerie_installer::doctor::Finding;
     let recovery = aerie_store::recovery::has_recovery(pool)
         .await
         .unwrap_or(false);
@@ -10989,7 +11456,10 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
             "without one, a lost master key file cannot be recovered",
         ));
     }
+}
 
+async fn doctor_audit_chain(report: &mut aerie_installer::doctor::Report, pool: &sqlx::AnyPool) {
+    use aerie_installer::doctor::Finding;
     match verify_chain(pool).await {
         Ok(chain) if chain.ok => report.push(Finding::pass(
             "audit-chain",
@@ -11006,7 +11476,10 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
             "check that the data directory is readable",
         )),
     }
+}
 
+async fn doctor_policy_bundle(report: &mut aerie_installer::doctor::Report, pool: &sqlx::AnyPool) {
+    use aerie_installer::doctor::Finding;
     let bundle = aerie_store::bundles::applied_policy_bundle(pool, "default").await;
     match bundle {
         Ok(bundle) => report.push(Finding::pass(
@@ -11019,32 +11492,35 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
             "a job is classified by the bundle built into the binary until one is applied",
         )),
     }
+}
 
+fn doctor_admin_channel(report: &mut aerie_installer::doctor::Report, data_dir: &std::path::Path) {
+    use aerie_installer::doctor::Finding;
     if crate::admin::is_listening(data_dir) {
         let socket = crate::admin::socket_path(data_dir);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             match std::fs::metadata(&socket) {
-                Ok(meta) if meta.permissions().mode() & 0o077 == 0 => report.push(Finding::pass(
-                    "admin-channel",
-                    "the listener owns the socket at mode 0600",
-                )),
-                Ok(meta) => report.push(Finding::fail(
-                    "admin-channel",
-                    &format!(
-                        "{} has mode {:o}",
-                        socket.display(),
-                        meta.permissions().mode() & 0o777
-                    ),
-                    "any other user can queue a job on this hub; stop the listener and check the data directory",
-                )),
-                Err(error) => report.push(Finding::fail(
-                    "admin-channel",
-                    &format!("cannot read {}: {error}", socket.display()),
-                    "check the data directory permissions",
-                )),
-            }
+            Ok(meta) if meta.permissions().mode() & 0o077 == 0 => report.push(Finding::pass(
+                "admin-channel",
+                "the listener owns the socket at mode 0600",
+            )),
+            Ok(meta) => report.push(Finding::fail(
+                "admin-channel",
+                &format!(
+                    "{} has mode {:o}",
+                    socket.display(),
+                    meta.permissions().mode() & 0o777
+                ),
+                "any other user can queue a job on this hub; stop the listener and check the data directory",
+            )),
+            Err(error) => report.push(Finding::fail(
+                "admin-channel",
+                &format!("cannot read {}: {error}", socket.display()),
+                "check the data directory permissions",
+            )),
+        }
         }
         #[cfg(not(unix))]
         report.push(Finding::pass(
@@ -11058,7 +11534,10 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
             "start `aerie-hub serve`; `run` and `cancel` need it",
         ));
     }
+}
 
+async fn doctor_backup(report: &mut aerie_installer::doctor::Report, pool: &sqlx::AnyPool) {
+    use aerie_installer::doctor::Finding;
     let now = aerie_core::now_unix();
     let drill = aerie_store::backup::last_restore(pool)
         .await
@@ -11104,10 +11583,10 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
                     None => "no restore drill has succeeded".to_owned(),
                 };
                 report.push(Finding::warn(
-                    "backup",
-                    &format!("{note}; the last backup is {age}s old: {path}"),
-                    "run `aerie-hub restore --from <name>.enc --to <new file> --signing-key <public key file>`",
-                ));
+                "backup",
+                &format!("{note}; the last backup is {age}s old: {path}"),
+                "run `aerie-hub restore --from <name>.enc --to <new file> --signing-key <public key file>`",
+            ));
             }
         }
         Err(error) => report.push(Finding::fail(
@@ -11116,7 +11595,10 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
             "the settings table is unreadable; check the database",
         )),
     }
+}
 
+async fn doctor_fleet(report: &mut aerie_installer::doctor::Report, pool: &sqlx::AnyPool) {
+    use aerie_installer::doctor::Finding;
     match aerie_store::fleet::hold(pool).await {
         Ok(None) => report.push(Finding::pass("fleet", "the fleet is running")),
         Ok(Some(hold)) => report.push(Finding::warn(
@@ -11130,7 +11612,10 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
             "the settings table is unreadable; check the database",
         )),
     }
+}
 
+async fn doctor_machines(report: &mut aerie_installer::doctor::Report, pool: &sqlx::AnyPool) {
+    use aerie_installer::doctor::Finding;
     let machines = aerie_store::jobs::list_machines(pool)
         .await
         .unwrap_or_default();
@@ -11152,7 +11637,10 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
     } else {
         report.push(Finding::pass("machines", &detail));
     }
+}
 
+fn doctor_tailscale(report: &mut aerie_installer::doctor::Report) {
+    use aerie_installer::doctor::Finding;
     match aerie_installer::tailscale::detect() {
         Ok(ready) => match ready.blocker() {
             Ok(()) => report.push(Finding::pass(
@@ -11167,19 +11655,6 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
         },
         Err(error) => report.push(Finding::warn("tailscale", error.message(), "")),
     }
-
-    if as_json {
-        println!("{}", report.to_json()?);
-    } else {
-        print!("{}", report.render());
-    }
-    if report.failed() {
-        return Err(AerieError::Internal(format!(
-            "{} checks failed",
-            report.failures()
-        )));
-    }
-    Ok(())
 }
 
 /// How often the scheduler looks for a due schedule.
@@ -11559,130 +12034,8 @@ async fn run_trigger(
     let owner = current_owner(pool).await?;
     let actor = owner.user_id.to_string();
     match action {
-        TriggerAction::Add(args) => {
-            let TriggerAdd {
-                name,
-                machine,
-                cwd,
-                container,
-                require_key,
-                filter,
-                on,
-                poll_url,
-                poll_every,
-                poll_cursor,
-                poll_header,
-                argv,
-            } = *args;
-            let require_keys = require_key;
-            if !std::path::Path::new(&cwd).is_absolute() {
-                return Err(AerieError::Invalid(format!(
-                    "the working directory {cwd} is not absolute; a relative path would resolve \
-                     against the directory the agent happens to run in"
-                )));
-            }
-            let trigger = aerie_store::triggers::create(
-                pool,
-                &aerie_store::triggers::NewTrigger {
-                    name: &name,
-                    machine_id: machine.as_deref(),
-                    argv: &argv,
-                    cwd: &cwd,
-                    container: container.as_deref(),
-                    require_keys: &require_keys,
-                    filter: filter.as_deref(),
-                    on_event: on.as_deref(),
-                },
-            )
-            .await?;
-            let trigger = match (poll_url.as_deref(), poll_every, poll_cursor.as_deref()) {
-                (Some(url), Some(every), Some(cursor_path)) => {
-                    aerie_store::triggers::set_poll(
-                        pool,
-                        &name,
-                        url,
-                        every,
-                        cursor_path,
-                        &poll_header,
-                        aerie_core::now_unix(),
-                    )
-                    .await?
-                }
-                (None, None, None) => trigger,
-                _ => {
-                    return Err(AerieError::Invalid(
-                        "a connector needs --poll-url, --poll-every, and --poll-cursor together"
-                            .to_owned(),
-                    ));
-                }
-            };
-            let master = open_master_key(data_dir)?;
-            let secret =
-                aerie_store::triggers::secret(&master, &trigger.id, trigger.secret_version);
-            append_audit(
-                pool,
-                Some(&actor),
-                trigger.machine_id.as_deref(),
-                "trigger.created",
-                &json!({"trigger": trigger.name, "trigger_id": trigger.id}),
-            )
-            .await?;
-            // The secret prints once and is never stored, so this is the only
-            // chance to keep it. An event trigger has no URL, so it has no secret.
-            println!("{}", trigger.name);
-            if trigger.on_event.is_some() {
-                println!(
-                    "no secret: this trigger fires on {}",
-                    trigger.on_event.as_deref().unwrap_or("")
-                );
-            } else if trigger.poll_url.is_some() {
-                println!(
-                    "no secret: this trigger polls {}",
-                    trigger.poll_url.as_deref().unwrap_or("")
-                );
-            } else {
-                println!("{secret}");
-            }
-            Ok(())
-        }
-        TriggerAction::List { json } => {
-            for trigger in aerie_store::triggers::list(pool).await? {
-                if json {
-                    println!(
-                        "{}",
-                        json!({
-                            "id": trigger.id,
-                            "name": trigger.name,
-                            "enabled": trigger.enabled,
-                            "machine": trigger.machine_id,
-                            "argv": trigger.argv,
-                            "cwd": trigger.cwd,
-                            "container": trigger.container,
-                            "fired": trigger.fired,
-                            "last_fired_at": trigger.last_fired_at,
-                            "secret_version": trigger.secret_version,
-                            "per_minute": trigger.per_minute,
-                            "require_keys": trigger.require_keys,
-                            "filter": trigger.filter,
-                            "on_event": trigger.on_event,
-                            "poll_url": trigger.poll_url,
-                            "poll_every": trigger.poll_interval_secs,
-                            "poll_cursor": trigger.poll_cursor,
-                            "credential": trigger.has_credential,
-                        })
-                    );
-                } else {
-                    println!(
-                        "{}\t{}\t{}\tfired {}",
-                        trigger.name,
-                        if trigger.enabled { "on" } else { "off" },
-                        trigger.machine_id.as_deref().unwrap_or("any machine"),
-                        trigger.fired
-                    );
-                }
-            }
-            Ok(())
-        }
+        TriggerAction::Add(args) => trigger_add(data_dir, pool, &actor, args).await,
+        TriggerAction::List { json } => trigger_list(pool, json).await,
         TriggerAction::Secret { name } => {
             let trigger = aerie_store::triggers::get_by_name(pool, &name).await?;
             let master = open_master_key(data_dir)?;
@@ -11696,28 +12049,7 @@ async fn run_trigger(
             name,
             timestamp,
             body,
-        } => {
-            let trigger = aerie_store::triggers::get_by_name(pool, &name).await?;
-            let master = open_master_key(data_dir)?;
-            let secret =
-                aerie_store::triggers::secret(&master, &trigger.id, trigger.secret_version);
-            let bytes = if body == "-" {
-                use std::io::Read as _;
-                let mut buffer = Vec::new();
-                std::io::stdin()
-                    .read_to_end(&mut buffer)
-                    .map_err(|e| AerieError::Storage(format!("read the body: {e}")))?;
-                buffer
-            } else {
-                std::fs::read(&body)
-                    .map_err(|e| AerieError::Storage(format!("read {body}: {e}")))?
-            };
-            println!(
-                "sha256={}",
-                crate::hooks::sign(&secret, &timestamp.to_string(), &bytes)
-            );
-            Ok(())
-        }
+        } => trigger_sign(data_dir, pool, &name, timestamp, &body).await,
         TriggerAction::Credential {
             name,
             header,
@@ -11726,92 +12058,20 @@ async fn run_trigger(
             refresh_stdin,
             expires_in,
         } => {
-            if !stdin {
-                return Err(AerieError::Invalid(
-                    "give --stdin: a credential on the command line is in the process list"
-                        .to_owned(),
-                ));
-            }
-            use std::io::Read as _;
-            let mut input = String::new();
-            std::io::stdin()
-                .read_to_string(&mut input)
-                .map_err(|e| AerieError::Storage(format!("read the credential: {e}")))?;
-            // One pipe carries both secrets: the credential on the first line and, when
-            // a refresh is configured, the refresh token on the second. Neither is on
-            // the command line and neither is echoed.
-            let mut lines = input.lines().filter(|line| !line.trim().is_empty());
-            let value = lines.next().unwrap_or_default().trim().to_owned();
-            if value.is_empty() {
-                return Err(AerieError::Invalid(
-                    "the credential read from standard input is empty".to_owned(),
-                ));
-            }
-            let refresh_value = lines.next().unwrap_or_default().trim().to_owned();
-            if refresh_stdin && refresh_value.is_empty() {
-                return Err(AerieError::Invalid(
-                    "--refresh-stdin needs the refresh token on the second line".to_owned(),
-                ));
-            }
-            if refresh_url.is_some() && !refresh_stdin {
-                return Err(AerieError::Invalid(
-                    "--refresh-url needs --refresh-stdin: a refresh URL without a token \
-                     cannot renew anything"
-                        .to_owned(),
-                ));
-            }
-            if refresh_url.is_none() && refresh_stdin {
-                return Err(AerieError::Invalid(
-                    "--refresh-stdin needs --refresh-url".to_owned(),
-                ));
-            }
-            let master = open_master_key(data_dir)?;
-            let store = aerie_store::SecretStore::new(&master)?;
-            let sealed = store.seal(&value)?;
-            let trigger =
-                aerie_store::triggers::set_credential(pool, &name, &header, &sealed).await?;
-            let sealed_refresh = if refresh_stdin {
-                Some(store.seal(&refresh_value)?)
-            } else {
-                None
-            };
-            let expires_at = expires_in
-                .map(|seconds| aerie_core::now_unix() + seconds.clamp(1, 365 * 24 * 60 * 60));
-            let trigger = aerie_store::triggers::set_refresh(
+            trigger_credential(
+                data_dir,
                 pool,
-                &trigger.name,
-                refresh_url.as_deref(),
-                sealed_refresh.as_deref(),
-                expires_at,
+                &actor,
+                TriggerCredential {
+                    name,
+                    header,
+                    stdin,
+                    refresh_url,
+                    refresh_stdin,
+                    expires_in,
+                },
             )
-            .await?;
-            // The audit row records that a credential exists and which header carries
-            // it, never the value. A refresh is recorded as a flag, not as its parts.
-            append_audit(
-                pool,
-                Some(&actor),
-                trigger.machine_id.as_deref(),
-                "trigger.credential",
-                &json!({
-                    "trigger": trigger.name,
-                    "trigger_id": trigger.id,
-                    "header": header,
-                    "refresh": refresh_url.is_some(),
-                    "expires_at": expires_at,
-                }),
-            )
-            .await?;
-            println!(
-                "{} sends {} from a sealed credential{}",
-                trigger.name,
-                header,
-                if refresh_url.is_some() {
-                    ", and renews it from the refresh URL"
-                } else {
-                    ""
-                }
-            );
-            Ok(())
+            .await
         }
         TriggerAction::Rotate { name } => {
             let trigger = aerie_store::triggers::rotate(pool, &name).await?;
@@ -11901,6 +12161,272 @@ async fn run_trigger(
             Ok(())
         }
     }
+}
+
+async fn trigger_add(
+    data_dir: &std::path::Path,
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    args: Box<TriggerAdd>,
+) -> Result<()> {
+    let TriggerAdd {
+        name,
+        machine,
+        cwd,
+        container,
+        require_key,
+        filter,
+        on,
+        poll_url,
+        poll_every,
+        poll_cursor,
+        poll_header,
+        argv,
+    } = *args;
+    let require_keys = require_key;
+    if !std::path::Path::new(&cwd).is_absolute() {
+        return Err(AerieError::Invalid(format!(
+            "the working directory {cwd} is not absolute; a relative path would resolve \
+             against the directory the agent happens to run in"
+        )));
+    }
+    let trigger = aerie_store::triggers::create(
+        pool,
+        &aerie_store::triggers::NewTrigger {
+            name: &name,
+            machine_id: machine.as_deref(),
+            argv: &argv,
+            cwd: &cwd,
+            container: container.as_deref(),
+            require_keys: &require_keys,
+            filter: filter.as_deref(),
+            on_event: on.as_deref(),
+        },
+    )
+    .await?;
+    let trigger = match (poll_url.as_deref(), poll_every, poll_cursor.as_deref()) {
+        (Some(url), Some(every), Some(cursor_path)) => {
+            aerie_store::triggers::set_poll(
+                pool,
+                &name,
+                url,
+                every,
+                cursor_path,
+                &poll_header,
+                aerie_core::now_unix(),
+            )
+            .await?
+        }
+        (None, None, None) => trigger,
+        _ => {
+            return Err(AerieError::Invalid(
+                "a connector needs --poll-url, --poll-every, and --poll-cursor together".to_owned(),
+            ));
+        }
+    };
+    let master = open_master_key(data_dir)?;
+    let secret = aerie_store::triggers::secret(&master, &trigger.id, trigger.secret_version);
+    append_audit(
+        pool,
+        Some(actor),
+        trigger.machine_id.as_deref(),
+        "trigger.created",
+        &json!({"trigger": trigger.name, "trigger_id": trigger.id}),
+    )
+    .await?;
+    // The secret prints once and is never stored, so this is the only
+    // chance to keep it. An event trigger has no URL, so it has no secret.
+    println!("{}", trigger.name);
+    if trigger.on_event.is_some() {
+        println!(
+            "no secret: this trigger fires on {}",
+            trigger.on_event.as_deref().unwrap_or("")
+        );
+    } else if trigger.poll_url.is_some() {
+        println!(
+            "no secret: this trigger polls {}",
+            trigger.poll_url.as_deref().unwrap_or("")
+        );
+    } else {
+        println!("{secret}");
+    }
+    Ok(())
+}
+
+async fn trigger_list(pool: &sqlx::AnyPool, json: bool) -> Result<()> {
+    for trigger in aerie_store::triggers::list(pool).await? {
+        if json {
+            println!(
+                "{}",
+                json!({
+                    "id": trigger.id,
+                    "name": trigger.name,
+                    "enabled": trigger.enabled,
+                    "machine": trigger.machine_id,
+                    "argv": trigger.argv,
+                    "cwd": trigger.cwd,
+                    "container": trigger.container,
+                    "fired": trigger.fired,
+                    "last_fired_at": trigger.last_fired_at,
+                    "secret_version": trigger.secret_version,
+                    "per_minute": trigger.per_minute,
+                    "require_keys": trigger.require_keys,
+                    "filter": trigger.filter,
+                    "on_event": trigger.on_event,
+                    "poll_url": trigger.poll_url,
+                    "poll_every": trigger.poll_interval_secs,
+                    "poll_cursor": trigger.poll_cursor,
+                    "credential": trigger.has_credential,
+                })
+            );
+        } else {
+            println!(
+                "{}\t{}\t{}\tfired {}",
+                trigger.name,
+                if trigger.enabled { "on" } else { "off" },
+                trigger.machine_id.as_deref().unwrap_or("any machine"),
+                trigger.fired
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn trigger_sign(
+    data_dir: &std::path::Path,
+    pool: &sqlx::AnyPool,
+    name: &str,
+    timestamp: i64,
+    body: &str,
+) -> Result<()> {
+    let trigger = aerie_store::triggers::get_by_name(pool, name).await?;
+    let master = open_master_key(data_dir)?;
+    let secret = aerie_store::triggers::secret(&master, &trigger.id, trigger.secret_version);
+    let bytes = if body == "-" {
+        use std::io::Read as _;
+        let mut buffer = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut buffer)
+            .map_err(|e| AerieError::Storage(format!("read the body: {e}")))?;
+        buffer
+    } else {
+        std::fs::read(body).map_err(|e| AerieError::Storage(format!("read {body}: {e}")))?
+    };
+    println!(
+        "sha256={}",
+        crate::hooks::sign(&secret, &timestamp.to_string(), &bytes)
+    );
+    Ok(())
+}
+
+/// The fields of `trigger credential`, gathered so the arm passes one value.
+struct TriggerCredential {
+    name: String,
+    header: String,
+    stdin: bool,
+    refresh_url: Option<String>,
+    refresh_stdin: bool,
+    expires_in: Option<i64>,
+}
+
+async fn trigger_credential(
+    data_dir: &std::path::Path,
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    credential: TriggerCredential,
+) -> Result<()> {
+    let TriggerCredential {
+        name,
+        header,
+        stdin,
+        refresh_url,
+        refresh_stdin,
+        expires_in,
+    } = credential;
+    if !stdin {
+        return Err(AerieError::Invalid(
+            "give --stdin: a credential on the command line is in the process list".to_owned(),
+        ));
+    }
+    use std::io::Read as _;
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|e| AerieError::Storage(format!("read the credential: {e}")))?;
+    // One pipe carries both secrets: the credential on the first line and, when
+    // a refresh is configured, the refresh token on the second. Neither is on
+    // the command line and neither is echoed.
+    let mut lines = input.lines().filter(|line| !line.trim().is_empty());
+    let value = lines.next().unwrap_or_default().trim().to_owned();
+    if value.is_empty() {
+        return Err(AerieError::Invalid(
+            "the credential read from standard input is empty".to_owned(),
+        ));
+    }
+    let refresh_value = lines.next().unwrap_or_default().trim().to_owned();
+    if refresh_stdin && refresh_value.is_empty() {
+        return Err(AerieError::Invalid(
+            "--refresh-stdin needs the refresh token on the second line".to_owned(),
+        ));
+    }
+    if refresh_url.is_some() && !refresh_stdin {
+        return Err(AerieError::Invalid(
+            "--refresh-url needs --refresh-stdin: a refresh URL without a token \
+             cannot renew anything"
+                .to_owned(),
+        ));
+    }
+    if refresh_url.is_none() && refresh_stdin {
+        return Err(AerieError::Invalid(
+            "--refresh-stdin needs --refresh-url".to_owned(),
+        ));
+    }
+    let master = open_master_key(data_dir)?;
+    let store = aerie_store::SecretStore::new(&master)?;
+    let sealed = store.seal(&value)?;
+    let trigger = aerie_store::triggers::set_credential(pool, &name, &header, &sealed).await?;
+    let sealed_refresh = if refresh_stdin {
+        Some(store.seal(&refresh_value)?)
+    } else {
+        None
+    };
+    let expires_at =
+        expires_in.map(|seconds| aerie_core::now_unix() + seconds.clamp(1, 365 * 24 * 60 * 60));
+    let trigger = aerie_store::triggers::set_refresh(
+        pool,
+        &trigger.name,
+        refresh_url.as_deref(),
+        sealed_refresh.as_deref(),
+        expires_at,
+    )
+    .await?;
+    // The audit row records that a credential exists and which header carries
+    // it, never the value. A refresh is recorded as a flag, not as its parts.
+    append_audit(
+        pool,
+        Some(actor),
+        trigger.machine_id.as_deref(),
+        "trigger.credential",
+        &json!({
+            "trigger": trigger.name,
+            "trigger_id": trigger.id,
+            "header": header,
+            "refresh": refresh_url.is_some(),
+            "expires_at": expires_at,
+        }),
+    )
+    .await?;
+    println!(
+        "{} sends {} from a sealed credential{}",
+        trigger.name,
+        header,
+        if refresh_url.is_some() {
+            ", and renews it from the refresh URL"
+        } else {
+            ""
+        }
+    );
+    Ok(())
 }
 
 /// A value the store ignores, for the actions that do not move the window.
@@ -12296,327 +12822,13 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
 /// the assistant's own loop.
 /// Runs one connector action.
 async fn run_connector(pool: &sqlx::AnyPool, action: ConnectorAction) -> Result<()> {
-    // NOSONAR: S3776 the CLI action table keeps preset, adapter, and connector dispatch in one command surface
     match action {
-        ConnectorAction::Add(args) => {
-            let ConnectorAdd {
-                name,
-                preset,
-                scope_kind,
-                scope_id,
-                host,
-                port,
-                path_prefixes,
-                template,
-                schema,
-                credential,
-                write_credential,
-                allow_private,
-                allow_delete,
-                rate_limit,
-                rate_window,
-            } = *args;
-            // A schema with a typo is a sentence here, not a failed request later.
-            crate::connector::validate_schema(&schema)?;
-            let built_in = match preset.as_deref().map(str::trim) {
-                Some(id) if !id.is_empty() => {
-                    Some(aerie_store::connectors::preset(id).ok_or_else(|| {
-                        AerieError::Invalid(format!(
-                            "{id:?} is not a connector preset; list them with `connector presets`"
-                        ))
-                    })?)
-                }
-                _ => None,
-            };
-            let name = match name {
-                Some(name) if !name.trim().is_empty() => name,
-                _ => built_in.map(|preset| preset.id.to_owned()).ok_or_else(|| {
-                    AerieError::Invalid(
-                        "connector add needs a name, or `--preset` to take the preset's name"
-                            .to_owned(),
-                    )
-                })?,
-            };
-            let scope_kind = match scope_kind {
-                Some(scope_kind) if !scope_kind.trim().is_empty() => scope_kind,
-                _ => built_in
-                    .map(|preset| preset.scope_kind.to_owned())
-                    .unwrap_or_else(|| "project".to_owned()),
-            };
-            let host = match host {
-                Some(host) if !host.trim().is_empty() => host,
-                _ => built_in
-                    .map(|preset| preset.host.to_owned())
-                    .ok_or_else(|| {
-                        AerieError::Invalid(
-                            "connector add needs `--host`, or a `--preset` that fills it"
-                                .to_owned(),
-                        )
-                    })?,
-            };
-            let port = match port {
-                Some(port) if port > 0 => port,
-                _ => built_in.map(|preset| preset.port).ok_or_else(|| {
-                    AerieError::Invalid(
-                        "connector add needs `--port`, or a `--preset` that fills it".to_owned(),
-                    )
-                })?,
-            };
-            let path_prefixes = if path_prefixes.is_empty() {
-                built_in
-                    .map(|preset| {
-                        preset
-                            .path_prefixes
-                            .iter()
-                            .map(|prefix| (*prefix).to_owned())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            } else {
-                path_prefixes
-            };
-            let operation_rows: Vec<(String, String, String, String)> = built_in
-                .map(|preset| {
-                    preset
-                        .operations
-                        .iter()
-                        .map(|operation| {
-                            (
-                                operation.name.to_owned(),
-                                operation.op.to_owned(),
-                                operation.method.to_owned(),
-                                operation.template.to_owned(),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let operations: Vec<aerie_store::connectors::NewOperation<'_>> = operation_rows
-                .iter()
-                .map(
-                    |(name, op, method, template)| aerie_store::connectors::NewOperation {
-                        name,
-                        op,
-                        method,
-                        template,
-                    },
-                )
-                .collect();
-            let template = match template {
-                Some(template) if !template.trim().is_empty() => template,
-                _ => operation_rows
-                    .first()
-                    .map(|(_, _, _, template)| template.clone())
-                    .ok_or_else(|| {
-                        AerieError::Invalid(
-                            "connector add needs `--template`, or a `--preset` that fills one"
-                                .to_owned(),
-                        )
-                    })?,
-            };
-            let prefixes = path_prefixes.join("\n");
-            let connector = aerie_store::connectors::add(
-                pool,
-                &aerie_store::connectors::NewConnector {
-                    name: &name,
-                    scope_kind: &scope_kind,
-                    scope_id: &scope_id,
-                    host: &host,
-                    port,
-                    path_prefixes: &prefixes,
-                    request_template: &template,
-                    operations: &operations,
-                    response_schema: &schema,
-                    credential: &credential,
-                    write_credential: &write_credential,
-                    allow_private,
-                    allow_delete,
-                    rate_limit,
-                    rate_window,
-                    created_by: None,
-                },
-            )
-            .await?;
-            append_audit(
-                pool,
-                None,
-                None,
-                "connector.added",
-                &json!({
-                    "connector": connector.name,
-                    "connector_id": connector.id,
-                    "preset": preset,
-                    "scope_kind": connector.scope_kind,
-                    "scope_id": connector.scope_id,
-                    "host": connector.host,
-                    "port": connector.port,
-                    "operations": connector.operations.iter().map(|operation| operation.name.as_str()).collect::<Vec<_>>(),
-                }),
-            )
-            .await?;
-            println!(
-                "{}\t{}\t{}:{}\t{}\t{} operations",
-                connector.name,
-                connector.scope_id,
-                connector.host,
-                connector.port,
-                connector.kind,
-                connector.operations.len()
-            );
-            Ok(())
-        }
-        ConnectorAction::Presets { json } => {
-            for preset in aerie_store::connectors::PRESETS {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&crate::connectors::preset_json(preset)).map_err(
-                            |error| AerieError::Internal(format!(
-                                "render the connector preset: {error}"
-                            ))
-                        )?
-                    );
-                } else {
-                    println!(
-                        "{}\t{}\t{}:{}\t{}\t{}\t{}",
-                        preset.id,
-                        preset.scope_kind,
-                        preset.host,
-                        preset.port,
-                        preset.path_prefixes.join(","),
-                        preset
-                            .operations
-                            .iter()
-                            .map(|operation| operation.name)
-                            .collect::<Vec<_>>()
-                            .join(","),
-                        preset.summary
-                    );
-                }
-            }
-            Ok(())
-        }
-        ConnectorAction::InstallAdapter(args) => {
-            let text = std::fs::read_to_string(&args.manifest).map_err(|error| {
-                AerieError::Config(format!("cannot read {}: {error}", args.manifest.display()))
-            })?;
-            let keys = crate::packs::Keyring::new(&args.keys)?;
-            let options = crate::connector_adapters::InstallOptions {
-                scope_id: &args.scope_id,
-                scope_kind: args.scope_kind.as_deref(),
-                credential: &args.credential,
-                write_credential: &args.write_credential,
-                allow_private: args.allow_private,
-                allow_delete: args.allow_delete,
-                rate_limit: args.rate_limit,
-                rate_window: args.rate_window,
-            };
-            let row = crate::connector_adapters::install_file(
-                pool,
-                &text,
-                &keys,
-                &options,
-                args.sha256.as_deref(),
-            )
-            .await?;
-            append_audit(
-                pool,
-                None,
-                None,
-                "connector.adapter_installed",
-                &json!({
-                    "adapter": row.adapter_id,
-                    "version": row.version,
-                    "publisher": row.publisher,
-                    "connector": row.connector_name,
-                    "sha256": row.sha256,
-                    "key_id": row.key_id,
-                }),
-            )
-            .await?;
-            println!(
-                "{}\t{}\t{}\t{}\t{}",
-                row.adapter_id, row.version, row.publisher, row.connector_name, row.sha256
-            );
-            Ok(())
-        }
-        ConnectorAction::Adapters { json } => {
-            for row in crate::connector_adapters::list(pool).await? {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&json!({
-                            "adapter": row.adapter_id,
-                            "version": row.version,
-                            "publisher": row.publisher,
-                            "connector": row.connector_name,
-                            "sha256": row.sha256,
-                            "key_id": row.key_id,
-                            "installed_at": row.installed_at,
-                        }))
-                        .map_err(|error| AerieError::Internal(
-                            format!("render the adapter: {error}")
-                        ))?
-                    );
-                } else {
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}",
-                        row.adapter_id, row.version, row.publisher, row.connector_name, row.sha256
-                    );
-                }
-            }
-            Ok(())
-        }
-        ConnectorAction::RemoveAdapter { id } => {
-            if !crate::connector_adapters::remove(pool, &id).await? {
-                return Err(AerieError::NotFound(format!("the installed adapter {id}")));
-            }
-            append_audit(
-                pool,
-                None,
-                None,
-                "connector.adapter_removed",
-                &json!({"adapter": id}),
-            )
-            .await?;
-            println!("removed\t{id}");
-            Ok(())
-        }
-        ConnectorAction::List { json } => {
-            for connector in aerie_store::connectors::list(pool).await? {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&crate::connectors::connector_json(&connector))
-                            .map_err(|e| AerieError::Internal(format!(
-                                "render the connector: {e}"
-                            )))?
-                    );
-                } else {
-                    println!(
-                        "{}\t{}\t{}:{}\t{}\tdisabled: {}",
-                        connector.name,
-                        connector.scope_id,
-                        connector.host,
-                        connector.port,
-                        connector.kind,
-                        if connector.enabled { "no" } else { "yes" }
-                    );
-                }
-            }
-            for denied in aerie_store::connectors::denies(pool).await? {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&crate::connectors::deny_json(&denied))
-                            .map_err(|e| AerieError::Internal(format!("render the deny: {e}")))?
-                    );
-                } else {
-                    println!("denied\t{}\t{}	{}", denied.kind, denied.value, denied.note);
-                }
-            }
-            Ok(())
-        }
+        ConnectorAction::Add(args) => connector_add(pool, args).await,
+        ConnectorAction::Presets { json } => connector_presets(json),
+        ConnectorAction::InstallAdapter(args) => connector_install_adapter(pool, args).await,
+        ConnectorAction::Adapters { json } => connector_adapters(pool, json).await,
+        ConnectorAction::RemoveAdapter { id } => connector_remove_adapter(pool, &id).await,
+        ConnectorAction::List { json } => connector_list(pool, json).await,
         ConnectorAction::Assign {
             connector,
             bot,
@@ -12651,6 +12863,325 @@ async fn run_connector(pool: &sqlx::AnyPool, action: ConnectorAction) -> Result<
             Ok(())
         }
     }
+}
+
+async fn connector_add(pool: &sqlx::AnyPool, args: Box<ConnectorAdd>) -> Result<()> {
+    let ConnectorAdd {
+        name,
+        preset,
+        scope_kind,
+        scope_id,
+        host,
+        port,
+        path_prefixes,
+        template,
+        schema,
+        credential,
+        write_credential,
+        allow_private,
+        allow_delete,
+        rate_limit,
+        rate_window,
+    } = *args;
+    // A schema with a typo is a sentence here, not a failed request later.
+    crate::connector::validate_schema(&schema)?;
+    let built_in = match preset.as_deref().map(str::trim) {
+        Some(id) if !id.is_empty() => {
+            Some(aerie_store::connectors::preset(id).ok_or_else(|| {
+                AerieError::Invalid(format!(
+                    "{id:?} is not a connector preset; list them with `connector presets`"
+                ))
+            })?)
+        }
+        _ => None,
+    };
+    let name = match name {
+        Some(name) if !name.trim().is_empty() => name,
+        _ => built_in.map(|preset| preset.id.to_owned()).ok_or_else(|| {
+            AerieError::Invalid(
+                "connector add needs a name, or `--preset` to take the preset's name".to_owned(),
+            )
+        })?,
+    };
+    let scope_kind = match scope_kind {
+        Some(scope_kind) if !scope_kind.trim().is_empty() => scope_kind,
+        _ => built_in
+            .map(|preset| preset.scope_kind.to_owned())
+            .unwrap_or_else(|| "project".to_owned()),
+    };
+    let host = match host {
+        Some(host) if !host.trim().is_empty() => host,
+        _ => built_in
+            .map(|preset| preset.host.to_owned())
+            .ok_or_else(|| {
+                AerieError::Invalid(
+                    "connector add needs `--host`, or a `--preset` that fills it".to_owned(),
+                )
+            })?,
+    };
+    let port = match port {
+        Some(port) if port > 0 => port,
+        _ => built_in.map(|preset| preset.port).ok_or_else(|| {
+            AerieError::Invalid(
+                "connector add needs `--port`, or a `--preset` that fills it".to_owned(),
+            )
+        })?,
+    };
+    let path_prefixes = if path_prefixes.is_empty() {
+        built_in
+            .map(|preset| {
+                preset
+                    .path_prefixes
+                    .iter()
+                    .map(|prefix| (*prefix).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        path_prefixes
+    };
+    let operation_rows: Vec<(String, String, String, String)> = built_in
+        .map(|preset| {
+            preset
+                .operations
+                .iter()
+                .map(|operation| {
+                    (
+                        operation.name.to_owned(),
+                        operation.op.to_owned(),
+                        operation.method.to_owned(),
+                        operation.template.to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let operations: Vec<aerie_store::connectors::NewOperation<'_>> = operation_rows
+        .iter()
+        .map(
+            |(name, op, method, template)| aerie_store::connectors::NewOperation {
+                name,
+                op,
+                method,
+                template,
+            },
+        )
+        .collect();
+    let template = match template {
+        Some(template) if !template.trim().is_empty() => template,
+        _ => operation_rows
+            .first()
+            .map(|(_, _, _, template)| template.clone())
+            .ok_or_else(|| {
+                AerieError::Invalid(
+                    "connector add needs `--template`, or a `--preset` that fills one".to_owned(),
+                )
+            })?,
+    };
+    let prefixes = path_prefixes.join("\n");
+    let connector = aerie_store::connectors::add(
+        pool,
+        &aerie_store::connectors::NewConnector {
+            name: &name,
+            scope_kind: &scope_kind,
+            scope_id: &scope_id,
+            host: &host,
+            port,
+            path_prefixes: &prefixes,
+            request_template: &template,
+            operations: &operations,
+            response_schema: &schema,
+            credential: &credential,
+            write_credential: &write_credential,
+            allow_private,
+            allow_delete,
+            rate_limit,
+            rate_window,
+            created_by: None,
+        },
+    )
+    .await?;
+    append_audit(
+        pool,
+        None,
+        None,
+        "connector.added",
+        &json!({
+            "connector": connector.name,
+            "connector_id": connector.id,
+            "preset": preset,
+            "scope_kind": connector.scope_kind,
+            "scope_id": connector.scope_id,
+            "host": connector.host,
+            "port": connector.port,
+            "operations": connector.operations.iter().map(|operation| operation.name.as_str()).collect::<Vec<_>>(),
+        }),
+    )
+    .await?;
+    println!(
+        "{}\t{}\t{}:{}\t{}\t{} operations",
+        connector.name,
+        connector.scope_id,
+        connector.host,
+        connector.port,
+        connector.kind,
+        connector.operations.len()
+    );
+    Ok(())
+}
+
+fn connector_presets(json: bool) -> Result<()> {
+    for preset in aerie_store::connectors::PRESETS {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&crate::connectors::preset_json(preset)).map_err(
+                    |error| AerieError::Internal(format!("render the connector preset: {error}"))
+                )?
+            );
+        } else {
+            println!(
+                "{}\t{}\t{}:{}\t{}\t{}\t{}",
+                preset.id,
+                preset.scope_kind,
+                preset.host,
+                preset.port,
+                preset.path_prefixes.join(","),
+                preset
+                    .operations
+                    .iter()
+                    .map(|operation| operation.name)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                preset.summary
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn connector_install_adapter(
+    pool: &sqlx::AnyPool,
+    args: Box<ConnectorInstallAdapter>,
+) -> Result<()> {
+    let text = std::fs::read_to_string(&args.manifest).map_err(|error| {
+        AerieError::Config(format!("cannot read {}: {error}", args.manifest.display()))
+    })?;
+    let keys = crate::packs::Keyring::new(&args.keys)?;
+    let options = crate::connector_adapters::InstallOptions {
+        scope_id: &args.scope_id,
+        scope_kind: args.scope_kind.as_deref(),
+        credential: &args.credential,
+        write_credential: &args.write_credential,
+        allow_private: args.allow_private,
+        allow_delete: args.allow_delete,
+        rate_limit: args.rate_limit,
+        rate_window: args.rate_window,
+    };
+    let row = crate::connector_adapters::install_file(
+        pool,
+        &text,
+        &keys,
+        &options,
+        args.sha256.as_deref(),
+    )
+    .await?;
+    append_audit(
+        pool,
+        None,
+        None,
+        "connector.adapter_installed",
+        &json!({
+            "adapter": row.adapter_id,
+            "version": row.version,
+            "publisher": row.publisher,
+            "connector": row.connector_name,
+            "sha256": row.sha256,
+            "key_id": row.key_id,
+        }),
+    )
+    .await?;
+    println!(
+        "{}\t{}\t{}\t{}\t{}",
+        row.adapter_id, row.version, row.publisher, row.connector_name, row.sha256
+    );
+    Ok(())
+}
+
+async fn connector_adapters(pool: &sqlx::AnyPool, json: bool) -> Result<()> {
+    for row in crate::connector_adapters::list(pool).await? {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "adapter": row.adapter_id,
+                    "version": row.version,
+                    "publisher": row.publisher,
+                    "connector": row.connector_name,
+                    "sha256": row.sha256,
+                    "key_id": row.key_id,
+                    "installed_at": row.installed_at,
+                }))
+                .map_err(|error| AerieError::Internal(format!("render the adapter: {error}")))?
+            );
+        } else {
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                row.adapter_id, row.version, row.publisher, row.connector_name, row.sha256
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn connector_remove_adapter(pool: &sqlx::AnyPool, id: &str) -> Result<()> {
+    if !crate::connector_adapters::remove(pool, id).await? {
+        return Err(AerieError::NotFound(format!("the installed adapter {id}")));
+    }
+    append_audit(
+        pool,
+        None,
+        None,
+        "connector.adapter_removed",
+        &json!({"adapter": id}),
+    )
+    .await?;
+    println!("removed\t{id}");
+    Ok(())
+}
+
+async fn connector_list(pool: &sqlx::AnyPool, json: bool) -> Result<()> {
+    for connector in aerie_store::connectors::list(pool).await? {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&crate::connectors::connector_json(&connector))
+                    .map_err(|e| AerieError::Internal(format!("render the connector: {e}")))?
+            );
+        } else {
+            println!(
+                "{}\t{}\t{}:{}\t{}\tdisabled: {}",
+                connector.name,
+                connector.scope_id,
+                connector.host,
+                connector.port,
+                connector.kind,
+                if connector.enabled { "no" } else { "yes" }
+            );
+        }
+    }
+    for denied in aerie_store::connectors::denies(pool).await? {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&crate::connectors::deny_json(&denied))
+                    .map_err(|e| AerieError::Internal(format!("render the deny: {e}")))?
+            );
+        } else {
+            println!("denied\t{}\t{}	{}", denied.kind, denied.value, denied.note);
+        }
+    }
+    Ok(())
 }
 
 /// Runs one handoff action.
@@ -13620,47 +14151,19 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             reviewer_model,
             due_at,
         } => {
-            let process = aerie_store::reviews::process_of(pool, &project).await?;
-            let id = match (member, auto) {
-                (Some(member), None) => {
-                    let member = resolve_member(pool, &process, &member).await?;
-                    aerie_store::reviews::assign(
-                        pool,
-                        &process.id,
-                        &job,
-                        &member,
-                        &role,
-                        &reviewer_model,
-                        due_at,
-                    )
-                    .await?
-                }
-                (None, Some(name)) => {
-                    let strategy =
-                        aerie_store::reviews::Strategy::parse(&name).ok_or_else(|| {
-                            AerieError::Invalid(format!(
-                                "{name:?} is not a strategy; use round-robin or least-loaded"
-                            ))
-                        })?;
-                    aerie_store::reviews::assign_auto(
-                        pool,
-                        &process.id,
-                        &job,
-                        &role,
-                        &reviewer_model,
-                        strategy,
-                        due_at,
-                    )
-                    .await?
-                }
-                _ => {
-                    return Err(AerieError::Invalid(
-                        "name a member or ask for a strategy with --auto, not both".to_owned(),
-                    ));
-                }
-            };
-            println!("{id} {job} {role}");
-            Ok(())
+            review_assign(
+                pool,
+                ReviewAssign {
+                    project,
+                    job,
+                    member,
+                    role,
+                    auto,
+                    reviewer_model,
+                    due_at,
+                },
+            )
+            .await
         }
         ReviewAction::Decide {
             assignment,
@@ -13681,107 +14184,9 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             key,
             model,
             remove,
-        } => {
-            if remove {
-                let gone = aerie_store::reviewer_bindings::unbind(pool, &member).await?;
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "reviewer.unbound",
-                    &json!({"member": member, "removed": gone}),
-                )
-                .await?;
-                println!("{member}\t{}", if gone { "unbound" } else { "no binding" });
-                return Ok(());
-            }
-            let binding =
-                aerie_store::reviewer_bindings::bind(pool, &member, &key, &model, Some(actor))
-                    .await?;
-            append_audit(
-                pool,
-                Some(actor),
-                None,
-                "reviewer.bound",
-                &json!({
-                    "member": binding.member_id,
-                    "key": binding.key_id,
-                    "model": binding.model,
-                }),
-            )
-            .await?;
-            println!(
-                "{}\t{}\t{}",
-                binding.member_id, binding.key_id, binding.model
-            );
-            Ok(())
-        }
+        } => review_reviewer(pool, actor, member, key, model, remove).await,
         ReviewAction::Holdout { project, reviewer } => {
-            let project_id = match project.as_deref() {
-                Some(name) => Some(aerie_store::projects::get(pool, name).await?.id),
-                None => None,
-            };
-            let record = if reviewer {
-                let config = provider_config_or_none()?.ok_or_else(|| {
-                    AerieError::Config(
-                        "a reviewer holdout needs a model provider: set AERIE_BASE_URL, \
-                         AERIE_MODEL, and a key, or set one up with /setup"
-                            .to_owned(),
-                    )
-                })?;
-                let broker = crate::broker::Broker::new();
-                let context = crate::provider::Context {
-                    broker: &broker,
-                    key: crate::broker::InstanceKey::new("holdout", "reviewer"),
-                    pace: crate::broker::Pace::default(),
-                    config,
-                    gate: None,
-                };
-                crate::holdout::run_reviewer(pool, &context, project_id.as_deref(), Some(actor))
-                    .await?
-            } else {
-                crate::holdout::run(pool, project_id.as_deref(), Some(actor)).await?
-            };
-            for line in &record.detail {
-                println!("{line}");
-            }
-            append_audit(
-                pool,
-                Some(actor),
-                None,
-                "review.holdout",
-                &json!({
-                    "project": project_id,
-                    "run": record.run.id,
-                    "cases": record.run.cases,
-                    "caught": record.run.caught,
-                    "missed": record.run.missed,
-                    "verdict": record.run.verdict.as_str(),
-                    "kind": record.run.kind.as_str(),
-                }),
-            )
-            .await?;
-            println!(
-                "{} of {} planted {} caught: {}",
-                record.run.caught,
-                record.run.cases,
-                if record.run.kind == aerie_store::holdout::Kind::Reviewer {
-                    "changes"
-                } else {
-                    "defects"
-                },
-                record.run.verdict.as_str()
-            );
-            if record.run.verdict == aerie_store::holdout::Verdict::Failed {
-                // A failed holdout is an exit code and not a sentence: a script that
-                // runs this before a release has to stop.
-                return Err(AerieError::PolicyDenied(format!(
-                    "the holdout missed {} planted defect(s): {}",
-                    record.run.missed.len(),
-                    record.run.missed.join(", ")
-                )));
-            }
-            Ok(())
+            review_holdout(pool, actor, project, reviewer).await
         }
         ReviewAction::Overdue { json } => {
             for late in aerie_store::reviews::overdue(pool, aerie_core::now_unix()).await? {
@@ -13855,6 +14260,174 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             Ok(())
         }
     }
+}
+
+/// The fields of `review assign`, gathered so the arm passes one value.
+struct ReviewAssign {
+    project: String,
+    job: String,
+    member: Option<String>,
+    role: String,
+    auto: Option<String>,
+    reviewer_model: String,
+    due_at: Option<i64>,
+}
+
+async fn review_assign(pool: &sqlx::AnyPool, assign: ReviewAssign) -> Result<()> {
+    let process = aerie_store::reviews::process_of(pool, &assign.project).await?;
+    let id = match (assign.member, assign.auto) {
+        (Some(member), None) => {
+            let member = resolve_member(pool, &process, &member).await?;
+            aerie_store::reviews::assign(
+                pool,
+                &process.id,
+                &assign.job,
+                &member,
+                &assign.role,
+                &assign.reviewer_model,
+                assign.due_at,
+            )
+            .await?
+        }
+        (None, Some(name)) => {
+            let strategy = aerie_store::reviews::Strategy::parse(&name).ok_or_else(|| {
+                AerieError::Invalid(format!(
+                    "{name:?} is not a strategy; use round-robin or least-loaded"
+                ))
+            })?;
+            aerie_store::reviews::assign_auto(
+                pool,
+                &process.id,
+                &assign.job,
+                &assign.role,
+                &assign.reviewer_model,
+                strategy,
+                assign.due_at,
+            )
+            .await?
+        }
+        _ => {
+            return Err(AerieError::Invalid(
+                "name a member or ask for a strategy with --auto, not both".to_owned(),
+            ));
+        }
+    };
+    println!("{} {} {}", id, assign.job, assign.role);
+    Ok(())
+}
+
+async fn review_reviewer(
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    member: String,
+    key: String,
+    model: String,
+    remove: bool,
+) -> Result<()> {
+    if remove {
+        let gone = aerie_store::reviewer_bindings::unbind(pool, &member).await?;
+        append_audit(
+            pool,
+            Some(actor),
+            None,
+            "reviewer.unbound",
+            &json!({"member": member, "removed": gone}),
+        )
+        .await?;
+        println!("{member}\t{}", if gone { "unbound" } else { "no binding" });
+        return Ok(());
+    }
+    let binding =
+        aerie_store::reviewer_bindings::bind(pool, &member, &key, &model, Some(actor)).await?;
+    append_audit(
+        pool,
+        Some(actor),
+        None,
+        "reviewer.bound",
+        &json!({
+            "member": binding.member_id,
+            "key": binding.key_id,
+            "model": binding.model,
+        }),
+    )
+    .await?;
+    println!(
+        "{}\t{}\t{}",
+        binding.member_id, binding.key_id, binding.model
+    );
+    Ok(())
+}
+
+async fn review_holdout(
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    project: Option<String>,
+    reviewer: bool,
+) -> Result<()> {
+    let project_id = match project.as_deref() {
+        Some(name) => Some(aerie_store::projects::get(pool, name).await?.id),
+        None => None,
+    };
+    let record = if reviewer {
+        let config = provider_config_or_none()?.ok_or_else(|| {
+            AerieError::Config(
+                "a reviewer holdout needs a model provider: set AERIE_BASE_URL, AERIE_MODEL, \
+                 and a key, or set one up with /setup"
+                    .to_owned(),
+            )
+        })?;
+        let broker = crate::broker::Broker::new();
+        let context = crate::provider::Context {
+            broker: &broker,
+            key: crate::broker::InstanceKey::new("holdout", "reviewer"),
+            pace: crate::broker::Pace::default(),
+            config,
+            gate: None,
+        };
+        crate::holdout::run_reviewer(pool, &context, project_id.as_deref(), Some(actor)).await?
+    } else {
+        crate::holdout::run(pool, project_id.as_deref(), Some(actor)).await?
+    };
+    for line in &record.detail {
+        println!("{line}");
+    }
+    append_audit(
+        pool,
+        Some(actor),
+        None,
+        "review.holdout",
+        &json!({
+            "project": project_id,
+            "run": record.run.id,
+            "cases": record.run.cases,
+            "caught": record.run.caught,
+            "missed": record.run.missed,
+            "verdict": record.run.verdict.as_str(),
+            "kind": record.run.kind.as_str(),
+        }),
+    )
+    .await?;
+    println!(
+        "{} of {} planted {} caught: {}",
+        record.run.caught,
+        record.run.cases,
+        if record.run.kind == aerie_store::holdout::Kind::Reviewer {
+            "changes"
+        } else {
+            "defects"
+        },
+        record.run.verdict.as_str()
+    );
+    if record.run.verdict == aerie_store::holdout::Verdict::Failed {
+        // A failed holdout is an exit code and not a sentence: a script that
+        // runs this before a release has to stop.
+        return Err(AerieError::PolicyDenied(format!(
+            "the holdout missed {} planted defect(s): {}",
+            record.run.missed.len(),
+            record.run.missed.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// Resolves a member identifier, or an account name, to a membership of the
@@ -14286,29 +14859,7 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
             println!("{}\t{}", project.name, project.id);
             Ok(())
         }
-        ProjectAction::List => {
-            let day = utc_day(aerie_core::now_unix());
-            for project in aerie_store::projects::list(pool).await? {
-                let spend = aerie_store::projects::spend_on(pool, &project.id, &day).await?;
-                println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}/{}",
-                    project.name,
-                    project.id,
-                    project.repository.as_deref().unwrap_or("-"),
-                    project
-                        .daily_call_budget
-                        .map(|value| value.to_string())
-                        .unwrap_or_else(|| "-".to_owned()),
-                    project
-                        .daily_token_budget
-                        .map(|value| value.to_string())
-                        .unwrap_or_else(|| "-".to_owned()),
-                    spend.calls,
-                    spend.tokens
-                );
-            }
-            Ok(())
-        }
+        ProjectAction::List => project_list(pool).await,
         ProjectAction::Set {
             name,
             repository,
@@ -14316,172 +14867,18 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
             tokens_per_day,
             categories,
         } => {
-            if repository.is_none()
-                && calls_per_day.is_none()
-                && tokens_per_day.is_none()
-                && categories.is_empty()
-            {
-                return Err(AerieError::Invalid(
-                    "give --repository, --calls-per-day, --tokens-per-day, or --category; a field \
-                     left out is cleared"
-                        .to_owned(),
-                ));
-            }
-            aerie_store::projects::set_scope(
+            project_set(
                 pool,
-                &name,
-                repository.as_deref(),
+                name,
+                repository,
                 calls_per_day,
                 tokens_per_day,
+                categories,
             )
-            .await?;
-            let project = aerie_store::projects::set_categories(pool, &name, &categories).await?;
-            append_audit(
-                pool,
-                local_actor(),
-                None,
-                "project.scoped",
-                &json!({
-                    "project": project.name,
-                    "project_id": project.id,
-                    "repository": project.repository,
-                    "daily_call_budget": project.daily_call_budget,
-                    "daily_token_budget": project.daily_token_budget,
-                }),
-            )
-            .await?;
-            println!(
-                "{}\t{}\t{}\t{}\t{}",
-                project.name,
-                project.repository.as_deref().unwrap_or("-"),
-                project
-                    .daily_call_budget
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "-".to_owned()),
-                project
-                    .daily_token_budget
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "-".to_owned()),
-                criteria_count(pool, &project.name).await.unwrap_or(0)
-            );
-            Ok(())
+            .await
         }
-        ProjectAction::Fit { action } => match action {
-            ProjectFitAction::Check { project, category } => {
-                let fit = aerie_store::project_fit::evaluate(pool, &project, &category).await?;
-                println!(
-                    "{}\t{}\t{}",
-                    if fit.clear { "clear" } else { "mismatch" },
-                    project,
-                    fit.reason
-                );
-                for alternative in fit.alternatives {
-                    println!("switch\t{alternative}");
-                }
-                Ok(())
-            }
-            ProjectFitAction::Allow {
-                project,
-                category,
-                reason,
-            } => {
-                aerie_store::project_fit::remember(
-                    pool,
-                    &project,
-                    &category,
-                    aerie_store::project_fit::Preference::Allow,
-                    &reason,
-                    local_actor(),
-                )
-                .await?;
-                println!("{category} is allowed in {project}");
-                Ok(())
-            }
-            ProjectFitAction::Deny {
-                project,
-                category,
-                reason,
-            } => {
-                aerie_store::project_fit::remember(
-                    pool,
-                    &project,
-                    &category,
-                    aerie_store::project_fit::Preference::Deny,
-                    &reason,
-                    local_actor(),
-                )
-                .await?;
-                println!("{category} is denied in {project}");
-                Ok(())
-            }
-            ProjectFitAction::Forget { project, category } => {
-                if aerie_store::project_fit::forget(pool, &project, &category).await? {
-                    println!("the answer for {category} in {project} is forgotten");
-                } else {
-                    println!("no answer was stored for {category} in {project}");
-                }
-                Ok(())
-            }
-            ProjectFitAction::Preferences => {
-                let answers = aerie_store::project_fit::preferences(pool).await?;
-                if answers.is_empty() {
-                    println!("no answer is stored");
-                }
-                for (project, category, preference) in answers {
-                    println!("{project}\t{category}\t{}", preference.as_str());
-                }
-                Ok(())
-            }
-            ProjectFitAction::Decisions { project } => {
-                let decisions =
-                    aerie_store::project_fit::decisions(pool, project.as_deref()).await?;
-                if decisions.is_empty() {
-                    println!("no decision is recorded");
-                }
-                for decision in decisions {
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}\t{}",
-                        decision.decided_at,
-                        decision.project,
-                        decision.category,
-                        decision.signal.as_str(),
-                        decision.verdict,
-                        decision.action
-                    );
-                }
-                Ok(())
-            }
-        },
-        ProjectAction::Show { name } => {
-            let project = aerie_store::projects::get(pool, &name).await?;
-            let day = utc_day(aerie_core::now_unix());
-            let spend = aerie_store::projects::spend_on(pool, &project.id, &day).await?;
-            let criteria = criteria_count(pool, &project.name).await.unwrap_or(0);
-            println!("name\t{}", project.name);
-            println!("id\t{}", project.id);
-            println!(
-                "repository\t{}",
-                project.repository.as_deref().unwrap_or("-")
-            );
-            println!(
-                "calls today\t{} of {}",
-                spend.calls,
-                project
-                    .daily_call_budget
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "no cap".to_owned())
-            );
-            println!(
-                "tokens today\t{} of {}",
-                spend.tokens,
-                project
-                    .daily_token_budget
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "no cap".to_owned())
-            );
-            println!("criteria\t{criteria}");
-            Ok(())
-        }
+        ProjectAction::Fit { action } => project_fit(pool, action).await,
+        ProjectAction::Show { name } => project_show(pool, &name).await,
         ProjectAction::Share { name, team } => {
             let project = aerie_store::projects::get(pool, &name).await?;
             let team_id = aerie_store::teams::resolve(pool, &team).await?;
@@ -14528,34 +14925,251 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
             key,
             project,
             clear,
-        } => {
-            if clear && project.is_some() {
-                return Err(AerieError::Invalid(
-                    "give --project to bind or --clear to unbind, not both".to_owned(),
-                ));
-            }
-            if !clear && project.is_none() {
-                return Err(AerieError::Invalid(
-                    "give --project to bind or --clear to unbind".to_owned(),
-                ));
-            }
-            let bound = if clear { None } else { project.as_deref() };
-            aerie_store::projects::bind_key(pool, &key, bound).await?;
-            append_audit(
-                pool,
-                local_actor(),
-                None,
-                "project.bound",
-                &json!({"key_id": key, "project": bound}),
-            )
-            .await?;
-            println!("{key} is bound to {}", bound.unwrap_or("no project"));
-            Ok(())
-        }
+        } => project_bind(pool, key, project, clear).await,
     }
 }
 
-/// Runs an API key action.
+async fn project_list(pool: &sqlx::AnyPool) -> Result<()> {
+    let day = utc_day(aerie_core::now_unix());
+    for project in aerie_store::projects::list(pool).await? {
+        let spend = aerie_store::projects::spend_on(pool, &project.id, &day).await?;
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}/{}",
+            project.name,
+            project.id,
+            project.repository.as_deref().unwrap_or("-"),
+            project
+                .daily_call_budget
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            project
+                .daily_token_budget
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            spend.calls,
+            spend.tokens
+        );
+    }
+    Ok(())
+}
+
+async fn project_set(
+    pool: &sqlx::AnyPool,
+    name: String,
+    repository: Option<String>,
+    calls_per_day: Option<i64>,
+    tokens_per_day: Option<i64>,
+    categories: Vec<String>,
+) -> Result<()> {
+    if repository.is_none()
+        && calls_per_day.is_none()
+        && tokens_per_day.is_none()
+        && categories.is_empty()
+    {
+        return Err(AerieError::Invalid(
+            "give --repository, --calls-per-day, --tokens-per-day, or --category; a field \
+                 left out is cleared"
+                .to_owned(),
+        ));
+    }
+    aerie_store::projects::set_scope(
+        pool,
+        &name,
+        repository.as_deref(),
+        calls_per_day,
+        tokens_per_day,
+    )
+    .await?;
+    let project = aerie_store::projects::set_categories(pool, &name, &categories).await?;
+    append_audit(
+        pool,
+        local_actor(),
+        None,
+        "project.scoped",
+        &json!({
+            "project": project.name,
+            "project_id": project.id,
+            "repository": project.repository,
+            "daily_call_budget": project.daily_call_budget,
+            "daily_token_budget": project.daily_token_budget,
+        }),
+    )
+    .await?;
+    println!(
+        "{}\t{}\t{}\t{}\t{}",
+        project.name,
+        project.repository.as_deref().unwrap_or("-"),
+        project
+            .daily_call_budget
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+        project
+            .daily_token_budget
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+        criteria_count(pool, &project.name).await.unwrap_or(0)
+    );
+    Ok(())
+}
+
+async fn project_fit(pool: &sqlx::AnyPool, action: ProjectFitAction) -> Result<()> {
+    match action {
+        ProjectFitAction::Check { project, category } => {
+            let fit = aerie_store::project_fit::evaluate(pool, &project, &category).await?;
+            println!(
+                "{}\t{}\t{}",
+                if fit.clear { "clear" } else { "mismatch" },
+                project,
+                fit.reason
+            );
+            for alternative in fit.alternatives {
+                println!("switch\t{alternative}");
+            }
+            Ok(())
+        }
+        ProjectFitAction::Allow {
+            project,
+            category,
+            reason,
+        } => {
+            aerie_store::project_fit::remember(
+                pool,
+                &project,
+                &category,
+                aerie_store::project_fit::Preference::Allow,
+                &reason,
+                local_actor(),
+            )
+            .await?;
+            println!("{category} is allowed in {project}");
+            Ok(())
+        }
+        ProjectFitAction::Deny {
+            project,
+            category,
+            reason,
+        } => {
+            aerie_store::project_fit::remember(
+                pool,
+                &project,
+                &category,
+                aerie_store::project_fit::Preference::Deny,
+                &reason,
+                local_actor(),
+            )
+            .await?;
+            println!("{category} is denied in {project}");
+            Ok(())
+        }
+        ProjectFitAction::Forget { project, category } => {
+            project_fit_forget(pool, &project, &category).await
+        }
+        ProjectFitAction::Preferences => project_fit_preferences(pool).await,
+        ProjectFitAction::Decisions { project } => {
+            project_fit_decisions(pool, project.as_deref()).await
+        }
+    }
+}
+async fn project_fit_forget(pool: &sqlx::AnyPool, project: &str, category: &str) -> Result<()> {
+    if aerie_store::project_fit::forget(pool, project, category).await? {
+        println!("the answer for {category} in {project} is forgotten");
+    } else {
+        println!("no answer was stored for {category} in {project}");
+    }
+    Ok(())
+}
+
+async fn project_fit_preferences(pool: &sqlx::AnyPool) -> Result<()> {
+    let answers = aerie_store::project_fit::preferences(pool).await?;
+    if answers.is_empty() {
+        println!("no answer is stored");
+    }
+    for (project, category, preference) in answers {
+        println!("{project}\t{category}\t{}", preference.as_str());
+    }
+    Ok(())
+}
+
+async fn project_fit_decisions(pool: &sqlx::AnyPool, project: Option<&str>) -> Result<()> {
+    let decisions = aerie_store::project_fit::decisions(pool, project).await?;
+    if decisions.is_empty() {
+        println!("no decision is recorded");
+    }
+    for decision in decisions {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            decision.decided_at,
+            decision.project,
+            decision.category,
+            decision.signal.as_str(),
+            decision.verdict,
+            decision.action
+        );
+    }
+    Ok(())
+}
+
+async fn project_show(pool: &sqlx::AnyPool, name: &str) -> Result<()> {
+    let project = aerie_store::projects::get(pool, name).await?;
+    let day = utc_day(aerie_core::now_unix());
+    let spend = aerie_store::projects::spend_on(pool, &project.id, &day).await?;
+    let criteria = criteria_count(pool, &project.name).await.unwrap_or(0);
+    println!("name\t{}", project.name);
+    println!("id\t{}", project.id);
+    println!(
+        "repository\t{}",
+        project.repository.as_deref().unwrap_or("-")
+    );
+    println!(
+        "calls today\t{} of {}",
+        spend.calls,
+        project
+            .daily_call_budget
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "no cap".to_owned())
+    );
+    println!(
+        "tokens today\t{} of {}",
+        spend.tokens,
+        project
+            .daily_token_budget
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "no cap".to_owned())
+    );
+    println!("criteria\t{criteria}");
+    Ok(())
+}
+
+async fn project_bind(
+    pool: &sqlx::AnyPool,
+    key: String,
+    project: Option<String>,
+    clear: bool,
+) -> Result<()> {
+    if clear && project.is_some() {
+        return Err(AerieError::Invalid(
+            "give --project to bind or --clear to unbind, not both".to_owned(),
+        ));
+    }
+    if !clear && project.is_none() {
+        return Err(AerieError::Invalid(
+            "give --project to bind or --clear to unbind".to_owned(),
+        ));
+    }
+    let bound = if clear { None } else { project.as_deref() };
+    aerie_store::projects::bind_key(pool, &key, bound).await?;
+    append_audit(
+        pool,
+        local_actor(),
+        None,
+        "project.bound",
+        &json!({"key_id": key, "project": bound}),
+    )
+    .await?;
+    println!("{key} is bound to {}", bound.unwrap_or("no project"));
+    Ok(())
+}
+
 /// Runs one context action.
 ///
 /// The messages come from a file and never from an argument, so a conversation is not in the
@@ -18300,69 +18914,93 @@ mod tests {
     /// A fake SMTP server that accepts one connection and answers with a
     /// greeting and one reply for every command until the client closes.
     async fn fake_smtp(mail_from: &'static str) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut reader = BufReader::new(read);
-            let mut seen = Vec::new();
-            write
-                .write_all(b"220 example.invalid ESMTP\r\n")
-                .await
-                .unwrap();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    break;
-                }
-                let command = line.trim_end_matches(['\r', '\n']).to_owned();
-                seen.push(command.clone());
-                let reply: &[u8] = if command.starts_with("EHLO") {
-                    b"250 example.invalid\r\n"
-                } else if command.starts_with("MAIL FROM:") {
-                    mail_from.as_bytes()
-                } else if command.starts_with("RCPT TO:") {
-                    b"250 ok\r\n"
-                } else if command == "DATA" {
-                    b"354 continue\r\n"
-                } else if command == "QUIT" {
-                    b"221 bye\r\n"
-                } else {
-                    b"250 ok\r\n"
-                };
-                if write.write_all(reply).await.is_err() {
-                    break;
-                }
-                if command == "DATA" {
-                    loop {
-                        let mut body = String::new();
-                        if reader.read_line(&mut body).await.unwrap_or(0) == 0 {
-                            return seen;
-                        }
-                        let body = body.trim_end_matches(['\r', '\n']).to_owned();
-                        let end = body == ".";
-                        seen.push(body);
-                        if end {
-                            write
-                                .write_all(b"250 2.0.0 Ok: queued as CLIID1234\r\n")
-                                .await
-                                .unwrap();
-                            break;
-                        }
-                    }
-                }
-                if command.starts_with("MAIL FROM:") && !mail_from.starts_with("250") {
-                    break;
-                }
-                if command == "QUIT" {
-                    break;
-                }
-            }
-            seen
+            fake_smtp_session(stream, mail_from).await
         });
         (address, handle)
+    }
+
+    /// Answers one SMTP connection and returns the lines it was sent.
+    async fn fake_smtp_session(
+        stream: tokio::net::TcpStream,
+        mail_from: &'static str,
+    ) -> Vec<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        let mut seen = Vec::new();
+        write
+            .write_all(b"220 example.invalid ESMTP\r\n")
+            .await
+            .unwrap();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let command = line.trim_end_matches(['\r', '\n']).to_owned();
+            seen.push(command.clone());
+            let reply = smtp_reply(&command, mail_from);
+            if write.write_all(reply).await.is_err() {
+                break;
+            }
+            if command == "DATA" && !smtp_data(&mut reader, &mut write, &mut seen).await {
+                return seen;
+            }
+            if command.starts_with("MAIL FROM:") && !mail_from.starts_with("250") {
+                break;
+            }
+            if command == "QUIT" {
+                break;
+            }
+        }
+        seen
+    }
+
+    /// Reads the body of a DATA command until its terminating line.
+    async fn smtp_data<R, W>(reader: &mut R, write: &mut W, seen: &mut Vec<String>) -> bool
+    where
+        R: tokio::io::AsyncBufRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        loop {
+            let mut body = String::new();
+            if reader.read_line(&mut body).await.unwrap_or(0) == 0 {
+                return false;
+            }
+            let body = body.trim_end_matches(['\r', '\n']).to_owned();
+            let end = body == ".";
+            seen.push(body);
+            if end {
+                write
+                    .write_all(b"250 2.0.0 Ok: queued as CLIID1234\r\n")
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        true
+    }
+
+    /// The reply for one SMTP command.
+    fn smtp_reply(command: &str, mail_from: &'static str) -> &'static [u8] {
+        if command.starts_with("EHLO") {
+            b"250 example.invalid\r\n"
+        } else if command.starts_with("MAIL FROM:") {
+            mail_from.as_bytes()
+        } else if command.starts_with("RCPT TO:") {
+            b"250 ok\r\n"
+        } else if command == "DATA" {
+            b"354 continue\r\n"
+        } else if command == "QUIT" {
+            b"221 bye\r\n"
+        } else {
+            b"250 ok\r\n"
+        }
     }
 
     /// Creates a confirmed message and returns its identifier.
