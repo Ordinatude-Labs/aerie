@@ -67,8 +67,8 @@ async function load(): Promise<void> {
   try {
     secrets.value = await reader.secrets()
     loaded.value = true
-  } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : 'the secrets read failed'
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'the secrets read failed'
   } finally {
     busy.value = false
   }
@@ -268,11 +268,11 @@ onMounted(load)
           >
             <thead>
               <tr>
-                <th>Name</th>
-                <th>Kind</th>
-                <th>Where</th>
-                <th>Allowed</th>
-                <th>Health</th>
+                <th scope="col">Name</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Where</th>
+                <th scope="col">Allowed</th>
+                <th scope="col">Health</th>
               </tr>
             </thead>
             <tbody>

@@ -284,6 +284,7 @@ pub async fn poll_due(context: &Arc<HubContext>) {
 /// refusal from the dispatch gate is recorded, not returned: one schedule that
 /// cannot run must not stop the others.
 pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> {
+    // NOSONAR: S3776 the tick sequences failure, skip, overlap, routine, and command gates in one order; splitting hides that order
     let pool = context.store.pool();
     let now = now_unix();
     let due = aerie_store::schedules::due(pool, now).await?;

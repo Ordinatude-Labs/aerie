@@ -534,73 +534,13 @@ pub async fn apply(pool: &AnyPool, name: &str) -> Result<Applied> {
     let profile = set(pool, name).await?;
     let mut created: Vec<String> = Vec::new();
     let mut present: Vec<String> = Vec::new();
-    if profile.name == SOLO {
-        // Solo is the planner alone. The planner is the installation's assistant — the one bot the
-        // default product has — so this creates no second bot. A bot that already had a role keeps
-        // it; the empty role is the only one this fills, because "no role yet" is not a choice.
-        let bot = bots::default_bot(pool).await?;
-        if bot.role.trim().is_empty() {
-            bots::set_role(pool, &bot.name, "planner").await?;
-        }
-        present.push(bot.name);
-    } else {
-        for (bot_name, role) in named(&profile.name) {
-            match bots::resolve(pool, bot_name).await {
-                Ok(_) => present.push((*bot_name).to_owned()),
-                Err(AerieError::NotFound(_)) => {
-                    bots::add(pool, bot_name, "", instructions(role)).await?;
-                    bots::set_role(pool, bot_name, role).await?;
-                    created.push((*bot_name).to_owned());
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
+    create_named_bots(pool, &profile, &mut created, &mut present).await?;
     // Everyone this profile named — created now or already there — is not "kept": kept is the bots
     // the profile does not name, and a bot this profile just made is not one of them.
     let mut named: Vec<&String> = present.iter().collect();
     named.extend(created.iter());
-    // A profile with squads on names a squad's bots, so those bots join the installation's
-    // squad — the first one, creating it when there is none. A bot that is already in a squad stays
-    // where a person put it: a template is not a lock, and moving a bot out of its squad would be
-    // the template changing a decision a person made. Solo names no squad and joins nobody.
     if profile.squads {
-        // The squad belongs to the installation's owner when there is one. A store opened before
-        // the first run has no owner yet, and the default squad is made with an empty owner rather
-        // than refusing a profile a person is about to choose.
-        let owner: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM users WHERE role = 'owner' AND disabled = 0 LIMIT 1",
-        )
-        .fetch_optional(pool)
-        .await?;
-        let squad = crate::squads::ensure_default(pool, owner.as_deref().unwrap_or("")).await?;
-        for name in &named {
-            let bot = bots::resolve(pool, name).await?;
-            if bot.squad.is_empty() {
-                crate::membership::join(pool, &squad, name).await?;
-            }
-        }
-        // §7.15: a squad has exactly one supervisor, and the release squad names one. A profile
-        // that names a coordinator sets it when the squad has none; an existing supervisor is not
-        // replaced, because that is a person's choice and not a template's.
-        if crate::membership::supervisor_of(pool, &squad)
-            .await?
-            .is_empty()
-        {
-            for name in &named {
-                let bot = bots::resolve(pool, name).await?;
-                if bot.role == "coordinator" {
-                    crate::membership::set_supervisor(pool, &squad, name).await?;
-                    break;
-                }
-            }
-        }
-        // A board-on profile names a squad, so the surface it turns on has the object it draws. A
-        // squad that already has a board keeps it, and a board the person named is not replaced.
-        // This is the same `create_board` call the window and the command line use.
-        if profile.board && crate::board::first_board(pool, &squad).await?.is_none() {
-            crate::board::create_board(pool, &squad, "Board").await?;
-        }
+        join_default_squad(pool, &profile, &named).await?;
     }
     let kept = bots::list(pool)
         .await?
@@ -614,6 +554,85 @@ pub async fn apply(pool: &AnyPool, name: &str) -> Result<Applied> {
         present,
         kept,
     })
+}
+
+/// Creates or finds the bots the profile names.
+async fn create_named_bots(
+    pool: &AnyPool,
+    profile: &Profile,
+    created: &mut Vec<String>,
+    present: &mut Vec<String>,
+) -> Result<()> {
+    if profile.name == SOLO {
+        // Solo is the planner alone. The planner is the installation's assistant — the one bot the
+        // default product has — so this creates no second bot. A bot that already had a role keeps
+        // it; the empty role is the only one this fills, because "no role yet" is not a choice.
+        let bot = bots::default_bot(pool).await?;
+        if bot.role.trim().is_empty() {
+            bots::set_role(pool, &bot.name, "planner").await?;
+        }
+        present.push(bot.name);
+        return Ok(());
+    }
+    for (bot_name, role) in named(&profile.name) {
+        match bots::resolve(pool, bot_name).await {
+            Ok(_) => present.push((*bot_name).to_owned()),
+            Err(AerieError::NotFound(_)) => {
+                bots::add(pool, bot_name, "", instructions(role)).await?;
+                bots::set_role(pool, bot_name, role).await?;
+                created.push((*bot_name).to_owned());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Joins every bot the profile named to the installation's default squad.
+async fn join_default_squad(pool: &AnyPool, profile: &Profile, named: &[&String]) -> Result<()> {
+    // The squad belongs to the installation's owner when there is one. A store opened before
+    // the first run has no owner yet, and the default squad is made with an empty owner rather
+    // than refusing a profile a person is about to choose.
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT id FROM users WHERE role = 'owner' AND disabled = 0 LIMIT 1")
+            .fetch_optional(pool)
+            .await?;
+    let squad = crate::squads::ensure_default(pool, owner.as_deref().unwrap_or("")).await?;
+    for name in named {
+        let bot = bots::resolve(pool, name).await?;
+        if bot.squad.is_empty() {
+            crate::membership::join(pool, &squad, name).await?;
+        }
+    }
+    // §7.15: a squad has exactly one supervisor, and the release squad names one. A profile
+    // that names a coordinator sets it when the squad has none; an existing supervisor is not
+    // replaced, because that is a person's choice and not a template's.
+    ensure_supervisor(pool, &squad, named).await?;
+    // A board-on profile names a squad, so the surface it turns on has the object it draws. A
+    // squad that already has a board keeps it, and a board the person named is not replaced.
+    // This is the same `create_board` call the window and the command line use.
+    if profile.board && crate::board::first_board(pool, &squad).await?.is_none() {
+        crate::board::create_board(pool, &squad, "Board").await?;
+    }
+    Ok(())
+}
+
+/// Sets the profile's coordinator as supervisor when the squad has none.
+async fn ensure_supervisor(pool: &AnyPool, squad: &str, named: &[&String]) -> Result<()> {
+    if !crate::membership::supervisor_of(pool, squad)
+        .await?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    for name in named {
+        let bot = bots::resolve(pool, name).await?;
+        if bot.role == "coordinator" {
+            crate::membership::set_supervisor(pool, squad, name).await?;
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The instructions a profile gives a bot of this role.

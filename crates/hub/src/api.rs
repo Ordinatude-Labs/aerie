@@ -49,6 +49,13 @@ pub const CHAT_PATH: &str = "/v1/chat/completions";
 /// loopback, where the person choosing is the person paying.
 const BOT_HEADER: &str = "x-aerie-bot";
 
+/// The header a window names the stored conversation a turn belongs to.
+///
+/// It is what puts a subtask the turn delegates under the conversation the person is reading. Like
+/// the bot header it is honoured only from this machine: a remote agent key cannot file work into a
+/// conversation it does not own.
+const CONVERSATION_HEADER: &str = "x-aerie-conversation";
+
 /// How long one tool call may take, before the loop stops waiting for it.
 pub(crate) const TOOL_TIMEOUT_SECS: u64 = 120;
 
@@ -3342,6 +3349,9 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
     if name == "usage" || name == "overview" || name == "runs" {
         return window_usage(pool, name, target).await;
     }
+    if name == "subtasks" {
+        return window_subtasks(pool, target).await;
+    }
     if name == "machine" {
         return window_machine(pool, state).await;
     }
@@ -3721,6 +3731,76 @@ async fn window_usage(pool: &sqlx::AnyPool, name: &str, target: &str) -> Respons
             error_response(ApiErrorCode::Internal, "the read failed")
         }
     }
+}
+
+/// The conversation's subtask tree: typed work the turn delegated, with redacted summaries.
+///
+/// A subtask's input and answer never leave this route whole. Each is redacted with the same
+/// redactor the hub uses before it stores a memory or a trace, then clipped to one short line: the
+/// tree is for reading who did what and what it cost, not for replaying the text the child was
+/// given. The tree is still a read under `/window/`, so it is loopback only and takes no key.
+async fn window_subtasks(pool: &sqlx::AnyPool, target: &str) -> Response {
+    let Some(conversation) = query_value(query_of(target), "conversation")
+        .map(str::trim)
+        .filter(|conversation| !conversation.is_empty())
+    else {
+        return error_response(
+            ApiErrorCode::InvalidRequest,
+            "the subtask tree names a conversation: /window/subtasks?conversation=...",
+        );
+    };
+    match aerie_store::subtasks::list(pool, conversation).await {
+        Ok(tasks) => {
+            let rows = tasks
+                .iter()
+                .map(|task| {
+                    json!({
+                        "id": task.id,
+                        "parent": task.parent_subtask,
+                        "depth": task.depth,
+                        "kind": task.kind,
+                        "state": task.status,
+                        "input_summary": summary_text(&task.input, 160),
+                        "answer_summary": summary_text(&task.output, 160),
+                        "provider": task.provider,
+                        "model": task.model,
+                        "tokens": task.tokens,
+                        "cost_micros": task.cost_micros,
+                        "result": if task.status == "failed" {
+                            summary_text(&task.error, 160)
+                        } else {
+                            String::new()
+                        },
+                        "created_at": task.created_at,
+                        "finished_at": task.finished_at,
+                    })
+                })
+                .collect::<Vec<_>>();
+            json_response(
+                200,
+                &json!({
+                    "conversation": conversation,
+                    "subtasks": rows,
+                    "updated_at": aerie_core::now_unix(),
+                }),
+            )
+        }
+        Err(error) => {
+            tracing::error!(%error, "the subtask tree could not be read");
+            error_response(ApiErrorCode::Internal, "the read failed")
+        }
+    }
+}
+
+/// One redacted, single-line summary. It is never the whole text it summarises.
+fn summary_text(text: &str, max: usize) -> String {
+    let redacted = aerie_core::Redactor::new().redact(text);
+    let flattened = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut summary: String = flattened.chars().take(max).collect();
+    if flattened.chars().count() > max {
+        summary.push('…');
+    }
+    summary
 }
 
 /// This computer's machine with the live session counted.
@@ -4475,6 +4555,7 @@ async fn project_fit_route<A: Api>(
                             "id": row.id,
                             "project": row.project,
                             "category": row.category,
+                            "signal": row.signal.as_str(),
                             "reason": row.reason,
                             "alternatives": row.alternatives,
                             "expires_at": row.expires_at,
@@ -4853,6 +4934,7 @@ async fn hook<A: Api>(
 /// The requirements are all facts rather than wishes: a named bot, a data directory to find its
 /// workspace in, and a **machine that can take work** — an active row with an agent connected — for
 /// the job to run on.
+#[allow(clippy::too_many_arguments)]
 async fn tools_turn<A: Api>(
     state: &A,
     data_dir: Option<&std::path::Path>,
@@ -4860,6 +4942,7 @@ async fn tools_turn<A: Api>(
     project: Option<&str>,
     destination: &Destination,
     bot_name: Option<&str>,
+    conversation: Option<&str>,
     body: &[u8],
 ) -> Option<Response> {
     let bot_name = bot_name?.trim();
@@ -4902,6 +4985,9 @@ async fn tools_turn<A: Api>(
     .await
     .unwrap_or_default();
     let messages = outbound_messages(messages, memory_on, &entries);
+    // ADR 0052: the catalogue is read per turn, so an installed plugin's tools are offered and a
+    // quarantine takes effect without a restart.
+    let tools = crate::tools::catalogue_with_plugins(pool).await;
     let config = aerie_llm::Config {
         base_url: destination.base_url.clone(),
         api_key: aerie_llm::SecretKey::new(&destination.key),
@@ -4909,7 +4995,7 @@ async fn tools_turn<A: Api>(
             // The body's model, when the destination did not choose one.
             requested_model(body).unwrap_or_else(|| crate::route::AUTO.to_owned())
         }),
-        tools: crate::tools::catalogue(),
+        tools: tools.clone(),
         headers: Vec::new(),
     };
     if config.validate().is_err() {
@@ -4956,10 +5042,15 @@ async fn tools_turn<A: Api>(
         timeout: std::time::Duration::from_secs(TOOL_TIMEOUT_SECS),
         delegation,
         project: project.map(str::to_owned),
+        // The model this turn is answering with. A subtask keeps it so a failed schema check can
+        // retry on the parent's model rather than inventing one.
+        model: config.model.clone(),
+        // The stored conversation, so the window can draw this turn's subtasks under it.
+        conversation: conversation.map(str::to_owned),
     };
     let tool_loop = crate::tools::Loop {
         config: &config,
-        tools: crate::tools::catalogue(),
+        tools,
         executor,
         pool: Some(pool),
         // The live feed the window reads while this turn runs. The actor is the bot that owns the
@@ -5375,108 +5466,21 @@ async fn chat<A: Api>(
         Ok(triple) => triple,
         Err(response) => return response,
     };
+    let day = crate::cli::utc_day(aerie_core::now_unix());
     // The project is resolved first, because both modes attribute the request to one
     // and both are held to its budget. An unattributed pass-through request would be
     // work the owner cannot see the cost of.
-    let mut project = match projects_known(state).await {
-        Ok(known) => match project_of(&caller, headers, &known) {
-            Ok(project) => project,
-            Err(response) => return response,
-        },
-        Err(_) => caller.project.clone(),
-    };
-    let day = crate::cli::utc_day(aerie_core::now_unix());
-    let mut row = match project_row(state, project.as_deref()).await {
-        Ok(row) => row,
+    let (mut project, mut row) = match chat_project(state, &caller, headers).await {
+        Ok(project) => project,
         Err(response) => return response,
     };
     // Does the work look like the project it names? The signal is the category the caller states
     // and the categories the project declares. A misfit raises a question that waits for a person:
     // the window's card answers it, the command line answers it, and a request nobody answers is
     // closed as expired rather than refused on the spot.
-    if let (Some(current), Some(category), Some(pool)) = (
-        project.clone(),
-        header_value(headers, CATEGORY_HEADER),
-        state.pool(),
-    ) {
-        match aerie_store::project_fit::evaluate(pool, &current, category).await {
-            Ok(fit) if fit.clear => {}
-            Ok(fit) => {
-                let Ok(question) = aerie_store::project_fit::open_pending(
-                    pool,
-                    &current,
-                    category,
-                    &fit,
-                    PENDING_DECISION_SECS,
-                )
-                .await
-                else {
-                    return error_response(
-                        ApiErrorCode::Internal,
-                        "the project-fit question could not be recorded",
-                    );
-                };
-                let deadline = aerie_core::now_unix().saturating_add(PENDING_DECISION_SECS);
-                loop {
-                    let Ok(answered) = aerie_store::project_fit::decision(pool, &question.id).await
-                    else {
-                        return error_response(
-                            ApiErrorCode::Internal,
-                            "the project-fit question could not be read",
-                        );
-                    };
-                    if answered.state != "pending" {
-                        match answered.action.as_str() {
-                            "continue" | "allow" => break,
-                            "switch" => {
-                                let target = answered.switched_to.clone().unwrap_or_default();
-                                // A bound key cannot be switched: the binding is the key's rule and
-                                // a card is not a second way to change it.
-                                if let Some(bound) = caller.project.as_deref()
-                                    && bound != target
-                                {
-                                    return error_response(
-                                        ApiErrorCode::PolicyDenied,
-                                        format!(
-                                            "this API key is bound to the project {bound}, not {target}"
-                                        ),
-                                    );
-                                }
-                                project = Some(target);
-                                row = match project_row(state, project.as_deref()).await {
-                                    Ok(row) => row,
-                                    Err(response) => return response,
-                                };
-                                break;
-                            }
-                            other => {
-                                return error_response(
-                                    ApiErrorCode::PolicyDenied,
-                                    format!(
-                                        "the work does not fit {current}: {}; the request was {other}",
-                                        fit.reason
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                    if aerie_core::now_unix() >= deadline {
-                        let _ = aerie_store::project_fit::expire(pool, deadline).await;
-                        return error_response(
-                            ApiErrorCode::PolicyDenied,
-                            format!(
-                                "nobody answered the project-fit question for {current}: {}",
-                                fit.reason
-                            ),
-                        );
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                }
-            }
-            Err(error) => {
-                return error_response(ApiErrorCode::InvalidRequest, error.message());
-            }
-        }
+    if let Err(response) = apply_project_fit(state, &caller, headers, &mut project, &mut row).await
+    {
+        return response;
     }
     // The key's model scope is checked before the provider is reached, so a key that
     // may not use a model never spends a token on it.
@@ -5491,79 +5495,16 @@ async fn chat<A: Api>(
     // key never picks a destination. The machine header does not apply: the hub runs
     // nothing here, so there is no machine to narrow.
     let response = if options.pass_through {
-        // The window's picker travels in a header of its own, and only this machine may use it.
-        let pin_header = header_value(headers, PIN_HEADER).map(str::to_owned);
-        // The bot header is the same rule: the window on this machine names the bot, and a remote
-        // peer's word for it is ignored rather than refused. Ignoring degrades the call to plain
-        // pass-through — a conversation that can talk and cannot act — which is the honest fallback
-        // this hub already documents; refusing would break a client that always sends the header.
-        let bot = named_bot(headers, peer.ip().is_loopback());
-        // A routed destination may have a pool, and a key the provider refuses is the pool's
-        // question: quarantine it and ask the router for another key. A destination with no pool key
-        // (the configured provider's own credential) has nothing to try. A streamed refusal is safe
-        // to retry as well: the reply has not been returned, so nothing was written to the client, and
-        // dropping the reply closes its channel and stops the sender.
-        let mut skip: Vec<String> = Vec::new();
-        let mut answered: Option<Response> = None;
-        for attempt in 0..crate::route::MAX_KEY_ATTEMPTS {
-            let destination = match destination(
-                state,
-                &caller,
-                body,
-                peer.ip().is_loopback(),
-                pin_header.as_deref(),
-                &skip,
-            )
-            .await
-            {
-                Ok(destination) => destination,
-                Err(refusal) => {
-                    answered = Some(refusal);
-                    break;
-                }
-            };
-            // A window that names a bot is asking for a bot that can act. When this hub has a
-            // machine to run on and a workspace for that bot, the turn goes through the tool
-            // loop — the model is offered the catalogue, and what it asks for runs in the bot's
-            // container. Anything missing falls back to the plain pass-through, which is a
-            // conversation that can talk and cannot do: the honest degradation, and the same
-            // answer this hub gave before tools existed.
-            let forwarded = tools_turn(
-                state,
-                options.data_dir.as_deref(),
-                &caller.user_id,
-                project.as_deref(),
-                &destination,
-                bot.as_deref(),
-                body,
-            )
-            .await;
-            let (reply, was_forwarded) = match forwarded {
-                Some(response) => (response, false),
-                None => (forward(&destination, body).await, true),
-            };
-            if was_forwarded
-                && matches!(reply.status, 401 | 403 | 429)
-                && let (Some(pool), Some(key_id)) = (state.pool(), destination.key_id.as_deref())
-            {
-                let reason = format!(
-                    "the provider answered HTTP {} on a pass-through request",
-                    reply.status
-                );
-                crate::route::retire_key(pool, key_id, &reason, &mut skip).await;
-                if attempt + 1 < crate::route::MAX_KEY_ATTEMPTS {
-                    continue;
-                }
-            }
-            answered = Some(reply);
-            break;
-        }
-        answered.unwrap_or_else(|| {
-            error_response(
-                ApiErrorCode::Internal,
-                "the provider keys were all refused on this pass-through request",
-            )
-        })
+        pass_through(
+            state,
+            &caller,
+            headers,
+            body,
+            peer,
+            project.as_deref(),
+            options,
+        )
+        .await
     } else {
         if let Err(response) = machine_scope(&caller, headers) {
             return response;
@@ -5571,8 +5512,8 @@ async fn chat<A: Api>(
         turn(state, &caller.user_id, project.as_deref(), body).await
     };
     let user_id = caller.user_id.as_str();
-    if let Some(row) = row {
-        spend_after(state, &row, &day, tokens_of(&response.body)).await;
+    if let Some(row) = &row {
+        spend_after(state, row, &day, tokens_of(&response.body)).await;
     }
     // `api_keys::verify` returns only the user id, so the key row identifier is
     // not available here. The key id needs a small change to the verify
@@ -5594,6 +5535,188 @@ async fn chat<A: Api>(
     )
     .await;
     response
+}
+
+/// Resolves the request's project and budget, asking a person when the budget cannot fit.
+async fn chat_project<A: Api>(
+    state: &A,
+    caller: &Caller,
+    headers: &[&str],
+) -> std::result::Result<(Option<String>, Option<aerie_store::projects::Project>), Response> {
+    let mut project = match projects_known(state).await {
+        Ok(known) => match project_of(caller, headers, &known) {
+            Ok(project) => project,
+            Err(response) => return Err(response),
+        },
+        Err(_) => caller.project.clone(),
+    };
+    let row = match project_outcome(state, project.as_deref()).await {
+        ProjectOutcome::Ready(row) => row,
+        ProjectOutcome::Refused(response) => return Err(response),
+        ProjectOutcome::Budget(blocked, fit) => {
+            let Some(pool) = state.pool() else {
+                return Err(error_response(
+                    ApiErrorCode::Internal,
+                    "the project budget could not be read",
+                ));
+            };
+            let current = project.clone().unwrap_or_default();
+            // A budget question has no category of its own; the request's stated one is kept when
+            // there is one so a switch still means the same work.
+            let category = header_value(headers, CATEGORY_HEADER).unwrap_or("budget");
+            match await_project_fit_answer(pool, &current, category, &fit).await {
+                Ok(FitOutcome::Continue) => Some(blocked),
+                Ok(FitOutcome::Switch(target)) => {
+                    if let Some(bound) = caller.project.as_deref()
+                        && bound != target
+                    {
+                        return Err(error_response(
+                            ApiErrorCode::PolicyDenied,
+                            format!("this API key is bound to the project {bound}, not {target}"),
+                        ));
+                    }
+                    project = Some(target);
+                    match project_row(state, project.as_deref()).await {
+                        Ok(row) => row,
+                        Err(response) => return Err(response),
+                    }
+                }
+                Err(response) => return Err(response),
+            }
+        }
+    };
+    Ok((project, row))
+}
+
+/// Offers a person the switch when the category does not fit the project the request names.
+async fn apply_project_fit<A: Api>(
+    state: &A,
+    caller: &Caller,
+    headers: &[&str],
+    project: &mut Option<String>,
+    row: &mut Option<aerie_store::projects::Project>,
+) -> std::result::Result<(), Response> {
+    let (Some(current), Some(category), Some(pool)) = (
+        project.clone(),
+        header_value(headers, CATEGORY_HEADER),
+        state.pool(),
+    ) else {
+        return Ok(());
+    };
+    let fit = match aerie_store::project_fit::evaluate(pool, &current, category).await {
+        Ok(fit) => fit,
+        Err(error) => {
+            return Err(error_response(
+                ApiErrorCode::InvalidRequest,
+                error.message(),
+            ));
+        }
+    };
+    if fit.clear {
+        return Ok(());
+    }
+    match await_project_fit_answer(pool, &current, category, &fit).await {
+        Ok(FitOutcome::Continue) => Ok(()),
+        Ok(FitOutcome::Switch(target)) => {
+            // A bound key cannot be switched: the binding is the key's rule and a card is
+            // not a second way to change it.
+            if let Some(bound) = caller.project.as_deref()
+                && bound != target
+            {
+                return Err(error_response(
+                    ApiErrorCode::PolicyDenied,
+                    format!("this API key is bound to the project {bound}, not {target}"),
+                ));
+            }
+            *project = Some(target);
+            *row = project_row(state, project.as_deref()).await?;
+            Ok(())
+        }
+        Err(response) => Err(response),
+    }
+}
+
+/// Forwards one pass-through request, trying another pool key when the provider refuses one.
+async fn pass_through<A: Api>(
+    state: &A,
+    caller: &Caller,
+    headers: &[&str],
+    body: &[u8],
+    peer: SocketAddr,
+    project: Option<&str>,
+    options: &Options,
+) -> Response {
+    // The window's picker travels in a header of its own, and only this machine may use it.
+    let pin_header = header_value(headers, PIN_HEADER).map(str::to_owned);
+    // The bot header is the same rule: the window on this machine names the bot, and a remote
+    // peer's word for it is ignored rather than refused. Ignoring degrades the call to plain
+    // pass-through — a conversation that can talk and cannot act — which is the honest fallback
+    // this hub already documents; refusing would break a client that always sends the header.
+    let bot = named_bot(headers, peer.ip().is_loopback());
+    // The window names the stored conversation this turn belongs to, so a subtask the turn
+    // delegates is filed under it. The body is OpenAI's and has no room for the identifier.
+    let conversation = named_conversation(headers, peer.ip().is_loopback());
+    // A routed destination may have a pool, and a key the provider refuses is the pool's
+    // question: quarantine it and ask the router for another key. A destination with no pool key
+    // (the configured provider's own credential) has nothing to try. A streamed refusal is safe
+    // to retry as well: the reply has not been returned, so nothing was written to the client, and
+    // dropping the reply closes its channel and stops the sender.
+    let mut skip: Vec<String> = Vec::new();
+    let mut answered: Option<Response> = None;
+    for attempt in 0..crate::route::MAX_KEY_ATTEMPTS {
+        let destination = match destination(
+            state,
+            caller,
+            body,
+            peer.ip().is_loopback(),
+            pin_header.as_deref(),
+            &skip,
+        )
+        .await
+        {
+            Ok(destination) => destination,
+            Err(refusal) => {
+                answered = Some(refusal);
+                break;
+            }
+        };
+        let (reply, was_forwarded) = match tools_turn(
+            state,
+            options.data_dir.as_deref(),
+            &caller.user_id,
+            project,
+            &destination,
+            bot.as_deref(),
+            conversation.as_deref(),
+            body,
+        )
+        .await
+        {
+            Some(response) => (response, false),
+            None => (forward(&destination, body).await, true),
+        };
+        if was_forwarded
+            && matches!(reply.status, 401 | 403 | 429)
+            && let (Some(pool), Some(key_id)) = (state.pool(), destination.key_id.as_deref())
+        {
+            let reason = format!(
+                "the provider answered HTTP {} on a pass-through request",
+                reply.status
+            );
+            crate::route::retire_key(pool, key_id, &reason, &mut skip).await;
+            if attempt + 1 < crate::route::MAX_KEY_ATTEMPTS {
+                continue;
+            }
+        }
+        answered = Some(reply);
+        break;
+    }
+    answered.unwrap_or_else(|| {
+        error_response(
+            ApiErrorCode::Internal,
+            "the provider keys were all refused on this pass-through request",
+        )
+    })
 }
 
 /// Answers one queue request: list, enqueue, steer, or cancel.
@@ -5789,6 +5912,117 @@ async fn project_row<A: Api>(
             ApiErrorCode::InsufficientQuota,
             error.message(),
         )),
+    }
+}
+
+/// What the first project read found.
+enum ProjectOutcome {
+    /// The project (or none) and its budget are ready for the request.
+    Ready(Option<aerie_store::projects::Project>),
+    /// The project cannot fit the next call, and this is the question to park.
+    Budget(
+        aerie_store::projects::Project,
+        aerie_store::project_fit::Fit,
+    ),
+    /// The read or the attribution itself refused the request.
+    Refused(Response),
+}
+
+/// Answers the parked question with one of the two actions a request can act on.
+enum FitOutcome {
+    /// Run this request once in the project it named.
+    Continue,
+    /// Re-attribute the request to another project.
+    Switch(String),
+}
+
+/// Reads the project and, before any category check, whether its budget can fit the next call.
+///
+/// A budget that cannot fit is not an immediate refusal: it is the same parked question a category
+/// misfit raises, with [`aerie_store::project_fit::Signal::Budget`] and the projects that still have
+/// room as the alternatives. A person may let this one call through, move it, or cancel it.
+async fn project_outcome<A: Api>(state: &A, project: Option<&str>) -> ProjectOutcome {
+    let (Some(name), Some(pool)) = (project, state.pool()) else {
+        return ProjectOutcome::Ready(None);
+    };
+    let row = match aerie_store::projects::get(pool, name).await {
+        Ok(row) => row,
+        Err(error) => {
+            return ProjectOutcome::Refused(error_response(
+                ApiErrorCode::InvalidRequest,
+                format!("no project is named {name}: {}", error.message()),
+            ));
+        }
+    };
+    let day = crate::cli::utc_day(aerie_core::now_unix());
+    match aerie_store::project_fit::evaluate_budget(pool, &row.name, &day).await {
+        Ok(fit) if fit.clear => ProjectOutcome::Ready(Some(row)),
+        Ok(fit) => ProjectOutcome::Budget(row, fit),
+        Err(error) => ProjectOutcome::Refused(error_response(
+            ApiErrorCode::InvalidRequest,
+            error.message(),
+        )),
+    }
+}
+
+/// Opens the project-fit question and waits for a person's answer.
+///
+/// The row is the one the window's card lists and the command line can read; the wait is bounded by
+/// [`PENDING_DECISION_SECS`]. A question nobody answers is closed as `expired`, so a parked request
+/// has a deadline rather than a wait that never ends.
+async fn await_project_fit_answer(
+    pool: &AnyPool,
+    current: &str,
+    category: &str,
+    fit: &aerie_store::project_fit::Fit,
+) -> std::result::Result<FitOutcome, Response> {
+    let Ok(question) =
+        aerie_store::project_fit::open_pending(pool, current, category, fit, PENDING_DECISION_SECS)
+            .await
+    else {
+        return Err(error_response(
+            ApiErrorCode::Internal,
+            "the project-fit question could not be recorded",
+        ));
+    };
+    let deadline = aerie_core::now_unix().saturating_add(PENDING_DECISION_SECS);
+    loop {
+        let Ok(answered) = aerie_store::project_fit::decision(pool, &question.id).await else {
+            return Err(error_response(
+                ApiErrorCode::Internal,
+                "the project-fit question could not be read",
+            ));
+        };
+        if answered.state != "pending" {
+            return match answered.action.as_str() {
+                "continue" | "allow" => Ok(FitOutcome::Continue),
+                "switch" => Ok(FitOutcome::Switch(
+                    answered.switched_to.clone().unwrap_or_default(),
+                )),
+                other => {
+                    let what = if fit.signal == aerie_store::project_fit::Signal::Budget {
+                        "the work cannot run"
+                    } else {
+                        "the work does not fit"
+                    };
+                    Err(error_response(
+                        ApiErrorCode::PolicyDenied,
+                        format!("{what} {current}: {}; the request was {other}", fit.reason),
+                    ))
+                }
+            };
+        }
+        if aerie_core::now_unix() >= deadline {
+            let _ = aerie_store::project_fit::expire(pool, deadline).await;
+            return Err(error_response(
+                ApiErrorCode::PolicyDenied,
+                format!(
+                    "nobody answered the project-fit question for {current}: {}",
+                    fit.reason
+                ),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 }
 
@@ -6777,6 +7011,19 @@ fn named_bot(headers: &[&str], local: bool) -> Option<String> {
     }
     header_value(headers, BOT_HEADER)
         .filter(|bot| !bot.is_empty())
+        .map(str::to_owned)
+}
+
+/// Returns the stored conversation a turn belongs to, when this peer may name one.
+///
+/// The same loopback rule as [`named_bot`]: the window on this machine keeps the conversation, and a
+/// remote request has no session that could make its identifier trustworthy.
+fn named_conversation(headers: &[&str], local: bool) -> Option<String> {
+    if !local {
+        return None;
+    }
+    header_value(headers, CONVERSATION_HEADER)
+        .filter(|conversation| !conversation.is_empty())
         .map(str::to_owned)
 }
 
@@ -10189,6 +10436,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_window_reads_a_conversations_subtask_tree_with_redacted_summaries() {
+        // The tree is a read on the window prefix: one row per subtask, with parent, depth, kind,
+        // state, provider/model, tokens, cost, and a result. The input and answer are redacted and
+        // clipped, because this is a tree to read, not a copy of what the child was given.
+        let (store, address) = window_listener().await;
+        let root = aerie_store::subtasks::start(
+            store.pool(),
+            &aerie_store::subtasks::New {
+                kind: "summarize",
+                input: "the token is sk-abcdefghijklmnopqrstuvwx and the rest is ordinary",
+                parent_conversation: Some("conv-1"),
+                parent_subtask: None,
+                parent_model: Some("strong"),
+                budget_micros: 0,
+                output_schema: None,
+            },
+        )
+        .await
+        .unwrap();
+        aerie_store::subtasks::finish(
+            store.pool(),
+            &root.id,
+            "laptop",
+            "small",
+            "a short answer",
+            12,
+            3,
+        )
+        .await
+        .unwrap();
+        let child = aerie_store::subtasks::start(
+            store.pool(),
+            &aerie_store::subtasks::New {
+                kind: "classify",
+                input: "classify this",
+                parent_conversation: Some("conv-1"),
+                parent_subtask: Some(&root.id),
+                parent_model: Some("strong"),
+                budget_micros: 0,
+                output_schema: None,
+            },
+        )
+        .await
+        .unwrap();
+        aerie_store::subtasks::fail(store.pool(), &child.id, "the provider refused")
+            .await
+            .unwrap();
+
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/subtasks?conversation=conv-1", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let rows = body["subtasks"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let root_row = rows
+            .iter()
+            .find(|row| row["id"].as_str() == Some(root.id.as_str()))
+            .expect("the root is in the tree");
+        let child_row = rows
+            .iter()
+            .find(|row| row["id"].as_str() == Some(child.id.as_str()))
+            .expect("the child is in the tree");
+        assert_eq!(root_row["parent"], serde_json::Value::Null);
+        assert_eq!(root_row["depth"], 0);
+        assert_eq!(root_row["kind"], "summarize");
+        assert_eq!(root_row["state"], "done");
+        assert_eq!(root_row["provider"], "laptop");
+        assert_eq!(root_row["model"], "small");
+        assert_eq!(root_row["tokens"], 12);
+        assert_eq!(root_row["cost_micros"], 3);
+        assert_eq!(root_row["answer_summary"], "a short answer");
+        let input = root_row["input_summary"].as_str().unwrap();
+        assert!(!input.contains("sk-abcdefghijklmnopqrstuvwx"), "{input}");
+        assert!(input.contains(aerie_core::redact::PLACEHOLDER), "{input}");
+        assert_eq!(child_row["parent"], root.id);
+        assert_eq!(child_row["depth"], 1);
+        assert_eq!(child_row["state"], "failed");
+        assert_eq!(child_row["result"], "the provider refused");
+
+        // The conversation is required, and a name that is not there is a refused request rather
+        // than an empty tree that looks like no work happened.
+        let (status, _) = send(address, &head("GET", "/window/subtasks", None, 0), b"").await;
+        assert_eq!(status, 400);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn the_window_reads_the_trace_after_an_id_and_refuses_a_bad_one() {
         // The route is a read of process state, not a store read, and `since` is the last event the
         // window drew. A malformed id is refused rather than silently treated as zero.
@@ -11883,7 +12220,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_project_over_its_cap_is_refused_before_the_model() {
+    async fn a_project_over_its_cap_parks_a_budget_question_and_names_the_ones_with_room() {
         let store = Store::open_memory().await.unwrap();
         aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
             .await
@@ -11893,10 +12230,23 @@ mod tests {
         aerie_store::projects::set_scope(store.pool(), "acme", None, Some(1), None)
             .await
             .unwrap();
+        // One project has no cap and has room; another has spent its cap and does not.
+        aerie_store::projects::create(store.pool(), "spare")
+            .await
+            .unwrap();
+        let full = aerie_store::projects::create(store.pool(), "full")
+            .await
+            .unwrap();
+        aerie_store::projects::set_scope(store.pool(), "full", None, Some(1), None)
+            .await
+            .unwrap();
         let project = aerie_store::projects::get(store.pool(), "acme")
             .await
             .unwrap();
         let day = crate::cli::utc_day(aerie_core::now_unix());
+        aerie_store::projects::record_spend(store.pool(), &full.id, &day, 1, 0)
+            .await
+            .unwrap();
 
         // The first call is allowed and counted.
         let (status, _) = send(
@@ -11906,27 +12256,67 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
-        // The cap is reached, so the next call is refused without asking the model.
-        let (status, body) = send(
-            address,
-            &head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len()),
-            AUDIT_BODY,
-        )
-        .await;
-        assert_eq!(status, 402);
-        let message = body["error"]["message"].as_str().unwrap_or_default();
-        assert!(message.contains("acme"), "{message}");
+        // The cap is reached, so the next call parks the same question a category misfit raises.
+        let chat_head = head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len());
+        let waiting = tokio::spawn(async move { send(address, &chat_head, AUDIT_BODY).await });
+        let started = std::time::Instant::now();
+        let question = loop {
+            let pending = aerie_store::project_fit::pending(store.pool(), aerie_core::now_unix())
+                .await
+                .unwrap();
+            if let Some(question) = pending.into_iter().next() {
+                break question;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "no budget question was raised"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(question.project, "acme");
+        assert_eq!(question.signal, aerie_store::project_fit::Signal::Budget);
+        assert_eq!(question.alternatives, vec!["spare".to_owned()]);
+        assert!(
+            question.reason.contains("made its 1 calls"),
+            "{}",
+            question.reason
+        );
+        assert!(
+            question.reason.contains("projects with room: spare"),
+            "{}",
+            question.reason
+        );
         assert!(
             state.prompts.lock().unwrap().len() == 1,
-            "the refused request never reached the model"
+            "the parked request never reached the model"
         );
+
+        // The card names the budget signal and the project that has room.
+        let (status, listed) = send(address, &head("GET", PROJECT_FIT_PATH, None, 0), b"").await;
+        assert_eq!(status, 200);
+        assert_eq!(listed["pending"][0]["signal"], "budget");
+        assert_eq!(listed["pending"][0]["alternatives"][0], "spare");
+
+        // `continue` lets this one call through, and it is charged as the call that crossed the cap.
+        let answer =
+            serde_json::to_vec(&serde_json::json!({"id": question.id, "action": "continue"}))
+                .unwrap();
+        let answer_head = format!(
+            "POST {PROJECT_FIT_PATH} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            answer.len()
+        );
+        let (status, body) = send(address, &answer_head, &answer).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, _) = waiting.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(state.prompts.lock().unwrap().len(), 2);
         assert_eq!(
             aerie_store::projects::spend_on(store.pool(), &project.id, &day)
                 .await
                 .unwrap()
                 .calls,
-            1,
-            "a refused request is not charged"
+            2,
+            "the call a person allowed is charged"
         );
         store.close().await;
     }

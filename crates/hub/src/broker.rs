@@ -23,7 +23,8 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aerie_core::{AerieError, Result};
@@ -172,23 +173,107 @@ impl Slot {
     }
 }
 
+/// How many provider calls a process has in flight, shared by every broker.
+///
+/// The serving hub's broker and the background workers' brokers are separate objects, but they call
+/// the same providers in the same process. This counter is what "the provider is idle" means: no
+/// call is running anywhere in this process. It is process-local on purpose — a second hub process
+/// is not a provider call *this* hub can see or pace.
+#[derive(Clone, Debug, Default)]
+pub struct Activity {
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Activity {
+    /// Creates a counter no other broker shares, for a test that needs its own.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the process-wide counter every default broker shares.
+    #[must_use]
+    pub fn shared() -> Self {
+        static SHARED: OnceLock<Activity> = OnceLock::new();
+        SHARED.get_or_init(Activity::new).clone()
+    }
+
+    /// Returns how many calls are in flight.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    /// True when no call is in flight.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.in_flight() == 0
+    }
+
+    fn begin(&self) {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn end(&self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Marks one call in flight for a test that cannot start a real provider call.
+    #[cfg(test)]
+    pub(crate) fn occupy_for_test(&self) {
+        self.begin();
+    }
+}
+
 /// The broker for every instance.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Broker {
     slots: Mutex<HashMap<InstanceKey, Arc<Slot>>>,
+    activity: Activity,
+}
+
+impl Default for Broker {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            activity: Activity::shared(),
+        }
+    }
 }
 
 /// One admitted call. Dropping it releases the instance.
 #[derive(Debug)]
 pub struct Permit {
     _permit: OwnedSemaphorePermit,
+    activity: Activity,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.activity.end();
+    }
 }
 
 impl Broker {
-    /// Creates an empty broker.
+    /// Creates an empty broker that reports activity in the process-wide counter.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty broker attached to `activity`, for a test that needs isolation.
+    #[must_use]
+    pub fn with_activity(activity: Activity) -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            activity,
+        }
+    }
+
+    /// Returns true when no provider call is in flight through any default broker in this process.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.activity.is_idle()
     }
 
     /// Returns the slot for an instance, creating it with `pace`.
@@ -250,7 +335,11 @@ impl Broker {
             .await
             .map_err(|e| AerieError::Internal(format!("the pacing task failed: {e}")))??;
 
-        Ok(Permit { _permit: permit })
+        self.activity.begin();
+        Ok(Permit {
+            _permit: permit,
+            activity: self.activity.clone(),
+        })
     }
 
     /// Quarantines one instance for a while, after a 429.
@@ -382,6 +471,24 @@ mod tests {
             "three calls at one per second took {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn the_activity_is_idle_until_a_call_is_admitted() {
+        let activity = Activity::new();
+        let broker = Broker::with_activity(activity.clone());
+        assert!(activity.is_idle());
+        assert!(broker.is_idle());
+        let permit = broker
+            .admit(&key("openai"), pace(1000, 10, 1000))
+            .await
+            .unwrap();
+        assert_eq!(activity.in_flight(), 1);
+        assert!(!activity.is_idle());
+        assert!(!broker.is_idle());
+        drop(permit);
+        assert_eq!(activity.in_flight(), 0);
+        assert!(broker.is_idle());
     }
 
     #[tokio::test]

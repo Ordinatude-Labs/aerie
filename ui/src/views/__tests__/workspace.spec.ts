@@ -62,6 +62,13 @@ function workspace(overrides: Partial<Workspace> = {}): Workspace {
   }
 }
 
+function urlOf(input: RequestInfo | URL): string {
+  if (typeof input === 'string') {
+    return input
+  }
+  return input instanceof URL ? input.href : input.url
+}
+
 function json(body: Workspace, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -174,7 +181,7 @@ describe('the shared workspace page', () => {
   it('shows the selected file\'s text, diff, and history, and walks back a version', async () => {
     const requests: string[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
+      const url = urlOf(input)
       requests.push(url)
       if (url.includes('version=1')) {
         return json(workspace({

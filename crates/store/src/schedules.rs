@@ -129,52 +129,16 @@ pub struct NewSchedule<'a> {
     pub missed_run: &'a str,
 }
 
-/// Adds one schedule, due one interval from now.
-///
-/// # Errors
-///
-/// Returns [`AerieError::Invalid`] when the interval is not positive or the name
-/// is empty, and [`AerieError::Storage`] when the name is taken or the write
-/// fails.
-pub async fn create(pool: &AnyPool, new: &NewSchedule<'_>) -> Result<Schedule> {
+/// Checks every field of a new schedule that does not need the database.
+fn check_new_schedule(new: &NewSchedule<'_>) -> Result<()> {
     if new.name.trim().is_empty() {
         return Err(AerieError::Invalid("a schedule needs a name".to_owned()));
     }
-    if let Spec::Every { interval_secs } = &new.spec
-        && *interval_secs <= 0
-    {
-        return Err(AerieError::Invalid(
-            "a schedule needs a positive interval".to_owned(),
-        ));
-    }
-    if let Spec::Cron { text, timezone } = &new.spec {
-        if text.trim().is_empty() {
-            return Err(AerieError::Invalid(
-                "a cron schedule needs an expression".to_owned(),
-            ));
-        }
-        if timezone.trim().is_empty() {
-            return Err(AerieError::Invalid(
-                "a cron schedule needs a time zone".to_owned(),
-            ));
-        }
-    }
+    check_spec(&new.spec)?;
     if new.argv.is_empty() {
         return Err(AerieError::Invalid("a schedule needs a command".to_owned()));
     }
-    if let (Some(start), Some(end)) = (new.window.start_minute, new.window.end_minute) {
-        if start >= end {
-            return Err(AerieError::Invalid(format!(
-                "the window ends at minute {end}, which is not after its start at {start}; \
-                 a window that crosses midnight would need two schedules"
-            )));
-        }
-        if end > 1440 {
-            return Err(AerieError::Invalid(format!(
-                "the window ends at minute {end}, which is past the end of the day"
-            )));
-        }
-    }
+    check_window(&new.window)?;
     if !matches!(new.missed_run, "run_once" | "skip" | "catch_up") {
         return Err(AerieError::Invalid(format!(
             "{} is not a missed-run policy; use run_once, skip, or catch_up",
@@ -188,12 +152,66 @@ pub async fn create(pool: &AnyPool, new: &NewSchedule<'_>) -> Result<Schedule> {
             "a max_runs of {limit} would stop the schedule before its first run"
         )));
     }
-    if new.window.jitter_secs > 900 {
+    Ok(())
+}
+
+/// Checks the interval, or the expression and zone, that decide when a schedule fires.
+fn check_spec(spec: &Spec) -> Result<()> {
+    if let Spec::Every { interval_secs } = spec
+        && *interval_secs <= 0
+    {
+        return Err(AerieError::Invalid(
+            "a schedule needs a positive interval".to_owned(),
+        ));
+    }
+    if let Spec::Cron { text, timezone } = spec {
+        if text.trim().is_empty() {
+            return Err(AerieError::Invalid(
+                "a cron schedule needs an expression".to_owned(),
+            ));
+        }
+        if timezone.trim().is_empty() {
+            return Err(AerieError::Invalid(
+                "a cron schedule needs a time zone".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the hours, days, and jitter a schedule may fire in.
+fn check_window(window: &Window) -> Result<()> {
+    if let (Some(start), Some(end)) = (window.start_minute, window.end_minute) {
+        if start >= end {
+            return Err(AerieError::Invalid(format!(
+                "the window ends at minute {end}, which is not after its start at {start}; \
+                 a window that crosses midnight would need two schedules"
+            )));
+        }
+        if end > 1440 {
+            return Err(AerieError::Invalid(format!(
+                "the window ends at minute {end}, which is past the end of the day"
+            )));
+        }
+    }
+    if window.jitter_secs > 900 {
         return Err(AerieError::Invalid(format!(
             "a jitter of {} seconds is more than the 900 a schedule allows",
-            new.window.jitter_secs
+            window.jitter_secs
         )));
     }
+    Ok(())
+}
+
+/// Adds one schedule, due one interval from now.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the interval is not positive or the name
+/// is empty, and [`AerieError::Storage`] when the name is taken or the write
+/// fails.
+pub async fn create(pool: &AnyPool, new: &NewSchedule<'_>) -> Result<Schedule> {
+    check_new_schedule(new)?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_unix();
     let argv_json = serde_json::to_string(new.argv)

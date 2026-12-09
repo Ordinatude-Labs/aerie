@@ -5,6 +5,10 @@
 //! one signal a person wrote down, so a mismatch has a sentence a person can act on rather than a
 //! score. A project that declares nothing accepts everything, because no claim is not a claim.
 //!
+//! A second signal is the project's own budget. A project that has spent its day cannot fit the next
+//! call, and the question a person answers is the same card a category misfit raises, marked with
+//! the [`Signal::Budget`] reason and naming the projects that still have room.
+//!
 //! # What a mismatch is not
 //!
 //! It is not a permission. The grant gate, the budget, and the risk class still decide whether the
@@ -44,14 +48,46 @@ impl Preference {
     }
 }
 
-/// The verdict on one category in one project.
+/// What raised a fit question.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Signal {
+    /// The project does not declare the category the work names.
+    Category,
+    /// The project has spent its daily budget and cannot fit the next call.
+    Budget,
+}
+
+impl Signal {
+    /// The signal as stored in a decision's `signals_json`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Category => "category",
+            Self::Budget => "budget",
+        }
+    }
+
+    /// Parses a stored signal, with a category as the answer for a row written before the field.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        match text.trim() {
+            "budget" => Self::Budget,
+            _ => Self::Category,
+        }
+    }
+}
+
+/// The verdict on one signal in one project.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Fit {
     /// True when the work fits, or a person said it does.
     pub clear: bool,
+    /// Which signal raised the question.
+    pub signal: Signal,
     /// Why, in one sentence.
     pub reason: String,
-    /// Other projects that declare this category, for a switch a person may want.
+    /// Other projects that could take the work: those that declare the category, or those that
+    /// still have budget room for a budget question.
     pub alternatives: Vec<String>,
     /// The stored answer that decided it, when one did.
     pub preference: Option<Preference>,
@@ -66,6 +102,8 @@ pub struct Decision {
     pub project: String,
     /// The category the request named.
     pub category: String,
+    /// Which signal raised the question: `category` or `budget`.
+    pub signal: Signal,
     /// `clear` or `mismatch`.
     pub verdict: String,
     /// `continued`, `allowed`, `denied`, or `refused`.
@@ -87,10 +125,22 @@ pub struct Decision {
 }
 
 fn row_to_decision(row: &sqlx::any::AnyRow) -> Decision {
+    let signals: serde_json::Value =
+        serde_json::from_str(&row.get::<String, _>("signals_json")).unwrap_or_default();
+    let alternatives = signals["alternatives"]
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     Decision {
         id: row.get("id"),
         project: row.get("project"),
         category: row.get("category"),
+        signal: Signal::parse(signals["signal"].as_str().unwrap_or("category")),
         verdict: row.get("verdict"),
         action: row.get("action"),
         reason: row.get("reason"),
@@ -99,18 +149,7 @@ fn row_to_decision(row: &sqlx::any::AnyRow) -> Decision {
         state: row.get("state"),
         expires_at: row.get("expires_at"),
         switched_to: row.get("switched_to"),
-        alternatives: serde_json::from_str::<serde_json::Value>(
-            &row.get::<String, _>("signals_json"),
-        )
-        .ok()
-        .and_then(|signals| signals["alternatives"].as_array().cloned())
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|value| value.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default(),
+        alternatives,
     }
 }
 
@@ -132,6 +171,7 @@ pub async fn evaluate(pool: &AnyPool, project: &str, category: &str) -> Result<F
     if row.categories.is_empty() {
         return Ok(Fit {
             clear: true,
+            signal: Signal::Category,
             reason: format!("{} declares no category, so it accepts any work", row.name),
             alternatives: Vec::new(),
             preference: None,
@@ -142,6 +182,7 @@ pub async fn evaluate(pool: &AnyPool, project: &str, category: &str) -> Result<F
     if row.categories.iter().any(|declared| declared == &category) {
         return Ok(Fit {
             clear: true,
+            signal: Signal::Category,
             reason: format!("{} declares {category}", row.name),
             alternatives,
             preference: None,
@@ -150,18 +191,21 @@ pub async fn evaluate(pool: &AnyPool, project: &str, category: &str) -> Result<F
     match preference {
         Some(Preference::Allow) => Ok(Fit {
             clear: true,
+            signal: Signal::Category,
             reason: format!("a person allowed {category} in {}", row.name),
             alternatives,
             preference,
         }),
         Some(Preference::Deny) => Ok(Fit {
             clear: false,
+            signal: Signal::Category,
             reason: format!("a person denied {category} in {}", row.name),
             alternatives,
             preference,
         }),
         None => Ok(Fit {
             clear: false,
+            signal: Signal::Category,
             reason: format!(
                 "{} declares {}, not {category}",
                 row.name,
@@ -171,6 +215,60 @@ pub async fn evaluate(pool: &AnyPool, project: &str, category: &str) -> Result<F
             preference: None,
         }),
     }
+}
+
+/// Decides whether a project has room in its daily budget for the next call.
+///
+/// A project with no cap has room. A project that has reached a cap is a mismatch with
+/// [`Signal::Budget`], and its alternatives are the other projects that still have room for `day`.
+/// The rule is the same one [`crate::projects::check_budget`] applies: the call that crosses a cap
+/// is allowed, and the next one is not.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the project is not there, and [`AerieError::Storage`] when
+/// the spend or the other projects cannot be read.
+pub async fn evaluate_budget(pool: &AnyPool, project: &str, day: &str) -> Result<Fit> {
+    let row = crate::projects::get(pool, project).await?;
+    match crate::projects::check_budget(pool, &row, day).await {
+        Ok(()) => Ok(Fit {
+            clear: true,
+            signal: Signal::Budget,
+            reason: format!("{} has room in its budget for {day}", row.name),
+            alternatives: Vec::new(),
+            preference: None,
+        }),
+        Err(AerieError::PolicyDenied(reason)) => {
+            let alternatives = budget_alternatives(pool, &row.name, day).await?;
+            let room = if alternatives.is_empty() {
+                "no other project has room in its budget".to_owned()
+            } else {
+                format!("projects with room: {}", alternatives.join(", "))
+            };
+            Ok(Fit {
+                clear: false,
+                signal: Signal::Budget,
+                reason: format!("{reason}; {room}"),
+                alternatives,
+                preference: None,
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The other projects that still have room in their budget for one day.
+async fn budget_alternatives(pool: &AnyPool, project: &str, day: &str) -> Result<Vec<String>> {
+    let mut alternatives = Vec::new();
+    for row in crate::projects::list(pool).await? {
+        if row.name == project {
+            continue;
+        }
+        if crate::projects::check_budget(pool, &row, day).await.is_ok() {
+            alternatives.push(row.name);
+        }
+    }
+    Ok(alternatives)
 }
 
 /// Returns the stored answer for one project and category, or `None`.
@@ -298,6 +396,7 @@ pub async fn record(
     .bind(if fit.clear { "clear" } else { "mismatch" })
     .bind(
         serde_json::to_string(&serde_json::json!({
+            "signal": fit.signal.as_str(),
             "alternatives": fit.alternatives,
             "preference": fit.preference.map(Preference::as_str),
         }))
@@ -369,6 +468,7 @@ pub async fn open_pending(
     .bind(category.trim().to_ascii_lowercase())
     .bind(
         serde_json::to_string(&serde_json::json!({
+            "signal": fit.signal.as_str(),
             "alternatives": fit.alternatives,
         }))
         .unwrap_or_else(|_| "{}".to_owned()),
@@ -550,6 +650,52 @@ mod tests {
             .unwrap();
         let fit = evaluate(store.pool(), "Loose", "anything").await.unwrap();
         assert!(fit.clear);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_project_without_room_is_a_budget_mismatch_and_names_the_ones_with_room() {
+        let store = crate::Store::open_memory().await.unwrap();
+        for name in ["Work", "Personal", "Full", "Spare"] {
+            crate::projects::create(store.pool(), name).await.unwrap();
+        }
+        // Work, Personal, and Full have a cap and have spent it; Spare declares no cap.
+        for name in ["Work", "Personal", "Full"] {
+            crate::projects::set_scope(store.pool(), name, None, Some(1), None)
+                .await
+                .unwrap();
+        }
+        let day = "2026-10-31";
+        for name in ["Work", "Personal", "Full"] {
+            let project = crate::projects::get(store.pool(), name).await.unwrap();
+            crate::projects::record_spend(store.pool(), &project.id, day, 1, 0)
+                .await
+                .unwrap();
+        }
+
+        let fit = evaluate_budget(store.pool(), "Work", day).await.unwrap();
+        assert!(!fit.clear, "{}", fit.reason);
+        assert_eq!(fit.signal, Signal::Budget);
+        assert_eq!(fit.alternatives, vec!["Spare".to_owned()]);
+        assert!(fit.reason.contains("made its 1 calls"), "{}", fit.reason);
+        assert!(
+            fit.reason.contains("projects with room: Spare"),
+            "{}",
+            fit.reason
+        );
+
+        // A project with no cap has room, and a budget check on it is clear.
+        let fit = evaluate_budget(store.pool(), "Spare", day).await.unwrap();
+        assert!(fit.clear, "{}", fit.reason);
+        assert_eq!(fit.signal, Signal::Budget);
+
+        // The pending question keeps the signal and the alternatives for the card.
+        let fit = evaluate_budget(store.pool(), "Work", day).await.unwrap();
+        let question = open_pending(store.pool(), "Work", "change", &fit, 300)
+            .await
+            .unwrap();
+        assert_eq!(question.signal, Signal::Budget);
+        assert_eq!(question.alternatives, vec!["Spare".to_owned()]);
         store.close().await;
     }
 

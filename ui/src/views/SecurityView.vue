@@ -315,14 +315,14 @@ function chipColor(severity: AlertSeverity): string {
           >
             <thead>
               <tr>
-                <th>Machine</th>
-                <th>Host</th>
-                <th>OS</th>
-                <th>Status</th>
-                <th>Hold</th>
-                <th>Integrity</th>
-                <th>Running</th>
-                <th>Desktop</th>
+                <th scope="col">Machine</th>
+                <th scope="col">Host</th>
+                <th scope="col">OS</th>
+                <th scope="col">Status</th>
+                <th scope="col">Hold</th>
+                <th scope="col">Integrity</th>
+                <th scope="col">Running</th>
+                <th scope="col">Desktop</th>
               </tr>
             </thead>
             <tbody>
@@ -394,13 +394,13 @@ function chipColor(severity: AlertSeverity): string {
           >
             <thead>
               <tr>
-                <th>Job</th>
-                <th>Machine</th>
-                <th>Status</th>
-                <th>Risk</th>
-                <th>Network</th>
-                <th>Finished</th>
-                <th>Reason</th>
+                <th scope="col">Job</th>
+                <th scope="col">Machine</th>
+                <th scope="col">Status</th>
+                <th scope="col">Risk</th>
+                <th scope="col">Network</th>
+                <th scope="col">Finished</th>
+                <th scope="col">Reason</th>
               </tr>
             </thead>
             <tbody>
@@ -438,11 +438,11 @@ function chipColor(severity: AlertSeverity): string {
           >
             <thead>
               <tr>
-                <th>Job</th>
-                <th>Machine</th>
-                <th>Risk</th>
-                <th>Network</th>
-                <th>Started</th>
+                <th scope="col">Job</th>
+                <th scope="col">Machine</th>
+                <th scope="col">Risk</th>
+                <th scope="col">Network</th>
+                <th scope="col">Started</th>
               </tr>
             </thead>
             <tbody>
@@ -504,9 +504,9 @@ function chipColor(severity: AlertSeverity): string {
           >
             <thead>
               <tr>
-                <th>When</th>
-                <th>Action</th>
-                <th>Machine</th>
+                <th scope="col">When</th>
+                <th scope="col">Action</th>
+                <th scope="col">Machine</th>
               </tr>
             </thead>
             <tbody>

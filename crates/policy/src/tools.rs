@@ -31,6 +31,15 @@ use crate::risk::RiskClass;
 /// ```
 #[must_use]
 pub fn risk_of(tool: &str) -> Why {
+    // A plugin tool is always R2 (ADR 0052). The host cannot see what an out-of-process server
+    // does, so even a plugin that calls itself read-only is carded, and a name this table has
+    // never seen must not be the only thing keeping that rule.
+    if tool.starts_with("mcp__") {
+        return Why {
+            class: RiskClass::R2,
+            reason: "calls a plugin tool the host does not control; every call is carded",
+        };
+    }
     match tool {
         // Inside the bot's own workspace, which is the one directory it was given.
         "read_file" | "list_files" => Why {
@@ -105,6 +114,12 @@ pub fn risk_of(tool: &str) -> Why {
         "send_message" => Why {
             class: RiskClass::R1,
             reason: "sends a message another bot will act on",
+        },
+        // The supervisor's routing choice writes the copy a target acts on, so it carries the same
+        // class as sending. The tool itself refuses anyone who is not the squad's supervisor.
+        "route_message" => Why {
+            class: RiskClass::R1,
+            reason: "routes a relay request to a bot in the squad",
         },
         // Reading the mailbox addressed to this bot is a read of its own rows.
         "read_messages" => Why {
@@ -228,6 +243,7 @@ mod tests {
             ("pin_memory", RiskClass::R1),
             ("edit_memory", RiskClass::R1),
             ("send_message", RiskClass::R1),
+            ("route_message", RiskClass::R1),
             ("connector_write", RiskClass::R2),
             ("run_host", RiskClass::R2),
             ("schedule_create", RiskClass::R2),
@@ -247,6 +263,22 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_tool_is_always_r2_even_when_it_claims_to_read() {
+        // ADR 0052: the host cannot see what an out-of-process plugin does with a read, so every
+        // plugin tool is carded, and the namespace alone is enough to decide it.
+        for tool in [
+            "mcp__example__read",
+            "mcp__example__list",
+            "mcp__example__write",
+        ] {
+            let why = risk_of(tool);
+            assert_eq!(why.class, RiskClass::R2, "{tool}");
+            assert!(why.needs_a_person(), "{tool}");
+            assert!(why.reason.contains("plugin"), "{tool}: {}", why.reason);
+        }
+    }
+
+    #[test]
     fn only_the_two_that_leave_the_box_need_a_person() {
         // This is the line ADR 0045 draws: the container is the boundary, so what happens inside it is
         // ordinary work and what leaves it is a privilege.
@@ -261,6 +293,7 @@ mod tests {
             "forget",
             "read_messages",
             "send_message",
+            "route_message",
             "board_list",
             "board_claim",
             "board_update",

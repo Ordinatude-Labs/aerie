@@ -64,8 +64,8 @@ async function load(resource?: string): Promise<void> {
     if (resource != null) {
       selected.value = resource
     }
-  } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : 'The lab read failed.'
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'The lab read failed.'
   } finally {
     busy.value = false
   }
@@ -78,8 +78,8 @@ async function act(action: LabAction): Promise<void> {
   try {
     state.value = await client.value.act(action)
     loaded.value = true
-  } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : 'The lab refused the change.'
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'The lab refused the change.'
   } finally {
     busy.value = false
   }
@@ -227,17 +227,18 @@ onMounted(() => {
           >
             <thead>
               <tr>
-                <th>Name</th>
-                <th>Kind</th>
-                <th>Labels</th>
-                <th>Owner</th>
-                <th>Status</th>
-                <th>Access path</th>
-                <th>Baseline</th>
-                <th>Config hash</th>
-                <th>Lock</th>
-                <th>Refuses work</th>
-                <th>Actions</th>
+                <th scope="col">Name</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Labels</th>
+                <th scope="col">Owner</th>
+                <th scope="col">Status</th>
+                <th scope="col">Access path</th>
+                <th scope="col">Baseline</th>
+                <th scope="col">Config hash</th>
+                <th scope="col">Lock</th>
+                <th scope="col">Refuses work</th>
+                <th scope="col">Gateway</th>
+                <th scope="col">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -289,6 +290,18 @@ onMounted(() => {
                   data-test="lab-refuses-work"
                 >
                   {{ refusesWork(resource) }}
+                </td>
+                <td
+                  class="text-caption"
+                  data-test="lab-gateway"
+                >
+                  <template v-if="resource.gateway">
+                    <span v-if="resource.gateway.configured">
+                      {{ resource.gateway.adapter }}
+                    </span>
+                    <span v-else>{{ resource.gateway.detail }}</span>
+                  </template>
+                  <span v-else>— (this hub did not say)</span>
                 </td>
                 <td>
                   <div class="d-flex flex-wrap ga-1">
@@ -371,11 +384,11 @@ onMounted(() => {
           >
             <thead>
               <tr>
-                <th>Recorded</th>
-                <th>Machine</th>
-                <th>Command</th>
-                <th>Operator</th>
-                <th>Artefact</th>
+                <th scope="col">Recorded</th>
+                <th scope="col">Machine</th>
+                <th scope="col">Command</th>
+                <th scope="col">Operator</th>
+                <th scope="col">Artefact</th>
               </tr>
             </thead>
             <tbody>
@@ -443,11 +456,11 @@ onMounted(() => {
           >
             <thead>
               <tr>
-                <th>Label</th>
-                <th>Hash</th>
-                <th>Operator</th>
-                <th>Recorded</th>
-                <th>Baseline</th>
+                <th scope="col">Label</th>
+                <th scope="col">Hash</th>
+                <th scope="col">Operator</th>
+                <th scope="col">Recorded</th>
+                <th scope="col">Baseline</th>
               </tr>
             </thead>
             <tbody>

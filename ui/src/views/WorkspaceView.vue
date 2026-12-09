@@ -65,11 +65,11 @@ async function load(query: WorkspaceQuery = {}): Promise<void> {
   try {
     workspace.value = await client.value.read(query)
     loaded.value = true
-  } catch (failure) {
-    if (failure instanceof WorkspaceRefused) {
-      error.value = failure.message
-    } else if (failure instanceof Error) {
-      error.value = failure.message
+  } catch (error_) {
+    if (error_ instanceof WorkspaceRefused) {
+      error.value = error_.message
+    } else if (error_ instanceof Error) {
+      error.value = error_.message
     } else {
       error.value = 'The shared workspace read failed.'
     }
@@ -167,11 +167,11 @@ onMounted(() => load())
         >
           <thead>
             <tr>
-              <th>File</th>
-              <th>Version</th>
-              <th>Author</th>
-              <th>Size</th>
-              <th>Written</th>
+              <th scope="col">File</th>
+              <th scope="col">Version</th>
+              <th scope="col">Author</th>
+              <th scope="col">Size</th>
+              <th scope="col">Written</th>
             </tr>
           </thead>
           <tbody>
@@ -242,10 +242,10 @@ onMounted(() => load())
           >
             <thead>
               <tr>
-                <th>Version</th>
-                <th>Author</th>
-                <th>Written</th>
-                <th />
+                <th scope="col">Version</th>
+                <th scope="col">Author</th>
+                <th scope="col">Written</th>
+                <th scope="col" />
               </tr>
             </thead>
             <tbody>

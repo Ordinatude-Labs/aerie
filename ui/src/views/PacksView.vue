@@ -48,8 +48,8 @@ async function load(): Promise<void> {
     shipped.value = page.built_in
     installed.value = page.packs
     loaded.value = true
-  } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : 'the packs read failed'
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'the packs read failed'
   } finally {
     busy.value = false
   }
@@ -72,8 +72,8 @@ async function perform(action: PackAction): Promise<void> {
       installed: answer.packs.some((row) => row.pack_id === pack.id),
     }))
     message.value = answer.message
-  } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : 'the pack action was refused'
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'the pack action was refused'
   } finally {
     busy.value = false
   }

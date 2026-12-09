@@ -102,6 +102,13 @@ async fn the_lab_route_reads_the_inventory_and_the_lock_the_window_draws() {
     assert_eq!(resource.snapshot_baseline, "git:4f4e4f6");
     assert_eq!(resource.secret, "lab/build-01/root", "a name, not a value");
     assert!(resource.enforced);
+    assert!(!resource.gateway.configured, "this build has no adapter");
+    assert_eq!(resource.gateway.adapter, "none");
+    assert_eq!(
+        resource.gateway.detail,
+        aerie_store::lab::NO_GATEWAY_ADAPTER,
+        "the route names the missing adapter"
+    );
     assert_eq!(resource.lock, "unlocked");
 
     let locked = hub::save_lab(
@@ -301,5 +308,49 @@ async fn a_snapshot_is_recorded_and_restore_only_moves_the_baseline_pointer() {
         error.message().contains("record it first"),
         "{}",
         error.message()
+    );
+
+    // The gateway actions are refused before they could record or move anything.
+    for body in [
+        serde_json::json!({
+            "action": "snapshot",
+            "name": "build-01",
+            "label": "through-the-gateway",
+            "hash": "git:4f4e4f6",
+            "operator": "alice",
+            "execute": true,
+        }),
+        serde_json::json!({
+            "action": "restore",
+            "name": "build-01",
+            "label": "before-upgrade",
+            "operator": "alice",
+            "execute": true,
+        }),
+        serde_json::json!({ "action": "delete", "name": "build-01" }),
+    ] {
+        let error = hub::save_lab(&running.address, body)
+            .await
+            .expect_err("a gateway operation is refused");
+        assert!(
+            error.message().contains("no gateway adapter configured"),
+            "{}",
+            error.message()
+        );
+    }
+    // The recorded baseline is unchanged, and no new record was written.
+    assert_eq!(
+        aerie_store::lab::snapshots(store.pool(), "build-01")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        aerie_store::lab::get(store.pool(), "build-01")
+            .await
+            .unwrap()
+            .snapshot_baseline,
+        "git:4f4e4f6"
     );
 }

@@ -112,7 +112,10 @@ evidence; disable the connector instead.
 
 FreeScout is an HTTP API and could be described by such a manifest. Email, a SIEM, and SQL cannot:
 their transports are SMTP/IMAP, syslog, and a database wire protocol, none of which this document
-can express, and no wire protocol is invented for them.
+can express, and no wire protocol is invented for them. `Transport` therefore has one value, `rest`,
+and a manifest naming `smtp`, `imap`, `syslog`, or `postgres` is a parse refusal before any row is
+written. The same limit applies to the built-in presets: email, SIEM, and read-only SQL are **not
+built**, not stubbed.
 
 ## The specification, bullet by bullet
 
@@ -173,11 +176,12 @@ scope is what narrows it.
   request/response APIs, and SQL needs its own wire protocol. No transport for them is invented.
 - Richer vendor behaviour above the HTTP API, as the bullet above says. A signed adapter manifest
   declares calls; it does not add a vendor SDK or a field mapper.
-- An adapter as an **MCP plugin** whose tools appear through the plugin handshake. This build
-  installs connector adapters as signed **data** over the reviewed REST path: the resulting
-  operations are reached through `connector_read` / `connector_write`, which are already carded and
-  gated, not through a new plugin tool. ADR 0052's rule is not faked; no second execution path
-  exists.
+- An **MCP plugin tool** appearing as a connector adapter. ADR 0052's plugin-tool path is built:
+  a signed MCP plugin whose row is `installed` and whose handshake recorded tools contributes those
+  tools to the assistant's catalogue, and every call is an R2 card through the ordinary gate. That
+  path is separate from the signed **REST adapter** path above, which installs data over the
+  reviewed REST connector and reaches it through `connector_read` / `connector_write`. Neither path
+  gives a plugin a connector credential or a capability row.
 - Webhooks **out**: a webhook is inbound, and this build receives them through
   [`crates/hub/src/hooks.rs`](../../crates/hub/src/hooks.rs). `Op::Webhook` is named and refused by
   the outbound path with a sentence.

@@ -694,6 +694,7 @@ fn fill_wizard_summary(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
 /// refusal.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_setup(
+    // NOSONAR: S3776 the first-run wizard is one step machine over shared Slint state
     window: &AppWindow,
     data_dir: &Path,
     slot: &Arc<Mutex<Embedded>>,
@@ -1362,6 +1363,7 @@ fn open_conversation(
     let address = slot.lock().expect("the address lock").address.clone();
     let weak = window.as_weak();
     let workspace = Arc::clone(workspace);
+    let view_slot = Arc::clone(slot);
     std::thread::spawn(move || {
         let outcome = block_on(hub::conversation(&address, &id));
         let _ = slint::invoke_from_event_loop(move || {
@@ -1402,6 +1404,7 @@ fn open_conversation(
                     window.set_chat_message(slint::SharedString::default());
                     paint_chat(&window, &workspace);
                     paint_context(&window, &workspace);
+                    load_subtasks(&window, &view_slot, &workspace);
                 }
                 Err(error) => window.set_chat_history_message(error.message().into()),
             }
@@ -2059,12 +2062,13 @@ fn run_chat_turn(turn: ChatTurn) {
     } else {
         messages
     };
-    let outcome = block_on(hub::chat_with(
+    let outcome = block_on(hub::chat_in(
         &turn.address,
         &sent,
         &turn.files,
         turn.model.as_deref(),
         &turn.bot,
+        turn.stored.as_deref().unwrap_or_default(),
     ));
     // A finished exchange is the stored turn, and only a finished one. A provider failure leaves
     // nothing here to be read back as an answer the model never gave.
@@ -2148,6 +2152,9 @@ fn apply_chat_turn(
     }
     paint_chat(window, &turn.workspace);
     paint_context(window, &turn.workspace);
+    // A turn may have delegated subtasks; the tree is read again so they appear under the answer
+    // without the person switching tabs to force a redraw.
+    load_subtasks(window, &turn.slot, &turn.workspace);
     // The queue is drained one message at a time, in order, so a person who sent three things sees
     // three answers rather than one that addressed all of them. A **stopped** turn drains nothing:
     // the person asked for silence, and sending the next waiting message on their behalf would undo
@@ -4248,21 +4255,31 @@ fn apply_settings_reads(
         }
         Err(error) => window.set_teams_message(error.message().into()),
     }
-    match reads.management {
+    apply_settings_tail(window, reads.management, reads.limits, reads.keys);
+}
+
+/// Paints the management, limit, and key reads at the end of the settings page.
+fn apply_settings_tail(
+    window: &AppWindow,
+    management: std::result::Result<hub::ManagementState, aerie_core::AerieError>,
+    limits: std::result::Result<hub::LimitsBoard, aerie_core::AerieError>,
+    keys: std::result::Result<hub::ProviderKeys, aerie_core::AerieError>,
+) {
+    match management {
         Ok(state) => paint_management(window, &state),
         Err(error) => {
             window.set_management_available(false);
             window.set_management_message(error.message().into());
         }
     }
-    match reads.limits {
+    match limits {
         Ok(board) => paint_limits(window, &board, None, None),
         Err(error) => {
             window.set_limits_available(false);
             window.set_limits_message(error.message().into());
         }
     }
-    match reads.keys {
+    match keys {
         Ok(keys) => paint_keys(window, &keys),
         Err(error) => window.set_key_pool_message(error.message().into()),
     }
@@ -6399,6 +6416,7 @@ fn paint_profile(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 /// what stayed, and that sentence is what the panel shows.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_profile(
+    // NOSONAR: S3776 the profile callback wires one Slint surface to one route in a fixed order
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
@@ -6974,6 +6992,7 @@ fn load_message_groups(
 /// member the store does not have. A refusal is the hub's own sentence.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_message_groups(
+    // NOSONAR: S3776 the group callback wires one Slint surface to one route in a fixed order
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
@@ -7050,7 +7069,17 @@ fn paint_lab(window: &AppWindow, lab: &hub::LabInfo) {
         .iter()
         .map(|resource| LabRow {
             name: resource.name.clone().into(),
-            detail: format!("{} · {}", resource.kind, resource.status).into(),
+            detail: format!(
+                "{} · {}{}",
+                resource.kind,
+                resource.status,
+                if resource.gateway.configured {
+                    String::new()
+                } else {
+                    " · no gateway adapter".to_owned()
+                }
+            )
+            .into(),
             lock: if resource.lock == "unlocked" {
                 "unlocked".to_owned()
             } else {
@@ -7128,6 +7157,7 @@ fn load_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mut
 /// cannot disagree. A refusal is the hub's sentence, drawn where the panel is rather than swallowed.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+    // NOSONAR: S3776 the lab callback wires one Slint surface to one route in a fixed order
     let report = {
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -8691,6 +8721,92 @@ fn load_messages(
     }
 }
 
+/// One subtask tree row: its labels, its summaries, and its spend, in the order they read.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn subtask_row(task: &hub::SubtaskInfo) -> SubtaskRow {
+    let provider = if task.provider.is_empty() {
+        "no provider"
+    } else {
+        task.provider.as_str()
+    };
+    let model = if task.model.is_empty() {
+        "no model"
+    } else {
+        task.model.as_str()
+    };
+    let mut detail = String::new();
+    push_summary(&mut detail, &task.input_summary, " → ");
+    push_summary(&mut detail, &task.answer_summary, " → ");
+    push_summary(&mut detail, &task.result, " → ");
+    let mut terms = Vec::new();
+    if task.tokens > 0 {
+        terms.push(format!("{} tokens", task.tokens));
+    }
+    if task.cost_micros > 0 {
+        terms.push(usd(task.cost_micros));
+    }
+    if !terms.is_empty() {
+        push_summary(&mut detail, &terms.join(" · "), " · ");
+    }
+    SubtaskRow {
+        title: format!("{} · {} · {provider}/{model}", task.kind, task.state).into(),
+        detail: detail.into(),
+        depth: task.depth,
+    }
+}
+
+/// Appends one part to a row's detail, with the separator only when a part is already there.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn push_summary(detail: &mut String, part: &str, separator: &str) {
+    if part.is_empty() {
+        return;
+    }
+    if !detail.is_empty() {
+        detail.push_str(separator);
+    }
+    detail.push_str(part);
+}
+
+/// Draws a conversation's subtask tree, with each node indented by its depth.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_subtasks(window: &AppWindow, tasks: &[hub::SubtaskInfo]) {
+    let rows: Vec<SubtaskRow> = tasks.iter().map(subtask_row).collect();
+    window.set_subtask_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// Reads the selected conversation's subtask tree. A conversation with no stored row has no tree
+/// yet, and a read that fails says so rather than drawing an empty tree that looks like no work.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_subtasks(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    let conversation = {
+        let state = workspace.lock().expect("the workspace lock");
+        let bot = conversation_name(&state);
+        state.current.get(&bot).filter(|id| !id.is_empty()).cloned()
+    };
+    let Some(conversation) = conversation else {
+        window.set_subtask_rows(slint::ModelRc::new(slint::VecModel::from(
+            Vec::<SubtaskRow>::new(),
+        )));
+        window.set_subtask_message(slint::SharedString::default());
+        return;
+    };
+    if address.is_empty() {
+        return;
+    }
+    match block_on(hub::subtasks(&address, &conversation)) {
+        Ok(tasks) => {
+            paint_subtasks(window, &tasks);
+            window.set_subtask_message(slint::SharedString::default());
+        }
+        Err(error) => window.set_subtask_message(error.message().into()),
+    }
+}
+
 /// Reads what belongs to the selected bot: its vault, the files it works from, and the models it may
 /// be asked for.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -8783,6 +8899,7 @@ fn refresh_selected(
     // transcript. Both are reads: nothing here changes the store.
     load_messages(window, slot, workspace);
     refresh_conversations(window, &address, workspace);
+    load_subtasks(window, slot, workspace);
 }
 
 /// Attaches the files a person chose, saying which one could not be read.

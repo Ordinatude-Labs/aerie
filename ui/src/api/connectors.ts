@@ -158,6 +158,14 @@ async function refusalOf(response: Response): Promise<ConnectorRefused> {
   )
 }
 
+/** Reads one connector answer, refusing a non-OK status with the hub's sentence. */
+async function read(response: Response): Promise<Connectors> {
+  if (!response.ok) {
+    throw await refusalOf(response)
+  }
+  return (await response.json()) as Connectors
+}
+
 /** Builds a client that reads and changes the connector route. */
 export function createHttpConnectorClient(
   options: HttpConnectorClientOptions,
@@ -165,13 +173,6 @@ export function createHttpConnectorClient(
   const doFetch = options.fetchImpl ?? fetch
   const base = options.baseUrl.replace(/\/$/, '')
   const at = `${base}/connectors`
-
-  async function read(response: Response): Promise<Connectors> {
-    if (!response.ok) {
-      throw await refusalOf(response)
-    }
-    return (await response.json()) as Connectors
-  }
 
   return {
     async list() {

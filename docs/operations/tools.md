@@ -137,6 +137,38 @@ the bot's preference and always shown. It is a preference and not a grant:
 - it does not open the network, the sandbox, or the container;
 - every call it allows is recorded as allowed, under the class of the action it decided.
 
+## Typed subtasks
+
+`run_subtask` delegates one closed kind of text work to a cheaper model. It is still one model call with
+no tool catalogue: the subtask row has no tool subset, and the runner passes none. It cannot write a file,
+start a job, approve anything, change policy, or delegate further.
+
+**The conversation's tree.** The window's right rail has a **Subtasks** tab for the stored conversation
+that is open. It reads `GET /window/subtasks?conversation=<id>`, which is the same loopback read-only
+prefix the other window surfaces use. Each row carries its parent, depth, kind, state, provider, model,
+tokens, cost, and a result sentence, so a child is drawn under the subtask that asked for it. The input
+and answer are **not** sent whole: the hub runs both through the same redactor it uses before storing a
+memory or a trace and clips each to one short line. The tree is for reading what happened and what it
+cost, not for replaying the text the child was given.
+
+The conversation identifier travels in `x-aerie-conversation`, honoured only from loopback, beside the
+existing bot header. A subtask started by a turn is filed under that conversation. A turn with no stored
+conversation still runs the subtask, but the row has no conversation to appear under.
+
+**A failed schema check escalates once.** When a subtask declares an output schema and the cheap model's
+answer does not match it, the runner retries once on the model the parent conversation was using, if that
+model was recorded on the subtask row. The retry uses the same route, grants, and budget ceiling as the
+first call; the first call's spend is counted too. The retry is an audit row (`subtask.escalated`) naming
+the model it came from and the model it went to, and the subtask row stores the model that actually
+answered. With no recorded parent model the subtask fails with the sentence it always used, which the
+design allows.
+
+**What a subtask still cannot do: request a secret.** The secret request flow is a lease a machine-side
+program reads from an inherited descriptor when a job runs. A subtask is not a job and has no machine:
+it is one provider call with no tools, so there is no process to hand a descriptor to and no tool for the
+model to call. Implementing it here would mean giving a subtask a tool catalogue and an execution path,
+which is the one thing the design says not to do. It is left unimplemented and named, not faked.
+
 ## What is not built
 
 - **`list_files` runs the box's own `ls`.** The agent protocol has a read, a write and a result, and no

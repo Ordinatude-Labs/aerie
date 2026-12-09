@@ -62,6 +62,18 @@ pub fn catalogue_for(write: bool) -> Vec<ToolSpec> {
         .collect()
 }
 
+/// Returns the catalogue one persisted run is offered, including plugin tools for a write routine.
+///
+/// ADR 0052 keeps [`READ_TOOLS`] to the five built-ins, so a read-only routine never reaches a
+/// plugin. A routine that declares a write runs the ordinary catalogue, and therefore may reach a
+/// plugin tool through the ordinary card.
+pub async fn catalogue_for_pool(write: bool, pool: &sqlx::AnyPool) -> Vec<ToolSpec> {
+    if write {
+        return crate::tools::catalogue_with_plugins(pool).await;
+    }
+    catalogue_for(false)
+}
+
 /// Runs one turn through the assistant's loop. The result is what the run record stores.
 struct Output {
     /// `done`, `failed`, or `refused`.
@@ -320,7 +332,7 @@ async fn turn(
     )
     .await?;
     let write = !routine.write_scope.is_empty();
-    let tools = catalogue_for(write);
+    let tools = catalogue_for_pool(write, pool).await;
     // The credential is not clonable and does not need to be: the routed configuration is moved,
     // and only the model name and the provider row are read beside it.
     let model = routed.choice.model.clone();
@@ -357,6 +369,9 @@ async fn turn(
         // A routine is not attributed to a project: it has no project card to answer and no
         // conversation to switch, so `propose_project_switch` refuses there.
         project: None,
+        // A routine never delegates, so no parent model or conversation is needed here.
+        model: String::new(),
+        conversation: None,
     };
     let executor = Guarded {
         admin: &admin,
@@ -537,6 +552,8 @@ async fn write_output(
                 attachments: &[],
                 via: "",
                 grant_id: "",
+                relay_request: false,
+                relay_target: "",
             },
         )
         .await
@@ -921,6 +938,8 @@ mod tests {
             timeout: std::time::Duration::from_secs(1),
             delegation: false,
             project: None,
+            model: String::new(),
+            conversation: None,
         };
         let guarded = Guarded {
             admin: &admin,
@@ -1009,6 +1028,8 @@ mod tests {
             timeout: std::time::Duration::from_secs(2),
             delegation: false,
             project: None,
+            model: String::new(),
+            conversation: None,
         };
         let run = ToolCall {
             id: "run".to_owned(),

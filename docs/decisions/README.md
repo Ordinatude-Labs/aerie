@@ -62,9 +62,10 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0054](0054-a-budget-narrows-and-a-pool-does-not-grant.md) | A budget narrows, a squad pool does not grant, and a tool allowlist can only narrow | accepted |
 | [0055](0055-workspace-history-is-bounded-and-a-stale-write-merges-line-by-line.md) | Workspace history is bounded, and a stale write merges line by line | accepted |
 | [0056](0056-a-lab-restore-moves-a-recorded-baseline-pointer.md) | A lab "restore" moves a recorded baseline pointer and restores nothing | accepted |
-| [0057](0057-supervisor-mediated-routing-is-a-hub-side-relay.md) | Supervisor-mediated routing is a hub-side relay with provenance | accepted |
+| [0057](0057-supervisor-mediated-routing-is-a-hub-side-relay.md) | Supervisor-mediated routing is a hub-side relay with provenance | accepted; amended by 0060 |
 | [0058](0058-the-native-slint-desktop-is-the-primary-client.md) | The native Slint desktop is the primary client, and the Vue app is a labelled preview | accepted; the preview label is not yet drawn |
 | [0059](0059-a-capability-grant-that-widens-is-not-built.md) | A capability grant that widens a bot is not built | accepted; a deliberate absence |
+| [0060](0060-a-supervisor-chooses-a-relay-target-through-one-gated-tool.md) | A supervisor chooses a relay target through one gated tool | accepted; amends 0057 |
 
 ## Format
 

@@ -3,16 +3,22 @@
 //! One loopback route, for the reason `/board` and `/profile` are loopback (ADR 0037): the lab
 //! belongs to the installation, and the person at the machine the hub runs on owns it.
 //!
-//! - `GET /lab` answers every resource with the six things §7.15 names, the state of its lock, and
-//!   whether the dispatcher can refuse work for it.
+//! - `GET /lab` answers every resource with the six things §7.15 names, the state of its lock,
+//!   whether the dispatcher can refuse work for it, and its gateway status.
 //! - `POST /lab` adds a resource, takes or releases a lock, records test evidence, records a
-//!   snapshot value, or marks a recorded snapshot as the baseline. Every rule is in
-//!   [`aerie_store::lab`] and a refusal is returned in the store's own sentence.
+//!   snapshot value, marks a recorded snapshot as the baseline, or refuses a gateway operation.
+//!   Every rule is in [`aerie_store::lab`] and a refusal is returned in the store's own sentence.
 //!
 //! **A snapshot is a record, and a restore is a pointer.** `snapshot` writes a label, a hash, an
 //! operator, and a time; it takes no snapshot. `restore` with a `label` marks that record as the
 //! current baseline and restores nothing on the machine. With no label it keeps its older meaning:
 //! a status change back to `ready`.
+//!
+//! **The gateway is a status, not an adapter.** Every resource answers `gateway.configured: false`
+//! and `gateway.detail: "no gateway adapter configured"`, because this build has no hypervisor and
+//! no declared adapter protocol. A `snapshot` or `restore` with `execute: true`, and a `delete`,
+//! are refused with that sentence; nothing on the machine changes and no command is run. The
+//! recording actions stay available and keep their meaning.
 //!
 //! **The profile's `lab` toggle bounds the surface.** With it off a read answers no resources and a
 //! sentence saying the profile hides the lab, and a write is refused in the same words. The toggle
@@ -126,6 +132,7 @@ fn view(
     resource: &aerie_store::lab::Resource,
     lock: &aerie_store::lab::LockState,
 ) -> serde_json::Value {
+    let gateway = resource.gateway();
     serde_json::json!({
         "id": resource.id,
         "kind": resource.kind,
@@ -140,6 +147,12 @@ fn view(
         // The name of a vault entry, never a value: the store refuses anything else.
         "secret": resource.secret_ref,
         "enforced": resource.enforceable(),
+        // A status, not an implementation: this build has no adapter to call.
+        "gateway": {
+            "configured": gateway.configured,
+            "adapter": gateway.adapter,
+            "detail": gateway.detail,
+        },
         "lock": {
             "state": lock.as_str(),
             "owner": lock.owner(),
@@ -180,7 +193,7 @@ fn snapshot_view(snapshot: &aerie_store::lab::Snapshot) -> serde_json::Value {
 /// One write, as the window sends it.
 #[derive(Debug, Default, serde::Deserialize)]
 struct Request {
-    /// `add`, `lock`, `unlock`, `retire`, `restore`, `snapshot`, or `evidence`.
+    /// `add`, `lock`, `unlock`, `retire`, `restore`, `snapshot`, `delete`, or `evidence`.
     #[serde(default)]
     action: String,
     #[serde(default)]
@@ -218,6 +231,12 @@ struct Request {
     /// The hash a snapshot records.
     #[serde(default)]
     hash: String,
+    /// Ask a gateway adapter to take or restore a machine, instead of recording a value.
+    ///
+    /// No adapter exists in this build, so the answer is a refusal; the field exists so a caller
+    /// that means the machine operation cannot be mistaken for one that means the record.
+    #[serde(default)]
+    execute: bool,
 }
 
 /// Runs one write.
@@ -256,7 +275,9 @@ async fn write(pool: &AnyPool, request: &Request) -> Result<()> {
             aerie_store::lab::set_status(pool, &request.name, "retired").await?;
         }
         "restore" => {
-            if request.label.trim().is_empty() {
+            if request.execute {
+                aerie_store::lab::refuse_gateway_operation(pool, &request.name, "restore").await?;
+            } else if request.label.trim().is_empty() {
                 aerie_store::lab::set_status(pool, &request.name, "ready").await?;
             } else {
                 aerie_store::lab::restore_snapshot(
@@ -269,16 +290,23 @@ async fn write(pool: &AnyPool, request: &Request) -> Result<()> {
             }
         }
         "snapshot" => {
-            aerie_store::lab::record_snapshot(
-                pool,
-                &aerie_store::lab::NewSnapshot {
-                    resource: &request.name,
-                    label: &request.label,
-                    hash: &request.hash,
-                    operator: &request.operator,
-                },
-            )
-            .await?;
+            if request.execute {
+                aerie_store::lab::refuse_gateway_operation(pool, &request.name, "snapshot").await?;
+            } else {
+                aerie_store::lab::record_snapshot(
+                    pool,
+                    &aerie_store::lab::NewSnapshot {
+                        resource: &request.name,
+                        label: &request.label,
+                        hash: &request.hash,
+                        operator: &request.operator,
+                    },
+                )
+                .await?;
+            }
+        }
+        "delete" => {
+            aerie_store::lab::refuse_gateway_operation(pool, &request.name, "delete").await?;
         }
         "evidence" => {
             aerie_store::lab::record_evidence(
@@ -296,9 +324,113 @@ async fn write(pool: &AnyPool, request: &Request) -> Result<()> {
         other => {
             return Err(AerieError::Invalid(format!(
                 "{other:?} is not a lab action; use add, lock, unlock, retire, restore, snapshot, \
-                 or evidence"
+                 delete, or evidence"
             )));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn setup() -> aerie_store::Store {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::profiles::set(store.pool(), aerie_store::profiles::RELEASE_SQUAD)
+            .await
+            .unwrap();
+        aerie_store::test_support::insert_machine(
+            store.pool(),
+            "00000000-0000-0000-0000-000000000001",
+        )
+        .await;
+        aerie_store::lab::add(
+            store.pool(),
+            &aerie_store::lab::NewResource {
+                kind: "build_server",
+                name: "build-01",
+                owner: "alice",
+                access_path: "ssh build01.lab",
+                machine_id: "00000000-0000-0000-0000-000000000001",
+                ..aerie_store::lab::NewResource::default()
+            },
+        )
+        .await
+        .unwrap();
+        store
+    }
+
+    async fn post(pool: &AnyPool, body: serde_json::Value) -> Result<Answer> {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        answer(pool, PATH, Some(&bytes)).await
+    }
+
+    #[tokio::test]
+    async fn the_read_names_the_gateway_and_gateway_actions_are_refused() {
+        let store = setup().await;
+        let pool = store.pool();
+
+        let read = answer(pool, PATH, None).await.unwrap();
+        let gateway = &read.body["resources"][0]["gateway"];
+        assert_eq!(gateway["configured"], false);
+        assert_eq!(gateway["adapter"], aerie_store::lab::GATEWAY_NONE);
+        assert_eq!(gateway["detail"], aerie_store::lab::NO_GATEWAY_ADAPTER);
+
+        let requests = [
+            serde_json::json!({
+                "action": "snapshot",
+                "name": "build-01",
+                "label": "before",
+                "hash": "git:4f4e4f6",
+                "operator": "alice",
+                "execute": true,
+            }),
+            serde_json::json!({
+                "action": "restore",
+                "name": "build-01",
+                "label": "before",
+                "operator": "alice",
+                "execute": true,
+            }),
+            serde_json::json!({ "action": "delete", "name": "build-01" }),
+        ];
+        for body in requests {
+            let operation = body["action"].as_str().unwrap().to_owned();
+            let error = post(pool, body).await.unwrap_err();
+            assert!(matches!(error, AerieError::PolicyDenied(_)));
+            assert!(
+                error.message().contains("no gateway adapter configured"),
+                "{}",
+                error.message()
+            );
+            assert!(
+                error.message().contains(&operation),
+                "the refusal names {operation}: {}",
+                error.message()
+            );
+        }
+
+        // The recording action is not the gateway action: without `execute` it still writes a row.
+        let recorded = post(
+            pool,
+            serde_json::json!({
+                "action": "snapshot",
+                "name": "build-01",
+                "label": "before",
+                "hash": "git:4f4e4f6",
+                "operator": "alice",
+            }),
+        )
+        .await
+        .expect("a snapshot record is written");
+        assert_eq!(recorded.status, 200);
+        assert_eq!(
+            aerie_store::lab::snapshots(pool, "build-01")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }

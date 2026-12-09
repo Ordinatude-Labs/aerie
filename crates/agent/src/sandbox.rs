@@ -294,19 +294,47 @@ mod tests {
     pub(super) fn agent_binary() -> Option<PathBuf> {
         AGENT
             .get_or_init(|| {
-                let exe = std::env::current_exe().ok()?;
-                let binary = exe.parent()?.parent()?.join(if cfg!(windows) {
-                    "aerie-agent.exe"
-                } else {
-                    "aerie-agent"
-                });
                 // A build that fails leaves the old binary in place, so the
                 // tests report the failure of the command and not of the build.
-                let status = Command::new(env!("CARGO"))
+                let built = Command::new(env!("CARGO"))
                     .args(["build", "-p", "aerie-agent", "--bin", "aerie-agent"])
                     .status()
+                    .is_ok_and(|status| status.success());
+                if !built {
+                    return None;
+                }
+                // Ask cargo where the build went instead of guessing beside the
+                // harness: `cargo llvm-cov` builds into `target/llvm-cov-target`,
+                // and a harness path there points at no plain binary. The guess
+                // used to fall back to the harness, which has no `sandbox-exec`
+                // subcommand, so every job the runner tests started failed on
+                // an unknown option.
+                let report = Command::new(env!("CARGO"))
+                    .args([
+                        "build",
+                        "-p",
+                        "aerie-agent",
+                        "--bin",
+                        "aerie-agent",
+                        "--message-format=json",
+                    ])
+                    .output()
                     .ok()?;
-                (status.success() && binary.is_file()).then_some(binary)
+                let mut binary = None;
+                for line in String::from_utf8_lossy(&report.stdout).lines() {
+                    let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    let is_agent_binary = message["reason"] == "compiler-artifact"
+                        && message["target"]["name"] == "aerie-agent"
+                        && message["target"]["kind"]
+                            .as_array()
+                            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"));
+                    if is_agent_binary && let Some(path) = message["executable"].as_str() {
+                        binary = Some(PathBuf::from(path));
+                    }
+                }
+                binary.filter(|path| path.is_file())
             })
             .clone()
     }

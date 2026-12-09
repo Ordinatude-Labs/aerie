@@ -1521,12 +1521,42 @@ if [ "$first_code" != 200 ]; then
   cat "$dir/project-first.out" >&2
   exit 1
 fi
-second_code=$(curl -s -o "$dir/project-second.out" -w '%{http_code}' \
+# The budget block parks the same question the category misfit uses. Ask it from
+# the loopback card route while the request waits, and deny it, so the second
+# call ends as a policy refusal without waiting out the five-minute deadline.
+(curl -s -o "$dir/project-second.out" -w '%{http_code}' \
   -H "Authorization: Bearer $stream_key" -H "Content-Type: application/json" \
   -H "X-Project: acme" --data-binary "@$dir/project-body.json" \
-  "http://127.0.0.1:$stream_port/v1/chat/completions" || true)
-if [ "$second_code" != 402 ]; then
-  echo "$prog: a project over its budget answered $second_code" >&2
+  "http://127.0.0.1:$stream_port/v1/chat/completions" >"$dir/project-second.code" || true) &
+second_pid=$!
+question=""
+for _ in $(seq 1 100); do
+  curl -s "http://127.0.0.1:$stream_port/project-fit" >"$dir/project-fit.json" || true
+  question=$(python3 - "$dir/project-fit.json" <<'PYCARD'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    data = {}
+rows = data.get("pending", [])
+print(rows[0]["id"] if rows else "")
+PYCARD
+)
+  [ -n "$question" ] && break
+  sleep 0.1
+done
+if [ -z "$question" ]; then
+  echo "$prog: the budget block did not park a project-fit question" >&2
+  kill "$second_pid" 2>/dev/null || true
+  exit 1
+fi
+curl -s -o /dev/null -X POST -H "Content-Type: application/json" \
+  --data "{\"id\":\"$question\",\"action\":\"deny\"}" \
+  "http://127.0.0.1:$stream_port/project-fit" || true
+wait "$second_pid" || true
+second_code=$(cat "$dir/project-second.code")
+if [ "$second_code" != 403 ]; then
+  echo "$prog: a denied project budget answered $second_code" >&2
   cat "$dir/project-second.out" >&2
   exit 1
 fi
@@ -1538,7 +1568,7 @@ case "$(cat "$dir/project-second.out")" in
     exit 1
     ;;
 esac
-step "the project's second call was refused with 402 before the provider"
+step "the project's second call was refused after the budget question was denied"
 
 kill "$stream_pid" 2>/dev/null || true
 kill "$provider_pid" 2>/dev/null || true

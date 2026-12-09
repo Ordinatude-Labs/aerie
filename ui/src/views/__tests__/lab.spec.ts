@@ -19,6 +19,11 @@ function resource(overrides: Partial<LabResource> = {}): LabResource {
     machine: 'machine-1',
     secret: 'vault:build-key',
     enforced: true,
+    gateway: {
+      configured: false,
+      adapter: 'none',
+      detail: 'no gateway adapter configured',
+    },
     lock: { state: 'unlocked', owner: '', until: 0 },
     ...overrides,
   }
@@ -150,6 +155,16 @@ describe('the lab view', () => {
     const wrapper = mountView(clientWith(fetchMock as unknown as typeof fetch))
     await flushPromises()
     expect(wrapper.find('[data-test="lab-refuses-work"]').text()).toContain('refuses no job')
+  })
+
+  it('says no gateway adapter is configured for a resource', async () => {
+    const fetchMock = vi.fn(() => Promise.resolve(reply(lab())))
+    const wrapper = mountView(clientWith(fetchMock as unknown as typeof fetch))
+    await flushPromises()
+    expect(wrapper.find('[data-test="lab-gateway"]').text()).toBe(
+      'no gateway adapter configured',
+    )
+    wrapper.unmount()
   })
 
   it('shows a locked resource with its holder and end', async () => {

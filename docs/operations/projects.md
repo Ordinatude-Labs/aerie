@@ -1,7 +1,8 @@
 # Projects
 
-Status: repositories, daily budgets, attribution, and the refusal are built. The team features
-in §7.45 — shared projects, membership, review workflows — are Version 2 and are not built.
+Status: repositories, daily budgets, attribution, and the parked fit and budget questions are built.
+The team features in §7.45 — shared projects, membership, review workflows — are Version 2 and are
+not built.
 
 A project is the name work is attributed to. An API key can be bound to one, a request can name
 one with `X-Project`, and the hub charges what the request costs to it.
@@ -50,11 +51,15 @@ read it.
 
 ## What the budget does
 
-- The check runs before the model is reached, so a refused request spends nothing.
+- The check runs before the model is reached, so a request that is refused never spends anything.
 - The call that crosses a cap is allowed and the next one is not. The count is on the spend so
   far, which is the only honest answer: the cost of the next call is not known until it is made.
-- A refusal is `402` with the project's name in the message. It names the project because the
-  answer to "who do I ask" is the owner and a retry is another paid call.
+- A project that has spent its cap does not fail with a bare `402`: the request parks the same
+  project-fit question a category misfit raises, marked with the **`budget`** signal. Its
+  alternatives are the other projects that still have room for the day. A person may continue once
+  (the call that crosses the cap), switch to a project with room, or cancel. A key bound to a
+  project cannot switch, because the binding is the key's rule and not a card's. A `402` still
+  answers a switch whose target has no room.
 - A streamed reply carries no `usage` from the provider, so it is charged one call and no
   tokens. The hub does not tokenize: a count the provider disagrees with is a budget that
   cannot be reconciled.
@@ -97,3 +102,11 @@ answer without a window; answering one *waiting* question (continue, switch, can
 call, and the command line does not have it. A bot can raise the same question itself with the `propose_project_switch` tool; the tool
 validates the suggested project and category, waits for the person, and moves nothing on its own. A
 `switch` answer ends the bot's turn rather than re-resolving the provider mid-call.
+
+A project that has no room in its daily budget raises the same parking question with the **`budget`**
+signal, and the alternatives are the projects that still have room rather than the projects that
+declare the category. `project fit decisions` prints the signal beside the verdict.
+
+An account-not-mapped signal is not built. The schema maps an API key and a project to a request,
+and a bot's scope to a project list; it has no mapping from a person's account to a project, so
+there is nothing to read for that signal.

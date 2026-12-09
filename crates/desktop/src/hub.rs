@@ -629,6 +629,26 @@ pub async fn chat_with(
     model: Option<&str>,
     bot: &str,
 ) -> Result<Reply> {
+    chat_in(address, messages, files, model, bot, "").await
+}
+
+/// Sends the conversation as the stored conversation it belongs to.
+///
+/// `conversation` is the stored identifier the window holds, or empty when the transcript has not
+/// been stored yet. The hub reads it only from this machine and files any subtask the turn delegates
+/// under it; without it the subtask is still a row, but the window has no tree to draw it in.
+///
+/// # Errors
+///
+/// The same refusals as [`chat_with`].
+pub async fn chat_in(
+    address: &str,
+    messages: &[ChatMessage],
+    files: &[crate::attach::Attachment],
+    model: Option<&str>,
+    bot: &str,
+    conversation: &str,
+) -> Result<Reply> {
     // Waits for the hub without a sleep, the way the rename does.
     setup_state(address).await?;
     let target = aerie_hub::http::Target::parse(address)?;
@@ -656,6 +676,9 @@ pub async fn chat_with(
     }
     if !bot.trim().is_empty() {
         headers.push(("x-aerie-bot", bot));
+    }
+    if !conversation.trim().is_empty() {
+        headers.push(("x-aerie-conversation", conversation));
     }
     let request = aerie_hub::http::post_request(
         &target,
@@ -970,6 +993,65 @@ pub async fn window_view(address: &str, surface: &str) -> Result<serde_json::Val
     }
     serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the {surface} answer: {e}")))
+}
+
+/// One subtask in a conversation's tree, as the window draws it.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct SubtaskInfo {
+    /// The subtask's identifier.
+    pub id: String,
+    /// The subtask that asked for this one, when there is one.
+    pub parent: Option<String>,
+    /// Zero for work the conversation asked for, one more than the parent otherwise.
+    pub depth: i32,
+    /// One of the closed kinds.
+    pub kind: String,
+    /// `running`, `done`, or `failed`.
+    pub state: String,
+    /// A redacted, clipped summary of the input.
+    pub input_summary: String,
+    /// A redacted, clipped summary of the answer.
+    pub answer_summary: String,
+    /// The provider that answered.
+    pub provider: String,
+    /// The model that answered.
+    pub model: String,
+    /// Tokens spent by every call the subtask made.
+    pub tokens: i64,
+    /// What it cost, in millionths of a dollar.
+    pub cost_micros: i64,
+    /// The failure sentence, when it failed.
+    pub result: String,
+    /// When it started.
+    pub created_at: i64,
+    /// When it finished.
+    pub finished_at: Option<i64>,
+}
+
+/// Reads one conversation's subtask tree from the window's loopback view.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
+pub async fn subtasks(address: &str, conversation: &str) -> Result<Vec<SubtaskInfo>> {
+    setup_state(address).await?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!(
+        "{}subtasks?conversation={}",
+        aerie_hub::api::WINDOW_PATH_PREFIX,
+        encode_query(conversation)
+    );
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the subtask tree: {e}")))?;
+    serde_json::from_value(parsed["subtasks"].clone())
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the subtask rows: {e}")))
 }
 
 /// Asks the hub to stop the current turn.
@@ -2459,12 +2541,29 @@ pub struct LabResource {
     pub secret: String,
     /// Whether a lock on this resource refuses a dispatched job.
     pub enforced: bool,
+    /// Whether a gateway adapter can act on this resource, and which one.
+    pub gateway: LabGateway,
     /// `unlocked`, `held`, or `stale`.
     pub lock: String,
     /// Who holds the lock, or who left it.
     pub lock_owner: String,
     /// When the lock ends, or when it ended.
     pub lock_until: i64,
+}
+
+/// The gateway status of one lab resource.
+///
+/// This is a status, not a hidden credential: `configured` is false in this build, and `detail`
+/// carries the hub's sentence ("no gateway adapter configured"). The window draws it so a person
+/// does not read an access path and assume a snapshot or restore can be executed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LabGateway {
+    /// Whether an adapter is configured. False in this build.
+    pub configured: bool,
+    /// The adapter kind, or `none`.
+    pub adapter: String,
+    /// The hub's own sentence about the adapter.
+    pub detail: String,
 }
 
 /// The lab the window draws, and what the hub says about it.
@@ -2610,6 +2709,17 @@ fn lab_in(value: &serde_json::Value) -> LabInfo {
                         machine: row["machine"].as_str().unwrap_or_default().to_owned(),
                         secret: row["secret"].as_str().unwrap_or_default().to_owned(),
                         enforced: row["enforced"].as_bool().unwrap_or(false),
+                        gateway: LabGateway {
+                            configured: row["gateway"]["configured"].as_bool().unwrap_or(false),
+                            adapter: row["gateway"]["adapter"]
+                                .as_str()
+                                .unwrap_or("none")
+                                .to_owned(),
+                            detail: row["gateway"]["detail"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        },
                         lock: row["lock"]["state"].as_str().unwrap_or_default().to_owned(),
                         lock_owner: row["lock"]["owner"].as_str().unwrap_or_default().to_owned(),
                         lock_until: row["lock"]["until"].as_i64().unwrap_or(0),

@@ -582,6 +582,8 @@ pub async fn messages(pool: &AnyPool, query: &str, body: Option<&[u8]>) -> Resul
                 attachments: &[],
                 via: "",
                 grant_id: "",
+                relay_request: false,
+                relay_target: "",
             },
         )
         .await?;

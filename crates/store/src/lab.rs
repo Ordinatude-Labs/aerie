@@ -47,6 +47,21 @@
 //! asked in. A network unit or a shared directory is not a machine, and it cannot carry a
 //! `machine_id`; a lock on one is a reservation that refuses no job, and [`Lock::enforced`] says so
 //! in the answer rather than leaving a person to assume otherwise.
+//!
+//! # The gateway, and why there is no adapter
+//!
+//! §7.15 wants a lab network reached "through the agent on a gateway machine". That is the existing
+//! agent boundary: an enrolled machine, a job, and the gate. This module adds no second path. It also
+//! adds **no gateway adapter**, because a safe adapter needs one of two things this build does not
+//! have: a hypervisor whose API says what a snapshot, restore, or delete is, or a declared protocol
+//! that names the result of each call. A command runner with an address and a credential would be a
+//! host-write surface wearing the word "adapter", so there is none.
+//!
+//! Every resource therefore answers [`GatewayStatus::none`], with the sentence
+//! [`NO_GATEWAY_ADAPTER`]. [`gateway_status`] reads that answer, and [`refuse_gateway_operation`]
+//! is what a surface calls when somebody asks it to take, restore, or delete through a gateway. It
+//! refuses and changes nothing. The recording operations stay what they are: `lab snapshot` writes a
+//! record, and `lab restore --label` moves a baseline pointer.
 
 use std::collections::BTreeSet;
 
@@ -82,6 +97,18 @@ pub const MACHINE_KINDS: [&str; 3] = ["build_server", "test_vm", "appliance"];
 
 /// The states a resource is in. Readiness, not use: who has it is the lease.
 pub const STATUSES: [&str; 3] = ["ready", "maintenance", "retired"];
+
+/// The adapter kind a resource has when no gateway adapter is configured.
+pub const GATEWAY_NONE: &str = "none";
+
+/// The sentence every surface uses when a gateway operation has no adapter to call.
+pub const NO_GATEWAY_ADAPTER: &str = "no gateway adapter configured";
+
+/// The operations that would need a gateway adapter.
+///
+/// They are named here once so the command line, the route, and the tests refuse the same three
+/// things. None of them is implemented by this build.
+pub const GATEWAY_OPERATIONS: [&str; 3] = ["snapshot", "restore", "delete"];
 
 /// The longest name a resource may have.
 pub const MAX_NAME: usize = 64;
@@ -140,6 +167,50 @@ impl Resource {
     #[must_use]
     pub fn enforceable(&self) -> bool {
         !self.machine_id.trim().is_empty() && MACHINE_KINDS.contains(&self.kind.as_str())
+    }
+
+    /// The state of this resource's gateway adapter.
+    ///
+    /// A resource row carries no adapter and no credential, so the honest answer is always
+    /// [`GatewayStatus::none`]. The method exists so a surface asks one question rather than
+    /// assuming what a missing field means.
+    #[must_use]
+    pub fn gateway(&self) -> GatewayStatus {
+        GatewayStatus::none()
+    }
+}
+
+/// Whether one resource has a gateway adapter that can act on its machine.
+///
+/// There are no executable adapter kinds in this build: [`adapter`](Self::adapter) is always
+/// [`GATEWAY_NONE`] and [`configured`](Self::configured) is always false. The fields are stable so a
+/// surface can draw the answer today and the same answer tomorrow, when a declared adapter protocol
+/// exists.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GatewayStatus {
+    /// The adapter kind, or [`GATEWAY_NONE`].
+    pub adapter: &'static str,
+    /// Whether an adapter is configured. False in this build.
+    pub configured: bool,
+    /// The sentence a person reads, always [`NO_GATEWAY_ADAPTER`].
+    pub detail: &'static str,
+}
+
+impl GatewayStatus {
+    /// The status of a resource with no gateway adapter.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            adapter: GATEWAY_NONE,
+            configured: false,
+            detail: NO_GATEWAY_ADAPTER,
+        }
+    }
+}
+
+impl Default for GatewayStatus {
+    fn default() -> Self {
+        Self::none()
     }
 }
 
@@ -759,6 +830,53 @@ fn resource_of(row: &sqlx::any::AnyRow) -> Resource {
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
+}
+
+/// Returns one resource's gateway status.
+///
+/// A resource that does not exist is [`AerieError::NotFound`], because "no adapter" is not the same
+/// answer as "no resource". A resource that exists has no adapter in this build.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no resource has that name or identifier, and
+/// [`AerieError::Storage`] when the row cannot be read.
+pub async fn gateway_status(pool: &AnyPool, name_or_id: &str) -> Result<GatewayStatus> {
+    let resource = get(pool, name_or_id).await?;
+    Ok(resource.gateway())
+}
+
+/// Refuses a snapshot, restore, or delete that would have to go through a gateway adapter.
+///
+/// This is the whole implementation of the gateway half in this build. No adapter is configured,
+/// no hypervisor is called, and no command is run: the caller gets a refusal naming the resource and
+/// the operation, and nothing on the machine changes.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no resource has that name or identifier,
+/// [`AerieError::Invalid`] when the operation is not one of [`GATEWAY_OPERATIONS`], and
+/// [`AerieError::PolicyDenied`] with [`NO_GATEWAY_ADAPTER`] for every real gateway operation.
+pub async fn refuse_gateway_operation(
+    pool: &AnyPool,
+    resource: &str,
+    operation: &str,
+) -> Result<()> {
+    let resource = get(pool, resource).await?;
+    let operation = operation.trim().to_ascii_lowercase();
+    if !GATEWAY_OPERATIONS.contains(&operation.as_str()) {
+        return Err(AerieError::Invalid(format!(
+            "{operation:?} is not a gateway operation; the operations are {}",
+            GATEWAY_OPERATIONS.join(", ")
+        )));
+    }
+    Err(AerieError::PolicyDenied(format!(
+        "{NO_GATEWAY_ADAPTER}: resource {} has no gateway adapter, because this build declares no \
+         adapter protocol and has no hypervisor; {operation} was not attempted and nothing on the \
+         machine changed. A snapshot record is written with `lab snapshot` without --execute, and a \
+         resource leaves the inventory with `lab retire`.",
+        resource.name
+    )))
 }
 
 /// Returns the state of one resource's lock.
@@ -2038,5 +2156,52 @@ mod tests {
             .await
             .unwrap_err();
         assert!(not_machine.message().contains("not a machine"));
+    }
+
+    #[tokio::test]
+    async fn a_resource_has_no_gateway_adapter_and_gateway_operations_are_refused() {
+        let pool = pool().await;
+        server(&pool, "build-01", "m1").await;
+
+        let status = gateway_status(&pool, "build-01").await.unwrap();
+        assert!(!status.configured, "this build configures no adapter");
+        assert_eq!(status.adapter, GATEWAY_NONE);
+        assert_eq!(status.detail, NO_GATEWAY_ADAPTER);
+
+        for operation in GATEWAY_OPERATIONS {
+            let error = refuse_gateway_operation(&pool, "build-01", operation)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, AerieError::PolicyDenied(_)));
+            assert!(
+                error.message().contains("no gateway adapter configured"),
+                "{}",
+                error.message()
+            );
+            assert!(
+                error.message().contains(operation),
+                "the refusal names the operation: {}",
+                error.message()
+            );
+            assert!(
+                error.message().contains("nothing on the machine changed"),
+                "{}",
+                error.message()
+            );
+        }
+
+        // An operation that is not a gateway operation is a bad request, and it says which ones
+        // exist rather than borrowing the gateway sentence.
+        let unknown = refuse_gateway_operation(&pool, "build-01", "reboot")
+            .await
+            .unwrap_err();
+        assert!(matches!(unknown, AerieError::Invalid(_)));
+        assert!(unknown.message().contains("snapshot, restore, delete"));
+
+        // A missing resource is not "no adapter": it is a resource that does not exist.
+        let missing = refuse_gateway_operation(&pool, "nobody", "snapshot")
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, AerieError::NotFound(_)));
     }
 }

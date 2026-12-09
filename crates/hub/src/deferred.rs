@@ -7,6 +7,8 @@
 //! - A **free, local, or actively discounted** route runs the task now.
 //! - A `by_time` task that is **due** runs even on a paid route, because the deadline is the reason
 //!   it was queued.
+//! - A paid route also runs when the provider is **idle**: no model call is in flight anywhere in
+//!   this process, so the call does not compete with a person's work.
 //! - Otherwise the task is released back to the queue and the next tick looks again. Nothing is
 //!   failed because the moment was not cheap; the queue is where it waits.
 //!
@@ -21,7 +23,7 @@ use aerie_core::{Result, now_unix};
 use aerie_llm::Message;
 use sqlx::AnyPool;
 
-use crate::broker::{Broker, InstanceKey, Pace};
+use crate::broker::{Activity, Broker, InstanceKey, Pace};
 
 /// How often the runner looks for work.
 pub const PERIOD: Duration = Duration::from_secs(60);
@@ -67,6 +69,20 @@ pub async fn run_once(
     pool: &AnyPool,
     data_dir: &std::path::Path,
 ) -> Result<Option<aerie_store::deferred::Task>> {
+    let activity = Activity::shared();
+    run_once_with_activity(pool, data_dir, &activity).await
+}
+
+/// As [`run_once`], reading idle from `activity`.
+///
+/// The serving hub's broker and the background runner's broker are separate objects, so the caller
+/// passes the process-wide [`Activity`] they share. A test passes its own counter so "idle" and
+/// "busy" are decided by the test rather than by whatever else is running in the test process.
+async fn run_once_with_activity(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    activity: &Activity,
+) -> Result<Option<aerie_store::deferred::Task>> {
     let now = now_unix();
     if aerie_store::deferred::spend_since(pool, now.saturating_sub(3_600)).await?
         >= MAX_MICROS_PER_HOUR
@@ -76,7 +92,7 @@ pub async fn run_once(
     let Some(task) = aerie_store::deferred::claim(pool, now).await? else {
         return Ok(None);
     };
-    run_task(pool, data_dir, task, false).await
+    run_task(pool, data_dir, task, false, activity).await
 }
 
 /// Claims one promoted task and runs it now, or returns `None` when it is not waiting.
@@ -93,19 +109,22 @@ pub async fn run_promoted(
     let Some(task) = aerie_store::deferred::claim_one(pool, id, now_unix()).await? else {
         return Ok(None);
     };
-    run_task(pool, data_dir, task, true).await
+    let activity = Activity::shared();
+    run_task(pool, data_dir, task, true, &activity).await
 }
 
 /// Whether this route is one the task may run on now.
 ///
-/// A free, local, or discounted route is always worth it; a paid one only when the task is due or a
-/// person promoted it. The price read is the store's, so a discount that has expired is not one.
+/// A free, local, or discounted route is always worth it; a paid one when the task is due, a person
+/// promoted it, or no provider call is in flight. The price read is the store's, so a discount that
+/// has expired is not one.
 async fn worth_running(
     pool: &AnyPool,
     routed: &crate::route::Routed,
     task: &aerie_store::deferred::Task,
     now: i64,
     forced: bool,
+    activity: &Activity,
 ) -> Result<bool> {
     let price =
         aerie_store::prices::price_of(pool, &routed.provider.id, &routed.choice.model).await?;
@@ -114,7 +133,7 @@ async fn worth_running(
         price.free || (price.discount_percent > 0 && !price.discount_expired(now))
     });
     let due = forced || task.by_time.is_some_and(|by| by <= now);
-    Ok(local || discounted || due)
+    Ok(local || discounted || due || activity.is_idle())
 }
 
 /// Whether the cheapest route's estimate exceeds the task's own ceiling.
@@ -136,6 +155,7 @@ async fn run_task(
     data_dir: &std::path::Path,
     task: aerie_store::deferred::Task,
     forced: bool,
+    activity: &Activity,
 ) -> Result<Option<aerie_store::deferred::Task>> {
     let now = now_unix();
     let owner = match aerie_store::bootstrap::current_owner(pool).await {
@@ -188,8 +208,9 @@ async fn run_task(
                 return aerie_store::deferred::get(pool, &task.id).await.map(Some);
             }
         };
-        // A task is worth running on a paid route only when its deadline says so.
-        if !worth_running(pool, &routed, &task, now, forced).await? {
+        // A task is worth running on a paid route only when its deadline says so or nobody is using
+        // a provider right now.
+        if !worth_running(pool, &routed, &task, now, forced, activity).await? {
             aerie_store::deferred::release(pool, &task.id).await?;
             return Ok(None);
         }
@@ -350,7 +371,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_task_waits_when_the_only_route_is_paid_and_is_released() {
+    async fn a_task_waits_when_the_only_route_is_paid_and_the_provider_is_busy() {
         let (dir, store, _owner) = fixture().await;
         let master = aerie_store::secret_store::MasterKey::from_bytes([55u8; 32]);
         let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
@@ -392,13 +413,77 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(run_once(store.pool(), dir.path()).await.unwrap().is_none());
+        // A person's call is in flight, so the paid route waits for a cheaper moment.
+        let activity = Activity::new();
+        activity.occupy_for_test();
+        assert!(
+            run_once_with_activity(store.pool(), dir.path(), &activity)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let after = aerie_store::deferred::get(store.pool(), &task.id)
             .await
             .unwrap();
         assert_eq!(
             after.state, "queued",
-            "a paid route is not used without a deadline"
+            "a paid route is not used while the provider is busy"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_task_runs_on_a_paid_route_when_the_provider_is_idle() {
+        let (dir, store, _owner) = fixture().await;
+        aerie_store::providers::set_enabled(store.pool(), None, "laptop", false)
+            .await
+            .unwrap();
+        let master = aerie_store::secret_store::MasterKey::from_bytes([55u8; 32]);
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            None,
+            "cloud",
+            aerie_store::providers::Kind::OpenAICompatible,
+            "https://api.example.test/v1",
+            &sealer.seal("cloud-key").unwrap(),
+            &["big".to_owned()],
+        )
+        .await
+        .unwrap();
+        let cloud = aerie_store::providers::resolve(store.pool(), None, "cloud")
+            .await
+            .unwrap();
+        aerie_store::prices::set(
+            store.pool(),
+            &cloud.id,
+            "big",
+            aerie_store::prices::Price::per_million(1, 1),
+        )
+        .await
+        .unwrap();
+        let task = aerie_store::deferred::enqueue(
+            store.pool(),
+            &aerie_store::deferred::New {
+                kind: "summary",
+                prompt: "summarise this",
+                deadline_class: "none",
+                by_time: None,
+                cost_ceiling_micros: 0,
+            },
+        )
+        .await
+        .unwrap();
+        // Nothing is in flight, so the paid route is taken even though no deadline made it run.
+        let settled = run_once_with_activity(store.pool(), dir.path(), &Activity::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.id, task.id);
+        assert!(
+            settled.state == "failed" || settled.state == "done",
+            "an idle provider lets a paid task run: {}",
+            settled.state
         );
         store.close().await;
     }

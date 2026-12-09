@@ -147,8 +147,8 @@ async function load(): Promise<void> {
   try {
     page.value = await client.value.list()
     loaded.value = true
-  } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : 'the connectors read failed'
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'the connectors read failed'
   } finally {
     busy.value = false
   }
@@ -162,8 +162,8 @@ async function send(change: ConnectorChange): Promise<boolean> {
     page.value = await client.value.change(change)
     loaded.value = true
     return true
-  } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : 'the hub refused the change'
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'the hub refused the change'
     return false
   } finally {
     busy.value = false
@@ -386,13 +386,13 @@ onMounted(load)
           >
             <thead>
               <tr>
-                <th>Name</th>
-                <th>Scope</th>
-                <th>Host</th>
-                <th>Path prefixes</th>
-                <th>Operations</th>
-                <th>Credentials</th>
-                <th>Enabled</th>
+                <th scope="col">Name</th>
+                <th scope="col">Scope</th>
+                <th scope="col">Host</th>
+                <th scope="col">Path prefixes</th>
+                <th scope="col">Operations</th>
+                <th scope="col">Credentials</th>
+                <th scope="col">Enabled</th>
               </tr>
             </thead>
             <tbody>
@@ -706,9 +706,9 @@ onMounted(load)
             >
               <thead>
                 <tr>
-                  <th>Kind</th>
-                  <th>Value</th>
-                  <th>Note</th>
+                  <th scope="col">Kind</th>
+                  <th scope="col">Value</th>
+                  <th scope="col">Note</th>
                 </tr>
               </thead>
               <tbody>

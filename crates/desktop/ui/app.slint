@@ -400,6 +400,14 @@ export struct PanelRow {
     detail: string,
 }
 
+// One node of a conversation's subtask tree: what the child was asked for and what it cost. `depth`
+// indents it under its parent, so a tree reads as a tree rather than a flat list with numbers.
+export struct SubtaskRow {
+    title: string,
+    detail: string,
+    depth: int,
+}
+
 // One line of a list, as every list draws it. A component rather than a copied block, because this
 // file has six lists and six chances to disagree about a radius or a colour.
 component RowCard inherits Rectangle {
@@ -452,6 +460,31 @@ component Panel inherits Rectangle {
         if root.message != "" : Text {
             text: root.message;
             color: #e8b4b4;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// One node of the subtask tree, indented by its depth. The header names the kind, state, and model;
+// the line under it is the redacted input summary and the answer or failure sentence.
+component SubtaskCard inherits Rectangle {
+    in property <SubtaskRow> node;
+    border-radius: 8px;
+    background: #15181d;
+    VerticalLayout {
+        padding: 8px;
+        padding-left: 8px + (node.depth * 14px);
+        spacing: 2px;
+        Text {
+            text: node.title;
+            color: #e8eaed;
+            font-size: 13px;
+            overflow: elide;
+        }
+        Text {
+            text: node.detail;
+            color: #a3adbb;
             font-size: 12px;
             wrap: word-wrap;
         }
@@ -1919,6 +1952,10 @@ export component AppWindow inherits Window {
     in-out property <string> files-message: "";
     in-out property <[PanelRow]> secrets-rows: [];
     in-out property <string> secrets-message: "";
+    // The selected conversation's typed subtasks, nested by depth. A subtask's input and answer are
+    // redacted summaries here; the route never sends the whole text.
+    in-out property <[SubtaskRow]> subtask-rows: [];
+    in-out property <string> subtask-message: "";
 
     // Settings: the provider and its key, the installation, security, and teams.
     in-out property <[PanelRow]> provider-rows: [];
@@ -6003,6 +6040,12 @@ export component AppWindow inherits Window {
                             selected: root.context-tab == 3;
                             chosen => { root.context-tab = 3; }
                         }
+                        ContextTab {
+                            label: "Subtasks";
+                            count: root.subtask-rows.length;
+                            selected: root.context-tab == 4;
+                            chosen => { root.context-tab = 4; }
+                        }
                     }
 
                     ScrollView {
@@ -7325,6 +7368,28 @@ export component AppWindow inherits Window {
                                 if root.messages-message != "" : Text {
                                     text: root.messages-message;
                                     color: #a3adbb;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            // Subtasks: the typed work this conversation delegated, folded under
+                            // its parent. The summaries are redacted by the hub; a model and a
+                            // cost are facts, so they are drawn as words rather than a badge.
+                            if root.context-tab == 4 : VerticalLayout {
+                                spacing: 8px;
+                                if root.subtask-rows.length == 0 && root.subtask-message == "" : Text {
+                                    text: "No subtasks in this conversation yet.";
+                                    color: #a3adbb;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                for subtask in root.subtask-rows : SubtaskCard {
+                                    node: subtask;
+                                }
+                                if root.subtask-message != "" : Text {
+                                    text: root.subtask-message;
+                                    color: #e8b4b4;
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }

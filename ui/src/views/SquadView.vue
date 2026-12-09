@@ -87,8 +87,8 @@ async function refresh(squad?: string): Promise<void> {
     page.value = next
     loaded.value = true
     await readBoard(next.squad?.id)
-  } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : 'the squad read failed'
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'the squad read failed'
   } finally {
     busy.value = false
   }
@@ -103,9 +103,9 @@ async function readBoard(squad: string | undefined): Promise<void> {
   }
   try {
     board.value = await client.board(squad)
-  } catch (failure) {
+  } catch (error_) {
     boardError.value =
-      failure instanceof Error ? failure.message : 'the board read failed'
+      error_ instanceof Error ? error_.message : 'the board read failed'
   }
 }
 
@@ -124,9 +124,9 @@ async function act(action: SquadAction): Promise<void> {
     const next = await client.act(squad, action)
     page.value = next
     await readBoard(next.squad?.id)
-  } catch (failure) {
+  } catch (error_) {
     error.value =
-      failure instanceof Error ? failure.message : 'the squad change failed'
+      error_ instanceof Error ? error_.message : 'the squad change failed'
   } finally {
     writing.value = false
   }
@@ -299,10 +299,10 @@ onMounted(() => {
             >
               <thead>
                 <tr>
-                  <th>Bot</th>
-                  <th>Role</th>
-                  <th>Supervisor</th>
-                  <th />
+                  <th scope="col">Bot</th>
+                  <th scope="col">Role</th>
+                  <th scope="col">Supervisor</th>
+                  <th scope="col" />
                 </tr>
               </thead>
               <tbody>
