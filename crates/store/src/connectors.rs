@@ -1374,42 +1374,8 @@ pub fn authorise(connector: &Connector, denies: &[Deny], host: &str, path: &str)
 
     // The deny list beats the allow list. A host matches itself and any name under it.
     for deny in denies {
-        let value = deny.value.trim().to_ascii_lowercase();
-        let said = |what: &str| {
-            AerieError::PolicyDenied(format!(
-                "the {} {value:?} is on the deny list{}, so {} is refused before any request is \
-                 made",
-                deny.kind,
-                if deny.note.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", deny.note)
-                },
-                what
-            ))
-        };
-        match deny.kind.as_str() {
-            "host" => {
-                if host == value || host.ends_with(&format!(".{value}")) {
-                    return Err(said(&format!("a call to {host}")));
-                }
-            }
-            "path" => {
-                if path_matches(path, &value) {
-                    return Err(said(&format!("a call to {path}")));
-                }
-            }
-            // An organization, project, repository, or mailbox is a name: it is denied when the
-            // connector's own scope names it, or when it appears as a path segment.
-            _ => {
-                if connector.scope_id.eq_ignore_ascii_case(&value)
-                    || path
-                        .split('/')
-                        .any(|segment| segment.eq_ignore_ascii_case(&value))
-                {
-                    return Err(said(&format!("a call to {path}")));
-                }
-            }
+        if let Some(what) = deny_matches(connector, deny, &host, path) {
+            return Err(deny_refusal(deny, &what));
         }
     }
 
@@ -1444,6 +1410,50 @@ pub fn authorise(connector: &Connector, denies: &[Deny], host: &str, path: &str)
         )));
     }
     Ok(())
+}
+
+/// The call a deny entry refuses, or `None` when the entry does not name it.
+fn deny_matches(connector: &Connector, deny: &Deny, host: &str, path: &str) -> Option<String> {
+    let value = deny.value.trim().to_ascii_lowercase();
+    match deny.kind.as_str() {
+        "host" => {
+            if host == value || host.ends_with(&format!(".{value}")) {
+                return Some(format!("a call to {host}"));
+            }
+        }
+        "path" => {
+            if path_matches(path, &value) {
+                return Some(format!("a call to {path}"));
+            }
+        }
+        // An organization, project, repository, or mailbox is a name: it is denied when the
+        // connector's own scope names it, or when it appears as a path segment.
+        _ => {
+            if connector.scope_id.eq_ignore_ascii_case(&value)
+                || path
+                    .split('/')
+                    .any(|segment| segment.eq_ignore_ascii_case(&value))
+            {
+                return Some(format!("a call to {path}"));
+            }
+        }
+    }
+    None
+}
+
+/// The refusal for a call an entry on the deny list names, with that entry's note.
+fn deny_refusal(deny: &Deny, what: &str) -> AerieError {
+    let value = deny.value.trim().to_ascii_lowercase();
+    let note = if deny.note.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", deny.note)
+    };
+    AerieError::PolicyDenied(format!(
+        "the {} {value:?} is on the deny list{note}, so {what} is refused before any request is \
+         made",
+        deny.kind
+    ))
 }
 
 /// True when `path` sits at or under `prefix`, on a segment boundary, case-insensitively.
