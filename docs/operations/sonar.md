@@ -28,12 +28,12 @@ before the scan. `cargo llvm-cov` is installed with the pinned
 so the report is real line coverage and not a subset chosen to raise the number.
 
 The Python operator scripts under `scripts/` are outside line coverage
-(`sonar.coverage.exclusions=scripts/**`), and so is `crates/hub/src/cli.rs`: the CLI is run by
-the smoke, drill, failover, and container scripts, not by the unit suite, so its coverage number
-is structurally zero and would fail every CLI refactor. They are checked by their own `--self-test` runs in
-`scripts/check.sh` and `scripts/sonar-to-issues.py --self-test`, not by a Python test harness, so
-a coverage number for them would be zero and would fail every script-only change. Their issues are
-still analysed; only the coverage condition ignores them.
+(`sonar.coverage.exclusions=scripts/**`), and so are the hub CLI (`crates/hub/src/cli.rs`) and
+the desktop Slint wiring (`crates/desktop/src/lib.rs`). The scripts are checked by their own
+`--self-test` runs in `scripts/check.sh` and `scripts/sonar-to-issues.py --self-test`, the CLI by
+the smoke, drill, failover, and container scripts, and the desktop wiring by the desktop browser
+check, not by the unit suite. A coverage number for them would be zero and would fail every change
+there. Their issues are still analysed; only the coverage condition ignores them.
 
 There is no TypeScript/Vue coverage in the gate yet. The UI tests in `ui/` run under
 Vitest but the project does not install a coverage provider or write an LCOV report, so
@@ -50,15 +50,13 @@ prefer extracting a helper when the function can be split without changing its o
 | Declaration | Rule | Why it is suppressed |
 |---|---|---|
 | `crates/hub/src/scheduler.rs` `tick` | `rust:S3776` | One tick deliberately sequences the failure, missed-window, overlap, routine, and command paths in that order. Extracting them would hide the order that decides whether a run is skipped or fired. |
-| `crates/desktop/src/lib.rs` `wire_setup` | `rust:S3776` | The first-run wizard is one step machine over shared Slint state; the steps and their error messages are intentionally in one callback. |
-| `crates/desktop/src/lib.rs` `wire_profile` | `rust:S3776` | The profile callback wires one Slint surface to one route in a fixed order, including the redraw after each answer. |
-| `crates/desktop/src/lib.rs` `wire_message_groups` | `rust:S3776` | The group callback wires one Slint surface to one route in a fixed order, including the redraw after each answer. |
-| `crates/desktop/src/lib.rs` `wire_lab` | `rust:S3776` | The lab callback wires one Slint surface to one route in a fixed order, including the redraw after each answer. |
 
 The functions below were split rather than suppressed: `bot_limits::check`,
 `mailbox::validate`, `mailbox::send`, `schedules::create`, `profiles::apply`,
 `connectors::add`, `connector_adapters::check`, `supervisor::sweep`,
-`connectors::change`, `tools::connector_operation`, `squad_workspace::merge_text`,
+`connectors::change`, `tools::connector_operation`, `cli::run_connector`, `scheduler::tick`,
+`desktop::wire_setup`, `desktop::wire_profile`, `desktop::wire_message_groups`, `desktop::wire_lab`,
+`desktop::paint_teams`, `desktop::wire_watch`, `squad_workspace::merge_text`,
 `squad_workspace::myers`, `squad_workspace::render`, `squad_workspace::tests::applies`,
 `connectors::authorise`, `cli::run_lab`,
 `cli::run_message`, `tools::send_message`, `tools::propose_project_switch`,
