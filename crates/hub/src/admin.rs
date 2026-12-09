@@ -596,6 +596,12 @@ fn from_error(error: &AerieError) -> Response {
     refused(error.code(), error.message())
 }
 
+/// Turns a result into a response, refusing with the error's own words.
+#[cfg(unix)]
+fn settle(result: Result<Response>) -> Response {
+    result.unwrap_or_else(|error| from_error(&error))
+}
+
 /// The machine that owns each terminal that this channel opened.
 static TERMINAL_MACHINES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
@@ -865,31 +871,16 @@ async fn terminal_stream(
     }
     let mut line = String::new();
     loop {
-        let event = tokio::select! {
+        let read = tokio::select! {
             event = stream.events.recv() => {
-                match event {
-                    Some(crate::transport::PtyEvent::Opened) => {
-                        send_event(&mut write, &PtyEvent::Opened { terminal_id: terminal_id.clone() }).await?;
-                        continue;
-                    }
-                    Some(crate::transport::PtyEvent::Output(bytes)) => {
-                        send_event(&mut write, &PtyEvent::Output { data_hex: aerie_core::hash::hex_encode(&bytes) }).await?;
-                        continue;
-                    }
-                    Some(crate::transport::PtyEvent::Ended { exit_code, message }) => {
-                        let answer = match message {
-                            Some(message) => PtyEvent::Error { message },
-                            None => PtyEvent::Closed { exit_code },
-                        };
-                        send_event(&mut write, &answer).await?;
-                    }
-                    None => {}
+                if forward_pty_event(event, &mut write, &terminal_id).await? {
+                    break;
                 }
-                break;
+                continue;
             }
             read = reader.read_line(&mut line) => read,
         };
-        let read = match event {
+        let read = match read {
             Ok(read) => read,
             Err(error) => {
                 tracing::warn!(error = %error, "cannot read a terminal control line");
@@ -918,19 +909,7 @@ async fn terminal_stream(
                 break;
             }
         };
-        let result = match control {
-            PtyRequest::Input { data_hex } => match aerie_core::hash::hex_decode(&data_hex) {
-                Ok(bytes) => crate::transport::pty_input(&machine, &terminal_id, &bytes).await,
-                Err(error) => Err(AerieError::Invalid(format!(
-                    "the terminal input is not hex: {error}"
-                ))),
-            },
-            PtyRequest::Resize { cols, rows } => {
-                crate::transport::pty_resize(&machine, &terminal_id, cols, rows).await
-            }
-            PtyRequest::Close => crate::transport::pty_close(&machine, &terminal_id).await,
-        };
-        if let Err(error) = result {
+        if let Err(error) = apply_control(control, &machine, &terminal_id).await {
             send_event(
                 &mut write,
                 &PtyEvent::Error {
@@ -945,6 +924,61 @@ async fn terminal_stream(
         machines.remove(&terminal_id);
     }
     Ok(())
+}
+
+/// Forwards one terminal event to the caller, returning true when the stream ends.
+async fn forward_pty_event(
+    event: Option<crate::transport::PtyEvent>,
+    write: &mut tokio::net::unix::OwnedWriteHalf,
+    terminal_id: &str,
+) -> Result<bool> {
+    match event {
+        Some(crate::transport::PtyEvent::Opened) => {
+            send_event(
+                write,
+                &PtyEvent::Opened {
+                    terminal_id: terminal_id.to_owned(),
+                },
+            )
+            .await?;
+            Ok(false)
+        }
+        Some(crate::transport::PtyEvent::Output(bytes)) => {
+            send_event(
+                write,
+                &PtyEvent::Output {
+                    data_hex: aerie_core::hash::hex_encode(&bytes),
+                },
+            )
+            .await?;
+            Ok(false)
+        }
+        Some(crate::transport::PtyEvent::Ended { exit_code, message }) => {
+            let answer = match message {
+                Some(message) => PtyEvent::Error { message },
+                None => PtyEvent::Closed { exit_code },
+            };
+            send_event(write, &answer).await?;
+            Ok(true)
+        }
+        None => Ok(true),
+    }
+}
+
+/// Applies one control line to the terminal.
+async fn apply_control(control: PtyRequest, machine: &str, terminal_id: &str) -> Result<()> {
+    match control {
+        PtyRequest::Input { data_hex } => match aerie_core::hash::hex_decode(&data_hex) {
+            Ok(bytes) => crate::transport::pty_input(machine, terminal_id, &bytes).await,
+            Err(error) => Err(AerieError::Invalid(format!(
+                "the terminal input is not hex: {error}"
+            ))),
+        },
+        PtyRequest::Resize { cols, rows } => {
+            crate::transport::pty_resize(machine, terminal_id, cols, rows).await
+        }
+        PtyRequest::Close => crate::transport::pty_close(machine, terminal_id).await,
+    }
 }
 
 /// One desktop stream request, as the channel carries it.
@@ -1137,103 +1171,54 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             secrets,
             container,
             network,
-        } => match queue(
-            context,
-            &machine,
-            &argv,
-            cwd,
-            timeout_secs,
-            approval.as_deref(),
-            &secrets,
-            container.as_deref(),
-            &network,
-        )
-        .await
-        {
-            Ok(job_id) => Response::Accepted { job_id },
-            Err(error) => from_error(&error),
-        },
-        Request::Cancel { job } => {
-            match aerie_store::jobs::request_cancel(context.store.pool(), &job).await {
-                Ok(()) => Response::Accepted { job_id: job },
-                Err(error) => from_error(&error),
-            }
-        }
-        Request::JobStatus { job } => status(context, &job).await,
-        Request::MachineEvict { machine } => {
-            let cancelled =
-                match aerie_store::fleet::cancel_running_machine(context.store.pool(), &machine)
-                    .await
-                {
-                    Ok(count) => count,
-                    Err(error) => return from_error(&error),
-                };
-            // The agent will not report an exit, because its session is about to
-            // end. The hub owns the row, so it settles the running jobs itself.
-            let settled = match aerie_store::jobs::settle_machine_jobs(
-                context.store.pool(),
+        } => settle(
+            queue(
+                context,
                 &machine,
-                "the machine was revoked while the job was running",
+                &argv,
+                cwd,
+                timeout_secs,
+                approval.as_deref(),
+                &secrets,
+                container.as_deref(),
+                &network,
             )
             .await
-            {
-                Ok(ids) => ids,
-                Err(error) => return from_error(&error),
-            };
-            match context.registry.close(&machine) {
-                Ok(closed) => {
-                    tracing::warn!(
-                        machine = %machine,
-                        cancelled,
-                        settled = settled.len(),
-                        closed,
-                        "machine evicted"
-                    );
-                    Response::Accepted {
-                        job_id: format!(
-                            "{cancelled} cancelled, {} settled, session closed: {closed}",
-                            settled.len()
-                        ),
-                    }
-                }
-                Err(error) => from_error(&error),
-            }
-        }
-        Request::FleetStop { reason, machine } => {
-            match fleet_stop(context, &reason, machine.as_deref()).await {
-                Ok(stopped) => Response::Accepted {
+            .map(|job_id| Response::Accepted { job_id }),
+        ),
+        Request::Cancel { job } => settle(
+            aerie_store::jobs::request_cancel(context.store.pool(), &job)
+                .await
+                .map(|()| Response::Accepted { job_id: job }),
+        ),
+        Request::JobStatus { job } => status(context, &job).await,
+        Request::MachineEvict { machine } => revoke_machine(context, machine).await,
+        Request::FleetStop { reason, machine } => settle(
+            fleet_stop(context, &reason, machine.as_deref())
+                .await
+                .map(|stopped| Response::Accepted {
                     job_id: format!("{stopped} cancelled"),
-                },
-                Err(error) => from_error(&error),
-            }
-        }
+                }),
+        ),
         Request::FleetRelease { machine, approval } => {
-            match release(context, machine.as_deref(), approval.as_deref()).await {
-                Ok(response) => response,
-                Err(error) => from_error(&error),
-            }
+            settle(release(context, machine.as_deref(), approval.as_deref()).await)
         }
-        Request::FleetStatus { machine } => match fleet_status(context, machine.as_deref()).await {
-            Ok(response) => response,
-            Err(error) => from_error(&error),
-        },
+        Request::FleetStatus { machine } => settle(fleet_status(context, machine.as_deref()).await),
         // A person's own dispatch: `aerie-hub task dispatch` names the task and the machine, and
         // queueing one for a machine whose agent is down is a deliberate act rather than the silent
         // wait the connected-machine rule exists to remove. The scheduler and the tools keep the
         // strict path.
-        Request::TaskDispatch { task } => {
-            match crate::tasks::dispatch_explicitly(context, &task).await {
-                Ok(job_id) => Response::Accepted { job_id },
-                Err(error) => from_error(&error),
-            }
-        }
+        Request::TaskDispatch { task } => settle(
+            crate::tasks::dispatch_explicitly(context, &task)
+                .await
+                .map(|job_id| Response::Accepted { job_id }),
+        ),
         Request::TaskCollect { task } => collect_task(context, &task).await,
-        Request::TaskRelease { parent } => {
-            match crate::tasks::dispatch_children(context, &parent).await {
-                Ok(job_ids) => Response::Released { job_ids },
-                Err(error) => from_error(&error),
-            }
-        }
+        Request::TaskRelease { parent } => settle(
+            crate::tasks::dispatch_children(context, &parent)
+                .await
+                .map(|job_ids| Response::Released { job_ids }),
+        ),
         Request::DesktopOpen { .. } => refused(
             "invalid",
             "a desktop stream is not one response; it cannot be answered here",
@@ -1242,12 +1227,11 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             "invalid",
             "the terminal needs a stream connection, and this channel answers once",
         ),
-        Request::PtyClose { terminal } => match close_terminal(&terminal).await {
-            Ok(()) => Response::Closed {
+        Request::PtyClose { terminal } => {
+            settle(close_terminal(&terminal).await.map(|()| Response::Closed {
                 terminal_id: terminal,
-            },
-            Err(error) => from_error(&error),
-        },
+            }))
+        }
         Request::FileRead { machine, path } => file_read(context, &machine, &path).await,
         Request::FileWrite {
             machine,
@@ -1260,22 +1244,53 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             image,
             network,
             workspace,
-        } => match container_start(context, &machine, &bot, &image, &network, &workspace).await {
-            Ok(response) => response,
-            Err(error) => from_error(&error),
-        },
+        } => settle(container_start(context, &machine, &bot, &image, &network, &workspace).await),
         Request::ContainerStop { machine, container } => {
-            match container_stop(context, &machine, &container).await {
-                Ok(response) => response,
-                Err(error) => from_error(&error),
-            }
+            settle(container_stop(context, &machine, &container).await)
         }
         Request::ContainerCheck { machine, container } => {
-            match container_check(context, &machine, &container).await {
-                Ok(response) => response,
-                Err(error) => from_error(&error),
+            settle(container_check(context, &machine, &container).await)
+        }
+    }
+}
+
+/// Revokes one machine and settles the jobs that it was running.
+#[cfg(unix)]
+async fn revoke_machine(context: &Arc<HubContext>, machine: String) -> Response {
+    let cancelled =
+        match aerie_store::fleet::cancel_running_machine(context.store.pool(), &machine).await {
+            Ok(count) => count,
+            Err(error) => return from_error(&error),
+        };
+    // The agent will not report an exit, because its session is about to
+    // end. The hub owns the row, so it settles the running jobs itself.
+    let settled = match aerie_store::jobs::settle_machine_jobs(
+        context.store.pool(),
+        &machine,
+        "the machine was revoked while the job was running",
+    )
+    .await
+    {
+        Ok(ids) => ids,
+        Err(error) => return from_error(&error),
+    };
+    match context.registry.close(&machine) {
+        Ok(closed) => {
+            tracing::warn!(
+                machine = %machine,
+                cancelled,
+                settled = settled.len(),
+                closed,
+                "machine evicted"
+            );
+            Response::Accepted {
+                job_id: format!(
+                    "{cancelled} cancelled, {} settled, session closed: {closed}",
+                    settled.len()
+                ),
             }
         }
+        Err(error) => from_error(&error),
     }
 }
 
@@ -1797,20 +1812,7 @@ async fn queue(
     // An empty machine asks this process — the one that owns the sessions — to choose, so a caller
     // that cannot see the registry (a CLI, a trigger in an API-only listener) does not have to guess
     // from a row's status. A named machine is checked against the row and then against the registry.
-    let machine = if machine.trim().is_empty() {
-        match crate::dispatch::first(
-            context.store.pool(),
-            Some(&context.registry),
-            crate::dispatch::RECONNECT_GRACE,
-        )
-        .await?
-        {
-            Some(row) => row.id,
-            None => return Err(AerieError::Busy(crate::dispatch::NO_TARGET.to_owned())),
-        }
-    } else {
-        machine.to_owned()
-    };
+    let machine = resolve_machine(context, machine).await?;
     let machine = machine.as_str();
     let machine_id = MachineId::parse(machine)?;
     let known = aerie_store::jobs::list_machines(context.store.pool()).await?;
@@ -1861,6 +1863,82 @@ async fn queue(
             &machine_id.to_string(),
         )));
     }
+    let machine_text = machine_id.to_string();
+    let (risk, approval_id) = policy_decision(context, &machine_text, argv, approval).await?;
+    let pool = context.store.pool();
+    let job_id = aerie_core::JobId::new().to_string();
+    // The declaration is parsed here, so a job that names a scope the agent cannot inject is
+    // refused before the machine is woken for it.
+    let declared = declared_secrets(secrets)?;
+    let secrets_json = serde_json::to_string(&declared)
+        .map_err(|e| AerieError::Internal(format!("render the job's secrets: {e}")))?;
+    let network_policy = network_policy(network)?;
+    let new_job = aerie_store::jobs::NewJob {
+        machine_id: &machine_text,
+        conversation_id: None,
+        argv,
+        cwd: &cwd,
+        env_json: "{}",
+        risk_class: risk.as_str(),
+        // The caller's policy or none: an unknown word is refused rather than quietly downgraded to
+        // nothing, because a person who asked for `on` and got `off` would debug the wrong thing.
+        // The machine's own egress is a **flag** and not a fourth word: `jobs.network_policy` is
+        // checked against three (migration 0004) and SQLite cannot widen a CHECK constraint, and the
+        // word would only ever mean "a container with an interface" anyway.
+        network_policy,
+        requested_by: None,
+        container,
+        secrets_json: &secrets_json,
+    };
+    record_job(pool, &job_id, &new_job, &approval_id).await?;
+    // The container's one wide choice, beside the policy rather than inside it: a container has no
+    // interface or the runtime's own, and "hub only" and "these hosts" are rules it cannot be given.
+    if matches!(network.trim(), "egress" | "on") {
+        aerie_store::jobs::set_network_egress(pool, &job_id).await?;
+    }
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "job.queued",
+        &serde_json::json!({
+            "job_id": job_id,
+            "machine_id": machine_text,
+            "risk_class": risk.as_str(),
+            "timeout_secs": timeout_secs,
+            "approval_id": approval_id,
+            "container": container,
+        }),
+    )
+    .await?;
+    tracing::info!(job_id = %job_id, machine_id = %machine_id, "job queued from the admin channel");
+    Ok(job_id)
+}
+
+/// Chooses the machine for a job when the caller named none.
+async fn resolve_machine(context: &Arc<HubContext>, machine: &str) -> Result<String> {
+    if machine.trim().is_empty() {
+        return match crate::dispatch::first(
+            context.store.pool(),
+            Some(&context.registry),
+            crate::dispatch::RECONNECT_GRACE,
+        )
+        .await?
+        {
+            Some(row) => Ok(row.id),
+            None => Err(AerieError::Busy(crate::dispatch::NO_TARGET.to_owned())),
+        };
+    }
+    Ok(machine.to_owned())
+}
+
+/// Classifies the command and finds the approval it needs, if any.
+async fn policy_decision(
+    context: &Arc<HubContext>,
+    machine: &str,
+    argv: &[String],
+    approval: Option<&str>,
+) -> Result<(aerie_policy::RiskClass, Option<String>)> {
     let bundle = aerie_policy::PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE)?;
     let capabilities = aerie_policy::CapabilitySet::baseline();
     let engine = aerie_policy::PolicyEngine::new(&bundle, &capabilities);
@@ -1877,13 +1955,12 @@ async fn queue(
         aerie_store::artefacts::check_all(context.store.pool(), argv).await?;
     }
     let pool = context.store.pool();
-    let machine_text = machine_id.to_string();
     let approval_id = if risk.always_needs_approval() {
         // The agent refuses this as well. Refusing here means the job never
         // reaches the queue, so a refusal is not recorded as a failed run.
         let action_hash = aerie_policy::grant::action_hash(argv);
         let Some(found) =
-            aerie_store::approvals::find_unconsumed(pool, &machine_text, &action_hash).await?
+            aerie_store::approvals::find_unconsumed(pool, machine, &action_hash).await?
         else {
             return Err(AerieError::PolicyDenied(format!(
                 "{} needs a per-action approval for this exact command; run \
@@ -1907,70 +1984,39 @@ async fn queue(
         }
         None
     };
-    let job_id = aerie_core::JobId::new().to_string();
-    // The declaration is parsed here, so a job that names a scope the agent cannot inject is
-    // refused before the machine is woken for it.
-    let declared = declared_secrets(secrets)?;
-    let secrets_json = serde_json::to_string(&declared)
-        .map_err(|e| AerieError::Internal(format!("render the job's secrets: {e}")))?;
-    let new_job = aerie_store::jobs::NewJob {
-        machine_id: &machine_text,
-        conversation_id: None,
-        argv,
-        cwd: &cwd,
-        env_json: "{}",
-        risk_class: risk.as_str(),
-        // The caller's policy or none: an unknown word is refused rather than quietly downgraded to
-        // nothing, because a person who asked for `on` and got `off` would debug the wrong thing.
-        // The machine's own egress is a **flag** and not a fourth word: `jobs.network_policy` is
-        // checked against three (migration 0004) and SQLite cannot widen a CHECK constraint, and the
-        // word would only ever mean "a container with an interface" anyway.
-        network_policy: match network.trim() {
-            "" | "none" | "off" | "egress" | "on" => "none",
-            "hub" => "hub",
-            "allowlist" => "allowlist",
-            other => {
-                return Err(AerieError::Invalid(format!(
-                    "{other:?} is not a network policy; use none, egress, or allowlist"
-                )));
-            }
-        },
-        requested_by: None,
-        container,
-        secrets_json: &secrets_json,
-    };
-    match &approval_id {
+    Ok((risk, approval_id))
+}
+
+/// Turns the caller's network word into the one the store records.
+fn network_policy(network: &str) -> Result<&'static str> {
+    match network.trim() {
+        "" | "none" | "off" | "egress" | "on" => Ok("none"),
+        "hub" => Ok("hub"),
+        "allowlist" => Ok("allowlist"),
+        other => Err(AerieError::Invalid(format!(
+            "{other:?} is not a network policy; use none, egress, or allowlist"
+        ))),
+    }
+}
+
+/// Records the queued job, consuming its approval when one was named.
+async fn record_job(
+    pool: &sqlx::AnyPool,
+    job_id: &str,
+    new_job: &aerie_store::jobs::NewJob<'_>,
+    approval_id: &Option<String>,
+) -> Result<()> {
+    match approval_id {
         Some(id) => {
-            if !aerie_store::approvals::consume_and_queue(pool, id, &new_job, &job_id).await? {
+            if !aerie_store::approvals::consume_and_queue(pool, id, new_job, job_id).await? {
                 return Err(AerieError::PolicyDenied(
                     "the approval was already used or has expired".to_owned(),
                 ));
             }
         }
-        None => aerie_store::jobs::create_job(pool, &new_job, &job_id).await?,
+        None => aerie_store::jobs::create_job(pool, new_job, job_id).await?,
     }
-    // The container's one wide choice, beside the policy rather than inside it: a container has no
-    // interface or the runtime's own, and "hub only" and "these hosts" are rules it cannot be given.
-    if matches!(network.trim(), "egress" | "on") {
-        aerie_store::jobs::set_network_egress(pool, &job_id).await?;
-    }
-    aerie_store::append_audit(
-        pool,
-        None,
-        None,
-        "job.queued",
-        &serde_json::json!({
-            "job_id": job_id,
-            "machine_id": machine_text,
-            "risk_class": risk.as_str(),
-            "timeout_secs": timeout_secs,
-            "approval_id": approval_id,
-            "container": container,
-        }),
-    )
-    .await?;
-    tracing::info!(job_id = %job_id, machine_id = %machine_id, "job queued from the admin channel");
-    Ok(job_id)
+    Ok(())
 }
 
 /// Sends one request and returns one response.
