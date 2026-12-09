@@ -547,6 +547,9 @@ pub fn digest_of(held: &[(String, String, String, i64)]) -> (Severity, String) {
             if more == 1 { "" } else { "s" }
         ));
     }
+    if held.len() >= notification_rules::HELD_CAP {
+        line.push_str("; the held list was at its cap, so older events were dropped");
+    }
     (worst, line)
 }
 
@@ -609,6 +612,26 @@ mod tests {
         assert_eq!(
             line,
             "3 held during quiet hours: job.finished, schedule.paused"
+        );
+    }
+
+    #[test]
+    fn a_digest_at_the_cap_says_older_events_were_dropped() {
+        let held: Vec<(String, String, String, i64)> = (0..notification_rules::HELD_CAP)
+            .map(|index| {
+                (
+                    "job.finished".to_owned(),
+                    "info".to_owned(),
+                    "x".to_owned(),
+                    i64::try_from(index).unwrap(),
+                )
+            })
+            .collect();
+        let (severity, line) = digest_of(&held);
+        assert_eq!(severity, Severity::Info);
+        assert!(
+            line.ends_with("; the held list was at its cap, so older events were dropped"),
+            "{line}"
         );
     }
 

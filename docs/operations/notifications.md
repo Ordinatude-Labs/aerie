@@ -4,12 +4,11 @@ Status: delivery, the rules over audit actions, quiet hours, the digest at a cho
 channel table, and the retry with backoff are built. Two channels are refused by name and this
 page says why rather than implying otherwise.
 
-**What is not built: a bound on held rows.** A rule that is inside its quiet hours, or waiting for
-its digest hour, holds each event in `notification_pending` until it sends, and nothing caps that
-table. A quiet window that meets an audit storm therefore grows the table by one row per event and
-keeps it until the window closes. The bound is not written because the right one is a judgement
-(per rule? per severity? drop the oldest or refuse to hold?) and a guess here would silently discard
-a notification somebody needed.
+**Held rows have a cap of 500 per rule.** A rule that is inside its quiet hours, or waiting for
+its digest hour, holds each event in `notification_pending` until it sends. At the cap the oldest
+held row is dropped to make room for the newest, so an audit storm cannot grow the table past the
+bound. The digest names the recent events it kept and says when the cap was reached, so a reader
+knows the count is a floor rather than the whole storm.
 
 The channel scope and the egress rule are decided in
 [ADR 0017](../decisions/0017-notification-transports.md): a network destination is a per-rule URL on
@@ -100,6 +99,13 @@ The digest carries the highest severity it held, so a mixed batch that holds one
 arrives as `critical`. Its summary names the count and up to three events and then says how
 many others there were. It is one notification, so the cooldown applies to it like any other.
 
+A rule holds at most 500 rows. At the cap the newest event is kept and the oldest is dropped, so
+the digest describes the recent end of the storm. When that has happened the digest says so:
+
+```
+500 held during quiet hours: job.finished, schedule.paused; the held list was at its cap, so older events were dropped
+```
+
 `aerie-hub notify rule flush <name>` sends what a rule is holding now and clears it. The
 reader calls the same function when the window closes, so the command line and the serving
 process cannot disagree about what a digest says. A second flush answers `nothing held`.
@@ -177,8 +183,7 @@ by the body alone.
 - **Push.** `push` is refused by name: it needs a device, and no client registers one, because the
   mobile track is dropped for this version by
   [ADR 0029](../decisions/0029-mobile-track-dropped.md). This is a decision and not a gap.
-- **A cap on held rows.** A rule that matches a thousand times during a quiet window keeps a
-  thousand rows until it flushes, and the digest names only three of them.
+
 
 ## Why these choices
 

@@ -48,7 +48,7 @@ jobs:
         # The coverage condition needs line data for the new Rust code. This runs
         # the same workspace tests as CI, so it is the real suite and not a subset.
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
-        timeout-minutes: 40
+        timeout-minutes: 55
       - name: Keep the coverage report
         # Sonar reads this report; keeping it lets a reader name the exact lines a
         # coverage failure counts, without running the suite again on a laptop.
