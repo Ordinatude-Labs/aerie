@@ -7,9 +7,11 @@ This page records what the Sonar analysis looks at, how coverage is supplied, an
 
 ## What is analysed
 
-`sonar-project.properties` excludes only the static design mockups under
-`docs/architecture/assets/**`. They are drawings, not product code, and their contrast and
-ARIA findings are review notes for a designer.
+`sonar-project.properties` excludes the static design mockups under
+`docs/architecture/assets/**` and the deliberately hostile samples under `fixtures/**`. The
+mockups are drawings, not product code, and their contrast and ARIA findings are review notes for
+a designer; the fixtures are inert malicious inputs whose security findings are expected by
+construction.
 
 No source directory and no rule is excluded from analysis. A finding is fixed or suppressed at
 the declaration it belongs to, with the reason written beside it. (`sonar.coverage.exclusions`
@@ -33,11 +35,10 @@ The Python operator scripts under `scripts/` are outside line coverage
 a coverage number for them would be zero and would fail every script-only change. Their issues are
 still analysed; only the coverage condition ignores them.
 
-There is no TypeScript/Vue coverage in the gate yet. The UI tests in `ui/` run under
-Vitest but the project does not install a coverage provider or write an LCOV report, so
-the new-code coverage condition still measures those files as uncovered. Adding that is a
-separate change: it needs a coverage provider in `ui/package.json`, a Vitest coverage
-configuration, and `sonar.javascript.lcov.reportPaths` pointing at its report.
+TypeScript/Vue coverage is produced by `pnpm test:coverage` in `ui/`: Vitest runs with the
+`v8` provider and writes `ui/coverage/lcov.info`, which `sonar.javascript.lcov.reportPaths`
+reads. The pull-request workflow installs pnpm and Node 24 and runs that step before the scan, so
+a changed UI line is measured rather than counted as uncovered.
 
 ## Suppressions
 
