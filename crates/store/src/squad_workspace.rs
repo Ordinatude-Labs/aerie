@@ -404,7 +404,6 @@ struct Hunk {
 ///
 /// This is a pure function and has none; the `Result` carries the conflict list.
 pub fn merge_text(base: &str, ours: &str, theirs: &str) -> std::result::Result<String, Vec<usize>> {
-    // NOSONAR: S3776 the three-way merge shares one conflict cursor; splitting it would duplicate that state
     if ours == theirs || theirs == base {
         return Ok(ours.to_owned());
     }
@@ -414,27 +413,27 @@ pub fn merge_text(base: &str, ours: &str, theirs: &str) -> std::result::Result<S
     let base_lines = split(base);
     let ours_lines = split(ours);
     let theirs_lines = split(theirs);
+    let accepted = merged_hunks(&base_lines, &ours_lines, &theirs_lines)?;
+    splice(&base_lines, &accepted)
+}
+
+/// Combines the hunks both sides made, or names the lines they disagree on.
+fn merged_hunks(
+    base_lines: &[&str],
+    ours_lines: &[&str],
+    theirs_lines: &[&str],
+) -> std::result::Result<Vec<Hunk>, Vec<usize>> {
     let mut conflicts = Vec::new();
-    let mut accepted: Vec<Hunk> = hunks(&base_lines, &ours_lines);
-    for hunk in hunks(&base_lines, &theirs_lines) {
-        let mut duplicate = false;
-        let mut this_conflict = false;
-        for other in &accepted {
-            if !overlaps(other, &hunk) {
-                continue;
-            }
-            if other.start == hunk.start && other.end == hunk.end && other.lines == hunk.lines {
-                duplicate = true;
-                break;
-            }
-            this_conflict = true;
-            let line = other.start.max(hunk.start) + 1;
+    let mut accepted: Vec<Hunk> = hunks(base_lines, ours_lines);
+    for hunk in hunks(base_lines, theirs_lines) {
+        let (duplicate, clash) = clashes(&accepted, &hunk);
+        if !duplicate && clash.is_empty() {
+            accepted.push(hunk);
+        }
+        for line in clash {
             if !conflicts.contains(&line) {
                 conflicts.push(line);
             }
-        }
-        if !duplicate && !this_conflict {
-            accepted.push(hunk);
         }
     }
     if !conflicts.is_empty() {
@@ -442,6 +441,31 @@ pub fn merge_text(base: &str, ours: &str, theirs: &str) -> std::result::Result<S
         return Err(conflicts);
     }
     accepted.sort_by_key(|hunk| (hunk.start, hunk.end));
+    Ok(accepted)
+}
+
+/// Whether one hunk repeats an accepted change, and the one-based lines it conflicts on.
+fn clashes(accepted: &[Hunk], hunk: &Hunk) -> (bool, Vec<usize>) {
+    let mut duplicate = false;
+    let mut conflicts = Vec::new();
+    for other in accepted {
+        if !overlaps(other, hunk) {
+            continue;
+        }
+        if other.start == hunk.start && other.end == hunk.end && other.lines == hunk.lines {
+            duplicate = true;
+            break;
+        }
+        let line = other.start.max(hunk.start) + 1;
+        if !conflicts.contains(&line) {
+            conflicts.push(line);
+        }
+    }
+    (duplicate, conflicts)
+}
+
+/// Writes the base around the accepted hunks, or names a hunk that would overwrite another.
+fn splice(base_lines: &[&str], accepted: &[Hunk]) -> std::result::Result<String, Vec<usize>> {
     let mut out = String::new();
     let mut cursor = 0usize;
     for hunk in accepted {
@@ -980,13 +1004,23 @@ fn myers(old: &[&str], new: &[&str], offset: usize) -> Vec<Op> {
     if n == 0 && m == 0 {
         return Vec::new();
     }
+    let (trace, shift, final_d) = myers_forward(old, new, n, m);
+    myers_backtrack(n, m, &trace, shift, final_d, offset)
+}
+
+/// Walks forward through the edit graph, recording the state each step starts from.
+fn myers_forward(
+    old: &[&str],
+    new: &[&str],
+    n: isize,
+    m: isize,
+) -> (Vec<Vec<isize>>, isize, isize) {
     let max = (n + m) as usize;
     let shift = max as isize + 1;
     let size = 2 * max + 3;
     let mut v = vec![0isize; size];
     let mut trace: Vec<Vec<isize>> = Vec::new();
-    let mut final_d = 0isize;
-    'outer: for d in 0..=max as isize {
+    for d in 0..=max as isize {
         // The state before this step is what backtracking reads.
         trace.push(v.clone());
         let mut k = -d;
@@ -1004,13 +1038,24 @@ fn myers(old: &[&str], new: &[&str], offset: usize) -> Vec<Op> {
             }
             v[index] = x;
             if x >= n && y >= m {
-                final_d = d;
-                break 'outer;
+                return (trace, shift, d);
             }
             k += 2;
         }
     }
-    // Walk back through the trace, one edit per step, and the snakes in between.
+    // The loop above always returns on the last step; this keeps the type honest.
+    (trace, shift, max as isize)
+}
+
+/// Walks back through the recorded trace, one edit per step, and the snakes in between.
+fn myers_backtrack(
+    n: isize,
+    m: isize,
+    trace: &[Vec<isize>],
+    shift: isize,
+    final_d: isize,
+    offset: usize,
+) -> Vec<Op> {
     let mut ops = Vec::new();
     let mut x = n;
     let mut y = m;
@@ -1048,53 +1093,14 @@ fn myers(old: &[&str], new: &[&str], offset: usize) -> Vec<Op> {
 
 /// Groups operations into unified hunks with three lines of context and prints them.
 fn render(ops: &[Op], old_lines: &[&str], new_lines: &[&str]) -> String {
-    const CONTEXT: usize = 3;
-    let changed: Vec<usize> = ops
-        .iter()
-        .enumerate()
-        .filter(|(_, op)| !matches!(op, Op::Equal(_)))
-        .map(|(index, _)| index)
-        .collect();
-    if changed.is_empty() {
-        return String::new();
-    }
-    // The ranges of `ops` a hunk prints: each changed line plus the context around it, merged when
-    // two ranges touch or overlap.
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for index in changed {
-        let start = index.saturating_sub(CONTEXT);
-        let end = (index + CONTEXT + 1).min(ops.len());
-        match ranges.last_mut() {
-            Some((_, last_end)) if start <= *last_end => *last_end = end,
-            _ => ranges.push((start, end)),
-        }
-    }
+    let ranges = hunk_ranges(ops);
     // Line numbers walk the whole script, so a hunk's header counts what came before it.
     let mut old_line = 0usize;
     let mut new_line = 0usize;
     let mut out = String::new();
     for (start, end) in ranges {
-        for op in &ops[..start] {
-            match op {
-                Op::Equal(_) => {
-                    old_line += 1;
-                    new_line += 1;
-                }
-                Op::Delete(_) => old_line += 1,
-                Op::Insert(_) => new_line += 1,
-            }
-        }
-        let mut old_count = 0usize;
-        let mut new_count = 0usize;
-        for op in &ops[start..end] {
-            match op {
-                Op::Equal(_) | Op::Delete(_) => old_count += 1,
-                Op::Insert(_) => {}
-            }
-            if !matches!(op, Op::Delete(_)) {
-                new_count += 1;
-            }
-        }
+        advance_lines(&ops[..start], &mut old_line, &mut new_line);
+        let (old_count, new_count) = hunk_counts(&ops[start..end]);
         // A hunk with no lines on one side starts at that side's previous line, which is how a
         // unified diff spells "from nothing": `@@ -0,0 +1,3 @@`.
         let old_start = if old_count == 0 {
@@ -1110,25 +1116,63 @@ fn render(ops: &[Op], old_lines: &[&str], new_lines: &[&str]) -> String {
         out.push_str(&format!(
             "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
         ));
-        for op in &ops[start..end] {
-            match op {
-                Op::Equal(index) => push_line(&mut out, ' ', old_lines[*index]),
-                Op::Delete(index) => push_line(&mut out, '-', old_lines[*index]),
-                Op::Insert(index) => push_line(&mut out, '+', new_lines[*index]),
-            }
-        }
-        for op in &ops[start..end] {
-            match op {
-                Op::Equal(_) => {
-                    old_line += 1;
-                    new_line += 1;
-                }
-                Op::Delete(_) => old_line += 1,
-                Op::Insert(_) => new_line += 1,
-            }
-        }
+        write_hunk(&mut out, &ops[start..end], old_lines, new_lines);
+        advance_lines(&ops[start..end], &mut old_line, &mut new_line);
     }
     out
+}
+
+/// The ranges of `ops` a hunk prints: each changed line plus the context around it, merged when
+/// two ranges touch or overlap.
+fn hunk_ranges(ops: &[Op]) -> Vec<(usize, usize)> {
+    const CONTEXT: usize = 3;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for index in ops
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| !matches!(op, Op::Equal(_)))
+        .map(|(index, _)| index)
+    {
+        let start = index.saturating_sub(CONTEXT);
+        let end = (index + CONTEXT + 1).min(ops.len());
+        match ranges.last_mut() {
+            Some((_, last_end)) if start <= *last_end => *last_end = end,
+            _ => ranges.push((start, end)),
+        }
+    }
+    ranges
+}
+
+/// How many lines one hunk prints on each side, counting a line present in both sides twice.
+fn hunk_counts(ops: &[Op]) -> (usize, usize) {
+    let old_count = ops.iter().filter(|op| !matches!(op, Op::Insert(_))).count();
+    let new_count = ops.iter().filter(|op| !matches!(op, Op::Delete(_))).count();
+    (old_count, new_count)
+}
+
+/// Moves the two line cursors past the operations a hunk prints.
+fn advance_lines(ops: &[Op], old_line: &mut usize, new_line: &mut usize) {
+    for op in ops {
+        match op {
+            Op::Equal(_) => {
+                *old_line += 1;
+                *new_line += 1;
+            }
+            Op::Delete(_) => *old_line += 1,
+            Op::Insert(_) => *new_line += 1,
+        }
+    }
+}
+
+/// Prints one hunk's body lines with their signs.
+fn write_hunk(out: &mut String, ops: &[Op], old_lines: &[&str], new_lines: &[&str]) {
+    for op in ops {
+        match op {
+            Op::Equal(index) => push_line(out, ' ', old_lines[*index]),
+            Op::Delete(index) => push_line(out, '-', old_lines[*index]),
+            Op::Insert(index) => push_line(out, '+', new_lines[*index]),
+        }
+    }
 }
 
 /// Prints one diff line with its sign, and the no-newline marker a terminator-less line needs.
@@ -1155,6 +1199,14 @@ mod tests {
         assert!(!diff.is_empty(), "a change has a diff");
         let old_lines = split(old);
         let new_lines = split(new);
+        let (built, saw_header) = rebuild(&diff, &old_lines);
+        assert!(saw_header, "a diff has a hunk header: {diff:?}");
+        assert_eq!(built, new, "applying the diff gives the new text");
+        assert_eq!(split(new).len(), new_lines.len());
+    }
+
+    /// Applies a unified diff to the old lines, and says whether it held a hunk header.
+    fn rebuild(diff: &str, old_lines: &[&str]) -> (String, bool) {
         let mut built = String::new();
         let mut cursor = 0usize;
         let mut saw_header = false;
@@ -1162,16 +1214,7 @@ mod tests {
         while let Some(line) = lines.next() {
             if let Some(rest) = line.strip_prefix("@@ ") {
                 saw_header = true;
-                // `-start,count +start,count @@`
-                let old_start: usize = rest
-                    .split(' ')
-                    .next()
-                    .and_then(|part| part.strip_prefix('-'))
-                    .and_then(|part| part.split(',').next())
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let start = if old_start == 0 { 0 } else { old_start - 1 };
+                let start = hunk_start(rest);
                 // The lines between the last hunk and this one are untouched.
                 for line in old_lines.iter().take(start).skip(cursor) {
                     built.push_str(line);
@@ -1192,26 +1235,49 @@ mod tests {
             } else {
                 body.push('\n');
             }
-            match sign {
-                ' ' => {
-                    assert_eq!(old_lines[cursor], body, "an equal line is the old line");
-                    cursor += 1;
-                    built.push_str(&body);
-                }
-                '-' => {
-                    assert_eq!(old_lines[cursor], body, "a removed line is the old line");
-                    cursor += 1;
-                }
-                '+' => built.push_str(&body),
-                other => panic!("unknown diff marker {other:?} in {diff:?}"),
-            }
+            apply_line(&mut built, old_lines, &mut cursor, sign, &body, diff);
         }
-        assert!(saw_header, "a diff has a hunk header: {diff:?}");
         for line in old_lines.iter().skip(cursor) {
             built.push_str(line);
         }
-        assert_eq!(built, new, "applying the diff gives the new text");
-        assert_eq!(split(new).len(), new_lines.len());
+        (built, saw_header)
+    }
+
+    /// The zero-based line a `@@ -start,count +start,count @@` header starts at.
+    fn hunk_start(rest: &str) -> usize {
+        let old_start: usize = rest
+            .split(' ')
+            .next()
+            .and_then(|part| part.strip_prefix('-'))
+            .and_then(|part| part.split(',').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        if old_start == 0 { 0 } else { old_start - 1 }
+    }
+
+    /// Applies one diff line to the rebuilt text, checking it against the old line it names.
+    fn apply_line(
+        built: &mut String,
+        old_lines: &[&str],
+        cursor: &mut usize,
+        sign: char,
+        body: &str,
+        diff: &str,
+    ) {
+        match sign {
+            ' ' => {
+                assert_eq!(old_lines[*cursor], body, "an equal line is the old line");
+                *cursor += 1;
+                built.push_str(body);
+            }
+            '-' => {
+                assert_eq!(old_lines[*cursor], body, "a removed line is the old line");
+                *cursor += 1;
+            }
+            '+' => built.push_str(body),
+            other => panic!("unknown diff marker {other:?} in {diff:?}"),
+        }
     }
 
     #[test]
