@@ -303,50 +303,8 @@ pub fn parse_calendar(text: &str, limits: Limits) -> Result<Vec<Event>> {
         }
         let (name, parameters, value) = split_property(line)?;
         match name.as_str() {
-            "BEGIN" => {
-                let component = value.trim().to_ascii_uppercase();
-                if component.is_empty() {
-                    return Err(AerieError::Protocol(
-                        "the calendar holds a BEGIN property with no component name".to_owned(),
-                    ));
-                }
-                if component == "VEVENT" {
-                    if current.is_some() {
-                        return Err(AerieError::Protocol(
-                            "the calendar holds a VEVENT inside a VEVENT".to_owned(),
-                        ));
-                    }
-                    current = Some(Pending::default());
-                }
-                open.push(component);
-            }
-            "END" => {
-                let component = value.trim().to_ascii_uppercase();
-                let Some(inmost) = open.pop() else {
-                    return Err(AerieError::Protocol(format!(
-                        "the calendar closes the component {component} without a BEGIN"
-                    )));
-                };
-                if inmost != component {
-                    return Err(AerieError::Protocol(format!(
-                        "the calendar closes the component {component} while {inmost} is open"
-                    )));
-                }
-                if component == "VEVENT" {
-                    let Some(pending) = current.take() else {
-                        return Err(AerieError::Protocol(
-                            "the calendar closes a VEVENT that never opened".to_owned(),
-                        ));
-                    };
-                    events.push(pending.finish()?);
-                    if events.len() > limits.max_events {
-                        return Err(AerieError::Protocol(format!(
-                            "the calendar holds more events than the cap of {}",
-                            limits.max_events
-                        )));
-                    }
-                }
-            }
+            "BEGIN" => begin(value, &mut current, &mut open)?,
+            "END" => end(value, &mut current, &mut open, &mut events, &limits)?,
             _ => {
                 if let Some(pending) = current.as_mut() {
                     pending.property(&name, parameters, value)?;
@@ -362,6 +320,62 @@ pub fn parse_calendar(text: &str, limits: Limits) -> Result<Vec<Event>> {
     Ok(events)
 }
 
+/// Opens one component.
+fn begin(value: &str, current: &mut Option<Pending>, open: &mut Vec<String>) -> Result<()> {
+    let component = value.trim().to_ascii_uppercase();
+    if component.is_empty() {
+        return Err(AerieError::Protocol(
+            "the calendar holds a BEGIN property with no component name".to_owned(),
+        ));
+    }
+    if component == "VEVENT" {
+        if current.is_some() {
+            return Err(AerieError::Protocol(
+                "the calendar holds a VEVENT inside a VEVENT".to_owned(),
+            ));
+        }
+        *current = Some(Pending::default());
+    }
+    open.push(component);
+    Ok(())
+}
+
+/// Closes one component and records a finished event.
+fn end(
+    value: &str,
+    current: &mut Option<Pending>,
+    open: &mut Vec<String>,
+    events: &mut Vec<Event>,
+    limits: &Limits,
+) -> Result<()> {
+    let component = value.trim().to_ascii_uppercase();
+    let Some(inmost) = open.pop() else {
+        return Err(AerieError::Protocol(format!(
+            "the calendar closes the component {component} without a BEGIN"
+        )));
+    };
+    if inmost != component {
+        return Err(AerieError::Protocol(format!(
+            "the calendar closes the component {component} while {inmost} is open"
+        )));
+    }
+    if component == "VEVENT" {
+        let Some(pending) = current.take() else {
+            return Err(AerieError::Protocol(
+                "the calendar closes a VEVENT that never opened".to_owned(),
+            ));
+        };
+        events.push(pending.finish()?);
+        if events.len() > limits.max_events {
+            return Err(AerieError::Protocol(format!(
+                "the calendar holds more events than the cap of {}",
+                limits.max_events
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Unfolds the input into logical lines.
 ///
 /// A continuation line starts with one space or one tab, and that character
@@ -372,30 +386,41 @@ fn unfold(text: &str, limits: &Limits) -> Result<Vec<String>> {
     let mut current = String::new();
     for physical in text.split('\n') {
         let physical = physical.strip_suffix('\r').unwrap_or(physical);
-        if physical.len() > limits.max_line {
-            return Err(line_cap(limits));
-        }
-        if physical.starts_with(' ') || physical.starts_with('\t') {
-            if current.is_empty() {
-                return Err(AerieError::Protocol(
-                    "the calendar holds a continuation line with no line to continue".to_owned(),
-                ));
-            }
-            current.push_str(&physical[1..]);
-        } else {
-            if !current.is_empty() {
-                lines.push(std::mem::take(&mut current));
-            }
-            current.push_str(physical);
-        }
-        if current.len() > limits.max_line {
-            return Err(line_cap(limits));
-        }
+        append_line(physical, limits, &mut current, &mut lines)?;
     }
     if !current.is_empty() {
         lines.push(current);
     }
     Ok(lines)
+}
+
+/// Appends one physical line, unfolding a continuation into the current line.
+fn append_line(
+    physical: &str,
+    limits: &Limits,
+    current: &mut String,
+    lines: &mut Vec<String>,
+) -> Result<()> {
+    if physical.len() > limits.max_line {
+        return Err(line_cap(limits));
+    }
+    if physical.starts_with(' ') || physical.starts_with('\t') {
+        if current.is_empty() {
+            return Err(AerieError::Protocol(
+                "the calendar holds a continuation line with no line to continue".to_owned(),
+            ));
+        }
+        current.push_str(&physical[1..]);
+    } else {
+        if !current.is_empty() {
+            lines.push(std::mem::take(current));
+        }
+        current.push_str(physical);
+    }
+    if current.len() > limits.max_line {
+        return Err(line_cap(limits));
+    }
+    Ok(())
 }
 
 /// Builds the refusal for a line above the cap.
