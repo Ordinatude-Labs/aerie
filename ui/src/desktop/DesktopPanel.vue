@@ -42,8 +42,8 @@ const pasting = ref<boolean>(false)
 
 /** Build the hub URL from the page, so the scheme follows the page scheme. */
 function socketUrl(id: string): string {
-  const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${scheme}//${window.location.host}/admin/desktop/${encodeURIComponent(id)}`
+  const scheme = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${scheme}//${globalThis.location.host}/admin/desktop/${encodeURIComponent(id)}`
 }
 
 /** Draw one whole frame. The session reuses the buffer, so this copies it. */
@@ -160,7 +160,7 @@ const NAMED_KEYS: Readonly<Record<string, number>> = {
 /** Map a browser key to an RFB keysym. */
 function keysym(event: KeyboardEvent): number {
   if (event.key.length === 1) {
-    return event.key.charCodeAt(0)
+    return event.key.codePointAt(0) ?? 0
   }
   return NAMED_KEYS[event.key] ?? 0xfffd
 }

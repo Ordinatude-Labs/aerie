@@ -128,15 +128,15 @@ describe('ChatView', () => {
   })
 })
 
-describe('createHttpChatClient', () => {
-  function clientWith(fetchImpl: typeof fetch): ChatClient {
-    return createHttpChatClient({
-      baseUrl: 'https://hub.example',
-      token: 'secret-token',
-      fetchImpl,
-    })
-  }
+function clientWith(fetchImpl: typeof fetch): ChatClient {
+  return createHttpChatClient({
+    baseUrl: 'https://hub.example',
+    token: 'secret-token',
+    fetchImpl,
+  })
+}
 
+describe('createHttpChatClient', () => {
   it('maps 401 to a refused key message', async () => {
     const fetchImpl = vi.fn<typeof fetch>()
     fetchImpl.mockResolvedValue(new Response('{}', { status: 401 }))

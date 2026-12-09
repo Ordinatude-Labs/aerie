@@ -121,20 +121,20 @@ describe("client messages", () => {
   })
 })
 
-describe("framebuffer update", () => {
-  /** One update with a 2x1 rectangle and a 1x2 rectangle. */
-  function twoRects(): Uint8Array {
-    return bytes(
-      0, 0, 0, 2,
-      0, 1, 0, 2, 0, 2, 0, 1, 0, 0, 0, 0,
-      ...pixel(0x11, 0x22, 0x33),
-      ...pixel(0x44, 0x55, 0x66),
-      0, 3, 0, 4, 0, 1, 0, 2, 0, 0, 0, 0,
-      ...pixel(0xaa, 0xbb, 0xcc),
-      ...pixel(0xdd, 0xee, 0xff),
-    )
-  }
+/** One update with a 2x1 rectangle and a 1x2 rectangle. */
+function twoRects(): Uint8Array {
+  return bytes(
+    0, 0, 0, 2,
+    0, 1, 0, 2, 0, 2, 0, 1, 0, 0, 0, 0,
+    ...pixel(0x11, 0x22, 0x33),
+    ...pixel(0x44, 0x55, 0x66),
+    0, 3, 0, 4, 0, 1, 0, 2, 0, 0, 0, 0,
+    ...pixel(0xaa, 0xbb, 0xcc),
+    ...pixel(0xdd, 0xee, 0xff),
+  )
+}
 
+describe("framebuffer update", () => {
   it("decodes two Raw rectangles with the right geometry", () => {
     const rects = parseFramebufferUpdate(twoRects())
     expect(rects).toHaveLength(2)

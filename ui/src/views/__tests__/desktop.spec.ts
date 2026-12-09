@@ -115,7 +115,7 @@ describe('the desktop panel', () => {
     expect(hold.options).toHaveLength(1)
     expect(hold.options[0]?.ticket).toBe('one-time-ticket')
     expect(hold.options[0]?.url).toBe(
-      `ws://${window.location.host}/admin/desktop/session-1`,
+      `ws://${globalThis.location.host}/admin/desktop/session-1`,
     )
     expect(hold.options[0]?.viewOnly).toBe(true)
     expect(
