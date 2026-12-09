@@ -50,63 +50,79 @@ pub fn run(plan: &Plan, input: &Input, out: &mut impl Write) -> Result<Summary> 
     for (index, step) in plan.steps.iter().enumerate() {
         writeln!(out, "{}. {}", index + 1, step.step.title()).map_err(write_error)?;
         for action in &step.actions {
-            match action {
-                Action::MakeDir { path, mode } => {
-                    make_dir(path, *mode)?;
-                    writeln!(out, "   created {path} with mode {mode:o}").map_err(write_error)?;
-                    summary.changed += 1;
-                }
-                Action::Manual { note } => {
-                    writeln!(out, "   you: {note}").map_err(write_error)?;
-                    summary.manual += 1;
-                }
-                Action::WriteFile {
-                    path,
-                    mode,
-                    contents,
-                    owner,
-                } => {
-                    write_file(path, *mode, contents)?;
-                    set_owner(path, owner.as_deref())?;
-                    match owner {
-                        Some(owner) => {
-                            writeln!(out, "   wrote {path} with mode {mode:o} and owner {owner}")
-                        }
-                        None => writeln!(out, "   wrote {path} with mode {mode:o}"),
-                    }
-                    .map_err(write_error)?;
-                    summary.changed += 1;
-                }
-                Action::RemoveFile { path } => {
-                    if remove_file(path)? {
-                        writeln!(out, "   removed {path}").map_err(write_error)?;
-                        summary.changed += 1;
-                    } else {
-                        writeln!(out, "   {path} was already absent").map_err(write_error)?;
-                    }
-                }
-                Action::RemoveDir { path } => {
-                    if remove_dir(path)? {
-                        writeln!(out, "   removed {path} and everything under it")
-                            .map_err(write_error)?;
-                        summary.changed += 1;
-                    } else {
-                        writeln!(out, "   {path} was already absent").map_err(write_error)?;
-                    }
-                }
-                Action::Run {
-                    program,
-                    args,
-                    stdin,
-                } => {
-                    spawn(program, args, *stdin, input)?;
-                    summary.changed += 1;
-                }
-            }
+            run_action(action, input, out, &mut summary)?;
         }
         out.flush().map_err(write_error)?;
     }
     Ok(summary)
+}
+
+/// Runs one action and records what it changed.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Internal`] when an action fails, and
+/// [`AerieError::Config`] when a command needs input that the operator did
+/// not supply.
+fn run_action(
+    action: &Action,
+    input: &Input,
+    out: &mut impl Write,
+    summary: &mut Summary,
+) -> Result<()> {
+    match action {
+        Action::MakeDir { path, mode } => {
+            make_dir(path, *mode)?;
+            writeln!(out, "   created {path} with mode {mode:o}").map_err(write_error)?;
+            summary.changed += 1;
+        }
+        Action::Manual { note } => {
+            writeln!(out, "   you: {note}").map_err(write_error)?;
+            summary.manual += 1;
+        }
+        Action::WriteFile {
+            path,
+            mode,
+            contents,
+            owner,
+        } => {
+            write_file(path, *mode, contents)?;
+            set_owner(path, owner.as_deref())?;
+            match owner {
+                Some(owner) => {
+                    writeln!(out, "   wrote {path} with mode {mode:o} and owner {owner}")
+                }
+                None => writeln!(out, "   wrote {path} with mode {mode:o}"),
+            }
+            .map_err(write_error)?;
+            summary.changed += 1;
+        }
+        Action::RemoveFile { path } => {
+            if remove_file(path)? {
+                writeln!(out, "   removed {path}").map_err(write_error)?;
+                summary.changed += 1;
+            } else {
+                writeln!(out, "   {path} was already absent").map_err(write_error)?;
+            }
+        }
+        Action::RemoveDir { path } => {
+            if remove_dir(path)? {
+                writeln!(out, "   removed {path} and everything under it").map_err(write_error)?;
+                summary.changed += 1;
+            } else {
+                writeln!(out, "   {path} was already absent").map_err(write_error)?;
+            }
+        }
+        Action::Run {
+            program,
+            args,
+            stdin,
+        } => {
+            spawn(program, args, *stdin, input)?;
+            summary.changed += 1;
+        }
+    }
+    Ok(())
 }
 
 /// Returns the password, or refuses when a step needs one and there is none.

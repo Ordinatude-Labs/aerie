@@ -542,19 +542,7 @@ pub fn build_with_facts(
     account: &ServiceAccount,
     facts: RunFacts,
 ) -> Result<Plan> {
-    if answers.port == 0 {
-        return Err(AerieError::Invalid("the port must not be zero".to_owned()));
-    }
-    if answers.data_dir.trim().is_empty() {
-        return Err(AerieError::Invalid(
-            "the data directory must not be empty".to_owned(),
-        ));
-    }
-    if answers.owner.trim().is_empty() {
-        return Err(AerieError::Invalid(
-            "the owner must not be empty".to_owned(),
-        ));
-    }
+    validate_answers(answers)?;
 
     let mut steps = Vec::new();
     steps.push(PlannedStep {
@@ -568,31 +556,9 @@ pub fn build_with_facts(
         ],
     });
 
-    let mut base_url = None;
-    if answers.tailscale {
-        let ready = readiness.ok_or_else(|| {
-            AerieError::Config("Tailscale is selected but the node was not inspected".to_owned())
-        })?;
-        ready.blocker()?;
-        base_url = Some(ready.base_url()?);
-        let mut actions = Vec::new();
-        if ready.tailnet.backend != tailscale::Backend::Running {
-            actions.push(Action::note(
-                "run `tailscale up --shields-up` and complete the login",
-            ));
-        }
-        actions.push(Action::Run {
-            program: "tailscale".to_owned(),
-            args: tailscale::serve_args(answers.port),
-            stdin: Stdin::Empty,
-        });
-        actions.push(Action::note(
-            "verify the HTTPS endpoint answers with the node certificate",
-        ));
-        steps.push(PlannedStep {
-            step: Step::Tailscale,
-            actions,
-        });
+    let (base_url, tailscale_step) = tailscale_step(answers, readiness)?;
+    if let Some(step) = tailscale_step {
+        steps.push(step);
     }
 
     if answers.mode == AgentMode::Hardened {
@@ -602,52 +568,7 @@ pub fn build_with_facts(
         });
     }
 
-    if store_exists(&answers.data_dir) {
-        let mut actions = vec![Action::note(format!(
-            "{} already holds a store; the owner and the master key stay as they are",
-            answers.data_dir
-        ))];
-        if answers.mode == AgentMode::Hardened {
-            actions.push(store_chown(&answers.data_dir));
-        }
-        if facts.hardened && facts.root {
-            actions.push(service_user_note());
-        }
-        steps.push(PlannedStep {
-            step: Step::Store,
-            actions,
-        });
-    } else {
-        let mut actions = vec![Action::MakeDir {
-            path: answers.data_dir.clone(),
-            mode: 0o700,
-        }];
-        if answers.mode == AgentMode::Hardened {
-            actions.extend(service_data_actions(&answers.data_dir));
-        }
-        actions.push(Action::hub(
-            &answers.data_dir,
-            &[
-                "store",
-                "init",
-                "--owner",
-                answers.owner.as_str(),
-                "--password-stdin",
-            ],
-            Stdin::Password,
-            facts,
-        ));
-        if answers.mode == AgentMode::Hardened {
-            actions.push(store_chown(&answers.data_dir));
-        }
-        if facts.hardened && facts.root {
-            actions.push(service_user_note());
-        }
-        steps.push(PlannedStep {
-            step: Step::Store,
-            actions,
-        });
-    }
+    steps.push(store_step(answers, facts));
     steps.push(PlannedStep {
         step: Step::Keys,
         actions: vec![
@@ -664,23 +585,141 @@ pub fn build_with_facts(
             ))],
         });
     }
-    steps.push(PlannedStep {
-        step: Step::Enrolment,
-        actions: vec![if store_exists(&answers.data_dir) {
-            Action::note(
-                "run `aerie-hub machine token --lifetime 3600` when a machine joins; this run issues none",
-            )
-        } else {
-            Action::hub(
-                &answers.data_dir,
-                &["machine", "token", "--lifetime", "3600"],
-                Stdin::Empty,
-                facts,
-            )
-        }],
-    });
+    steps.push(enrolment_step(answers, facts));
 
     Ok(Plan { steps, base_url })
+}
+
+/// Checks the answers that every plan needs.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when a required answer is empty or zero.
+fn validate_answers(answers: &Answers) -> Result<()> {
+    if answers.port == 0 {
+        return Err(AerieError::Invalid("the port must not be zero".to_owned()));
+    }
+    if answers.data_dir.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "the data directory must not be empty".to_owned(),
+        ));
+    }
+    if answers.owner.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "the owner must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns the base URL and the Tailscale step, when Tailscale is selected.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when Tailscale is selected but was not
+/// inspected or is blocked.
+fn tailscale_step(
+    answers: &Answers,
+    readiness: Option<&Readiness>,
+) -> Result<(Option<String>, Option<PlannedStep>)> {
+    if !answers.tailscale {
+        return Ok((None, None));
+    }
+    let ready = readiness.ok_or_else(|| {
+        AerieError::Config("Tailscale is selected but the node was not inspected".to_owned())
+    })?;
+    ready.blocker()?;
+    let base_url = ready.base_url()?;
+    let mut actions = Vec::new();
+    if ready.tailnet.backend != tailscale::Backend::Running {
+        actions.push(Action::note(
+            "run `tailscale up --shields-up` and complete the login",
+        ));
+    }
+    actions.push(Action::Run {
+        program: "tailscale".to_owned(),
+        args: tailscale::serve_args(answers.port),
+        stdin: Stdin::Empty,
+    });
+    actions.push(Action::note(
+        "verify the HTTPS endpoint answers with the node certificate",
+    ));
+    Ok((
+        Some(base_url),
+        Some(PlannedStep {
+            step: Step::Tailscale,
+            actions,
+        }),
+    ))
+}
+
+/// Builds the store step, which reports an existing store or creates one.
+fn store_step(answers: &Answers, facts: RunFacts) -> PlannedStep {
+    if store_exists(&answers.data_dir) {
+        let mut actions = vec![Action::note(format!(
+            "{} already holds a store; the owner and the master key stay as they are",
+            answers.data_dir
+        ))];
+        if answers.mode == AgentMode::Hardened {
+            actions.push(store_chown(&answers.data_dir));
+        }
+        if facts.hardened && facts.root {
+            actions.push(service_user_note());
+        }
+        return PlannedStep {
+            step: Step::Store,
+            actions,
+        };
+    }
+    let mut actions = vec![Action::MakeDir {
+        path: answers.data_dir.clone(),
+        mode: 0o700,
+    }];
+    if answers.mode == AgentMode::Hardened {
+        actions.extend(service_data_actions(&answers.data_dir));
+    }
+    actions.push(Action::hub(
+        &answers.data_dir,
+        &[
+            "store",
+            "init",
+            "--owner",
+            answers.owner.as_str(),
+            "--password-stdin",
+        ],
+        Stdin::Password,
+        facts,
+    ));
+    if answers.mode == AgentMode::Hardened {
+        actions.push(store_chown(&answers.data_dir));
+    }
+    if facts.hardened && facts.root {
+        actions.push(service_user_note());
+    }
+    PlannedStep {
+        step: Step::Store,
+        actions,
+    }
+}
+
+/// Builds the enrolment step, which issues a token only for a new store.
+fn enrolment_step(answers: &Answers, facts: RunFacts) -> PlannedStep {
+    let action = if store_exists(&answers.data_dir) {
+        Action::note(
+            "run `aerie-hub machine token --lifetime 3600` when a machine joins; this run issues none",
+        )
+    } else {
+        Action::hub(
+            &answers.data_dir,
+            &["machine", "token", "--lifetime", "3600"],
+            Stdin::Empty,
+            facts,
+        )
+    };
+    PlannedStep {
+        step: Step::Enrolment,
+        actions: vec![action],
+    }
 }
 
 /// Where a package installs the systemd units.
@@ -771,6 +810,61 @@ pub fn build_agent(answers: &AgentAnswers) -> Result<Plan> {
 /// root that hardened mode refuses, and [`AerieError::Config`] when the config
 /// exists and `repair` is false.
 pub fn build_agent_with(answers: &AgentAnswers, account: &ServiceAccount) -> Result<Plan> {
+    let roots = validated_roots(answers)?;
+    let config_path = Path::new(&answers.data_dir)
+        .join(AGENT_CONFIG_FILE)
+        .display()
+        .to_string();
+    if Path::new(&config_path).exists() && !answers.repair {
+        return Err(AerieError::Config(format!(
+            "{config_path} already exists; pass --repair to replace it"
+        )));
+    }
+
+    let config_actions = agent_config_actions(answers, &roots, &config_path)?;
+
+    let mut steps = Vec::new();
+    if answers.mode == AgentMode::Hardened {
+        steps.push(PlannedStep {
+            step: Step::ServiceUser,
+            actions: service_user_actions(account, &answers.data_dir),
+        });
+    }
+    steps.push(PlannedStep {
+        step: Step::AgentConfig,
+        actions: config_actions,
+    });
+    steps.push(PlannedStep {
+        step: Step::AgentEnrol,
+        actions: vec![Action::agent(
+            &config_path,
+            &["enrol", "--hub", answers.hub_url.as_str(), "--token-stdin"],
+            Stdin::Token,
+            RunFacts::detect(answers.mode),
+        )],
+    });
+    steps.push(PlannedStep {
+        step: Step::AgentDoctor,
+        actions: vec![Action::agent(
+            &config_path,
+            &["doctor"],
+            Stdin::Empty,
+            RunFacts::detect(answers.mode),
+        )],
+    });
+    Ok(Plan {
+        steps,
+        base_url: None,
+    })
+}
+
+/// Checks the agent answers and returns the trimmed allowed roots.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty value, an unsafe hub URL, or a
+/// root that hardened mode refuses.
+fn validated_roots(answers: &AgentAnswers) -> Result<Vec<String>> {
     if answers.hub_url.trim().is_empty() {
         return Err(AerieError::Invalid(
             "the hub URL must not be empty".to_owned(),
@@ -812,19 +906,21 @@ pub fn build_agent_with(answers: &AgentAnswers, account: &ServiceAccount) -> Res
             }
         }
     }
+    Ok(roots)
+}
 
-    let config_path = Path::new(&answers.data_dir)
-        .join(AGENT_CONFIG_FILE)
-        .display()
-        .to_string();
-    if Path::new(&config_path).exists() && !answers.repair {
-        return Err(AerieError::Config(format!(
-            "{config_path} already exists; pass --repair to replace it"
-        )));
-    }
-
+/// Builds the actions that write the agent config.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Internal`] when the config cannot be rendered.
+fn agent_config_actions(
+    answers: &AgentAnswers,
+    roots: &[String],
+    config_path: &str,
+) -> Result<Vec<Action>> {
     let mut config_actions = Vec::new();
-    if answers.repair && Path::new(&config_path).exists() {
+    if answers.repair && Path::new(config_path).exists() {
         config_actions.push(Action::note(format!(
             "{config_path} exists and --repair was given, so it is replaced"
         )));
@@ -844,45 +940,12 @@ pub fn build_agent_with(answers: &AgentAnswers, account: &ServiceAccount) -> Res
         (0o600, None)
     };
     config_actions.push(Action::WriteFile {
-        path: config_path.clone(),
+        path: config_path.to_owned(),
         mode,
-        contents: agent_config_json(answers, &roots)?,
+        contents: agent_config_json(answers, roots)?,
         owner,
     });
-
-    let mut steps = Vec::new();
-    if answers.mode == AgentMode::Hardened {
-        steps.push(PlannedStep {
-            step: Step::ServiceUser,
-            actions: service_user_actions(account, &answers.data_dir),
-        });
-    }
-    steps.push(PlannedStep {
-        step: Step::AgentConfig,
-        actions: config_actions,
-    });
-    steps.push(PlannedStep {
-        step: Step::AgentEnrol,
-        actions: vec![Action::agent(
-            &config_path,
-            &["enrol", "--hub", answers.hub_url.as_str(), "--token-stdin"],
-            Stdin::Token,
-            RunFacts::detect(answers.mode),
-        )],
-    });
-    steps.push(PlannedStep {
-        step: Step::AgentDoctor,
-        actions: vec![Action::agent(
-            &config_path,
-            &["doctor"],
-            Stdin::Empty,
-            RunFacts::detect(answers.mode),
-        )],
-    });
-    Ok(Plan {
-        steps,
-        base_url: None,
-    })
+    Ok(config_actions)
 }
 
 /// Returns true when the hub URL is encrypted or loopback.
@@ -1043,6 +1106,27 @@ pub fn build_uninstall(answers: &UninstallAnswers) -> Result<Plan> {
         ));
     }
 
+    Ok(Plan {
+        steps: vec![
+            PlannedStep {
+                step: Step::UninstallService,
+                actions: uninstall_service_actions(answers),
+            },
+            PlannedStep {
+                step: Step::UninstallFiles,
+                actions: uninstall_file_actions(answers),
+            },
+            PlannedStep {
+                step: Step::UninstallData,
+                actions: uninstall_data_actions(answers),
+            },
+        ],
+        base_url: None,
+    })
+}
+
+/// Builds the actions that stop the services before anything is removed.
+fn uninstall_service_actions(answers: &UninstallAnswers) -> Vec<Action> {
     let mut service_actions = Vec::new();
     for unit in UNIT_FILES {
         if Path::new(&answers.unit_dir).join(unit).is_file() {
@@ -1063,78 +1147,66 @@ pub fn build_uninstall(answers: &UninstallAnswers) -> Result<Plan> {
             "each service stops before anything is removed",
         ));
     }
+    service_actions
+}
 
-    let mut file_actions = Vec::new();
-    if answers.purge {
-        for unit in UNIT_FILES {
-            let path = Path::new(&answers.unit_dir).join(unit);
-            if path.is_file() {
-                file_actions.push(Action::RemoveFile {
-                    path: path.display().to_string(),
-                });
-            }
-        }
-        for binary in BINARY_FILES {
-            let path = Path::new(&answers.binary_dir).join(binary);
-            if path.is_file() {
-                file_actions.push(Action::RemoveFile {
-                    path: path.display().to_string(),
-                });
-            }
-        }
-        if file_actions.is_empty() {
-            file_actions.push(Action::note("there is no unit or binary to remove"));
-        }
-    } else {
-        file_actions.push(Action::note(
+/// Builds the actions that remove the units and the binaries.
+fn uninstall_file_actions(answers: &UninstallAnswers) -> Vec<Action> {
+    if !answers.purge {
+        return vec![Action::note(
             "the units and the binaries stay; add --purge to remove them",
-        ));
+        )];
     }
+    let mut file_actions = Vec::new();
+    for unit in UNIT_FILES {
+        let path = Path::new(&answers.unit_dir).join(unit);
+        if path.is_file() {
+            file_actions.push(Action::RemoveFile {
+                path: path.display().to_string(),
+            });
+        }
+    }
+    for binary in BINARY_FILES {
+        let path = Path::new(&answers.binary_dir).join(binary);
+        if path.is_file() {
+            file_actions.push(Action::RemoveFile {
+                path: path.display().to_string(),
+            });
+        }
+    }
+    if file_actions.is_empty() {
+        file_actions.push(Action::note("there is no unit or binary to remove"));
+    }
+    file_actions
+}
 
-    let data_actions = if answers.purge_data {
-        let path = Path::new(&answers.data_dir);
+/// Builds the actions that remove or keep the data directory.
+fn uninstall_data_actions(answers: &UninstallAnswers) -> Vec<Action> {
+    let path = Path::new(&answers.data_dir);
+    if answers.purge_data {
         if path.is_dir() {
-            vec![
+            return vec![
                 Action::note("the store and the master key are removed with this directory"),
                 Action::RemoveDir {
                     path: answers.data_dir.clone(),
                 },
-            ]
-        } else {
-            vec![Action::note(format!(
-                "{} does not exist, so there is nothing to remove",
-                answers.data_dir
-            ))]
+            ];
         }
-    } else if Path::new(&answers.data_dir).is_dir() {
-        vec![Action::note(format!(
-            "{} stays because the master key lives there; add --purge-data to remove it",
-            answers.data_dir
-        ))]
-    } else {
-        vec![Action::note(format!(
+        return vec![Action::note(format!(
             "{} does not exist, so there is nothing to remove",
             answers.data_dir
-        ))]
-    };
-
-    Ok(Plan {
-        steps: vec![
-            PlannedStep {
-                step: Step::UninstallService,
-                actions: service_actions,
-            },
-            PlannedStep {
-                step: Step::UninstallFiles,
-                actions: file_actions,
-            },
-            PlannedStep {
-                step: Step::UninstallData,
-                actions: data_actions,
-            },
-        ],
-        base_url: None,
-    })
+        ))];
+    }
+    if path.is_dir() {
+        return vec![Action::note(format!(
+            "{} stays because the master key lives there; add --purge-data to remove it",
+            answers.data_dir
+        ))];
+    }
+    vec![Action::note(format!(
+        "{} does not exist, so there is nothing to remove",
+        answers.data_dir
+    ))]
 }
 
 /// Turns failed checks into an error, so a plan is never built on a broken host.

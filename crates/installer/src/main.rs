@@ -339,25 +339,18 @@ fn run(cli: Cli) -> aerie_core::Result<()> {
     if cli.repair {
         return run_repair(&cli);
     }
+    run_install(cli)
+}
+
+/// Plans and runs the hub install on this machine.
+fn run_install(cli: Cli) -> aerie_core::Result<()> {
     let mut answers = cli.answers()?;
     let mut prompter = if cli.asks() {
         Some(aerie_installer::prompt::Prompter::open()?)
     } else {
         None
     };
-
-    if let Some(prompter) = &mut prompter {
-        println!("Aerie hub installation. Press Enter to keep the value in brackets.");
-        answers.data_dir = prompter.ask("Data directory", &answers.data_dir)?;
-        answers.port = prompter.ask_port("Loopback port", answers.port)?;
-        answers.tailscale = prompter.ask_yes_no(
-            "Publish over Tailscale on this host? Answer no to stay on loopback",
-            answers.tailscale,
-        )?;
-        answers.owner = prompter.ask("Owner name", &answers.owner)?;
-        answers.non_interactive = false;
-        println!();
-    }
+    prompt_install(&mut prompter, &mut answers)?;
 
     let checks = preflight::run_with(
         std::path::Path::new(&answers.data_dir),
@@ -384,32 +377,11 @@ fn run(cli: Cli) -> aerie_core::Result<()> {
     println!();
     println!("{}", plan.render());
 
-    if !cli.apply {
-        println!();
-        println!("Nothing was changed. Add --apply --yes to run this plan.");
+    if !may_apply(cli.apply, cli.dry_run, cli.yes, &mut prompter)? {
         return Ok(());
     }
-    if !cli.yes {
-        let agreed = match &mut prompter {
-            Some(prompter) => prompter.ask_yes_no("Apply this plan to this host?", false)?,
-            None => false,
-        };
-        if !agreed {
-            return Err(AerieError::Config(
-                "read the plan above, then add --yes to change this host".to_owned(),
-            ));
-        }
-    }
 
-    let password = match plan.needs_password() {
-        true => Some(match (&cli.password_file, &mut prompter) {
-            (Some(path), _) => apply::password_from_file(path)?,
-            (None, Some(prompter)) => prompter.password("Owner password")?,
-            (None, None) => apply::password_from_stdin()?,
-        }),
-        false => None,
-    };
-    let password = apply::require_password(&plan, password.as_deref())?;
+    let password = owner_password(&cli, &plan, &mut prompter)?;
     let input = apply::Input {
         password,
         token: None,
@@ -430,6 +402,44 @@ fn run(cli: Cli) -> aerie_core::Result<()> {
     }
     println!("Run `aerie-hub doctor` for the current state.");
     Ok(())
+}
+
+/// Asks the install questions when a prompter is open.
+fn prompt_install(
+    prompter: &mut Option<aerie_installer::prompt::Prompter>,
+    answers: &mut Answers,
+) -> aerie_core::Result<()> {
+    let Some(prompter) = prompter else {
+        return Ok(());
+    };
+    println!("Aerie hub installation. Press Enter to keep the value in brackets.");
+    answers.data_dir = prompter.ask("Data directory", &answers.data_dir)?;
+    answers.port = prompter.ask_port("Loopback port", answers.port)?;
+    answers.tailscale = prompter.ask_yes_no(
+        "Publish over Tailscale on this host? Answer no to stay on loopback",
+        answers.tailscale,
+    )?;
+    answers.owner = prompter.ask("Owner name", &answers.owner)?;
+    answers.non_interactive = false;
+    println!();
+    Ok(())
+}
+
+/// Returns the owner password that the plan needs, when it needs one.
+fn owner_password(
+    cli: &Cli,
+    plan: &plan::Plan,
+    prompter: &mut Option<aerie_installer::prompt::Prompter>,
+) -> aerie_core::Result<Option<String>> {
+    let password = match plan.needs_password() {
+        true => Some(match (&cli.password_file, prompter) {
+            (Some(path), _) => apply::password_from_file(path)?,
+            (None, Some(prompter)) => prompter.password("Owner password")?,
+            (None, None) => apply::password_from_stdin()?,
+        }),
+        false => None,
+    };
+    apply::require_password(plan, password.as_deref())
 }
 
 /// Returns true when the plan may run, and stops the flow when it may not.
