@@ -280,151 +280,23 @@ pub fn start(data_dir: &Path) -> Result<Running> {
     let dir = data_dir.to_path_buf();
     let key_slot = Arc::new(std::sync::Mutex::new("none"));
     let slot_for_thread = Arc::clone(&key_slot);
-    let listener_for_thread = listener;
     let agent_slot = Arc::new(std::sync::Mutex::new(String::new()));
     let agent_slot_for_thread = Arc::clone(&agent_slot);
-    let agent_for_thread = agent_address.clone();
 
     std::thread::Builder::new()
         .name("aerie-hub-embedded".to_owned())
         .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    tracing::error!(%error, "the embedded hub has no runtime");
-                    return;
-                }
+            let Some(runtime) = hub_runtime() else {
+                return;
             };
-            runtime.block_on(async move {
-                let store = match aerie_store::Store::open(&dir.join("hub.db")).await {
-                    Ok(store) => Arc::new(store),
-                    Err(error) => {
-                        tracing::error!(%error, dir = %dir.display(), "the embedded hub could not open its store");
-                        return;
-                    }
-                };
-                if let Err(error) = ensure_master_key(&dir, &store).await {
-                    tracing::error!(%error, "the embedded hub has no master key");
-                    return;
-                }
-                // Read back rather than assumed: the choice between the platform store and the file
-                // was made above, and the window has to say which one it was (ADR 0033).
-                let method = match aerie_store::master_key::has_keystore_envelope(store.pool()).await
-                {
-                    Ok(envelope) => key_method(&dir, envelope),
-                    Err(error) => {
-                        tracing::warn!(%error, "the master key method could not be read");
-                        key_method(&dir, false)
-                    }
-                };
-                *slot_for_thread.lock().expect("the key method slot") = method;
-                // The provider is read once, at start, because that is when the hub builds the
-                // client it answers with: a provider added after this point is visible in `/setup`
-                // and not in use until the application is opened again.
-                let config = match installation_provider(&store, &dir).await {
-                    Ok(config) => config,
-                    Err(error) => {
-                        tracing::warn!(%error, "the installation provider could not be loaded");
-                        None
-                    }
-                };
-                // One registry for both listeners: the agent listener puts this machine in a slot
-                // when it connects, and the window's `machine` read asks the same registry whether it
-                // is there now. Two registries would be two answers, and the footer would show the
-                // one that is not the truth a tool call uses.
-                let sessions = aerie_hub::session::SessionRegistry::new();
-                let options = aerie_hub::api::Options {
-                    ui_dir: None,
-                    allow_origins: Vec::new(),
-                    requests_per_minute: 0,
-                    data_dir: Some(dir.clone()),
-                    pass_through: true,
-                    sessions: Some(sessions.clone()),
-                };
-                // The agent listener runs beside the API one, on its own port, because a machine has
-                // to be able to enrol and connect to this hub for any tool call to have somewhere to
-                // run (ADR 0045). A window that served only the API looked complete and could not
-                // run a command.
-                //
-                // No approval key is issued: an embedded hub has no operator at a terminal to hand
-                // one out, so a job that needs an approval is refused with that reason. The
-                // refuse is the honest answer and it is the one the approval work expects.
-                let hub_address = agent_for_thread.clone();
-                let agent_context = std::sync::Arc::new(aerie_hub::transport::HubContext {
-                    store: (*store).clone(),
-                    registry: sessions,
-                    approval_public_key: String::new(),
-                    approval_key_id: String::new(),
-                    heartbeat_interval_secs: 15,
-                    spill_root: dir.join("job-output"),
-                    data_dir: dir.clone(),
-                    allowed_subnets: Vec::new(),
-                    draining: std::sync::atomic::AtomicBool::new(false),
-                });
-                *agent_slot_for_thread
-                    .lock()
-                    .expect("the agent address slot") = hub_address.clone();
-                let (_drain_tx, drain_rx) =
-                    tokio::sync::watch::channel(aerie_hub::hub_lease::Drain::Serve);
-                // The admin channel is how work is queued on a machine — the command line uses it,
-                // and so does a tool call. Without it an embedded hub can enrol a machine and still
-                // have no way to ask it for anything.
-                let admin = {
-                    let context = std::sync::Arc::clone(&agent_context);
-                    let data_dir = dir.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = aerie_hub::admin::serve(&data_dir, context).await {
-                            tracing::error!(%error, "the embedded admin channel stopped");
-                        }
-                    })
-                };
-                let agent = tokio::spawn(async move {
-                    // The listener was bound synchronously, before there was a runtime to bind it in.
-                    // Handing it over needs it in non-blocking mode: the async listener drives it
-                    // through the reactor, and a blocking socket in that reactor is a refusal, not a
-                    // warning.
-                    if let Err(error) = agent_listener.set_nonblocking(true) {
-                        tracing::error!(%error, "the embedded agent listener is not non-blocking");
-                        return;
-                    }
-                    let agent_listener = match tokio::net::TcpListener::from_std(agent_listener) {
-                        Ok(listener) => listener,
-                        Err(error) => {
-                            tracing::error!(%error, "the embedded agent listener did not start");
-                            return;
-                        }
-                    };
-                    if let Err(error) = aerie_hub::transport::serve_until_with(
-                        agent_listener,
-                        agent_context,
-                        None,
-                        drain_rx,
-                        // Nothing to wait for: the window is closing, and a job it dispatched ends
-                        // with its own exit code rather than with this process anyway.
-                        aerie_hub::transport::DrainBudget::default(),
-                    )
-                    .await
-                    {
-                        tracing::error!(%error, "the embedded agent listener stopped");
-                    }
-                });
-                let bound = match listener_for_thread.set_nonblocking(true).and_then(|()| {
-                    tokio::net::TcpListener::from_std(listener_for_thread)
-                }) {
-                    Ok(bound) => bound,
-                    Err(error) => {
-                        tracing::error!(%error, "the embedded hub has no listener");
-                        return;
-                    }
-                };
-                if let Err(error) =
-                    aerie_hub::api::serve_bound(&store, bound, config, None, options).await
-                {
-                    tracing::error!(%error, "the embedded hub stopped");
-                }
-                agent.abort();
-                admin.abort();
-            });
+            runtime.block_on(serve_hub(
+                dir,
+                listener,
+                slot_for_thread,
+                agent_slot_for_thread,
+                agent_address,
+                agent_listener,
+            ));
         })
         .map_err(|e| aerie_core::AerieError::Config(format!("start the embedded hub: {e}")))?;
 
@@ -434,6 +306,182 @@ pub fn start(data_dir: &Path) -> Result<Running> {
         key_method: key_slot,
         agent_address: agent_slot,
     })
+}
+
+/// Builds the runtime the embedded hub runs on, or says why there is none.
+fn hub_runtime() -> Option<tokio::runtime::Runtime> {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => Some(runtime),
+        Err(error) => {
+            tracing::error!(%error, "the embedded hub has no runtime");
+            None
+        }
+    }
+}
+
+/// The work of the hub's own thread: open the store, then serve both listeners.
+///
+/// Everything it needs is handed to it, because the window has already returned by the time it
+/// runs and a person closing the window closes the program, which ends the hub.
+async fn serve_hub(
+    dir: PathBuf,
+    listener: TcpListener,
+    key_slot: Arc<std::sync::Mutex<&'static str>>,
+    agent_slot: Arc<std::sync::Mutex<String>>,
+    agent_address: String,
+    agent_listener: TcpListener,
+) {
+    let store = match aerie_store::Store::open(&dir.join("hub.db")).await {
+        Ok(store) => Arc::new(store),
+        Err(error) => {
+            tracing::error!(%error, dir = %dir.display(), "the embedded hub could not open its store");
+            return;
+        }
+    };
+    if let Err(error) = ensure_master_key(&dir, &store).await {
+        tracing::error!(%error, "the embedded hub has no master key");
+        return;
+    }
+    // Read back rather than assumed: the choice between the platform store and the file was made
+    // above, and the window has to say which one it was (ADR 0033).
+    *key_slot.lock().expect("the key method slot") = stored_key_method(&store, &dir).await;
+    let config = load_provider(&store, &dir).await;
+    // One registry for both listeners: the agent listener puts this machine in a slot when it
+    // connects, and the window's `machine` read asks the same registry whether it is there now. Two
+    // registries would be two answers, and the footer would show the one that is not the truth a
+    // tool call uses.
+    let sessions = aerie_hub::session::SessionRegistry::new();
+    let options = aerie_hub::api::Options {
+        ui_dir: None,
+        allow_origins: Vec::new(),
+        requests_per_minute: 0,
+        data_dir: Some(dir.clone()),
+        pass_through: true,
+        sessions: Some(sessions.clone()),
+    };
+    // The agent listener runs beside the API one, on its own port, because a machine has to be able
+    // to enrol and connect to this hub for any tool call to have somewhere to run (ADR 0045). A
+    // window that served only the API looked complete and could not run a command.
+    //
+    // No approval key is issued: an embedded hub has no operator at a terminal to hand one out, so a
+    // job that needs an approval is refused with that reason. The refuse is the honest answer and
+    // it is the one the approval work expects.
+    let agent_context = std::sync::Arc::new(aerie_hub::transport::HubContext {
+        store: (*store).clone(),
+        registry: sessions,
+        approval_public_key: String::new(),
+        approval_key_id: String::new(),
+        heartbeat_interval_secs: 15,
+        spill_root: dir.join("job-output"),
+        data_dir: dir.clone(),
+        allowed_subnets: Vec::new(),
+        draining: std::sync::atomic::AtomicBool::new(false),
+    });
+    *agent_slot.lock().expect("the agent address slot") = agent_address;
+    let (_drain_tx, drain_rx) = tokio::sync::watch::channel(aerie_hub::hub_lease::Drain::Serve);
+    // The admin channel is how work is queued on a machine — the command line uses it, and so does
+    // a tool call. Without it an embedded hub can enrol a machine and still have no way to ask it
+    // for anything.
+    let admin = spawn_admin(dir.clone(), std::sync::Arc::clone(&agent_context));
+    let agent = spawn_agent(agent_listener, agent_context, drain_rx);
+    let Some(bound) = bind_for_server(listener) else {
+        return;
+    };
+    if let Err(error) = aerie_hub::api::serve_bound(&store, bound, config, None, options).await {
+        tracing::error!(%error, "the embedded hub stopped");
+    }
+    agent.abort();
+    admin.abort();
+}
+
+/// Reads back the master key method, falling back to the file when it cannot be read.
+async fn stored_key_method(store: &aerie_store::Store, dir: &Path) -> &'static str {
+    match aerie_store::master_key::has_keystore_envelope(store.pool()).await {
+        Ok(envelope) => key_method(dir, envelope),
+        Err(error) => {
+            tracing::warn!(%error, "the master key method could not be read");
+            key_method(dir, false)
+        }
+    }
+}
+
+/// The provider is read once, at start, because that is when the hub builds the client it answers
+/// with: a provider added after this point is visible in `/setup` and not in use until the
+/// application is opened again.
+async fn load_provider(store: &aerie_store::Store, dir: &Path) -> Option<aerie_llm::Config> {
+    match installation_provider(store, dir).await {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(%error, "the installation provider could not be loaded");
+            None
+        }
+    }
+}
+
+/// Starts the admin channel beside the API.
+fn spawn_admin(
+    dir: PathBuf,
+    context: std::sync::Arc<aerie_hub::transport::HubContext>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Err(error) = aerie_hub::admin::serve(&dir, context).await {
+            tracing::error!(%error, "the embedded admin channel stopped");
+        }
+    })
+}
+
+/// Starts the agent listener beside the API, on the port reserved above.
+fn spawn_agent(
+    listener: TcpListener,
+    context: std::sync::Arc<aerie_hub::transport::HubContext>,
+    drain_rx: tokio::sync::watch::Receiver<aerie_hub::hub_lease::Drain>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // The listener was bound synchronously, before there was a runtime to bind it in. Handing
+        // it over needs it in non-blocking mode: the async listener drives it through the reactor,
+        // and a blocking socket in that reactor is a refusal, not a warning.
+        if let Err(error) = listener.set_nonblocking(true) {
+            tracing::error!(%error, "the embedded agent listener is not non-blocking");
+            return;
+        }
+        let listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::error!(%error, "the embedded agent listener did not start");
+                return;
+            }
+        };
+        let served = aerie_hub::transport::serve_until_with(
+            listener,
+            context,
+            None,
+            drain_rx,
+            // Nothing to wait for: the window is closing, and a job it dispatched ends with its
+            // own exit code rather than with this process anyway.
+            aerie_hub::transport::DrainBudget::default(),
+        )
+        .await;
+        if let Err(error) = served {
+            tracing::error!(%error, "the embedded agent listener stopped");
+        }
+    })
+}
+
+/// Puts the API's listener into non-blocking mode and hands it to the async server.
+fn bind_for_server(listener: TcpListener) -> Option<tokio::net::TcpListener> {
+    let bound = listener
+        .set_nonblocking(true)
+        .and_then(|()| tokio::net::TcpListener::from_std(listener));
+    match bound {
+        Ok(bound) => Some(bound),
+        Err(error) => {
+            tracing::error!(%error, "the embedded hub has no listener");
+            None
+        }
+    }
 }
 
 /// Answers what the first-run surface should say, by asking the hub over its own API.

@@ -247,93 +247,110 @@ async fn start_model() -> (String, Seen) {
     let recorded = Arc::clone(&seen);
     tokio::spawn(async move {
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
+            let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
             let recorded = Arc::clone(&recorded);
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                // Read the whole request, not one segment of it. A body split across two reads left
-                // unread bytes in the socket, and dropping the connection with data still queued
-                // sends a reset: under the gate's parallel load the hub saw the reset instead of the
-                // reply, and reported it as a refused credential.
-                let mut request = String::new();
-                let mut buffer = vec![0_u8; 64 * 1024];
-                loop {
-                    let read = stream.read(&mut buffer).await.unwrap_or(0);
-                    if read == 0 {
-                        break;
-                    }
-                    request.push_str(&String::from_utf8_lossy(&buffer[..read]));
-                    if let Some(end) = request.find("\r\n\r\n") {
-                        let head = &request[..end];
-                        let length = head
-                            .lines()
-                            .find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse::<usize>().ok())?
-                            })
-                            .unwrap_or(0);
-                        if request.len() >= end + 4 + length {
-                            break;
-                        }
-                    }
-                }
-                assert!(!request.is_empty(), "the hub sent no request");
-                let first = {
-                    let mut held = recorded.lock().unwrap();
-                    let first = held.is_empty();
-                    held.push(request);
-                    first
-                };
-                let message = if first {
-                    // Ask for the file. The arguments are JSON *text*, which is what a provider
-                    // sends and what the hub validates.
-                    serde_json::json!({
-                        "role": "assistant",
-                        "content": null,
-                        "tool_calls": [{
-                            "id": "call-1",
-                            "type": "function",
-                            "function": {
-                                "name": "read_file",
-                                "arguments": "{\"path\":\"hello.txt\"}"
-                            }
-                        }]
-                    })
-                } else {
-                    // Answer with what the tool said. The word is lifted out of the conversation, so
-                    // this reply cannot exist unless a tool result was in it.
-                    let contents = recorded.lock().unwrap().last().cloned().unwrap_or_default();
-                    let word = contents
-                        .split("the word is ")
-                        .nth(1)
-                        .map(|rest| rest.split('\\').next().unwrap_or(rest).trim().to_owned())
-                        .unwrap_or_default();
-                    serde_json::json!({
-                        "role": "assistant",
-                        "content": format!("the word is {word}"),
-                    })
-                };
-                let body = serde_json::json!({
-                    "id": "chatcmpl-test",
-                    "object": "chat.completion",
-                    "model": "test-model",
-                    "choices": [{ "index": 0, "message": message, "finish_reason": "stop" }],
-                    "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 },
-                })
-                .to_string();
-                let answer = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(answer.as_bytes()).await;
-                let _ = stream.flush().await;
-            });
+            tokio::spawn(answer_one(stream, recorded));
         }
     });
     (format!("http://{address}/v1"), seen)
+}
+
+/// One request from the hub, answered the way a provider answers.
+async fn answer_one(mut stream: tokio::net::TcpStream, recorded: Seen) {
+    use tokio::io::AsyncWriteExt as _;
+    let request = read_request(&mut stream).await;
+    assert!(!request.is_empty(), "the hub sent no request");
+    let first = {
+        let mut held = recorded.lock().unwrap();
+        let first = held.is_empty();
+        held.push(request);
+        first
+    };
+    let body = reply_body(first, &recorded).to_string();
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(answer.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+/// Reads the whole request, not one segment of it.
+///
+/// A body split across two reads left unread bytes in the socket, and dropping the connection with
+/// data still queued sends a reset: under the gate's parallel load the hub saw the reset instead of
+/// the reply, and reported it as a refused credential.
+async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt as _;
+    let mut request = String::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = stream.read(&mut buffer).await.unwrap_or(0);
+        if read == 0 {
+            break;
+        }
+        request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        if let Some(end) = request.find("\r\n\r\n") {
+            let length = content_length(&request[..end]);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+    request
+}
+
+/// The content length a request's head declares, or zero when it declares none.
+fn content_length(head: &str) -> usize {
+    head.lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0)
+}
+
+/// The reply the fake model sends: a tool call first, then the word it was given.
+fn reply_body(first: bool, recorded: &Seen) -> serde_json::Value {
+    let message = if first {
+        // Ask for the file. The arguments are JSON *text*, which is what a provider sends and what
+        // the hub validates.
+        serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call-1",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"hello.txt\"}"
+                }
+            }]
+        })
+    } else {
+        // Answer with what the tool said. The word is lifted out of the conversation, so this reply
+        // cannot exist unless a tool result was in it.
+        let contents = recorded.lock().unwrap().last().cloned().unwrap_or_default();
+        let word = contents
+            .split("the word is ")
+            .nth(1)
+            .map(|rest| rest.split('\\').next().unwrap_or(rest).trim().to_owned())
+            .unwrap_or_default();
+        serde_json::json!({
+            "role": "assistant",
+            "content": format!("the word is {word}"),
+        })
+    };
+    serde_json::json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "model": "test-model",
+        "choices": [{ "index": 0, "message": message, "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 },
+    })
 }
 
 /// Enrols this agent and starts its session, the way the window's supervisor does.
