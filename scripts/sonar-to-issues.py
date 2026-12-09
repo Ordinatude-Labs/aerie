@@ -182,6 +182,37 @@ def self_test() -> int:
     return 0
 
 
+def finding_title(issue: dict) -> str:
+    """The title names the stable identity: the rule and the location."""
+    component = issue["component"].split(":", 1)[-1]
+    line = issue.get("line")
+    return f"Sonar {issue['rule']} · {component.rsplit('/', 1)[-1]}" + (
+        f":{line}" if line else ""
+    )
+
+
+def finding_marker(issue: dict) -> str:
+    """The marker names the same identity in a form a later run can match."""
+    component = issue["component"].split(":", 1)[-1]
+    line = issue.get("line")
+    return f"<!-- sonar-finding:{issue['rule']}:{component}:{line or 0} -->"
+
+
+def finding_body(issue: dict, host: str, project: str, marker: str) -> str:
+    """The issue body: where, what rule, what it says, and the Sonar link."""
+    component = issue["component"].split(":", 1)[-1]
+    line = issue.get("line")
+    location = component if not line else f"{component}:{line}"
+    return (
+        f"SonarQube found this on `{location}`.\n\n"
+        f"- **Rule:** `{issue['rule']}`\n"
+        f"- **Severity:** {issue['severity']}\n"
+        f"- **Message:** {issue['message']}\n\n"
+        f"[Open in SonarQube]({host}/project/issues?id={project}&open={issue['key']})\n\n"
+        f"{marker}\n"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pr", help="read this pull request's analysis instead of the branch")
@@ -216,32 +247,16 @@ def main() -> int:
     created = 0
     skipped = 0
     for issue in issues:
-        key = issue["key"]
-        rule = issue["rule"]
-        severity = issue["severity"]
-        component = issue["component"].split(":", 1)[-1]
-        line = issue.get("line")
-        message = issue["message"]
-        marker = f"<!-- sonar-finding:{rule}:{component}:{line or 0} -->"
-        location = component if not line else f"{component}:{line}"
-        title = f"Sonar {rule} · {component.rsplit('/', 1)[-1]}" + (
-            f":{line}" if line else ""
-        )
-        body = (
-            f"SonarQube found this on `{location}`.\n\n"
-            f"- **Rule:** `{rule}`\n"
-            f"- **Severity:** {severity}\n"
-            f"- **Message:** {message}\n\n"
-            f"[Open in SonarQube]({host}/project/issues?id={project}&open={key})\n\n"
-            f"{marker}\n"
-        )
+        title = finding_title(issue)
+        marker = finding_marker(issue)
         if args.dry_run:
-            print(f"would create: {title} ({severity}, {rule})")
+            print(f"would create: {title} ({issue['severity']}, {issue['rule']})")
             created += 1
             continue
         if title in known_titles or marker in known_markers:
             skipped += 1
             continue
+        body = finding_body(issue, host, project, marker)
         gh(
             "issue",
             "create",
