@@ -8162,6 +8162,25 @@ mod tests {
         (status, serde_json::from_slice(&body).unwrap())
     }
 
+    /// Reads one request head and the body its `Content-Length` names.
+    async fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while let Ok(count) = stream.read(&mut chunk).await {
+            if count == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..count]);
+            if let Some(end) = head_end(&buffer) {
+                let length = content_length(&buffer[..end]).unwrap_or(0);
+                if buffer.len() >= end + length {
+                    break;
+                }
+            }
+        }
+        buffer
+    }
+
     /// Answers the next `replies.len()` connections with the replies, in order, recording each
     /// request as lower-case text.
     fn spawn_scripted_provider(
@@ -8174,20 +8193,7 @@ mod tests {
                 let Ok((mut stream, _)) = provider.accept().await else {
                     return;
                 };
-                let mut buffer = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while let Ok(count) = stream.read(&mut chunk).await {
-                    if count == 0 {
-                        break;
-                    }
-                    buffer.extend_from_slice(&chunk[..count]);
-                    if let Some(end) = head_end(&buffer) {
-                        let length = content_length(&buffer[..end]).unwrap_or(0);
-                        if buffer.len() >= end + length {
-                            break;
-                        }
-                    }
-                }
+                let buffer = read_request(&mut stream).await;
                 seen.lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&buffer).to_ascii_lowercase());
