@@ -7120,70 +7120,117 @@ fn load_message_groups(
 /// member the store does not have. A refusal is the hub's own sentence.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_message_groups(
-    // NOSONAR: S3776 the group callback wires one Slint surface to one route in a fixed order
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
 ) {
-    let report = {
+    window.on_group_create({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |action: &'static str, name: String, bot: String| {
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let squad = {
-                let state = workspace.lock().expect("the workspace lock");
-                state.squad.id.clone()
-            };
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::change_message_group(
-                    &address, &squad, action, &name, &bot,
-                ));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(groups) => {
-                            window.set_group_message("".into());
-                            // The field that was used is cleared only on success, so a refusal
-                            // leaves the words a person can correct in place.
-                            if action == "create" {
-                                window.set_group_name("".into());
-                            }
-                            if action == "add-member" {
-                                window.set_group_bot("".into());
-                            }
-                            paint_message_groups(&window, &groups);
-                        }
-                        Err(error) => window.set_group_message(error.message().into()),
-                    }
-                });
-            });
+        move |name| {
+            report_group_change(
+                weak.clone(),
+                &slot,
+                &workspace,
+                "create",
+                name.to_string(),
+                String::new(),
+            );
         }
-    };
-
-    window.on_group_create({
-        let report = report.clone();
-        move |name| report("create", name.to_string(), String::new())
     });
     window.on_group_add_member({
-        let report = report.clone();
-        move |group, bot| report("add-member", group.to_string(), bot.to_string())
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |group, bot| {
+            report_group_change(
+                weak.clone(),
+                &slot,
+                &workspace,
+                "add-member",
+                group.to_string(),
+                bot.to_string(),
+            );
+        }
     });
     window.on_group_remove_member({
-        let report = report.clone();
-        move |group, bot| report("remove-member", group.to_string(), bot.to_string())
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |group, bot| {
+            report_group_change(
+                weak.clone(),
+                &slot,
+                &workspace,
+                "remove-member",
+                group.to_string(),
+                bot.to_string(),
+            );
+        }
     });
     window.on_group_remove({
-        let report = report;
-        move |name| report("remove", name.to_string(), String::new())
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name| {
+            report_group_change(
+                weak.clone(),
+                &slot,
+                &workspace,
+                "remove",
+                name.to_string(),
+                String::new(),
+            );
+        }
     });
 }
+
+/// Sends one group change for the selected squad and redraws from the answer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn report_group_change(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    action: &'static str,
+    name: String,
+    bot: String,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let squad = {
+        let state = workspace.lock().expect("the workspace lock");
+        state.squad.id.clone()
+    };
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::change_message_group(
+            &address, &squad, action, &name, &bot,
+        ));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(groups) => {
+                    window.set_group_message("".into());
+                    // The field that was used is cleared only on success, so a refusal leaves the
+                    // words a person can correct in place.
+                    if action == "create" {
+                        window.set_group_name("".into());
+                    }
+                    if action == "add-member" {
+                        window.set_group_bot("".into());
+                    }
+                    paint_message_groups(&window, &groups);
+                }
+                Err(error) => window.set_group_message(error.message().into()),
+            }
+        });
+    });
+}
+
 /// Draws the lab: the inventory, each resource's lock, the recorded snapshots, and the sentence the
 /// profile or the hub sent.
 ///
@@ -7285,134 +7332,172 @@ fn load_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mut
 /// cannot disagree. A refusal is the hub's sentence, drawn where the panel is rather than swallowed.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
-    // NOSONAR: S3776 the lab callback wires one Slint surface to one route in a fixed order
-    let report = {
-        let weak = window.as_weak();
-        let slot = Arc::clone(slot);
-        let workspace = Arc::clone(workspace);
-        move |body: serde_json::Value| {
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let selected = workspace
-                .lock()
-                .expect("the workspace lock")
-                .lab_selected
-                .clone();
-            let weak = weak.clone();
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome: aerie_core::Result<hub::LabInfo> = block_on(async {
-                    let saved = hub::save_lab(&address, body).await?;
-                    if selected.is_empty() {
-                        return Ok(saved);
-                    }
-                    // The write answers the whole lab, but only a read with `?resource=` carries
-                    // that resource's snapshots. Keep the panel's selection across the action.
-                    match hub::lab(&address, &selected).await {
-                        Ok(lab) => Ok(lab),
-                        Err(_) => Ok(saved),
-                    }
-                });
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(lab) => {
-                            {
-                                let mut state = workspace.lock().expect("the workspace lock");
-                                state.lab = lab.clone();
-                            }
-                            window.set_lab_message(lab.message.clone().into());
-                            paint_lab(&window, &lab);
-                        }
-                        Err(error) => window.set_lab_message(error.message().into()),
-                    }
-                });
-            });
-        }
-    };
-
     window.on_lab_show_snapshots({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |name| {
-            let name = name.to_string();
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                state.lab_selected = name.clone();
-            }
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let weak = weak.clone();
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::lab(&address, &name));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(lab) => {
-                            {
-                                let mut state = workspace.lock().expect("the workspace lock");
-                                state.lab = lab.clone();
-                            }
-                            paint_lab(&window, &lab);
-                        }
-                        Err(error) => window.set_lab_message(error.message().into()),
-                    }
-                });
-            });
-        }
+        move |name| show_lab_snapshots(weak.clone(), &slot, &workspace, name)
     });
 
     window.on_lab_add({
-        let report = report.clone();
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
         move |name, kind, owner, access| {
-            report(serde_json::json!({
-                "action": "add",
-                "name": name.to_string(),
-                "kind": kind.to_string(),
-                "owner": owner.to_string(),
-                "access_path": access.to_string(),
-            }));
+            report_lab_action(
+                weak.clone(),
+                &slot,
+                &workspace,
+                serde_json::json!({
+                    "action": "add",
+                    "name": name.to_string(),
+                    "kind": kind.to_string(),
+                    "owner": owner.to_string(),
+                    "access_path": access.to_string(),
+                }),
+            );
         }
     });
     window.on_lab_lock({
-        let report = report.clone();
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
         move |name, owner| {
-            report(serde_json::json!({
-                "action": "lock",
-                "name": name.to_string(),
-                "owner": owner.to_string(),
-            }));
+            report_lab_action(
+                weak.clone(),
+                &slot,
+                &workspace,
+                serde_json::json!({
+                    "action": "lock",
+                    "name": name.to_string(),
+                    "owner": owner.to_string(),
+                }),
+            );
         }
     });
     window.on_lab_unlock({
-        let report = report.clone();
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
         move |name, owner| {
-            report(serde_json::json!({
-                "action": "unlock",
-                "name": name.to_string(),
-                "owner": owner.to_string(),
-            }));
+            report_lab_action(
+                weak.clone(),
+                &slot,
+                &workspace,
+                serde_json::json!({
+                    "action": "unlock",
+                    "name": name.to_string(),
+                    "owner": owner.to_string(),
+                }),
+            );
         }
     });
     window.on_lab_set_status({
-        let report = report;
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
         move |name, status| {
-            report(serde_json::json!({
-                "action": if status.as_str() == "retired" { "retire" } else { "restore" },
-                "name": name.to_string(),
-            }));
+            report_lab_action(
+                weak.clone(),
+                &slot,
+                &workspace,
+                serde_json::json!({
+                    "action": if status.as_str() == "retired" { "retire" } else { "restore" },
+                    "name": name.to_string(),
+                }),
+            );
         }
     });
+}
+
+/// Reports one lab action, then redraws the lab from the hub's answer.
+///
+/// The write answers the whole lab, but only a read with `?resource=` carries that resource's
+/// snapshots, so the panel's selection is kept across the action.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn report_lab_action(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    body: serde_json::Value,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let selected = workspace
+        .lock()
+        .expect("the workspace lock")
+        .lab_selected
+        .clone();
+    let workspace = Arc::clone(workspace);
+    std::thread::spawn(move || {
+        let outcome: aerie_core::Result<hub::LabInfo> = block_on(async {
+            let saved = hub::save_lab(&address, body).await?;
+            if selected.is_empty() {
+                return Ok(saved);
+            }
+            match hub::lab(&address, &selected).await {
+                Ok(lab) => Ok(lab),
+                Err(_) => Ok(saved),
+            }
+        });
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(lab) => {
+                    store_lab(&workspace, &lab);
+                    window.set_lab_message(lab.message.clone().into());
+                    paint_lab(&window, &lab);
+                }
+                Err(error) => window.set_lab_message(error.message().into()),
+            }
+        });
+    });
+}
+
+/// Reads one resource's snapshots: the selection is moved before the read, so the panel shows it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn show_lab_snapshots(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    name: slint::SharedString,
+) {
+    let name = name.to_string();
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.lab_selected = name.clone();
+    }
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let workspace = Arc::clone(workspace);
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::lab(&address, &name));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(lab) => {
+                    store_lab(&workspace, &lab);
+                    paint_lab(&window, &lab);
+                }
+                Err(error) => window.set_lab_message(error.message().into()),
+            }
+        });
+    });
+}
+
+/// Keeps the lab the panel is showing, so a later read can start from it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn store_lab(workspace: &Arc<Mutex<Workspace>>, lab: &hub::LabInfo) {
+    let mut state = workspace.lock().expect("the workspace lock");
+    state.lab = lab.clone();
 }
 
 /// Reads the bots and paints the left column, then what belongs to the selected one.
