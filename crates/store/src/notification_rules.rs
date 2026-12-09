@@ -11,6 +11,14 @@
 use aerie_core::{AerieError, Result};
 use sqlx::{AnyPool, Row};
 
+/// The most notifications one rule keeps while quiet hours or a digest hold them.
+///
+/// A held notification is one row, and an audit storm inside a quiet window would
+/// otherwise add one row per event until the window closes. The newest rows are
+/// kept, because a digest that names a few events should name the recent ones; the
+/// digest says when the cap was reached so a reader knows the count is a floor.
+pub const HELD_CAP: usize = 500;
+
 /// One stored rule.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Rule {
@@ -438,6 +446,19 @@ pub async fn hold(
     summary: &str,
     ts: i64,
 ) -> Result<()> {
+    let mut transaction = pool.begin().await?;
+    // Make room before inserting: at the cap, the oldest held row goes and the
+    // newest stays. The subquery keeps the newest HELD_CAP - 1 rows, so the insert
+    // below cannot take the table over the cap, and a rule under the cap deletes
+    // nothing.
+    sqlx::query(
+        "DELETE FROM notification_pending WHERE rule_id = $1 AND id NOT IN (\
+         SELECT id FROM notification_pending WHERE rule_id = $1 ORDER BY id DESC LIMIT $2)",
+    )
+    .bind(rule_id)
+    .bind(i64::try_from(HELD_CAP - 1).unwrap_or(i64::MAX))
+    .execute(&mut *transaction)
+    .await?;
     sqlx::query(
         "INSERT INTO notification_pending (rule_id, event, severity, summary, ts) \
          VALUES ($1, $2, $3, $4, $5)",
@@ -447,8 +468,9 @@ pub async fn hold(
     .bind(severity)
     .bind(summary)
     .bind(ts)
-    .execute(pool)
+    .execute(&mut *transaction)
     .await?;
+    transaction.commit().await?;
     Ok(())
 }
 
@@ -767,6 +789,32 @@ mod tests {
         assert_eq!(rules_with_held(&pool).await.unwrap(), vec![(id.clone(), 2)]);
         clear_held(&pool, &id).await.unwrap();
         assert!(held(&pool, &id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rule_holds_at_most_the_cap_and_drops_the_oldest() {
+        let pool = pool().await;
+        let id = add(&pool, &rule("storm", "job.finished")).await.unwrap();
+        for n in 0..=HELD_CAP {
+            hold(
+                &pool,
+                &id,
+                &format!("event.{n}"),
+                "info",
+                "summary",
+                i64::try_from(n).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        let waiting = held(&pool, &id).await.unwrap();
+        assert_eq!(waiting.len(), HELD_CAP);
+        assert_eq!(waiting.first().unwrap().0, "event.1");
+        assert_eq!(
+            waiting.last().unwrap().0,
+            format!("event.{HELD_CAP}"),
+            "the newest event is kept"
+        );
     }
 
     #[tokio::test]
