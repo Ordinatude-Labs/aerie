@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Turn unresolved SonarQube findings into GitHub issues.
 
-One issue per finding, deduplicated by the Sonar issue key in a hidden marker in the body. A
-finding that is already open is skipped, so running this after every scan does not make a second
-copy. The script reads the project key from `sonar-project.properties`.
+One issue per finding, deduplicated by a hidden marker in the body and by the title. A finding
+that is already open is skipped, so running this after every scan does not make a second copy.
+The Sonar issue key is not used for this: the same finding was seen with two different keys on
+consecutive scans, and the title names the stable part (rule and location). The script reads the
+project key from `sonar-project.properties`.
 
 Usage:
     SONAR_TOKEN=... scripts/sonar-to-issues.py [--pr 74] [--dry-run]
@@ -20,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.parse
@@ -105,9 +108,27 @@ def gh(*args: str, check: bool = True) -> str:
     return result.stdout
 
 
-def already_open(marker: str) -> bool:
-    # Listing the label is more reliable than a text search for an HTML comment: the search index
-    # may tokenize the marker, while the body check is exact.
+def findings_in(issues: list[dict]) -> tuple[set[str], set[str]]:
+    """Returns the markers and titles of the issues in `issues`."""
+    markers: set[str] = set()
+    titles: set[str] = set()
+    for issue in issues:
+        titles.add(issue.get("title", ""))
+        body = issue.get("body", "")
+        for marker in re.findall(r"<!-- sonar-(?:key|finding):[^>]+ -->", body):
+            markers.add(marker)
+    return markers, titles
+
+
+def open_findings() -> tuple[set[str], set[str]]:
+    """Returns the markers and titles of every open labelled issue.
+
+    A Sonar issue key is not stable across analyses: the same finding was seen with two
+    different keys on consecutive daily scans. The stable identity is the location and rule
+    that the title already names, so the title is matched too. The limit is high on purpose:
+    a limit smaller than the backlog made the first scan miss its own earlier issues and file
+    a second copy of every finding past the limit.
+    """
     found = gh(
         "issue",
         "list",
@@ -116,14 +137,11 @@ def already_open(marker: str) -> bool:
         "--label",
         LABEL,
         "--limit",
-        "200",
+        "10000",
         "--json",
-        "body",
+        "title,body",
     )
-    for issue in json.loads(found or "[]"):
-        if marker in issue.get("body", ""):
-            return True
-    return False
+    return findings_in(json.loads(found or "[]"))
 
 
 def ensure_label() -> None:
@@ -143,7 +161,30 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pr", help="read this pull request's analysis instead of the branch")
     parser.add_argument("--dry-run", action="store_true", help="print without creating issues")
+    parser.add_argument("--self-test", action="store_true", help="check the dedup rules and exit")
     args = parser.parse_args()
+    if args.self_test:
+        markers, titles = findings_in(
+            [
+                {
+                    "title": "Sonar rust:S3776 · plan.rs:539",
+                    "body": "<!-- sonar-key:one -->",
+                },
+                {
+                    "title": "Sonar rust:S3776 · plan.rs:539",
+                    "body": "<!-- sonar-key:two -->",
+                },
+                {
+                    "title": "Sonar rust:S3776 · apply.rs:48",
+                    "body": "<!-- sonar-finding:rust:S3776:crates/x/apply.rs:48 -->",
+                },
+            ]
+        )
+        assert len(titles) == 2, titles
+        assert "<!-- sonar-key:one -->" in markers
+        assert "<!-- sonar-finding:rust:S3776:crates/x/apply.rs:48 -->" in markers
+        print("sonar-to-issues: the title absorbs a changed key, and both markers parse")
+        return 0
 
     token = os.environ.get("SONAR_TOKEN", "").strip()
     if not token:
@@ -164,6 +205,9 @@ def main() -> int:
 
     if not args.dry_run:
         ensure_label()
+        known_markers, known_titles = open_findings()
+    else:
+        known_markers, known_titles = set(), set()
     created = 0
     skipped = 0
     for issue in issues:
@@ -173,7 +217,7 @@ def main() -> int:
         component = issue["component"].split(":", 1)[-1]
         line = issue.get("line")
         message = issue["message"]
-        marker = f"<!-- sonar-key:{key} -->"
+        marker = f"<!-- sonar-finding:{rule}:{component}:{line or 0} -->"
         location = component if not line else f"{component}:{line}"
         title = f"Sonar {rule} · {component.rsplit('/', 1)[-1]}" + (
             f":{line}" if line else ""
@@ -190,7 +234,7 @@ def main() -> int:
             print(f"would create: {title} ({severity}, {rule})")
             created += 1
             continue
-        if already_open(marker):
+        if title in known_titles or marker in known_markers:
             skipped += 1
             continue
         gh(
@@ -203,6 +247,8 @@ def main() -> int:
             "--label",
             LABEL,
         )
+        known_titles.add(title)
+        known_markers.add(marker)
         created += 1
 
     print(f"created {created}, skipped {skipped} already open")
