@@ -1249,97 +1249,14 @@ where
         return Ok(());
     };
 
-    let mut returning = true;
-    let (machine_id, receipt) = match credential {
-        Credential::Enrol { token, attempt } => {
-            let enrolled = aerie_store::enrolment::enrol_machine(
-                context.store.pool(),
-                &token,
-                &attempt,
-                &aerie_store::enrolment::EnrolRequest {
-                    hostname: hello.hostname.clone(),
-                    os: hello.os.clone(),
-                    arch: hello.arch.clone(),
-                    agent_version: hello.agent_version.clone(),
-                    integrity_hash: None,
-                },
-            )
-            .await;
-            let Ok(enrolled) = enrolled else {
-                reject(
-                    &mut socket,
-                    RejectReason::BadEnrolmentToken,
-                    "the enrolment token is expired, spent, or unknown",
-                )
-                .await?;
-                return Ok(());
-            };
-            aerie_store::append_audit(
-                context.store.pool(),
-                None,
-                None,
-                "machine.enrolled",
-                &serde_json::json!({
-                    "machine_id": enrolled.machine_id.to_string(),
-                    "hostname": hello.hostname,
-                }),
-            )
-            .await?;
-            returning = false;
-            if enrolled.reclaimed {
-                tracing::info!(
-                    machine_id = %enrolled.machine_id,
-                    "an earlier enrolment was reclaimed by a retry"
-                );
-            }
-            (
-                enrolled.machine_id,
-                Some(EnrolmentReceipt {
-                    machine_id: enrolled.machine_id,
-                    secret: enrolled.secret,
-                }),
-            )
-        }
-        Credential::Machine(machine_id, secret) => {
-            let ok = aerie_store::enrolment::verify_machine_secret(
-                context.store.pool(),
-                &machine_id,
-                &secret,
-            )
-            .await?;
-            if !ok {
-                reject(
-                    &mut socket,
-                    RejectReason::UnknownMachine,
-                    "the machine is unknown, revoked, or the secret is wrong",
-                )
-                .await?;
-                return Ok(());
-            }
-            // The credential names a machine and the hello names a machine, and
-            // a copy of an image with a duplicated `agent.json` presents one of
-            // each. A mismatch means two hosts believe they are the same
-            // machine, so the session is refused rather than letting them
-            // share an identity and take each other's jobs.
-            if let Some(claimed) = hello.machine_id
-                && claimed != machine_id
-            {
-                tracing::warn!(
-                    credential = %machine_id,
-                    claimed = %claimed,
-                    "the agent credential and the hello name different machines"
-                );
-                reject(
-                    &mut socket,
-                    RejectReason::UnknownMachine,
-                    "the credential and the hello name different machines",
-                )
-                .await?;
-                return Ok(());
-            }
-            (machine_id, None)
-        }
+    let Some(admitted) = admit(&mut socket, &context, credential, &hello).await? else {
+        return Ok(());
     };
+    let Admitted {
+        machine_id,
+        receipt,
+        returning,
+    } = admitted;
 
     if let Some(receipt) = receipt {
         socket
@@ -1397,6 +1314,121 @@ where
     tracing::info!(machine_id = %machine_id, epoch = handle.epoch, "agent session closed");
     start_event(&context, "machine.offline", &machine_id);
     outcome
+}
+
+/// A credential and hello accepted as one machine.
+struct Admitted {
+    machine_id: MachineId,
+    receipt: Option<EnrolmentReceipt>,
+    returning: bool,
+}
+
+/// Checks one credential against its hello, returning `None` when it was refused.
+async fn admit<S>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+    context: &Arc<HubContext>,
+    credential: Credential,
+    hello: &aerie_protocol::messages::Hello,
+) -> Result<Option<Admitted>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut returning = true;
+    match credential {
+        Credential::Enrol { token, attempt } => {
+            let enrolled = aerie_store::enrolment::enrol_machine(
+                context.store.pool(),
+                &token,
+                &attempt,
+                &aerie_store::enrolment::EnrolRequest {
+                    hostname: hello.hostname.clone(),
+                    os: hello.os.clone(),
+                    arch: hello.arch.clone(),
+                    agent_version: hello.agent_version.clone(),
+                    integrity_hash: None,
+                },
+            )
+            .await;
+            let Ok(enrolled) = enrolled else {
+                reject(
+                    socket,
+                    RejectReason::BadEnrolmentToken,
+                    "the enrolment token is expired, spent, or unknown",
+                )
+                .await?;
+                return Ok(None);
+            };
+            aerie_store::append_audit(
+                context.store.pool(),
+                None,
+                None,
+                "machine.enrolled",
+                &serde_json::json!({
+                    "machine_id": enrolled.machine_id.to_string(),
+                    "hostname": hello.hostname,
+                }),
+            )
+            .await?;
+            returning = false;
+            if enrolled.reclaimed {
+                tracing::info!(
+                    machine_id = %enrolled.machine_id,
+                    "an earlier enrolment was reclaimed by a retry"
+                );
+            }
+            Ok(Some(Admitted {
+                machine_id: enrolled.machine_id,
+                receipt: Some(EnrolmentReceipt {
+                    machine_id: enrolled.machine_id,
+                    secret: enrolled.secret,
+                }),
+                returning,
+            }))
+        }
+        Credential::Machine(machine_id, secret) => {
+            let ok = aerie_store::enrolment::verify_machine_secret(
+                context.store.pool(),
+                &machine_id,
+                &secret,
+            )
+            .await?;
+            if !ok {
+                reject(
+                    socket,
+                    RejectReason::UnknownMachine,
+                    "the machine is unknown, revoked, or the secret is wrong",
+                )
+                .await?;
+                return Ok(None);
+            }
+            // The credential names a machine and the hello names a machine, and
+            // a copy of an image with a duplicated `agent.json` presents one of
+            // each. A mismatch means two hosts believe they are the same
+            // machine, so the session is refused rather than letting them
+            // share an identity and take each other's jobs.
+            if let Some(claimed) = hello.machine_id
+                && claimed != machine_id
+            {
+                tracing::warn!(
+                    credential = %machine_id,
+                    claimed = %claimed,
+                    "the agent credential and the hello name different machines"
+                );
+                reject(
+                    socket,
+                    RejectReason::UnknownMachine,
+                    "the credential and the hello name different machines",
+                )
+                .await?;
+                return Ok(None);
+            }
+            Ok(Some(Admitted {
+                machine_id,
+                receipt: None,
+                returning,
+            }))
+        }
+    }
 }
 
 /// Starts the triggers that watch one machine event.
@@ -1787,6 +1819,105 @@ where
     Ok(())
 }
 
+/// Returns true when the hub and this machine may take a new job.
+async fn ready_to_dispatch(
+    context: &Arc<HubContext>,
+    handle: &crate::session::SessionHandle,
+) -> Result<bool> {
+    // A hub that is draining takes no new work. The sessions stay open so the
+    // jobs already dispatched can report their exit, and a session that pulled
+    // the next job from the queue would give the takeover work to orphan.
+    if context.draining.load(std::sync::atomic::Ordering::SeqCst) {
+        tracing::debug!(machine_id = %handle.machine_id, "the hub is draining; no dispatch");
+        return Ok(false);
+    }
+    // A hold stops the whole fleet. Cancels still travel, because a hold is a
+    // stop and not a pause that leaves a running job alive.
+    if aerie_store::fleet::hold(context.store.pool())
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    // A machine hold stops this machine only. It is checked after the global
+    // hold, so a global release never resumes a machine that is held on its own.
+    if aerie_store::fleet::machine_hold(context.store.pool(), &handle.machine_id)
+        .await?
+        .is_some()
+    {
+        tracing::debug!(machine_id = %handle.machine_id, "the machine is on hold");
+        return Ok(false);
+    }
+    // A quarantined machine takes no new job. The session stays open, so the
+    // hub can still ask it to cancel and can still read its heartbeat.
+    match aerie_store::jobs::machine_status(context.store.pool(), &handle.machine_id).await {
+        Ok(status) if status == "active" => Ok(true),
+        Ok(status) => {
+            tracing::debug!(machine_id = %handle.machine_id, status = %status, "no dispatch to this machine");
+            Ok(false)
+        }
+        Err(error) => {
+            tracing::warn!(machine_id = %handle.machine_id, error = %error, "cannot read the machine status");
+            Ok(false)
+        }
+    }
+}
+
+/// Names the risk class of one queued job.
+fn risk_class(text: &str) -> aerie_policy::RiskClass {
+    match text {
+        "R1" => aerie_policy::RiskClass::R1,
+        "R2" => aerie_policy::RiskClass::R2,
+        "R3" => aerie_policy::RiskClass::R3,
+        _ => aerie_policy::RiskClass::R0,
+    }
+}
+
+/// Names the network policy of one queued job.
+fn dispatch_network(egress: bool, policy: &str) -> aerie_policy::NetworkPolicy {
+    if egress {
+        return aerie_policy::NetworkPolicy::Full;
+    }
+    match policy {
+        "hub" => aerie_policy::NetworkPolicy::Hub,
+        "allowlist" => aerie_policy::NetworkPolicy::Allowlist,
+        _ => aerie_policy::NetworkPolicy::None,
+    }
+}
+
+/// Returns the grant that covers one job, or `None` when it was never approved.
+async fn job_grant(
+    context: &Arc<HubContext>,
+    handle: &crate::session::SessionHandle,
+    job: &aerie_store::jobs::QueuedJob,
+) -> Result<Option<aerie_policy::grant::ApprovalGrant>> {
+    let approval_id = aerie_store::jobs::approval_id(context.store.pool(), &job.id).await?;
+    let action_hash = aerie_policy::grant::action_hash(&job.argv);
+    match approval_id {
+        Some(id) => match aerie_store::approvals::get(context.store.pool(), &id).await? {
+            Some(row)
+                if row.machine_id == handle.machine_id
+                    && row.action_hash == action_hash
+                    && aerie_store::approvals::row_is_signed(&row) =>
+            {
+                Ok(Some(aerie_store::approvals::grant_for(&row)?))
+            }
+            Some(_) => {
+                tracing::warn!(
+                    job_id = %job.id,
+                    "the approval does not cover this machine, command, or signature"
+                );
+                Ok(None)
+            }
+            None => {
+                tracing::warn!(job_id = %job.id, "the job names an approval that is gone");
+                Ok(None)
+            }
+        },
+        None => Ok(None),
+    }
+}
+
 /// Sends the oldest queued job to the agent, when there is one.
 async fn dispatch<S>(
     context: &Arc<HubContext>,
@@ -1796,42 +1927,8 @@ async fn dispatch<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // A hub that is draining takes no new work. The sessions stay open so the
-    // jobs already dispatched can report their exit, and a session that pulled
-    // the next job from the queue would give the takeover work to orphan.
-    if context.draining.load(std::sync::atomic::Ordering::SeqCst) {
-        tracing::debug!(machine_id = %handle.machine_id, "the hub is draining; no dispatch");
+    if !ready_to_dispatch(context, handle).await? {
         return Ok(());
-    }
-    // A hold stops the whole fleet. Cancels still travel, because a hold is a
-    // stop and not a pause that leaves a running job alive.
-    if aerie_store::fleet::hold(context.store.pool())
-        .await?
-        .is_some()
-    {
-        return Ok(());
-    }
-    // A machine hold stops this machine only. It is checked after the global
-    // hold, so a global release never resumes a machine that is held on its own.
-    if aerie_store::fleet::machine_hold(context.store.pool(), &handle.machine_id)
-        .await?
-        .is_some()
-    {
-        tracing::debug!(machine_id = %handle.machine_id, "the machine is on hold");
-        return Ok(());
-    }
-    // A quarantined machine takes no new job. The session stays open, so the
-    // hub can still ask it to cancel and can still read its heartbeat.
-    match aerie_store::jobs::machine_status(context.store.pool(), &handle.machine_id).await {
-        Ok(status) if status == "active" => {}
-        Ok(status) => {
-            tracing::debug!(machine_id = %handle.machine_id, status = %status, "no dispatch to this machine");
-            return Ok(());
-        }
-        Err(error) => {
-            tracing::warn!(machine_id = %handle.machine_id, error = %error, "cannot read the machine status");
-            return Ok(());
-        }
     }
     let Some(job) =
         aerie_store::jobs::next_queued(context.store.pool(), &handle.machine_id).await?
@@ -1845,54 +1942,17 @@ where
             return Ok(());
         }
     };
-    let risk = match job.risk_class.as_str() {
-        "R1" => aerie_policy::RiskClass::R1,
-        "R2" => aerie_policy::RiskClass::R2,
-        "R3" => aerie_policy::RiskClass::R3,
-        _ => aerie_policy::RiskClass::R0,
-    };
+    let risk = risk_class(job.risk_class.as_str());
     // A container has no in-between: no interface, or the runtime's own. The flag on the row is that
     // second choice, because the policy column's three words are rules a container cannot be given.
     let container_job = job.container.is_some();
     let egress =
         container_job && aerie_store::jobs::network_egress(context.store.pool(), &job.id).await?;
-    let network = if egress {
-        aerie_policy::NetworkPolicy::Full
-    } else {
-        match job.network_policy.as_str() {
-            "hub" => aerie_policy::NetworkPolicy::Hub,
-            "allowlist" => aerie_policy::NetworkPolicy::Allowlist,
-            _ => aerie_policy::NetworkPolicy::None,
-        }
-    };
+    let network = dispatch_network(egress, &job.network_policy);
     // An approved job carries the grant that the agent verifies. The grant
     // repeats the facts of the row that was spent for this job, so a job that
     // was never approved has no grant and the agent refuses it.
-    let approval_id = aerie_store::jobs::approval_id(context.store.pool(), &job.id).await?;
-    let action_hash = aerie_policy::grant::action_hash(&job.argv);
-    let grant = match approval_id {
-        Some(id) => match aerie_store::approvals::get(context.store.pool(), &id).await? {
-            Some(row)
-                if row.machine_id == handle.machine_id
-                    && row.action_hash == action_hash
-                    && aerie_store::approvals::row_is_signed(&row) =>
-            {
-                Some(aerie_store::approvals::grant_for(&row)?)
-            }
-            Some(_) => {
-                tracing::warn!(
-                    job_id = %job.id,
-                    "the approval does not cover this machine, command, or signature"
-                );
-                None
-            }
-            None => {
-                tracing::warn!(job_id = %job.id, "the job names an approval that is gone");
-                None
-            }
-        },
-        None => None,
-    };
+    let grant = job_grant(context, handle, &job).await?;
     let start = Envelope::new(Payload::JobStart(JobStart {
         job_id,
         argv: job.argv.clone(),
