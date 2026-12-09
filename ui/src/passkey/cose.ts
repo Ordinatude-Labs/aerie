@@ -189,33 +189,41 @@ function validateCoseFacts(facts: CoseKeyFacts): void {
     throw unsupportedAlgorithm(facts.alg)
   }
   if (facts.kty === COSE_KTY_EC2) {
-    if (facts.alg !== COSE_ALG_ES256) {
-      throw invalidCose('key type EC2 needs algorithm ES256')
-    }
-    if (facts.crv !== COSE_CRV_P256) {
-      throw invalidCose('EC2 keys must use curve P-256')
-    }
-    if (facts.x.length !== 32) {
-      throw invalidCose('the P-256 x coordinate must be 32 bytes')
-    }
-    if (facts.y?.length !== 32) {
-      throw invalidCose('the P-256 y coordinate must be 32 bytes')
-    }
+    validateEc2Key(facts)
     return
   }
   if (facts.kty === COSE_KTY_OKP) {
-    if (facts.alg !== COSE_ALG_EDDSA) {
-      throw invalidCose('key type OKP needs algorithm EdDSA')
-    }
-    if (facts.crv !== COSE_CRV_ED25519) {
-      throw invalidCose('OKP keys must use curve Ed25519')
-    }
-    if (facts.x.length !== 32) {
-      throw invalidCose('the Ed25519 public key must be 32 bytes')
-    }
+    validateOkpKey(facts)
     return
   }
   throw invalidCose(`key type ${facts.kty} is not supported`)
+}
+
+function validateEc2Key(facts: CoseKeyFacts): void {
+  if (facts.alg !== COSE_ALG_ES256) {
+    throw invalidCose('key type EC2 needs algorithm ES256')
+  }
+  if (facts.crv !== COSE_CRV_P256) {
+    throw invalidCose('EC2 keys must use curve P-256')
+  }
+  if (facts.x.length !== 32) {
+    throw invalidCose('the P-256 x coordinate must be 32 bytes')
+  }
+  if (facts.y?.length !== 32) {
+    throw invalidCose('the P-256 y coordinate must be 32 bytes')
+  }
+}
+
+function validateOkpKey(facts: CoseKeyFacts): void {
+  if (facts.alg !== COSE_ALG_EDDSA) {
+    throw invalidCose('key type OKP needs algorithm EdDSA')
+  }
+  if (facts.crv !== COSE_CRV_ED25519) {
+    throw invalidCose('OKP keys must use curve Ed25519')
+  }
+  if (facts.x.length !== 32) {
+    throw invalidCose('the Ed25519 public key must be 32 bytes')
+  }
 }
 
 function encodeCborInteger(value: number): number[] {
