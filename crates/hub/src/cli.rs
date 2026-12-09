@@ -4591,44 +4591,7 @@ impl Cli {
                         owner,
                         password_stdin,
                     },
-            } => {
-                if !password_stdin {
-                    return Err(AerieError::Invalid(
-                        "pass --password-stdin; a password on the command line leaks to the process list"
-                            .to_owned(),
-                    ));
-                }
-                let mut password = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut password)
-                    .map_err(|e| AerieError::Invalid(format!("read password: {e}")))?;
-                let password = password.trim_end_matches(['\n', '\r']).to_owned();
-                let created = bootstrap_owner(store.pool(), &owner, &password, "Default").await?;
-                let hash = append_audit(
-                    store.pool(),
-                    Some(&created.user_id.to_string()),
-                    None,
-                    "setup.owner_created",
-                    &json!({"workspace_id": created.workspace_id.to_string()}),
-                )
-                .await?;
-                let (policy_hash, prompt_hash) = register_bundles(store.pool()).await?;
-                append_audit(
-                    store.pool(),
-                    Some(&created.user_id.to_string()),
-                    None,
-                    "setup.bundles_registered",
-                    &json!({"policy": policy_hash, "prompt": prompt_hash}),
-                )
-                .await?;
-                tracing::info!(
-                    user_id = %created.user_id,
-                    workspace_id = %created.workspace_id,
-                    audit_hash = %hash,
-                    "owner created"
-                );
-                enroll_master_key(&data_dir, store.pool(), &created.user_id.to_string()).await
-            }
+            } => store_init(&data_dir, store.pool(), &owner, password_stdin).await,
             Command::Store {
                 action: StoreAction::Status,
             } => {
@@ -4659,25 +4622,7 @@ impl Cli {
                 let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
                 run_pack(store.pool(), action, &actor.id.to_string()).await
             }
-            Command::Cancel { job } => {
-                match crate::admin::call(
-                    &data_dir,
-                    &crate::admin::Request::Cancel { job: job.clone() },
-                )
-                .await?
-                {
-                    crate::admin::Response::Accepted { .. } => {
-                        tracing::info!(job_id = %job, "cancel requested");
-                        Ok(())
-                    }
-                    crate::admin::Response::Rejected { code, message } => {
-                        Err(rejection(&code, &message))
-                    }
-                    other => Err(AerieError::Protocol(format!(
-                        "the listener sent an unexpected answer: {other:?}"
-                    ))),
-                }
-            }
+            Command::Cancel { job } => cancel_job(&data_dir, &job).await,
             Command::Run {
                 machine,
                 cwd,
@@ -4748,24 +4693,16 @@ impl Cli {
             Command::User { action } => run_user(store.pool(), action).await,
             Command::Team { action } => run_team(store.pool(), action).await,
             Command::Review { action } => {
-                let actor = local_actor().ok_or_else(|| {
-                    AerieError::Config(
-                        "a review command acts as an account; run it as the owner or name one \
-                         with --as"
-                            .to_owned(),
-                    )
-                })?;
-                run_review(store.pool(), action, actor).await
+                run_review(store.pool(), action, require_local_actor("review")?).await
             }
             Command::Peer { action } => {
-                let actor = local_actor().ok_or_else(|| {
-                    AerieError::Config(
-                        "a peer command acts as an account; run it as the owner or name one \
-                         with --as"
-                            .to_owned(),
-                    )
-                })?;
-                run_peer(&data_dir, store.pool(), action, actor).await
+                run_peer(
+                    &data_dir,
+                    store.pool(),
+                    action,
+                    require_local_actor("peer")?,
+                )
+                .await
             }
             Command::Machine { action } => run_machine(&data_dir, store.pool(), action).await,
             Command::Desktop { action } => {
@@ -4791,19 +4728,7 @@ impl Cli {
                 cwd,
                 approval,
                 argv,
-            } => match action {
-                Some(PtyAction::Close { id }) => close_pty(&data_dir, &id).await,
-                None => {
-                    let Some(machine) = machine else {
-                        return Err(AerieError::Invalid(
-                            "an open terminal needs `--machine <id>`; to end one, use `aerie-hub \
-                             pty close --id <id>`"
-                                .to_owned(),
-                        ));
-                    };
-                    run_pty(&data_dir, &machine, &cwd, approval, &argv).await
-                }
-            },
+            } => pty_action(&data_dir, action, machine, &cwd, approval, &argv).await,
             Command::Backup {
                 to,
                 signing_key,
@@ -4829,14 +4754,13 @@ impl Cli {
                 run_memory(&data_dir, store.pool(), action, &actor.id.to_string()).await
             }
             Command::Provider { action } => {
-                let actor = local_actor().ok_or_else(|| {
-                    AerieError::Config(
-                        "a provider command acts as an account; run it as the owner or name one \
-                         with --as"
-                            .to_owned(),
-                    )
-                })?;
-                run_provider_rows(&data_dir, store.pool(), action, actor).await
+                run_provider_rows(
+                    &data_dir,
+                    store.pool(),
+                    action,
+                    require_local_actor("provider")?,
+                )
+                .await
             }
             Command::Secret { action } => {
                 let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
@@ -4898,20 +4822,7 @@ impl Cli {
                 client_ca,
                 pass_through,
             } => {
-                let tls = match (tls_cert, tls_key, client_ca) {
-                    (None, None, None) => None,
-                    (Some(cert), Some(key), Some(client_ca)) => Some(crate::tls::Config {
-                        cert,
-                        key,
-                        client_ca,
-                    }),
-                    _ => {
-                        return Err(AerieError::Config(
-                            "give --tls-cert, --tls-key, and --client-ca together, or none"
-                                .to_owned(),
-                        ));
-                    }
-                };
+                let tls = api_tls(tls_cert, tls_key, client_ca)?;
                 crate::api::serve(
                     &store,
                     &bind,
@@ -4958,6 +4869,119 @@ impl Cli {
                 }
             },
         }
+    }
+}
+
+async fn store_init(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    owner: &str,
+    password_stdin: bool,
+) -> Result<()> {
+    if !password_stdin {
+        return Err(AerieError::Invalid(
+            "pass --password-stdin; a password on the command line leaks to the process list"
+                .to_owned(),
+        ));
+    }
+    let mut password = String::new();
+    std::io::stdin()
+        .read_to_string(&mut password)
+        .map_err(|e| AerieError::Invalid(format!("read password: {e}")))?;
+    let password = password.trim_end_matches(['\n', '\r']).to_owned();
+    let created = bootstrap_owner(pool, owner, &password, "Default").await?;
+    let hash = append_audit(
+        pool,
+        Some(&created.user_id.to_string()),
+        None,
+        "setup.owner_created",
+        &json!({"workspace_id": created.workspace_id.to_string()}),
+    )
+    .await?;
+    let (policy_hash, prompt_hash) = register_bundles(pool).await?;
+    append_audit(
+        pool,
+        Some(&created.user_id.to_string()),
+        None,
+        "setup.bundles_registered",
+        &json!({"policy": policy_hash, "prompt": prompt_hash}),
+    )
+    .await?;
+    tracing::info!(
+        user_id = %created.user_id,
+        workspace_id = %created.workspace_id,
+        audit_hash = %hash,
+        "owner created"
+    );
+    enroll_master_key(data_dir, pool, &created.user_id.to_string()).await
+}
+
+async fn cancel_job(data_dir: &Path, job: &str) -> Result<()> {
+    match crate::admin::call(
+        data_dir,
+        &crate::admin::Request::Cancel {
+            job: job.to_owned(),
+        },
+    )
+    .await?
+    {
+        crate::admin::Response::Accepted { .. } => {
+            tracing::info!(job_id = %job, "cancel requested");
+            Ok(())
+        }
+        crate::admin::Response::Rejected { code, message } => Err(rejection(&code, &message)),
+        other => Err(AerieError::Protocol(format!(
+            "the listener sent an unexpected answer: {other:?}"
+        ))),
+    }
+}
+
+async fn pty_action(
+    data_dir: &Path,
+    action: Option<PtyAction>,
+    machine: Option<String>,
+    cwd: &str,
+    approval: Option<String>,
+    argv: &[String],
+) -> Result<()> {
+    match action {
+        Some(PtyAction::Close { id }) => close_pty(data_dir, &id).await,
+        None => {
+            let Some(machine) = machine else {
+                return Err(AerieError::Invalid(
+                    "an open terminal needs `--machine <id>`; to end one, use `aerie-hub \
+                     pty close --id <id>`"
+                        .to_owned(),
+                ));
+            };
+            run_pty(data_dir, &machine, cwd, approval, argv).await
+        }
+    }
+}
+
+fn require_local_actor(command: &str) -> Result<&'static str> {
+    local_actor().ok_or_else(|| {
+        AerieError::Config(format!(
+            "a {command} command acts as an account; run it as the owner or name one with --as"
+        ))
+    })
+}
+
+fn api_tls(
+    cert: Option<std::path::PathBuf>,
+    key: Option<std::path::PathBuf>,
+    client_ca: Option<std::path::PathBuf>,
+) -> Result<Option<crate::tls::Config>> {
+    match (cert, key, client_ca) {
+        (None, None, None) => Ok(None),
+        (Some(cert), Some(key), Some(client_ca)) => Ok(Some(crate::tls::Config {
+            cert,
+            key,
+            client_ca,
+        })),
+        _ => Err(AerieError::Config(
+            "give --tls-cert, --tls-key, and --client-ca together, or none".to_owned(),
+        )),
     }
 }
 
@@ -5701,82 +5725,25 @@ async fn run_secret(
             rate_limit,
             credential_stdin,
         } => {
-            let kind = aerie_store::secrets::Kind::parse(&kind)?;
-            let credential = if credential_stdin {
-                let value = read_provider_key()?;
-                if value.is_empty() {
-                    return Err(AerieError::Invalid(
-                        "the credential is empty; pipe it on standard input".to_owned(),
-                    ));
-                }
-                value
-            } else {
-                String::new()
-            };
-            let sealed = if credential.is_empty() {
-                String::new()
-            } else {
-                sealer.seal(&credential)?
-            };
-            let provider = aerie_store::secrets::create(
+            secret_add(
                 pool,
-                &aerie_store::secrets::NewProvider {
-                    name: &name,
+                &sealer,
+                actor,
+                SecretAdd {
+                    name,
                     kind,
-                    auth_mode: &auth_mode,
-                    sealed_credential: &sealed,
-                    path: path.as_deref().unwrap_or_default(),
-                    host: host.as_deref().unwrap_or_default(),
-                    allowed_vaults: &allow_vault,
-                    allowed_items: &allow_item,
-                    rate_limit_per_min: rate_limit,
-                    created_by: Some(actor),
+                    path,
+                    host,
+                    auth_mode,
+                    allow_vault,
+                    allow_item,
+                    rate_limit,
+                    credential_stdin,
                 },
             )
-            .await?;
-            println!(
-                "added secret://{} ({}, {} allowed path{})",
-                provider.name,
-                provider.kind.as_str(),
-                provider.allowed_vaults.len() + provider.allowed_items.len(),
-                if provider.allowed_vaults.len() + provider.allowed_items.len() == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            );
-            Ok(())
+            .await
         }
-        SecretAction::List => {
-            let providers = aerie_store::secrets::list(pool).await?;
-            if providers.is_empty() {
-                println!("no secret provider is configured");
-                return Ok(());
-            }
-            for provider in providers {
-                let health = aerie_store::secrets::latest_health(pool, &provider.name).await?;
-                let target = if provider.kind.is_network() {
-                    provider.host.clone()
-                } else {
-                    provider.path.clone()
-                };
-                println!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    provider.name,
-                    provider.kind.as_str(),
-                    if provider.enabled {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    },
-                    target,
-                    health
-                        .map(|health| health.status.as_str().to_owned())
-                        .unwrap_or_else(|| "never checked".to_owned())
-                );
-            }
-            Ok(())
-        }
+        SecretAction::List => secret_list(pool).await,
         SecretAction::Disable { name } => {
             aerie_store::secrets::set_enabled(pool, &name, false, Some(actor)).await?;
             println!("disabled secret://{name}");
@@ -5808,6 +5775,103 @@ async fn run_secret(
             Ok(())
         }
     }
+}
+
+/// The fields of `secret add`, gathered so the arm passes one value.
+struct SecretAdd {
+    name: String,
+    kind: String,
+    path: Option<String>,
+    host: Option<String>,
+    auth_mode: String,
+    allow_vault: Vec<String>,
+    allow_item: Vec<String>,
+    rate_limit: i64,
+    credential_stdin: bool,
+}
+
+async fn secret_add(
+    pool: &sqlx::AnyPool,
+    sealer: &aerie_store::SecretStore,
+    actor: &str,
+    add: SecretAdd,
+) -> Result<()> {
+    let kind = aerie_store::secrets::Kind::parse(&add.kind)?;
+    let credential = if add.credential_stdin {
+        let value = read_provider_key()?;
+        if value.is_empty() {
+            return Err(AerieError::Invalid(
+                "the credential is empty; pipe it on standard input".to_owned(),
+            ));
+        }
+        value
+    } else {
+        String::new()
+    };
+    let sealed = if credential.is_empty() {
+        String::new()
+    } else {
+        sealer.seal(&credential)?
+    };
+    let provider = aerie_store::secrets::create(
+        pool,
+        &aerie_store::secrets::NewProvider {
+            name: &add.name,
+            kind,
+            auth_mode: &add.auth_mode,
+            sealed_credential: &sealed,
+            path: add.path.as_deref().unwrap_or_default(),
+            host: add.host.as_deref().unwrap_or_default(),
+            allowed_vaults: &add.allow_vault,
+            allowed_items: &add.allow_item,
+            rate_limit_per_min: add.rate_limit,
+            created_by: Some(actor),
+        },
+    )
+    .await?;
+    println!(
+        "added secret://{} ({}, {} allowed path{})",
+        provider.name,
+        provider.kind.as_str(),
+        provider.allowed_vaults.len() + provider.allowed_items.len(),
+        if provider.allowed_vaults.len() + provider.allowed_items.len() == 1 {
+            ""
+        } else {
+            "s"
+        }
+    );
+    Ok(())
+}
+
+async fn secret_list(pool: &sqlx::AnyPool) -> Result<()> {
+    let providers = aerie_store::secrets::list(pool).await?;
+    if providers.is_empty() {
+        println!("no secret provider is configured");
+        return Ok(());
+    }
+    for provider in providers {
+        let health = aerie_store::secrets::latest_health(pool, &provider.name).await?;
+        let target = if provider.kind.is_network() {
+            provider.host.clone()
+        } else {
+            provider.path.clone()
+        };
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            provider.name,
+            provider.kind.as_str(),
+            if provider.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            target,
+            health
+                .map(|health| health.status.as_str().to_owned())
+                .unwrap_or_else(|| "never checked".to_owned())
+        );
+    }
+    Ok(())
 }
 
 /// Pairs, lists, or revokes a federated peer, and sends one a message.
@@ -7855,91 +7919,100 @@ async fn run_secret_lease(
     actor: &str,
 ) -> Result<()> {
     match action {
-        SecretLeaseAction::List { state } => {
-            let leases = match state {
-                Some(state) => {
-                    let state = aerie_store::secret_leases::State::parse(&state)?;
-                    aerie_store::secret_leases::in_state(pool, state).await?
-                }
-                None => {
-                    aerie_store::secret_leases::in_state(
-                        pool,
-                        aerie_store::secret_leases::State::Pending,
-                    )
-                    .await?
-                }
-            };
-            if leases.is_empty() {
-                println!("no secret lease in that state");
-                return Ok(());
-            }
-            for lease in leases {
-                println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    lease.id,
-                    lease.state.as_str(),
-                    lease.machine_id,
-                    lease.job_id,
-                    if lease.reference.is_empty() {
-                        "-"
-                    } else {
-                        &lease.reference
-                    },
-                    lease.scope.as_str(),
-                    lease.field
-                );
-                println!("\tpurpose: {}", lease.purpose);
-                if let Some(reason) = &lease.decision {
-                    println!("\treason: {reason}");
-                }
-            }
-            Ok(())
-        }
+        SecretLeaseAction::List { state } => secret_lease_list(pool, state).await,
         SecretLeaseAction::Allow {
             id,
             value_stdin,
             reference,
             ttl,
-        } => {
-            let value = if value_stdin {
-                if reference.is_some() {
-                    return Err(AerieError::Invalid(
-                        "an answer is a value or a reference, not both".to_owned(),
-                    ));
-                }
-                let value = read_provider_key()?;
-                if value.is_empty() {
-                    return Err(AerieError::Invalid(
-                        "the value is empty; pipe it on standard input".to_owned(),
-                    ));
-                }
-                Some(value)
-            } else {
-                None
-            };
-            let expires_at = crate::secret_leases::allow(
-                pool,
-                data_dir,
-                &id,
-                value.as_deref(),
-                reference.as_deref(),
-                actor,
-                ttl,
-            )
-            .await?;
-            println!("{id}\tgranted\texpires {expires_at}");
-            eprintln!(
-                "the agent receives the value on its next dispatch tick and reports secret.used \
-                 when the child has it"
-            );
-            Ok(())
-        }
+        } => secret_lease_allow(data_dir, pool, actor, id, value_stdin, reference, ttl).await,
         SecretLeaseAction::Refuse { id, reason } => {
             crate::secret_leases::refuse(pool, &id, &reason, actor).await?;
             println!("{id}\tdenied");
             Ok(())
         }
     }
+}
+
+async fn secret_lease_list(pool: &sqlx::AnyPool, state: Option<String>) -> Result<()> {
+    let leases = match state {
+        Some(state) => {
+            let state = aerie_store::secret_leases::State::parse(&state)?;
+            aerie_store::secret_leases::in_state(pool, state).await?
+        }
+        None => {
+            aerie_store::secret_leases::in_state(pool, aerie_store::secret_leases::State::Pending)
+                .await?
+        }
+    };
+    if leases.is_empty() {
+        println!("no secret lease in that state");
+        return Ok(());
+    }
+    for lease in leases {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            lease.id,
+            lease.state.as_str(),
+            lease.machine_id,
+            lease.job_id,
+            if lease.reference.is_empty() {
+                "-"
+            } else {
+                &lease.reference
+            },
+            lease.scope.as_str(),
+            lease.field
+        );
+        println!("\tpurpose: {}", lease.purpose);
+        if let Some(reason) = &lease.decision {
+            println!("\treason: {reason}");
+        }
+    }
+    Ok(())
+}
+
+async fn secret_lease_allow(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    id: String,
+    value_stdin: bool,
+    reference: Option<String>,
+    ttl: i64,
+) -> Result<()> {
+    let value = if value_stdin {
+        if reference.is_some() {
+            return Err(AerieError::Invalid(
+                "an answer is a value or a reference, not both".to_owned(),
+            ));
+        }
+        let value = read_provider_key()?;
+        if value.is_empty() {
+            return Err(AerieError::Invalid(
+                "the value is empty; pipe it on standard input".to_owned(),
+            ));
+        }
+        Some(value)
+    } else {
+        None
+    };
+    let expires_at = crate::secret_leases::allow(
+        pool,
+        data_dir,
+        &id,
+        value.as_deref(),
+        reference.as_deref(),
+        actor,
+        ttl,
+    )
+    .await?;
+    println!("{id}\tgranted\texpires {expires_at}");
+    eprintln!(
+        "the agent receives the value on its next dispatch tick and reports secret.used \
+         when the child has it"
+    );
+    Ok(())
 }
 
 /// Runs one persistence action.
@@ -10730,102 +10803,113 @@ async fn close_pty(data_dir: &Path, id: &str) -> Result<()> {
 
 async fn run_file(data_dir: &Path, action: FileAction) -> Result<()> {
     match action {
-        FileAction::Get { machine, path, out } => {
-            let answer = crate::admin::call(
-                data_dir,
-                &crate::admin::Request::FileRead {
-                    machine,
-                    path: path.clone(),
-                },
-            )
-            .await?;
-            let data_hex = match answer {
-                crate::admin::Response::File {
-                    data_hex, error, ..
-                } => {
-                    if let Some(error) = error {
-                        return Err(AerieError::PolicyDenied(error));
-                    }
-                    data_hex
-                }
-                crate::admin::Response::Rejected { code, message } => {
-                    return Err(rejection(&code, &message));
-                }
-                other => {
-                    return Err(AerieError::Protocol(format!(
-                        "the listener sent an unexpected answer: {other:?}"
-                    )));
-                }
-            };
-            let bytes = aerie_core::hash::hex_decode(&data_hex)
-                .map_err(|e| AerieError::Protocol(format!("the file result is not hex: {e}")))?;
-            match out {
-                Some(file) => {
-                    std::fs::write(&file, &bytes).map_err(|e| {
-                        AerieError::Storage(format!("write {}: {e}", file.display()))
-                    })?;
-                    tracing::info!(path = %path, bytes = bytes.len(), "file written");
-                }
-                None => {
-                    let mut stdout = std::io::stdout();
-                    stdout
-                        .write_all(&bytes)
-                        .and_then(|()| stdout.flush())
-                        .map_err(|e| AerieError::Storage(format!("write standard output: {e}")))?;
-                }
-            }
-            Ok(())
-        }
+        FileAction::Get { machine, path, out } => file_get(data_dir, machine, &path, out).await,
         FileAction::Put {
             machine,
             path,
             input,
+        } => file_put(data_dir, machine, &path, input).await,
+    }
+}
+
+async fn file_get(
+    data_dir: &Path,
+    machine: String,
+    path: &str,
+    out: Option<PathBuf>,
+) -> Result<()> {
+    let answer = crate::admin::call(
+        data_dir,
+        &crate::admin::Request::FileRead {
+            machine,
+            path: path.to_owned(),
+        },
+    )
+    .await?;
+    let data_hex = match answer {
+        crate::admin::Response::File {
+            data_hex, error, ..
         } => {
-            let bytes = match input {
-                Some(file) => std::fs::read(&file)
-                    .map_err(|e| AerieError::Storage(format!("read {}: {e}", file.display())))?,
-                None => {
-                    let mut buffer = Vec::new();
-                    std::io::stdin()
-                        .read_to_end(&mut buffer)
-                        .map_err(|e| AerieError::Storage(format!("read standard input: {e}")))?;
-                    buffer
-                }
-            };
-            // The channel carries the file as hex, so a file above the agent's own
-            // cap is refused here with the number rather than after a round trip
-            // that answers "the request is too large".
-            if bytes.len() > FILE_LIMIT {
-                return Err(AerieError::Invalid(format!(
-                    "the file is {} bytes and the file tool carries up to {FILE_LIMIT}",
-                    bytes.len()
-                )));
+            if let Some(error) = error {
+                return Err(AerieError::PolicyDenied(error));
             }
-            let answer = crate::admin::call(
-                data_dir,
-                &crate::admin::Request::FileWrite {
-                    machine,
-                    path: path.clone(),
-                    data_hex: aerie_core::hash::hex_encode(&bytes),
-                },
-            )
-            .await?;
-            match answer {
-                crate::admin::Response::File { error, .. } => {
-                    if let Some(error) = error {
-                        return Err(AerieError::PolicyDenied(error));
-                    }
-                    tracing::info!(path = %path, bytes = bytes.len(), "file written");
-                    Ok(())
-                }
-                crate::admin::Response::Rejected { code, message } => {
-                    Err(rejection(&code, &message))
-                }
-                other => Err(AerieError::Protocol(format!(
-                    "the listener sent an unexpected answer: {other:?}"
-                ))),
-            }
+            data_hex
         }
+        crate::admin::Response::Rejected { code, message } => {
+            return Err(rejection(&code, &message));
+        }
+        other => {
+            return Err(AerieError::Protocol(format!(
+                "the listener sent an unexpected answer: {other:?}"
+            )));
+        }
+    };
+    let bytes = aerie_core::hash::hex_decode(&data_hex)
+        .map_err(|e| AerieError::Protocol(format!("the file result is not hex: {e}")))?;
+    match out {
+        Some(file) => {
+            std::fs::write(&file, &bytes)
+                .map_err(|e| AerieError::Storage(format!("write {}: {e}", file.display())))?;
+            tracing::info!(path = %path, bytes = bytes.len(), "file written");
+        }
+        None => {
+            let mut stdout = std::io::stdout();
+            stdout
+                .write_all(&bytes)
+                .and_then(|()| stdout.flush())
+                .map_err(|e| AerieError::Storage(format!("write standard output: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+async fn file_put(
+    data_dir: &Path,
+    machine: String,
+    path: &str,
+    input: Option<PathBuf>,
+) -> Result<()> {
+    let bytes = match input {
+        Some(file) => std::fs::read(&file)
+            .map_err(|e| AerieError::Storage(format!("read {}: {e}", file.display())))?,
+        None => {
+            let mut buffer = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut buffer)
+                .map_err(|e| AerieError::Storage(format!("read standard input: {e}")))?;
+            buffer
+        }
+    };
+    // The channel carries the file as hex, so a file above the agent's own
+    // cap is refused here with the number rather than after a round trip
+    // that answers "the request is too large".
+    if bytes.len() > FILE_LIMIT {
+        return Err(AerieError::Invalid(format!(
+            "the file is {} bytes and the file tool carries up to {FILE_LIMIT}",
+            bytes.len()
+        )));
+    }
+    let answer = crate::admin::call(
+        data_dir,
+        &crate::admin::Request::FileWrite {
+            machine,
+            path: path.to_owned(),
+            data_hex: aerie_core::hash::hex_encode(&bytes),
+        },
+    )
+    .await?;
+    match answer {
+        crate::admin::Response::File { error, .. } => {
+            if let Some(error) = error {
+                return Err(AerieError::PolicyDenied(error));
+            }
+            tracing::info!(path = %path, bytes = bytes.len(), "file written");
+            Ok(())
+        }
+        crate::admin::Response::Rejected { code, message } => Err(rejection(&code, &message)),
+        other => Err(AerieError::Protocol(format!(
+            "the listener sent an unexpected answer: {other:?}"
+        ))),
     }
 }
 
@@ -13287,57 +13371,68 @@ async fn run_team(pool: &sqlx::AnyPool, action: TeamAction) -> Result<()> {
             Ok(())
         }
         TeamAction::Accept { token_stdin, token } => {
-            let token = match (token_stdin, token) {
-                (true, _) => {
-                    let mut text = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-                        .map_err(|e| AerieError::Invalid(format!("read the token: {e}")))?;
-                    text.trim().to_owned()
-                }
-                (false, Some(token)) => token,
-                (false, None) => {
-                    return Err(AerieError::Invalid(
-                        "give the token with --token-stdin or --token".to_owned(),
-                    ));
-                }
-            };
-            if token.is_empty() {
-                return Err(AerieError::Invalid(
-                    "the invitation token is empty".to_owned(),
-                ));
-            }
-            let member = aerie_store::teams::accept(pool, &token, actor).await?;
-            println!("{member}");
-            Ok(())
+            team_accept(pool, token_stdin, token, actor).await
         }
-        TeamAction::Invitations { team } => {
-            let id = aerie_store::teams::resolve(pool, &team).await?;
-            for invitation in aerie_store::teams::invitations(pool, &id).await? {
-                let state = if invitation.accepted {
-                    "accepted"
-                } else if invitation.revoked {
-                    "revoked"
-                } else {
-                    "open"
-                };
-                println!(
-                    "{} {} {} {} {} {}",
-                    invitation.id,
-                    state,
-                    invitation.role,
-                    invitation.scope_type,
-                    invitation.scope_id,
-                    invitation.expires_at
-                );
-            }
-            Ok(())
-        }
+        TeamAction::Invitations { team } => team_invitations(pool, &team).await,
         TeamAction::Revoke { invitation } => {
             aerie_store::teams::revoke(pool, &invitation, actor).await?;
             println!("revoked {invitation}");
             Ok(())
         }
     }
+}
+
+async fn team_accept(
+    pool: &sqlx::AnyPool,
+    token_stdin: bool,
+    token: Option<String>,
+    actor: &str,
+) -> Result<()> {
+    let token = match (token_stdin, token) {
+        (true, _) => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                .map_err(|e| AerieError::Invalid(format!("read the token: {e}")))?;
+            text.trim().to_owned()
+        }
+        (false, Some(token)) => token,
+        (false, None) => {
+            return Err(AerieError::Invalid(
+                "give the token with --token-stdin or --token".to_owned(),
+            ));
+        }
+    };
+    if token.is_empty() {
+        return Err(AerieError::Invalid(
+            "the invitation token is empty".to_owned(),
+        ));
+    }
+    let member = aerie_store::teams::accept(pool, &token, actor).await?;
+    println!("{member}");
+    Ok(())
+}
+
+async fn team_invitations(pool: &sqlx::AnyPool, team: &str) -> Result<()> {
+    let id = aerie_store::teams::resolve(pool, team).await?;
+    for invitation in aerie_store::teams::invitations(pool, &id).await? {
+        let state = if invitation.accepted {
+            "accepted"
+        } else if invitation.revoked {
+            "revoked"
+        } else {
+            "open"
+        };
+        println!(
+            "{} {} {} {} {} {}",
+            invitation.id,
+            state,
+            invitation.role,
+            invitation.scope_type,
+            invitation.scope_id,
+            invitation.expires_at
+        );
+    }
+    Ok(())
 }
 
 async fn run_user(pool: &sqlx::AnyPool, action: UserAction) -> Result<()> {
@@ -14027,43 +14122,7 @@ async fn run_desktop(
             tracing::info!(session = %session.id, machine = %session.machine_id, "desktop closed");
             Ok(())
         }
-        DesktopAction::List { json: json_rows } => {
-            let sessions = aerie_store::desktop::recent(pool, 20).await?;
-            for session in sessions {
-                if json_rows {
-                    println!(
-                        "{}",
-                        json!({
-                            "id": session.id,
-                            "machine": session.machine_id,
-                            "image": session.image,
-                            "display": session.display,
-                            "viewer": session.viewer,
-                            "input": session.input,
-                            "started_at": session.started_at,
-                            "ended_at": session.ended_at,
-                            "ended_reason": session.ended_reason,
-                        })
-                    );
-                } else {
-                    let mode = if session.input { "input" } else { "view-only" };
-                    let ended = session
-                        .ended_at
-                        .map_or_else(|| "-".to_owned(), |at| at.to_string());
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}\t{}/{}",
-                        session.id,
-                        session.machine_id,
-                        session.display,
-                        session.viewer,
-                        mode,
-                        session.started_at,
-                        ended
-                    );
-                }
-            }
-            Ok(())
-        }
+        DesktopAction::List { json: json_rows } => desktop_list(pool, json_rows).await,
         DesktopAction::Ticket { session } => {
             // The account spends for the ticket, so the ticket names it. The
             // token prints once and never reaches the audit chain.
@@ -14093,6 +14152,44 @@ async fn run_desktop(
             Ok(())
         }
     }
+}
+
+async fn desktop_list(pool: &sqlx::AnyPool, json_rows: bool) -> Result<()> {
+    let sessions = aerie_store::desktop::recent(pool, 20).await?;
+    for session in sessions {
+        if json_rows {
+            println!(
+                "{}",
+                json!({
+                    "id": session.id,
+                    "machine": session.machine_id,
+                    "image": session.image,
+                    "display": session.display,
+                    "viewer": session.viewer,
+                    "input": session.input,
+                    "started_at": session.started_at,
+                    "ended_at": session.ended_at,
+                    "ended_reason": session.ended_reason,
+                })
+            );
+        } else {
+            let mode = if session.input { "input" } else { "view-only" };
+            let ended = session
+                .ended_at
+                .map_or_else(|| "-".to_owned(), |at| at.to_string());
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}/{}",
+                session.id,
+                session.machine_id,
+                session.display,
+                session.viewer,
+                mode,
+                session.started_at,
+                ended
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Runs a machine capability command and writes an audit row for each change.
@@ -14592,16 +14689,7 @@ async fn run_deferred(
             }
             Ok(())
         }
-        DeferredAction::Run => match crate::deferred::run_once(pool, data_dir).await? {
-            Some(task) => {
-                println!("{}\t{}\t{}", task.id, task.kind, task.state);
-                Ok(())
-            }
-            None => {
-                println!("nothing ran; the queue is empty or no cheap route is available");
-                Ok(())
-            }
-        },
+        DeferredAction::Run => deferred_run(data_dir, pool).await,
         DeferredAction::Cancel { id } => {
             if aerie_store::deferred::cancel(pool, &id).await? {
                 println!("the task {id} is cancelled");
@@ -14624,6 +14712,19 @@ async fn run_deferred(
             } else {
                 println!("no task {id}");
             }
+            Ok(())
+        }
+    }
+}
+
+async fn deferred_run(data_dir: &std::path::Path, pool: &sqlx::AnyPool) -> Result<()> {
+    match crate::deferred::run_once(pool, data_dir).await? {
+        Some(task) => {
+            println!("{}\t{}\t{}", task.id, task.kind, task.state);
+            Ok(())
+        }
+        None => {
+            println!("nothing ran; the queue is empty or no cheap route is available");
             Ok(())
         }
     }
