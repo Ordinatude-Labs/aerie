@@ -243,11 +243,12 @@ export struct PackRow {
     primary-label: string,
 }
 
-// One project-fit question: which project, which category, why, and the first project that declares
-// the category (drawn as the switch when there is one).
+// One project-fit question: which project, which category, which signal raised it, why, and the
+// first project the answer offers (drawn as the switch when there is one).
 export struct ProjectFitRow {
     id: string,
     project: string,
+    signal: string,
     category: string,
     reason: string,
     switch-to: string,
@@ -5585,7 +5586,7 @@ export component AppWindow inherits Window {
                         padding: 12px;
                         spacing: 8px;
                         Text {
-                            text: "This looks like " + fit.category + ", but the request names " + fit.project;
+                            text: fit.signal == "account" ? "This request uses an account that is not mapped to " + fit.project : "This looks like " + fit.category + ", but the request names " + fit.project;
                             color: #e8eaed;
                             font-size: 13px;
                             font-weight: 600;
@@ -5608,7 +5609,7 @@ export component AppWindow inherits Window {
                                 Text { text: "Continue once"; color: #e8eaed; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
                                 TouchArea { clicked => { root.project-fit-answer(fit.id, "continue", ""); } }
                             }
-                            Rectangle {
+                            if fit.signal != "account" : Rectangle {
                                 width: 96px;
                                 height: 28px;
                                 border-radius: 6px;

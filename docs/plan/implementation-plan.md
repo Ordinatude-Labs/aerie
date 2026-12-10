@@ -4566,7 +4566,7 @@ notification channel, and where fuzzing runs — are decided in
 | 352 | The design gives light, non-urgent work its own queue that runs when a free or discounted model is available, and the tree had schedules that run at a time and no queue that runs at a price. | Migration `0132` and `crates/store/src/deferred.rs` hold text-only tasks with a deadline class, a cost ceiling, and six states; `claim` is a conditional update, the depth is 200, and the prompt never enters the audit. `crates/hub/src/deferred.rs` runs beside the scheduler, respects a $5 hourly cap, and runs a task only on a loopback, free, or discounted route — or a due `by_time` task. `aerie-hub deferred add|list|run|cancel|promote|remove`. Not built: a window view, an interactive run after promotion, and an idle-provider trigger. §7.49.306. | 7.49.306 |
 | 353 | The design asks the hub to notice a request that does not look like its project and ask a person; a project had no notion of what it was for, so there was nothing to disagree with. | Migration `0133` adds `projects.categories_json`, `project_fit_decisions`, and `project_fit_preferences`; `crates/store/src/project_fit.rs` decides a stated `x-aerie-category` against the project's declaration, names the alternatives, and remembers an `allow`/`deny`. The chat route refuses a misfit with the sentence before the provider and records the decision; `project set --category` and `project fit check|allow|deny|forget|preferences|decisions` are the surface. The window card and the parked decision are built in §7.49.309, and the bot's own proposal in §7.49.314. Not built: other signals. §7.49.307. | 7.49.307 |
 | 354 | §7.19 says a task declares its type and the type resolves to a template with an evidence rule; `packs::task_template` existed and nothing called it, because a board task had no type. | Migration `0134` adds `board_tasks.task_type`; `add_task_typed` stores a validated word (empty is allowed), the hub refuses a type no enabled pack supplies, and reading the board resolves the type across enabled packs to `type_title` and `required_evidence`. The window draws the type on the row. `a_task_type_resolves_to_the_enabled_packs_template` proves the resolution and the refusal. §7.49.308. | 7.49.308 |
-| 355 | The design parks a project misfit until a person answers a card, with Continue once, Switch, Always allow, Deny, and Cancel; the tree refused the request immediately. | Migration `0135` adds `state`, `expires_at`, and `switched_to`; a misfit opens a `pending` row and the chat request polls it for five minutes, while `GET`/`POST /project-fit` lists and answers it and the window draws the card above the composer. A bound key cannot be switched; only a pending row can be answered; an unanswered question expires. `a_stated_category_that_does_not_fit_waits_for_the_cards_answer` parks a real request, answers it through the route, and sees it finish. The bot's own `propose_project_switch` is built in §7.49.314. The other signals remain not built. §7.49.309. | 7.49.309 |
+| 355 | The design parks a project misfit until a person answers a card, with Continue once, Switch, Always allow, Deny, and Cancel; the tree refused the request immediately. | Migration `0135` adds `state`, `expires_at`, and `switched_to`; a misfit opens a `pending` row and the chat request polls it for five minutes, while `GET`/`POST /project-fit` lists and answers it and the window draws the card above the composer. A bound key cannot be switched; only a pending row can be answered; an unanswered question expires. `a_stated_category_that_does_not_fit_waits_for_the_cards_answer` parks a real request, answers it through the route, and sees it finish. The bot's own `propose_project_switch` is built in §7.49.314. The other signals are built: budget in §7.49.338 and account in §7.49.341. §7.49.309. | 7.49.309 |
 | 356 | The design lets a bot delegate typed, tool-less, depth- and budget-limited work to a cheaper model; the `cheap-subtask` purpose existed and nothing used it, because a model call was either the conversation or a routine. | Migration `0136` and `crates/store/src/subtasks.rs` hold a subtask with a closed kind, an input, a depth, a budget, and three states; a third level is refused, more than eight running is busy. `crates/hub/src/subtask.rs` routes it for `CheapSubtask`, checks the estimate against the budget, calls the model with no tools, and stores the answer and cost; `run_subtask` is R1 in the catalogue and starts one without a card when delegation is on; `0137` adds an output schema the runner checks, and the delegation preference is stored and settable from the command line. Not built: the window tree, escalation, and the secret flow. §7.49.310. | 7.49.310 |
 | 357 | The memory store could pin and edit an entry and no tool could reach either, and both functions took an id with no scope; the expiry was a column and not a behaviour. | `memory::pin` and `memory::edit` take the caller's scope key, and `pin_memory`/`edit_memory` are R1 tools using the same scope derivation as `remember`; an edit is redacted. `memory::expire` marks passed entries forgotten and the serving hub's minute loop calls it. `pin_and_edit_only_touch_the_given_scope` and `an_expired_entry_is_hidden_and_the_sweep_marks_it` prove it. Embeddings, peer sync, and a window remain not built. §7.49.311. | 7.49.311 |
 | 358 | The key pool could quarantine a key by hand, and a routed call that the provider refused returned the error: the status was in the sentence and nothing read it, so a pool could be spent on one refused key while another sat healthy. | `aerie_llm::http_status` reads the status from the client's non-2xx error; the routed chat quarantines a key that answered 401, 403, or 429 for fifteen minutes and retries another of the same provider up to three times, using `provider_keys::next_excluding` and the route's skip list. `the_status_of_a_provider_refusal_is_read_from_the_sentence`, `an_excluded_key_is_not_chosen_again`, and the extended pool-route test prove the pieces. Failover on the subtask and deferred paths is built in §7.49.316, on the pass-through in §7.49.317 and §7.49.319, and a whole provider's pool giving way to the next provider in §7.49.318. The window panel is deferred until the design work settles. §7.49.312. | 7.49.312 |
@@ -4600,7 +4600,7 @@ notification channel, and where fuzzing runs — are decided in
 | 386 | A cross-squad message was either impossible or would have been ungated. | `mailbox_squad_grants` stores a directional live grant between two squads; the store refuses a cross-squad bot send without one, `send_message` records `grant_id`, both squad owners can list it, and `message grant\|revoke\|grants` is the audited surface. Cross-squad role/group broadcast remains not built. §7.49.337. | 7.49.337 |
 | 387 | The product had unit tests but no acceptance path from first run to a supervised board. | `crates/desktop/tests/first_run_to_board.rs` drives the real setup, profile, squad, board, supervisor sweep, tool allowlist, budget refusal, and human relay. Small team itself now produces the supervisor, so the test no longer upgrades profiles. §7.49.337. | 7.49.337 |
 | 388 | Plan and migration rules were checked by hand, and duplicate migrations had already happened. | `scripts/check-plan.py` rejects duplicate versions and dialect drift, checks non-done rows name evidence, warns when a non-done phase has no issue URL, and runs in `scripts/check.sh` with a self-test. It found and closed the Phase 9/12 issue-link gaps. §7.49.337. | 7.49.337 |
-| 389 | The post-merge backlog still had supervisor routing, subtask visibility/escalation, idle-provider deferred work, project-fit budget signals, MCP plugin tools, and an implicit lab gateway. | `route_message` lets a supervisor choose a queued relay target; `GET /window/subtasks` and a right-rail tree show typed subtasks and a schema failure escalates once to the parent model; deferred work runs on an idle broker; project-fit parks a `budget` signal with room alternatives and the switch target honours bot scope; installed/verified MCP plugins offer R2-carded tools; the lab reports `gateway: none` and refuses execute operations. Account-mapping, secret flow for subtasks, non-HTTP adapters, and a real hypervisor remain not built. §7.49.338. | 7.49.338 |
+| 389 | The post-merge backlog still had supervisor routing, subtask visibility/escalation, idle-provider deferred work, project-fit budget signals, MCP plugin tools, and an implicit lab gateway. | `route_message` lets a supervisor choose a queued relay target; `GET /window/subtasks` and a right-rail tree show typed subtasks and a schema failure escalates once to the parent model; deferred work runs on an idle broker; project-fit parks a `budget` signal with room alternatives and the switch target honours bot scope; installed/verified MCP plugins offer R2-carded tools; the lab reports `gateway: none` and refuses execute operations. Account-mapping is built in §7.49.341; secret flow for subtasks, non-HTTP adapters, and a real hypervisor remain not built. §7.49.338. | 7.49.338 |
 | 390 | A connector response and a subtask output were checked against a hand-rolled subset of JSON Schema, so a schema that said `enum`, `minimum`, `additionalProperties`, or `allOf` accepted a value it forbade. | `crates/hub/src/schema.rs` compiles draft 2020-12 with the `jsonschema` crate and the connector write path, adapter install path, command-line add path, response path, and subtask match test all call it; the old walkers are gone. A malformed schema, another draft, and a remote `$ref` are refused at write time; a mismatch is a failed request naming the path. ADR 0061 records the dependency policy. §7.49.339. | 7.49.291, 7.49.334, 7.49.339, ADR 0061 |
 
 
@@ -4981,6 +4981,7 @@ sealed_secrets(id, purpose, key_class, key_version, ciphertext, created_at)
 project_bindings(id, scope_type, scope_id, project_id, locked, reason, created_by, created_at, expires_at)
 project_fit_decisions(id, project_id, conversation_id, task_id, tool_invocation_id, category, verdict, signals_json, action, switched_to_project_id, reason, decided_by, decided_at)
 project_fit_preferences(id, project_id, category, decision, scope_type, scope_id, reason, created_by, created_at, expires_at)
+project_accounts(id, project, kind, account, label, secret_ref, created_by, created_at)
 projects(id, name, slug, color, description, is_default, provider_defaults_json, allowed_provider_ids_json, allowed_key_ids_json, budget_month_usd, budget_day_usd, alert_percent, domain_pack, roots_json, sandbox_profile, latency_class, routing_mode, artifact_subdir, env_json_encrypted, mail_account_id, calendar_account_id, fit_check_enabled, created_at, archived_at)
 user_sessions(id, user_id, token_hash, expires_at, created_at, last_used_at)
 setup_state(id, step, completed_at, completed_by)
@@ -12373,7 +12374,7 @@ a matching answer as `done` and a mismatch as `failed`.
 
 #### 7.49.338 The post-merge backlog closes
 
-The supervisor can now route a queued relay itself with `route_message` (R1, supervisor-only, real sender and `via` preserved); a subtask has a right-rail tree and schema-failure escalation to the parent model; deferred work runs when the broker is idle; project-fit parks a `budget` signal with room alternatives and honours bot project scope; installed, verified MCP plugin tools enter the catalogue at R2 with one card per exact action; and the lab reports `gateway: none` and refuses execute operations rather than implying a hypervisor. Account-to-project mapping, a subtask secret flow, non-HTTP connector adapters, and a real VM gateway remain not built.
+The supervisor can now route a queued relay itself with `route_message` (R1, supervisor-only, real sender and `via` preserved); a subtask has a right-rail tree and schema-failure escalation to the parent model; deferred work runs when the broker is idle; project-fit parks a `budget` signal with room alternatives and honours bot project scope; installed, verified MCP plugin tools enter the catalogue at R2 with one card per exact action; and the lab reports `gateway: none` and refuses execute operations rather than implying a hypervisor. Account-to-project mapping is built in §7.49.341; a subtask secret flow, non-HTTP connector adapters, and a real VM gateway remain not built.
 
 #### 7.49.337 The Phase 8 acceptance pass
 
@@ -12652,6 +12653,44 @@ refuses zero with the store's sentence, promotes from solo and sees squads and t
 bot created, then applies Small team and collapses it with `Implementer` as the planner. The Slint
 binding is compile-checked; this build claims no automated test for a Slint property.
 
+#### 7.49.341 An account a project does not map parks the request
+
+The design asks the hub to ask before an assistant action that uses an account not mapped to the
+active project. The schema mapped an API key and a project to a request, and a bot's scope to a
+project list, but it had no mapping from a person's account to a project, so the signal had nothing
+to read. The operations document said so.
+
+**The map is operator data.** Migration `0164` adds `project_accounts`, keyed by project, kind
+(`mail` or `calendar`), and name, with a label, a `secret_ref` that holds a reference and never a
+secret, who wrote it, and a created time. `crates/store/src/accounts.rs` stores, lists, and removes
+it; `aerie-hub project account add|list|remove` is the surface and writes `project.account.added`
+and `project.account.removed` to the audit log. The map does not bind a key, widen a scope, change a
+budget, or move a request. ADR [0062](../decisions/0062-account-to-project-mapping.md) records that.
+
+**The route asks, and only the person moves work.** `evaluate_account` returns a clear fit when the
+active project maps the account, and otherwise a `Signal::Account` fit whose reason names the
+account and whose alternatives are the projects that map it. The chat route reads `x-aerie-account`
+and `x-aerie-account-kind` (`mail` by default), and an absent header changes nothing. An unmapped
+account opens the same waiting card the other signals open, with the account and its kind in
+`signals_json`; the answer is `continue`, `switch`, `deny`, or `cancel`. `allow` is refused for this
+signal, because an operator maps the account and a card does not. A switch must name a project that
+maps the account, so the question cannot be answered into a second misfit, and a bound key still
+cannot be switched. The card draws the account sentence and hides "Allow here".
+
+**What this does not do.** It does not change how an API key binds to a project, and it does not
+switch a project or a key on the signal's own word. The window has no control that writes the map;
+an operator adds a mapping on the command line. Per-bot or per-task account scopes are not built.
+
+**Evidence.** `a_mapping_is_stored_listed_and_removed` proves the map, the duplicate refusal, the
+empty `secret_ref`, and removal. `a_mapped_account_fits_and_an_unmapped_one_names_where_it_belongs`
+proves the clear fit, the `account` signal with the account in the reason, the recorded kind, the
+refused `allow`, and a switch that must map the account. On the route,
+`a_mapped_account_passes_and_an_unmapped_one_parks_with_the_account_signal` sends a real chat
+request: the mapped account reaches the model with no question, the unmapped one parks with signal
+`account` and the account's name, the card lists it, `continue` lets that request run, and the
+decision row keeps the signal and the account. `an_absent_account_header_changes_nothing` proves no
+question and no decision.
+
 #### 7.49.321 A squad a person can create and name
 
 §7.15's squad is "a named set of bots that share a task board and a workspace", but the squad route
@@ -12733,8 +12772,8 @@ the deadline is expired, and the tool refuses: a proposal with no answer runs no
 use it to bypass the prompt.
 
 **What is not built.** A bot's allowed-project list is not a concept this build has, so the suggestion
-is validated by the target's declaration rather than by an allowlist; the other fit signals (a budget
-crossing, an account not mapped to the project) remain absent; and only the pass-through chat can
+is validated by the target's declaration rather than by an allowlist; the budget and account signals
+are built in §7.49.338 and §7.49.341; and only the pass-through chat can
 attribute a project to a tool turn, so a routine's proposal refuses for want of one.
 
 **Evidence.** `a_project_switch_is_validated_before_anybody_is_asked` covers the five refusals and
@@ -12999,10 +13038,10 @@ and `cancel` refuse with the reason. The window draws Continue once, Allow here,
 as Switch, Deny, and Cancel above the composer; a card exists only while the request is parked, so
 nothing in a transcript can raise one.
 
-**What is not built.** The other fit signals (a budget crossing into another project, an account not
-mapped to the active project); the bot's own proposal is built in §7.49.314. The card offers the first
-alternative as the switch; a board with several alternatives shows one button, and the command line
-can name any of them.
+**The other signals.** The other fit signals are built: a budget crossing into another project in
+§7.49.338, and an account not mapped to the active project in §7.49.341. The bot's own proposal is
+built in §7.49.314. The card offers the first alternative as the switch; a board with several
+alternatives shows one button, and the command line can name any of them.
 
 **Evidence.** `a_pending_question_waits_for_one_answer_and_then_expires` and
 `a_switch_names_an_existing_project_and_records_it` cover the store. The API test
@@ -13056,10 +13095,10 @@ the category on later requests, and `deny` keeps refusing with the person's reas
 **What is not built, and said.** The window's project-fit card and its answers — continue once,
 switch, allow for this project, deny, cancel — are not built, so a person answers at the command line
 today. A misfit therefore refuses the request rather than parking it in `awaiting_decision` until
-somebody answers; the design's parked state is not a state this build has. The other signals (a
-budget crossing into another project, an account not mapped to the project) and the
-`propose_project_switch` tool are not built either. The preference row is written at the project
-scope; the design's user and installation scopes have columns and no writer.
+somebody answers; the design's parked state is not a state this build has. The other signals are
+built later — a budget crossing into another project in §7.49.338 and an account not mapped to the
+project in §7.49.341 — and the `propose_project_switch` tool in §7.49.314. The preference row is
+written at the project scope; the design's user and installation scopes have columns and no writer.
 
 **Evidence.** `a_declared_category_fits_and_an_undeclared_one_names_the_alternative` proves the
 declaration, the empty declaration, and the alternative. `a_remembered_answer_decides_and_a_decision_
