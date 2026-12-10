@@ -14,7 +14,8 @@ a designer; the fixtures are inert malicious inputs whose security findings are 
 construction. The UI spec files and test support are also excluded: ESLint and Vitest check them,
 and Sonar's rules and coverage measure the application rather than its tests.
 
-No source directory and no rule is excluded from analysis. A finding is fixed or suppressed at
+The daily filing also closes a labelled issue whose finding the scan no longer reports; an issue
+without a Sonar marker is never closed. No source directory and no rule is excluded from analysis. A finding is fixed or suppressed at
 the declaration it belongs to, with the reason written beside it. (`sonar.coverage.exclusions`
 takes the operator scripts out of the coverage condition only; see Coverage.)
 

@@ -120,8 +120,8 @@ def findings_in(issues: list[dict]) -> tuple[set[str], set[str]]:
     return markers, titles
 
 
-def open_findings() -> tuple[set[str], set[str]]:
-    """Returns the markers and titles of every open labelled issue.
+def open_labelled() -> list[dict]:
+    """Returns every open labelled issue.
 
     A Sonar issue key is not stable across analyses: the same finding was seen with two
     different keys on consecutive daily scans. The stable identity is the location and rule
@@ -139,9 +139,31 @@ def open_findings() -> tuple[set[str], set[str]]:
         "--limit",
         "10000",
         "--json",
-        "title,body",
+        "number,title,body",
     )
-    return findings_in(json.loads(found or "[]"))
+    return json.loads(found or "[]")
+
+
+def open_findings() -> tuple[set[str], set[str]]:
+    """Returns the markers and titles of every open labelled issue."""
+    return findings_in(open_labelled())
+
+
+def close_candidates(issues: list[dict], current_titles: set[str]) -> list[int]:
+    """Returns the open Sonar-filed issues whose finding the scan no longer reports.
+
+    An issue without a Sonar marker is somebody's own work and is never closed, and an issue
+    whose title is still reported is the finding itself.
+    """
+    candidates: list[int] = []
+    for issue in issues:
+        body = issue.get("body", "")
+        if "<!-- sonar-key:" not in body and "<!-- sonar-finding:" not in body:
+            continue
+        if issue.get("title", "") in current_titles:
+            continue
+        candidates.append(issue["number"])
+    return candidates
 
 
 def ensure_label() -> None:
@@ -178,7 +200,19 @@ def self_test() -> int:
     assert len(titles) == 2, titles
     assert "<!-- sonar-key:one -->" in markers
     assert "<!-- sonar-finding:rust:S3776:crates/x/apply.rs:48 -->" in markers
-    print("sonar-to-issues: the title absorbs a changed key, and both markers parse")
+    assert close_candidates(
+        [
+            {"number": 1, "title": "still here", "body": "<!-- sonar-key:a -->"},
+            {"number": 2, "title": "still here", "body": "<!-- sonar-finding:b -->"},
+            {"number": 3, "title": "mine", "body": "no marker"},
+        ],
+        {"still here"},
+    ) == []
+    assert close_candidates(
+        [{"number": 4, "title": "gone", "body": "<!-- sonar-key:c -->"}],
+        {"still here"},
+    ) == [4]
+    print("sonar-to-issues: the title absorbs a changed key, both markers parse, and only filed findings close")
     return 0
 
 
@@ -218,9 +252,17 @@ def main() -> int:
     parser.add_argument("--pr", help="read this pull request's analysis instead of the branch")
     parser.add_argument("--dry-run", action="store_true", help="print without creating issues")
     parser.add_argument("--self-test", action="store_true", help="check the dedup rules and exit")
+    parser.add_argument(
+        "--close-fixed",
+        action="store_true",
+        help="close filed issues whose finding the scan no longer reports",
+    )
     args = parser.parse_args()
     if args.self_test:
         return self_test()
+    if args.close_fixed and args.pr:
+        print("--close-fixed reads the default branch; it cannot be used with --pr", file=sys.stderr)
+        return 2
 
     token = os.environ.get("SONAR_TOKEN", "").strip()
     if not token:
@@ -234,6 +276,7 @@ def main() -> int:
     host = os.environ.get("SONAR_HOST_URL", DEFAULT_HOST).rstrip("/")
     project = project_key()
     issues = fetch(host, token, project, args.pr)
+    current_titles = {finding_title(issue) for issue in issues}
     if not issues:
         scope = f"pull request {args.pr}" if args.pr else "the default branch"
         print(f"SonarQube reports no unresolved issues on {scope}.")
@@ -272,6 +315,15 @@ def main() -> int:
         created += 1
 
     print(f"created {created}, skipped {skipped} already open")
+    if args.close_fixed:
+        candidates = close_candidates(open_labelled(), current_titles)
+        if args.dry_run:
+            for number in candidates:
+                print(f"would close: #{number}")
+        else:
+            for number in candidates:
+                gh("issue", "close", str(number), "--reason", "not planned")
+            print(f"closed {len(candidates)} no longer reported")
     return 0
 
 
