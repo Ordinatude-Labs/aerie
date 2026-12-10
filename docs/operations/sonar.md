@@ -29,7 +29,8 @@ so the report is real line coverage and not a subset chosen to raise the number.
 
 The Python operator scripts under `scripts/` are outside line coverage
 (`sonar.coverage.exclusions=scripts/**`), and so are the hub CLI (`crates/hub/src/cli.rs`) and
-the desktop Slint wiring (`crates/desktop/src/lib.rs`). The scripts are checked by their own
+the desktop Slint wiring (`crates/desktop/src/lib.rs`), its hub/agent runtime start, and its
+integration tests. The scripts are checked by their own
 `--self-test` runs in `scripts/check.sh` and `scripts/sonar-to-issues.py --self-test`, the CLI by
 the smoke, drill, failover, and container scripts, and the desktop wiring by the desktop browser
 check, not by the unit suite. A coverage number for them would be zero and would fail every change
