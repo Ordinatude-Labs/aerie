@@ -587,41 +587,14 @@ pub async fn run(
             } else {
                 Some(*requested)
             };
-            let launch =
-                crate::container::launch(config, requested, cwd, argv, &job_id, *network_policy)?;
-            let (binary, _) = crate::container::runtime(config)?;
-            tracing::info!(
-                job_id = %job_id,
-                argv_len = argv.len(),
-                "the job will run in a container"
-            );
+            let (launch, binary) =
+                container_launch(config, requested, cwd, argv, &job_id, *network_policy)?;
             (launch, Some(binary))
         }
-        None => {
-            let limited = with_limits(&config.sandbox, argv);
-            let launch =
-                crate::egress::wrap_policy(*egress, *network_policy, *allowlist, &limited)?;
-            // Landlock sits inside the namespace and `setpriv` chain, so the
-            // ruleset covers the job and its children and nothing else. Without
-            // Landlock the vector is unchanged. A wrapper that cannot be built
-            // refuses the job, because the caller asked for a control that the
-            // agent cannot give.
-            let launch = if crate::sandbox::available() {
-                let (read, write) = crate::sandbox::job_paths(&config.allowed_roots);
-                crate::sandbox::landlock_launch(&read, &write, &launch)?
-            } else {
-                launch
-            };
-            // `setpriv` sits outside the namespace wrapper, so the flag covers
-            // the whole tree. A missing tool refuses the job rather than let it
-            // run with no control.
-            let launch = with_no_new_privs(
-                &config.sandbox,
-                crate::sandbox::setpriv_available(),
-                &launch,
-            )?;
-            (launch, None)
-        }
+        None => (
+            sandbox_launch(config, *egress, *network_policy, *allowlist, argv)?,
+            None,
+        ),
     };
     jobs::create_job(
         store.pool(),
@@ -661,55 +634,14 @@ pub async fn run(
     // The secrets are placed before the process exists: a stdin value becomes a pipe, and a
     // file value becomes a `0600` file whose path the child reads from the variable the
     // declaration names. Nothing of either reaches the argument vector or the environment.
-    let mut secret_files = SecretFiles::default();
-    let mut secret_descriptors = SecretDescriptors::default();
-    let mut stdin_secret: Option<String> = None;
-    let mut secret_env: Vec<(String, SecretSource)> = Vec::new();
-    for (declaration, value) in secrets.iter() {
-        match declaration.scope.as_str() {
-            "stdin" => {
-                if stdin_secret.is_some() {
-                    return Err(AerieError::Invalid(
-                        "a job may take one secret on standard input; a second needs a file"
-                            .to_owned(),
-                    ));
-                }
-                stdin_secret = Some(value.clone());
-            }
-            "file" => {
-                if !valid_env_name(&declaration.field) {
-                    return Err(AerieError::Invalid(format!(
-                        "the secret variable {:?} is not a name a process can read",
-                        declaration.field
-                    )));
-                }
-                let path = secret_files.write(data_dir, value)?;
-                secret_env.push((declaration.field.clone(), SecretSource::Path(path)));
-            }
-            "fd" => {
-                if !valid_env_name(&declaration.field) {
-                    return Err(AerieError::Invalid(format!(
-                        "the descriptor variable {:?} is not a name a process can read",
-                        declaration.field
-                    )));
-                }
-                let number = secret_descriptors.write(value)?;
-                secret_env.push((declaration.field.clone(), SecretSource::Number(number)));
-            }
-            other => {
-                return Err(AerieError::Invalid(format!(
-                    "{other:?} is not a scope this machine can inject"
-                )));
-            }
-        }
-    }
+    let mut prepared = prepare_secrets(data_dir, secrets)?;
 
     let started = Instant::now();
     let mut command = tokio::process::Command::new(&launch[0]);
     command
         .args(&launch[1..])
         .current_dir(cwd)
-        .stdin(if stdin_secret.is_some() {
+        .stdin(if prepared.stdin.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -727,7 +659,7 @@ pub async fn run(
         command.env("HOME", home);
     }
 
-    for (name, source) in &secret_env {
+    for (name, source) in &prepared.env {
         command.env(name, source.value());
     }
 
@@ -756,11 +688,11 @@ pub async fn run(
     let mut child = spawned.map_err(|e| AerieError::Storage(format!("spawn {}: {e}", argv[0])))?;
     // The child has a copy of every descriptor now, so this one lets go of its own: a value
     // that nobody can read any more is the point of the scope.
-    drop(secret_descriptors);
+    drop(prepared.descriptors);
     // The value goes down the pipe and the pipe is closed, so a child that reads to the end of
     // its input sees the value and then an end of file. It is never written to a file, never
     // put in the environment, and never printed.
-    if let Some(value) = stdin_secret
+    if let Some(value) = prepared.stdin.take()
         && let Some(mut pipe) = child.stdin.take()
     {
         tokio::spawn(async move {
@@ -838,68 +770,22 @@ pub async fn run(
         if matches!(stopped, Some(Stop::Cancel(Cancel::Unclassified))) {
             // `cancel_after` is the receiver the first race saw the cancel on, so the second race
             // waits for the next cancel and not for the one that froze the job.
-            let frozen_at = Instant::now();
-            let allowlist = *network_policy == aerie_policy::NetworkPolicy::Allowlist;
-            let report = freeze_before_kill(store, machine_id, &job_id, leader, |pgid| {
-                freeze_job_group(pgid, None, "unclassified", allowlist)
-            })
-            .await;
-            // The group stays stopped until the owner decides. The wait has
-            // no deadline: a hold that expired would put an unknown failure back
-            // on a timer, which the lane forbids.
-            if let Some(summary) = report {
-                match hold_frozen_job(store, data_dir, machine_id, &job_id, &summary).await {
-                    Some(crate::hold::Decision::Resume) => {
-                        // The group comes back and the readers, which never stopped, drain the rest
-                        // of the output. The time a job spends frozen is the owner's time and not
-                        // the job's, so the wall clock continues with the time that was left. The
-                        // egress revoke the freeze made is not undone — a job that resumes runs
-                        // with its network already removed, which is the conservative direction
-                        // and the one an operator can see.
-                        let held = frozen_at.elapsed();
-                        let remaining = timeout.saturating_sub(started.elapsed() - held);
-                        match resume_job_group(leader) {
-                            Ok(()) => {
-                                if let Err(error) = audit(
-                                    store,
-                                    machine_id,
-                                    "job.resumed",
-                                    &json!({"job_id": job_id}),
-                                )
-                                .await
-                                {
-                                    tracing::warn!(%error, job_id = %job_id, "audit row for job.resumed failed");
-                                }
-                                let (again, again_abandoned, _) = race(
-                                    &mut readers,
-                                    &mut child,
-                                    remaining,
-                                    cancel_after.take(),
-                                    CancelFrom::AfterFreeze,
-                                )
-                                .await?;
-                                stopped = again;
-                                streams_abandoned = again_abandoned;
-                            }
-                            Err(error) => {
-                                // A group that cannot be continued is a group to kill, and the
-                                // failure is recorded rather than swallowed.
-                                tracing::warn!(%error, job_id = %job_id, "the resume failed");
-                                if let Err(audit_error) = audit(
-                                    store,
-                                    machine_id,
-                                    "job.resume_failed",
-                                    &json!({"job_id": job_id, "reason": error.to_string()}),
-                                )
-                                .await
-                                {
-                                    tracing::warn!(%audit_error, job_id = %job_id, "audit row for job.resume_failed failed");
-                                }
-                            }
-                        }
-                    }
-                    Some(crate::hold::Decision::Kill) | None => {}
-                }
+            let request = StopRequest {
+                store,
+                data_dir,
+                machine_id,
+                job_id: &job_id,
+                leader,
+                timeout: *timeout,
+                started,
+                allowlist: *network_policy == aerie_policy::NetworkPolicy::Allowlist,
+            };
+            if let Some((again, again_abandoned)) =
+                hold_unclassified_stop(&request, &mut readers, &mut child, cancel_after.take())
+                    .await?
+            {
+                stopped = again;
+                streams_abandoned = again_abandoned;
             }
         }
         // A resumed job that ended by itself has no stop here, so this is the kill for a timeout, a
@@ -946,58 +832,72 @@ pub async fn run(
         Err(error) if reaped_elsewhere(&error) => None,
         Err(error) => return Err(AerieError::Storage(format!("wait: {error}"))),
     };
-    let finished = if cancelled {
-        JobStatus::Cancelled
-    } else if timed_out {
-        JobStatus::Failed
-    } else if status.is_some_and(|status| status.success()) {
-        JobStatus::Exited
-    } else {
-        JobStatus::Failed
-    };
+    // A job whose leader somebody else reaped has no status to report, so its exit
+    // code and signal are absent rather than invented. The status column still says
+    // what happened, because the timeout or the cancel decided it.
+    #[cfg(unix)]
+    let signal = status.and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status));
+    #[cfg(not(unix))]
+    let signal = None;
+    finish_run(End {
+        finish: Finish {
+            config,
+            store,
+            machine_id,
+            job_id: &job_id,
+        },
+        argv,
+        status,
+        signal,
+        cancelled,
+        timed_out,
+        streams_abandoned,
+        chunks: &chunks,
+        leader,
+        started,
+    })
+    .await
+}
+
+/// The parts of one job that the end-of-job reports share.
+struct Finish<'a> {
+    config: &'a AgentConfig,
+    store: &'a aerie_store::Store,
+    machine_id: &'a str,
+    job_id: &'a str,
+}
+
+/// One finished job, as its remaining reports and its result need it.
+struct End<'a> {
+    finish: Finish<'a>,
+    argv: &'a [String],
+    status: Option<std::process::ExitStatus>,
+    signal: Option<i32>,
+    cancelled: bool,
+    timed_out: bool,
+    streams_abandoned: bool,
+    chunks: &'a std::sync::atomic::AtomicU64,
+    leader: Option<u32>,
+    started: Instant,
+}
+
+/// Reports what a finished job left behind and returns its outcome.
+async fn finish_run(end: End<'_>) -> Result<RunOutcome> {
+    if end.streams_abandoned {
+        report_abandoned_output(&end.finish).await;
+    }
     // The leader exited, so the group can be checked for members that it left
     // behind. The leader's status stays the job's result: a successful command
     // that leaked a daemon still exited zero, so changing the status would lose
-    // the real result. The audit row below is the record of the leak.
-    if streams_abandoned {
-        tracing::warn!(
-            job_id = %job_id,
-            "the job left a process holding its output, so the stream was closed"
-        );
-        if let Err(error) = audit(
-            store,
-            machine_id,
-            "job.output_abandoned",
-            &json!({"job_id": job_id, "grace_ms": OUTPUT_GRACE.as_millis()}),
-        )
-        .await
-        {
-            tracing::warn!(%error, job_id = %job_id, "audit row for job.output_abandoned failed");
-        }
-    }
+    // the real result. The audit row is the record of the leak.
     #[cfg(unix)]
-    if let Some(pid) = leader {
+    if let Some(pid) = end.leader {
         crate::daemon::release(pid);
     }
-    let survivors = kill_orphans(leader);
+    let survivors = kill_orphans(end.leader);
     if survivors > 0 {
-        tracing::warn!(
-            job_id = %job_id,
-            survivors = survivors,
-            "job left processes in its group; killed them"
-        );
-        if let Err(error) = audit(
-            store,
-            machine_id,
-            "job.orphans_killed",
-            &json!({"job_id": job_id, "survivors": survivors}),
-        )
-        .await
-        {
-            tracing::warn!(%error, job_id = %job_id, "audit row for job.orphans_killed failed");
-        }
+        report_orphans(&end.finish, survivors).await;
     }
-
     // A process that called `setsid` left the group that the kill above reaches.
     // The subreaper put it back in this process's hands, so it is found here, and
     // it is reported the same way a survivor is.
@@ -1011,40 +911,103 @@ pub async fn run(
     // not the job that made it has finished, which is why the kill is right and the attribution was
     // not.
     #[cfg(unix)]
-    {
-        let daemons = crate::daemon::kill(&crate::daemon::daemons());
-        if !daemons.is_empty() {
-            tracing::warn!(
-                job_id = %job_id,
-                daemons = daemons.len(),
-                "job left daemons outside its process group; killed them"
-            );
-            if let Err(error) = audit(
-                store,
-                machine_id,
-                "job.daemons_killed",
-                &json!({"daemons": daemons.len()}),
-            )
-            .await
-            {
-                tracing::warn!(%error, job_id = %job_id, "audit row for job.daemons_killed failed");
-            }
-        }
-    }
+    report_daemons(&end.finish).await;
 
-    // A job whose leader somebody else reaped has no status to report, so its exit
-    // code and signal are absent rather than invented. The status column still says
-    // what happened, because the timeout or the cancel decided it.
+    record_status(&end).await?;
+
+    // A job that changed a protected file is the case the baseline exists for.
+    // The check runs after the job, so the revert lands before the caller reads
+    // the result, and one audit row per file records what was put back.
     #[cfg(unix)]
-    let signal = status.and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status));
-    #[cfg(not(unix))]
-    let signal = None;
+    settle_persistence(&end.finish).await;
+
+    Ok(RunOutcome {
+        exit_code: end.status.and_then(|status| status.code()),
+        signal: end.signal,
+        timed_out: end.timed_out,
+        cancelled: end.cancelled,
+        chunks: end.chunks.load(std::sync::atomic::Ordering::Relaxed),
+        duration_ms: u64::try_from(end.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+/// Records a job whose process left the pipes open after it exited.
+async fn report_abandoned_output(finish: &Finish<'_>) {
+    let job_id = finish.job_id;
+    tracing::warn!(
+        job_id = %job_id,
+        "the job left a process holding its output, so the stream was closed"
+    );
+    if let Err(error) = audit(
+        finish.store,
+        finish.machine_id,
+        "job.output_abandoned",
+        &json!({"job_id": job_id, "grace_ms": OUTPUT_GRACE.as_millis()}),
+    )
+    .await
+    {
+        tracing::warn!(%error, job_id = %job_id, "audit row for job.output_abandoned failed");
+    }
+}
+
+/// Records the processes a job left in its own group.
+async fn report_orphans(finish: &Finish<'_>, survivors: usize) {
+    let job_id = finish.job_id;
+    tracing::warn!(
+        job_id = %job_id,
+        survivors = survivors,
+        "job left processes in its group; killed them"
+    );
+    if let Err(error) = audit(
+        finish.store,
+        finish.machine_id,
+        "job.orphans_killed",
+        &json!({"job_id": job_id, "survivors": survivors}),
+    )
+    .await
+    {
+        tracing::warn!(%error, job_id = %job_id, "audit row for job.orphans_killed failed");
+    }
+}
+
+/// Sweeps the daemons a job left outside its group and records how many.
+#[cfg(unix)]
+async fn report_daemons(finish: &Finish<'_>) {
+    let job_id = finish.job_id;
+    let daemons = crate::daemon::kill(&crate::daemon::daemons());
+    if daemons.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        job_id = %job_id,
+        daemons = daemons.len(),
+        "job left daemons outside its process group; killed them"
+    );
+    if let Err(error) = audit(
+        finish.store,
+        finish.machine_id,
+        "job.daemons_killed",
+        &json!({"daemons": daemons.len()}),
+    )
+    .await
+    {
+        tracing::warn!(%error, job_id = %job_id, "audit row for job.daemons_killed failed");
+    }
+}
+
+/// Writes the job's final status and says what it ran with when it failed.
+async fn record_status(end: &End<'_>) -> Result<()> {
+    let finish = &end.finish;
+    let job_id = finish.job_id;
+    let status = end.status;
+    let success = status.is_some_and(|status| status.success());
+    let finished = finished_status(end.cancelled, end.timed_out, success);
     jobs::finish_job(
-        store.pool(),
-        &job_id,
+        finish.store.pool(),
+        job_id,
         finished,
         status.and_then(|status| status.code()),
-        signal,
+        end.signal,
     )
     .await?;
 
@@ -1052,33 +1015,25 @@ pub async fn run(
     // exit code alone does not say whether the program was missing, a library
     // was missing, or the command refused. The environment the job ran with is
     // part of that answer, and this log line is the only place it survives.
-    if !status.is_some_and(|status| status.success()) && !cancelled && !timed_out {
+    if !success && !end.cancelled && !end.timed_out {
         tracing::warn!(
             job_id = %job_id,
-            program = %argv.first().map_or("", String::as_str),
+            program = %end.argv.first().map_or("", String::as_str),
             exit_code = status.and_then(|status| status.code()),
-            signal,
+            signal = end.signal,
             path = %std::env::var("PATH").unwrap_or_default(),
-            output_bytes = chunks.load(std::sync::atomic::Ordering::Relaxed),
+            output_bytes = end.chunks.load(std::sync::atomic::Ordering::Relaxed),
             "the job ended with a non-zero exit and this is what it ran with"
         );
     }
 
-    let outcome_status = if cancelled {
-        "cancelled"
-    } else if timed_out {
-        "timeout"
-    } else if status.is_some_and(|status| status.success()) {
-        "exited"
-    } else {
-        "failed"
-    };
+    let outcome_status = outcome_status(end.cancelled, end.timed_out, success);
     // The work is already done, so a failed audit write must not replace the
     // job's own outcome: warn and keep it. Pretending the job failed would lose
     // a result that the caller can still use.
     if let Err(error) = audit(
-        store,
-        machine_id,
+        finish.store,
+        finish.machine_id,
         "job.finished",
         &json!({
             "job_id": job_id,
@@ -1090,38 +1045,275 @@ pub async fn run(
     {
         tracing::warn!(%error, job_id = %job_id, "audit row for job.finished failed");
     }
+    Ok(())
+}
 
-    // A job that changed a protected file is the case the baseline exists for.
-    // The check runs after the job, so the revert lands before the caller reads
-    // the result, and one audit row per file records what was put back.
-    #[cfg(unix)]
-    if let Some(data_dir) = config.data_dir.as_deref()
-        && !config.persist.paths.is_empty()
-    {
-        match crate::persist_approval::settle(config, machine_id, data_dir) {
-            Ok(settled) => {
-                for (action, detail) in crate::persist_approval::audit_rows(&settled) {
-                    if let Err(error) = audit(store, machine_id, action, &detail).await {
-                        tracing::warn!(%error, action, "the persistence audit row failed");
-                    }
+/// The stored status of a job whose process has ended.
+fn finished_status(cancelled: bool, timed_out: bool, success: bool) -> JobStatus {
+    if cancelled {
+        JobStatus::Cancelled
+    } else if timed_out {
+        JobStatus::Failed
+    } else if success {
+        JobStatus::Exited
+    } else {
+        JobStatus::Failed
+    }
+}
+
+/// The name of a job's outcome for the audit row.
+fn outcome_status(cancelled: bool, timed_out: bool, success: bool) -> &'static str {
+    if cancelled {
+        "cancelled"
+    } else if timed_out {
+        "timeout"
+    } else if success {
+        "exited"
+    } else {
+        "failed"
+    }
+}
+
+/// Settles the persistence guard for a job that changed a protected file.
+#[cfg(unix)]
+async fn settle_persistence(finish: &Finish<'_>) {
+    let Some(data_dir) = finish.config.data_dir.as_deref() else {
+        return;
+    };
+    if finish.config.persist.paths.is_empty() {
+        return;
+    }
+    match crate::persist_approval::settle(finish.config, finish.machine_id, data_dir) {
+        Ok(settled) => {
+            for (action, detail) in crate::persist_approval::audit_rows(&settled) {
+                if let Err(error) = audit(finish.store, finish.machine_id, action, &detail).await {
+                    tracing::warn!(%error, action, "the persistence audit row failed");
                 }
             }
-            Err(error) => {
-                // A baseline that cannot be checked is not a reason to lose the
-                // job's result, and it is not silent either.
-                tracing::error!(%error, "the persistence check failed");
+        }
+        Err(error) => {
+            // A baseline that cannot be checked is not a reason to lose the
+            // job's result, and it is not silent either.
+            tracing::error!(%error, "the persistence check failed");
+        }
+    }
+}
+
+/// Builds the launch vector for a job that runs in a container.
+///
+/// The container is the boundary, so the sandbox wrappers are not added.
+fn container_launch(
+    config: &AgentConfig,
+    requested: Option<&str>,
+    cwd: &str,
+    argv: &[String],
+    job_id: &str,
+    network: aerie_policy::NetworkPolicy,
+) -> Result<(Vec<String>, &'static str)> {
+    let launch = crate::container::launch(config, requested, cwd, argv, job_id, network)?;
+    let (binary, _) = crate::container::runtime(config)?;
+    tracing::info!(
+        job_id = %job_id,
+        argv_len = argv.len(),
+        "the job will run in a container"
+    );
+    Ok((launch, binary))
+}
+
+/// Builds the launch vector for a job that runs as a local process.
+///
+/// The limit script and the egress wrapper are added after the decision, so a job can never
+/// hide behind `sh` or `unshare`. Landlock sits inside the namespace and `setpriv` chain, so
+/// the ruleset covers the job and its children and nothing else. `setpriv` sits outside the
+/// namespace wrapper, so the flag covers the whole tree. A wrapper that cannot be built
+/// refuses the job, because the caller asked for a control that the agent cannot give.
+fn sandbox_launch(
+    config: &AgentConfig,
+    egress: crate::egress::EgressMode,
+    network_policy: aerie_policy::NetworkPolicy,
+    allowlist: Option<&crate::nft::Allowlist>,
+    argv: &[String],
+) -> Result<Vec<String>> {
+    let limited = with_limits(&config.sandbox, argv);
+    let launch = crate::egress::wrap_policy(egress, network_policy, allowlist, &limited)?;
+    let launch = if crate::sandbox::available() {
+        let (read, write) = crate::sandbox::job_paths(&config.allowed_roots);
+        crate::sandbox::landlock_launch(&read, &write, &launch)?
+    } else {
+        launch
+    };
+    with_no_new_privs(
+        &config.sandbox,
+        crate::sandbox::setpriv_available(),
+        &launch,
+    )
+}
+
+/// The secrets a job may inject, placed before the process exists.
+#[derive(Default)]
+struct PreparedSecrets {
+    /// The `0600` files, which live until the job ends.
+    files: SecretFiles,
+    /// The descriptors the child inherits, closed once it exists.
+    descriptors: SecretDescriptors,
+    /// The one value that goes down standard input.
+    stdin: Option<String>,
+    /// The variables that tell the child where to read a value.
+    env: Vec<(String, SecretSource)>,
+}
+
+/// Places every secret a job may inject, in the order the owner declared them.
+///
+/// A stdin value becomes a pipe, and a file value becomes a `0600` file whose path the child
+/// reads from the variable the declaration names. Nothing of either reaches the argument
+/// vector or the environment.
+fn prepare_secrets(
+    data_dir: &std::path::Path,
+    secrets: &[(aerie_protocol::messages::JobSecret, String)],
+) -> Result<PreparedSecrets> {
+    let mut prepared = PreparedSecrets::default();
+    for (declaration, value) in secrets {
+        match declaration.scope.as_str() {
+            "stdin" => {
+                if prepared.stdin.is_some() {
+                    return Err(AerieError::Invalid(
+                        "a job may take one secret on standard input; a second needs a file"
+                            .to_owned(),
+                    ));
+                }
+                prepared.stdin = Some(value.clone());
+            }
+            "file" => {
+                if !valid_env_name(&declaration.field) {
+                    return Err(AerieError::Invalid(format!(
+                        "the secret variable {:?} is not a name a process can read",
+                        declaration.field
+                    )));
+                }
+                let path = prepared.files.write(data_dir, value)?;
+                prepared
+                    .env
+                    .push((declaration.field.clone(), SecretSource::Path(path)));
+            }
+            "fd" => {
+                if !valid_env_name(&declaration.field) {
+                    return Err(AerieError::Invalid(format!(
+                        "the descriptor variable {:?} is not a name a process can read",
+                        declaration.field
+                    )));
+                }
+                let number = prepared.descriptors.write(value)?;
+                prepared
+                    .env
+                    .push((declaration.field.clone(), SecretSource::Number(number)));
+            }
+            other => {
+                return Err(AerieError::Invalid(format!(
+                    "{other:?} is not a scope this machine can inject"
+                )));
             }
         }
     }
+    Ok(prepared)
+}
 
-    Ok(RunOutcome {
-        exit_code: status.and_then(|status| status.code()),
-        signal,
-        timed_out,
-        cancelled,
-        chunks: chunks.load(std::sync::atomic::Ordering::Relaxed),
-        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    })
+/// What one stopped job needs to be frozen, held, and resumed.
+struct StopRequest<'a> {
+    store: &'a aerie_store::Store,
+    data_dir: &'a std::path::Path,
+    machine_id: &'a str,
+    job_id: &'a str,
+    leader: Option<u32>,
+    timeout: Duration,
+    started: Instant,
+    allowlist: bool,
+}
+
+/// Freezes an unclassified job, holds it for the owner, and resumes it when the owner says so.
+///
+/// Returns the stop and the abandoned-stream flag of the second race when the job resumed, and
+/// `None` when it stays stopped for the kill. The group stays stopped until the owner decides:
+/// the wait has no deadline, because a hold that expired would put an unknown failure back on a
+/// timer, which the lane forbids.
+#[cfg(unix)]
+async fn hold_unclassified_stop(
+    request: &StopRequest<'_>,
+    readers: &mut tokio::task::JoinHandle<Result<()>>,
+    child: &mut tokio::process::Child,
+    cancel_after: Option<tokio::sync::watch::Receiver<Option<Cancel>>>,
+) -> Result<Option<(Option<Stop>, bool)>> {
+    let frozen_at = Instant::now();
+    let report = freeze_before_kill(
+        request.store,
+        request.machine_id,
+        request.job_id,
+        request.leader,
+        |pgid| freeze_job_group(pgid, None, "unclassified", request.allowlist),
+    )
+    .await;
+    let Some(summary) = report else {
+        return Ok(None);
+    };
+    let decision = hold_frozen_job(
+        request.store,
+        request.data_dir,
+        request.machine_id,
+        request.job_id,
+        &summary,
+    )
+    .await;
+    if !matches!(decision, Some(crate::hold::Decision::Resume)) {
+        return Ok(None);
+    }
+    // The group comes back and the readers, which never stopped, drain the rest
+    // of the output. The time a job spends frozen is the owner's time and not
+    // the job's, so the wall clock continues with the time that was left. The
+    // egress revoke the freeze made is not undone — a job that resumes runs
+    // with its network already removed, which is the conservative direction
+    // and the one an operator can see.
+    let held = frozen_at.elapsed();
+    let remaining = request
+        .timeout
+        .saturating_sub(request.started.elapsed() - held);
+    match resume_job_group(request.leader) {
+        Ok(()) => {
+            if let Err(error) = audit(
+                request.store,
+                request.machine_id,
+                "job.resumed",
+                &json!({"job_id": request.job_id}),
+            )
+            .await
+            {
+                tracing::warn!(%error, job_id = %request.job_id, "audit row for job.resumed failed");
+            }
+            let (again, again_abandoned, _) = race(
+                readers,
+                child,
+                remaining,
+                cancel_after,
+                CancelFrom::AfterFreeze,
+            )
+            .await?;
+            Ok(Some((again, again_abandoned)))
+        }
+        Err(error) => {
+            // A group that cannot be continued is a group to kill, and the
+            // failure is recorded rather than swallowed.
+            tracing::warn!(%error, job_id = %request.job_id, "the resume failed");
+            if let Err(audit_error) = audit(
+                request.store,
+                request.machine_id,
+                "job.resume_failed",
+                &json!({"job_id": request.job_id, "reason": error.to_string()}),
+            )
+            .await
+            {
+                tracing::warn!(%audit_error, job_id = %request.job_id, "audit row for job.resume_failed failed");
+            }
+            Ok(None)
+        }
+    }
 }
 
 /// Appends one audit row for a job.
