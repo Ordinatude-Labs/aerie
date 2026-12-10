@@ -583,6 +583,71 @@ fn pipe_stdin(child: &mut tokio::process::Child, value: Option<String>) {
     }
 }
 
+/// Checks the policy, the artefacts, and the machine before any row claims the job started.
+#[allow(clippy::too_many_arguments)]
+async fn preflight(
+    config: &AgentConfig,
+    bundle: &PolicyBundle,
+    capabilities: &aerie_policy::CapabilitySet,
+    store: &aerie_store::Store,
+    machine_id: &str,
+    argv: &[String],
+    grant: Option<&aerie_policy::grant::ApprovalGrant>,
+    job_id: &str,
+) -> Result<RiskClass> {
+    let (decision, risk) = authorise(config, machine_id, bundle, capabilities, argv, grant)?;
+    if !decision.is_allowed() {
+        tracing::warn!(reason = decision.reason(), "job refused by policy");
+        // No started row is written, so a reader can tell a job that never ran
+        // from a job that stopped.
+        audit(
+            store,
+            machine_id,
+            "job.refused",
+            &json!({"job_id": job_id, "reason": decision.reason()}),
+        )
+        .await?;
+        return Err(AerieError::PolicyDenied(decision.reason().to_owned()));
+    }
+    // The hub checked a verified artefact at queue time. A file can change
+    // between that check and this run, so check the same files again.
+    if risk == RiskClass::R3 {
+        aerie_store::artefacts::check_all(store.pool(), argv).await?;
+    }
+    jobs::ensure_local_machine(store.pool(), machine_id).await?;
+    Ok(risk)
+}
+
+/// Chooses the container boundary or the process sandbox for this job.
+#[allow(clippy::too_many_arguments)]
+fn select_launch(
+    config: &AgentConfig,
+    container: Option<&str>,
+    cwd: &str,
+    argv: &[String],
+    job_id: &str,
+    network_policy: aerie_policy::NetworkPolicy,
+    egress: crate::egress::EgressMode,
+    allowlist: Option<&crate::nft::Allowlist>,
+) -> Result<(Vec<String>, Option<&'static str>)> {
+    match container {
+        Some(requested) => {
+            let requested = if requested.is_empty() {
+                None
+            } else {
+                Some(requested)
+            };
+            let (launch, binary) =
+                container_launch(config, requested, cwd, argv, job_id, network_policy)?;
+            Ok((launch, Some(binary)))
+        }
+        None => Ok((
+            sandbox_launch(config, egress, network_policy, allowlist, argv)?,
+            None,
+        )),
+    }
+}
+
 /// Runs a job and records it.
 ///
 /// # Errors
@@ -617,44 +682,29 @@ pub async fn run(
     let job_id = job_id
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let (decision, risk) = authorise(config, machine_id, bundle, capabilities, argv, *grant)?;
-    if !decision.is_allowed() {
-        tracing::warn!(reason = decision.reason(), "job refused by policy");
-        // No started row is written, so a reader can tell a job that never ran
-        // from a job that stopped.
-        audit(
-            store,
-            machine_id,
-            "job.refused",
-            &json!({"job_id": job_id, "reason": decision.reason()}),
-        )
-        .await?;
-        return Err(AerieError::PolicyDenied(decision.reason().to_owned()));
-    }
-
-    // The hub checked a verified artefact at queue time. A file can change
-    // between that check and this run, so check the same files again.
-    if risk == RiskClass::R3 {
-        aerie_store::artefacts::check_all(store.pool(), argv).await?;
-    }
-
-    jobs::ensure_local_machine(store.pool(), machine_id).await?;
+    let risk = preflight(
+        config,
+        bundle,
+        capabilities,
+        store,
+        machine_id,
+        argv,
+        *grant,
+        &job_id,
+    )
+    .await?;
 
     // A remote job names its directory and the guard has already approved it.
     // A local run has no directory to honour, so the first allowed root is the
     // default, and an agent with no root runs where the service started.
-    let owned;
-    let cwd: &str = match spec_cwd {
-        Some(cwd) => cwd,
-        None => {
-            owned = config
-                .allowed_roots
-                .first()
-                .cloned()
-                .unwrap_or_else(|| ".".to_owned());
-            &owned
-        }
-    };
+    let owned_cwd = spec_cwd.map(str::to_owned).unwrap_or_else(|| {
+        config
+            .allowed_roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| ".".to_owned())
+    });
+    let cwd = owned_cwd.as_str();
 
     // The classifier saw `argv`. The limit script and the egress wrapper are
     // added after the decision, so a job can never hide behind `sh` or
@@ -665,22 +715,16 @@ pub async fn run(
     // arbitrary image. The container's own flags carry the same controls, and the
     // image is checked against this agent's allowlist before anything starts —
     // here, before a job row says the work began.
-    let (launch, container_binary) = match container {
-        Some(requested) => {
-            let requested = if requested.is_empty() {
-                None
-            } else {
-                Some(*requested)
-            };
-            let (launch, binary) =
-                container_launch(config, requested, cwd, argv, &job_id, *network_policy)?;
-            (launch, Some(binary))
-        }
-        None => (
-            sandbox_launch(config, *egress, *network_policy, *allowlist, argv)?,
-            None,
-        ),
-    };
+    let (launch, container_binary) = select_launch(
+        config,
+        *container,
+        cwd,
+        argv,
+        &job_id,
+        *network_policy,
+        *egress,
+        *allowlist,
+    )?;
     jobs::create_job(
         store.pool(),
         &jobs::NewJob {
