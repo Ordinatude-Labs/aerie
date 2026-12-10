@@ -633,10 +633,7 @@ mod tests {
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
         let mut seen: Vec<String> = Vec::new();
-        if let Some(delay) = script.greeting_delay {
-            tokio::time::sleep(delay).await;
-        }
-        if write.write_all(script.greeting.as_bytes()).await.is_err() {
+        if !greet(&mut write, &script).await {
             return seen;
         }
         if script.silent_after_greeting {
@@ -647,31 +644,53 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(5)).await;
             return seen;
         }
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                break;
-            }
-            let command = line.trim_end_matches(['\r', '\n']).to_owned();
+        while let Some(command) = read_command(&mut reader).await {
             seen.push(command.clone());
-            let reply = reply_for(&command, &script);
-            if !reply.is_empty() && write.write_all(reply.as_bytes()).await.is_err() {
-                break;
-            }
-            if command == "DATA"
-                && reply.starts_with("354")
-                && !relay_body(&mut reader, &mut write, &script, &mut seen).await
-            {
-                return seen;
-            }
-            if command.starts_with("RCPT TO:") && !reply.starts_with("25") {
-                break;
-            }
-            if command == "QUIT" {
+            if !answer(&mut reader, &mut write, &script, &command, &mut seen).await {
                 break;
             }
         }
         seen
+    }
+
+    /// Sends the greeting, after any scripted delay. False when the write failed.
+    async fn greet(write: &mut tokio::net::tcp::OwnedWriteHalf, script: &Script) -> bool {
+        if let Some(delay) = script.greeting_delay {
+            tokio::time::sleep(delay).await;
+        }
+        write.write_all(script.greeting.as_bytes()).await.is_ok()
+    }
+
+    /// Reads one command line, without its terminator. None at end of stream.
+    async fn read_command(
+        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    ) -> Option<String> {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return None;
+        }
+        Some(line.trim_end_matches(['\r', '\n']).to_owned())
+    }
+
+    /// Answers one command. False ends the dialogue.
+    async fn answer(
+        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+        write: &mut tokio::net::tcp::OwnedWriteHalf,
+        script: &Script,
+        command: &str,
+        seen: &mut Vec<String>,
+    ) -> bool {
+        let reply = reply_for(command, script);
+        if !reply.is_empty() && write.write_all(reply.as_bytes()).await.is_err() {
+            return false;
+        }
+        if command == "DATA" && reply.starts_with("354") {
+            return relay_body(reader, write, script, seen).await;
+        }
+        if command.starts_with("RCPT TO:") && !reply.starts_with("25") {
+            return false;
+        }
+        command != "QUIT"
     }
 
     /// Returns the canned answer that one command receives.
