@@ -21,12 +21,13 @@
 //! signature is checked by `crates/hub/src/connector_adapters.rs`, because the Ed25519 verifier is a
 //! hub dependency; a store that could verify would be a second place that decides trust.
 //!
-//! # Only the REST adapter is expressible
+//! # The transport set, and what a manifest can describe
 //!
-//! [`Transport`] is the closed set this build can send. It has one value, `rest`, and an unknown
-//! value is refused. Email (SMTP/IMAP), a SIEM (usually syslog), and SQL (a database wire protocol)
-//! are not HTTP request/response adapters and this document cannot describe them; they remain named
-//! not-built presets, and no wire protocol is invented here.
+//! [`Transport`] names the protocols this build sends: `rest`, `smtp`, `imap`, `syslog`, and `sql`.
+//! A **signed adapter manifest** describes data over the REST connector only. Email, a SIEM, and SQL
+//! are configured as built-in connector kinds, because their target, credential, and protocol rules
+//! are not a host, a path prefix, and an HTTP operation. A manifest that names one of them is a parse
+//! refusal rather than a document that pretends the protocol is HTTP (ADR 0064).
 
 use aerie_core::canonical::canonical_sha256_hex;
 use aerie_core::{AerieError, Result, now_unix};
@@ -36,14 +37,24 @@ use sqlx::{AnyPool, Row};
 
 use crate::connectors::{ConnectorOperation, ScopeKind};
 
-/// The transport an adapter manifest can describe.
+/// The transport a connector sends with.
 ///
-/// One value, on purpose: the only outbound adapter this build sends is the generic REST connector.
+/// A signed **adapter manifest** can describe only [`Transport::Rest`]. The other values are
+/// built-in connector kinds with their own target and credential rules (ADR 0064). Every one goes
+/// through the same store gate, deny list, credential reference, write queue, and request row.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
     /// HTTPS/REST through [`crate::connectors`] and `crates/hub/src/http.rs`.
     Rest,
+    /// SMTP submission for outbound mail.
+    Smtp,
+    /// IMAP for inbound mail.
+    Imap,
+    /// Syslog for one security event.
+    Syslog,
+    /// One parameterised read query over `sqlx`, against a configured database.
+    Sql,
 }
 
 impl Transport {
@@ -52,6 +63,10 @@ impl Transport {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Rest => "rest",
+            Self::Smtp => "smtp",
+            Self::Imap => "imap",
+            Self::Syslog => "syslog",
+            Self::Sql => "sql",
         }
     }
 }
@@ -229,6 +244,7 @@ impl Adapter {
         self.check_fields()?;
         self.check_identity()?;
         self.check_version()?;
+        self.check_transport()?;
         ScopeKind::parse(&self.scope_kind)?;
         self.check_host()?;
         self.check_prefixes()?;
@@ -268,6 +284,23 @@ impl Adapter {
             ));
         }
         Ok(())
+    }
+
+    /// Checks that the manifest names the one transport a manifest can describe.
+    ///
+    /// Email, syslog, and SQL are connector kinds with their own target rules, not an HTTP host,
+    /// path prefix, and operation. A manifest that named one would describe a protocol it cannot
+    /// carry, so it is refused before any row is written.
+    fn check_transport(&self) -> Result<()> {
+        if self.transport == Transport::Rest {
+            return Ok(());
+        }
+        Err(AerieError::Invalid(format!(
+            "a signed adapter manifest describes the rest transport, and this document names {}; \
+             email, a SIEM, and SQL are built-in connector kinds with their own target and \
+             credential rules (ADR 0064)",
+            self.transport.as_str()
+        )))
     }
 
     /// Checks that the adapter id is a lowercase slug.

@@ -75,10 +75,42 @@ The built-in presets are:
 | `linear` | `api.linear.app` | project | read, query, create, update, delete, all GraphQL `POST` to `/graphql` |
 | `servicenow` | `your-instance.service-now.com` | system | read, query, create, update (`PATCH`), delete |
 | `zendesk` | `your-subdomain.zendesk.com` | queue | read, query, create, update (`PUT`), delete |
+| `freescout` | `your-freescout.example.com` | queue | read, query, create, reply, update (`PUT`), delete |
 
-FreeScout, email, SIEM, and a read-only SQL connector are **not** built-in presets. FreeScout has an
-HTTP API but is not one of the six adapters this build names; email is SMTP/IMAP, a SIEM is usually
-syslog, and SQL needs a database wire protocol rather than the HTTP connector.
+Email, a SIEM, and read-only SQL are **not** HTTP presets. They are separate transport kinds with
+their own targets and credential rules: `smtp`, `imap`, `syslog`, and `sql` (ADR 0064). They are
+added with `connector add --kind`, and they keep the same scope, deny list, credential reference,
+queue, and request log as a REST connector.
+
+```console
+aerie-hub connector add helpdesk --preset freescout --scope-id support \
+  --credential secret://ci/freescout/read --write-credential secret://ci/freescout/write
+
+# One row to send mail, one to read it: a row has one host and one port.
+aerie-hub connector add mail-out --kind smtp --host smtp.example.com --port 587 \
+  --scope-kind system --scope-id mail --login alerts@example.com \
+  --write-credential secret://ci/mail/password
+aerie-hub connector add mail-in --kind imap --host imap.example.com --port 993 \
+  --scope-kind system --scope-id mail --login alerts@example.com \
+  --credential secret://ci/mail/password
+
+aerie-hub connector add siem --kind syslog --host siem.example.com --port 514 \
+  --scope-kind system --scope-id security --write-credential ""
+aerie-hub connector add tickets --kind sql --host reporting --port 5432 \
+  --scope-kind system --scope-id reporting --statement \
+  'SELECT id, state FROM tickets WHERE state = $1' --credential secret://ci/reporting/dsn
+```
+
+A SQL connector is read-only. The statement is checked when the row is written and again before it
+runs, it is one `SELECT` or `WITH` statement, the connection string comes from the secret reference
+and is never a column, and the read is bounded to 1,000 rows and 15 seconds. A write statement is
+refused by construction. A SQL connector names a logical host; the real target is inside the
+operator's connection string, which a bot cannot change.
+
+A connector has one host and one port, so email is two rows: `smtp` sends and `imap` reads. Both
+use TLS with the public roots for a remote host, and a plaintext remote target is refused. A syslog
+event is one RFC 5424 UDP datagram and is refused above 8 KiB. None of these transports retries a
+write.
 
 ## Signed adapter manifests
 
@@ -103,19 +135,19 @@ document, a signature by an unknown key, a bad signature, and an edit after sign
 before any row is written. `--sha256` optionally pins the canonical content hash.
 
 The document has no field for a capability, a credential, a bot, a risk class, or a policy override,
-and unknown fields are a parse error. `connector_adapters::Transport` has one value, `rest`. The
-operator still chooses the scope id, the credential references, the rate limit, and whether a delete
-or a private address is allowed. Installing one assigns no bot, and every call still goes through
-the connector's scope, the hub-wide deny list, the credential resolver, the write queue, and the tool
+and unknown fields are a parse error. `connector_adapters::Transport` names `rest`, `smtp`, `imap`,
+`syslog`, and `sql`, but a signed manifest can describe **only** `rest` (ADR 0064): it has a host, a
+path prefix, and HTTP operations, and it has no field for a connection string or a mailbox login. A
+manifest that names another transport is a parse refusal before any row is written. The operator
+still chooses the scope id, the credential references, the rate limit, and whether a delete or a
+private address is allowed. Installing one assigns no bot, and every call still goes through the
+connector's scope, the hub-wide deny list, the credential resolver, the write queue, and the tool
 gate. `connector remove-adapter` refuses when the connector has request rows, because that log is
 evidence; disable the connector instead.
 
-FreeScout is an HTTP API and could be described by such a manifest. Email, a SIEM, and SQL cannot:
-their transports are SMTP/IMAP, syslog, and a database wire protocol, none of which this document
-can express, and no wire protocol is invented for them. `Transport` therefore has one value, `rest`,
-and a manifest naming `smtp`, `imap`, `syslog`, or `postgres` is a parse refusal before any row is
-written. The same limit applies to the built-in presets: email, SIEM, and read-only SQL are **not
-built**, not stubbed.
+FreeScout is an HTTP API and is a built-in preset. Email, a SIEM, and read-only SQL are built as
+separate transport kinds, not as manifests or presets: SMTP/IMAP, syslog, and a database wire
+protocol are not an HTTP request template.
 
 ## The specification, bullet by bullet
 
@@ -133,7 +165,7 @@ with what is in this build, or with an honest sentence saying it is not.
 | A publish, merge, close, delete, send, or policy change requires a human approval bound to the exact action — the same gate as a host command. | **Built for every write, and a delete is narrower still.** `connector_write` is R2 in `aerie_policy::tools::risk_of`; it goes through `Gate` with an action of `{connector, operation, op, method, path, body-hash}`, so a grant for one publish does not authorise the next. A delete additionally needs `allow_delete` on the connector, which is off by default and refused with a sentence. There is no connector setting that replaces the card. |
 | The integrator retries only idempotent reads. Writes are never retried blindly. | **Built.** `Op::retryable` is true for read and query only; the transport tries a read twice and a create, update, or delete once, and the row records `idempotent`. A failed write is `failed` with its reason and is not re-sent. |
 | Every external write stores the request, the response, the status, and the request id. | **Built.** `connector_requests` holds the redacted request text, the response body, the HTTP status, and the row's own `id` — which is the request id the tool reports and the id a line in `requests.md` carries. The credential's **reference** replaces the header value in the log, never the value. |
-| No adapter is hardcoded; a deployment that does no software development uses a different connector or none. | **True of the code: one REST connector, six data-only presets, and signed HTTP manifests.** `kind` is a column and `rest` is the only value this build writes. GitHub, Azure DevOps, Jira, Linear, ServiceNow, and Zendesk are `PRESETS` — host, prefixes, scope kind, and operation templates — and adding one writes a normal connector row. A third party can install a **signed adapter manifest** (migration `0160`) that becomes the same kind of row; it cannot name a capability, a credential, an assignment, or a policy, and every call is still gated. There is no vendor SDK or vendor-specific request builder. A deployment with no software development adds no connector and no tool is offered. **Not built:** email, SIEM, read-only SQL, and a FreeScout preset; the guide says so rather than implying them. |
+| No adapter is hardcoded; a deployment that does no software development uses a different connector or none. | **True of the code: five transport kinds, seven data-only presets, and signed HTTP manifests.** `kind` is one of `rest`, `sql`, `smtp`, `imap`, or `syslog`. GitHub, Azure DevOps, Jira, Linear, ServiceNow, Zendesk, and FreeScout are `PRESETS` — host, prefixes, scope kind, and operation templates — and adding one writes a normal connector row. Email, SIEM, and read-only SQL are separate kinds, not presets. A third party can install a **signed adapter manifest** (migration `0160`) that becomes the same kind of REST row; it cannot name a non-REST transport, a capability, a credential, an assignment, or a policy, and every call is still gated. There is no vendor SDK or vendor-specific request builder. A deployment with no software development adds no connector and no tool is offered. |
 
 ## The four decisions, and why
 
@@ -171,9 +203,11 @@ scope is what narrows it.
 - Richer vendor behaviour above the HTTP API: pagination, rate-limit backoff per vendor, webhook
   registration, and field mapping. The built-in presets declare the calls; they do not add a vendor
   SDK or a vendor-specific response model.
-- FreeScout, email, SIEM, and a read-only SQL connector as **built-in presets**. FreeScout speaks
-  HTTP and can be installed as a signed adapter manifest; email and SIEM are not HTTP
-  request/response APIs, and SQL needs its own wire protocol. No transport for them is invented.
+- An SMTP **receive** path and an IMAP **delete**. Email sends through SMTP and reads through IMAP;
+  neither path stores a message, and an IMAP read never deletes one.
+- A SQL write, a second SQL statement, and a connection string from a row. The statement is one
+  read query from the operator, the connection string is a resolved secret, and the read is bounded.
+- A syslog read and a syslog TLS stream. A SIEM transport is one UDP datagram per event.
 - Richer vendor behaviour above the HTTP API, as the bullet above says. A signed adapter manifest
   declares calls; it does not add a vendor SDK or a field mapper.
 - An **MCP plugin tool** appearing as a connector adapter. ADR 0052's plugin-tool path is built:
@@ -259,7 +293,10 @@ Store (`crates/store/src/connectors.rs`):
 `an_adapter_can_declare_several_named_operations_and_the_row_keeps_them`,
 `a_legacy_single_template_still_loads_as_the_interface_operations`,
 `every_declared_operation_is_checked_against_the_deny_list_and_the_scope`,
-`the_built_in_presets_name_real_hosts_and_http_operations`.
+`the_built_in_presets_name_real_hosts_and_http_operations`,
+`the_sql_transport_refuses_a_write_statement_at_the_desk`,
+`a_sql_connector_requires_a_secret_reference_and_a_read_statement`,
+`each_transport_kind_names_its_protocol_and_its_readiness`.
 
 Store (`crates/store/src/connector_adapters.rs`):
 `an_unknown_field_is_refused`, `an_unknown_transport_is_refused`,
@@ -301,5 +338,17 @@ Hub (`crates/hub/src/connector_adapters.rs`):
 `a_pinned_hash_that_does_not_match_is_refused`,
 `an_installed_adapter_lists_and_removes_cleanly`.
 
-Every send is against a loopback server in the same process. No test resolves or reaches a public
-name, so the suite runs on a machine with no network.
+Hub (`crates/hub/src/connector_transports.rs`):
+`a_read_query_maps_rows_and_a_write_statement_is_refused`,
+`a_sql_connector_with_no_connection_string_names_it_before_a_socket`,
+`a_mail_header_with_a_line_break_is_refused`,
+`a_mail_message_carries_the_headers_and_a_utf8_body`,
+`a_syslog_event_above_the_cap_is_refused`,
+`one_syslog_event_reaches_a_loopback_listener`,
+`the_sql_statement_check_is_the_same_one_the_store_uses`.
+
+Every send is against a loopback server, a loopback UDP socket, or a local SQLite file in the same
+process or a temporary directory. No test resolves or reaches a public name, so the suite runs on a
+machine with no network. The SMTP and IMAP protocol halves are covered by the existing
+`crates/hub/src/smtp.rs` and `crates/hub/src/imap.rs` tests; the connector tests cover message
+building and the refusal rules, not a live mail server.

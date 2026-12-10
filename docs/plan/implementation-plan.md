@@ -4600,8 +4600,10 @@ notification channel, and where fuzzing runs — are decided in
 | 386 | A cross-squad message was either impossible or would have been ungated. | `mailbox_squad_grants` stores a directional live grant between two squads; the store refuses a cross-squad bot send without one, `send_message` records `grant_id`, both squad owners can list it, and `message grant\|revoke\|grants` is the audited surface. Cross-squad role/group broadcast remains not built. §7.49.337. | 7.49.337 |
 | 387 | The product had unit tests but no acceptance path from first run to a supervised board. | `crates/desktop/tests/first_run_to_board.rs` drives the real setup, profile, squad, board, supervisor sweep, tool allowlist, budget refusal, and human relay. Small team itself now produces the supervisor, so the test no longer upgrades profiles. §7.49.337. | 7.49.337 |
 | 388 | Plan and migration rules were checked by hand, and duplicate migrations had already happened. | `scripts/check-plan.py` rejects duplicate versions and dialect drift, checks non-done rows name evidence, warns when a non-done phase has no issue URL, and runs in `scripts/check.sh` with a self-test. It found and closed the Phase 9/12 issue-link gaps. §7.49.337. | 7.49.337 |
-| 389 | The post-merge backlog still had supervisor routing, subtask visibility/escalation, idle-provider deferred work, project-fit budget signals, MCP plugin tools, and an implicit lab gateway. | `route_message` lets a supervisor choose a queued relay target; `GET /window/subtasks` and a right-rail tree show typed subtasks and a schema failure escalates once to the parent model; deferred work runs on an idle broker; project-fit parks a `budget` signal with room alternatives and the switch target honours bot scope; installed/verified MCP plugins offer R2-carded tools; the lab reports `gateway: none` and refuses execute operations. Account-mapping is built in §7.49.341; secret flow for subtasks, non-HTTP adapters, and a real hypervisor remain not built. §7.49.338. | 7.49.338 |
+| 389 | The post-merge backlog still had supervisor routing, subtask visibility/escalation, idle-provider deferred work, project-fit budget signals, MCP plugin tools, and an implicit lab gateway. | `route_message` lets a supervisor choose a queued relay target; `GET /window/subtasks` and a right-rail tree show typed subtasks and a schema failure escalates once to the parent model; deferred work runs on an idle broker; project-fit parks a `budget` signal with room alternatives and the switch target honours bot scope; installed/verified MCP plugins offer R2-carded tools; the lab reports `gateway: none` and refuses execute operations. Account-mapping is built in §7.49.341; the non-HTTP connector transports are built in §7.49.342; a subtask secret flow and a real hypervisor remain not built. §7.49.338. | 7.49.338 |
 | 390 | A connector response and a subtask output were checked against a hand-rolled subset of JSON Schema, so a schema that said `enum`, `minimum`, `additionalProperties`, or `allOf` accepted a value it forbade. | `crates/hub/src/schema.rs` compiles draft 2020-12 with the `jsonschema` crate and the connector write path, adapter install path, command-line add path, response path, and subtask match test all call it; the old walkers are gone. A malformed schema, another draft, and a remote `$ref` are refused at write time; a mismatch is a failed request naming the path. ADR 0061 records the dependency policy. §7.49.339. | 7.49.291, 7.49.334, 7.49.339, ADR 0061 |
+| 391 | A connector could only speak HTTP, so FreeScout was not a preset and email, a SIEM, and read-only SQL had no transport. | ADR 0064 and migration `0166` widen `connectors.kind` to `rest`, `sql`, `smtp`, `imap`, and `syslog`; every kind keeps `authorise`, the deny list, the credential reference, the write queue, the rate limit, and the request row. FreeScout ships as an ordinary HTTP preset. The SQL transport runs one parameterised read statement from `sqlx`, refuses a write statement at the desk and again before it runs, takes the connection string from a resolved secret, and bounds rows and time. Email sends through SMTP and reads through IMAP, the SIEM sends one RFC 5424 UDP datagram bounded to 8 KiB, and `connector add --kind` plus the `/connectors` route carry the surface. Tests cover the SQL refusal and row mapping against local SQLite, message building, the mail refusal rules, and the syslog cap and loopback send. §7.49.342. | 7.49.342 |
+| 392 | The SQL transport's own test statements used `?` placeholders and a bare `"` char literal, so `scripts/sql-placeholders.py` failed the gate for a SQL dialect this tree converts to Postgres. | The tests use `$1`, the trim set no longer names a double quote, and the guide's example uses `$1`. `scripts/sql-placeholders.py --enforce` reports 0 literals in 0 files. §7.49.342. | 7.49.342 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12338,6 +12340,33 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+#### 7.49.342 The transport set is wider than REST, and FreeScout ships
+
+ADR 0064 widens `connectors.kind` to `rest`, `sql`, `smtp`, `imap`, and `syslog`. Every kind goes
+through the same `connectors::authorise`, deny list, credential reference, write queue, rate limit,
+and `connector_requests` row; `connector::call_operation_dispatch` is the one place the kind chooses
+a socket. Migration `0166` adds `connectors.statement` and `connectors.login`.
+
+FreeScout is an ordinary HTTP preset: host, `/api` prefix, and read, query, create, reply, update,
+and delete operations, beside the six earlier presets.
+
+The SQL transport runs one parameterised read statement over the existing `sqlx` dependency. The
+store refuses a write statement, the transport checks it again, the connection string comes from the
+resolved secret and is never a row value, and the read is bounded to 1,000 rows and 15 seconds. A
+test against a local SQLite file maps rows to JSON and proves that a `DELETE` statement is refused.
+
+Email sends through `crates/hub/src/smtp.rs` and reads through `crates/hub/src/imap.rs`; both reach
+a remote host over TLS and refuse a plaintext remote target, and both take the password from the
+credential reference. The tests cover message building and the refusal rules, and the protocol half
+stays covered by the existing SMTP and IMAP tests.
+
+The SIEM transport sends one RFC 5424 UDP datagram, refused above 8 KiB, through the same gate,
+queue, and audit row. `connector add` gains `--kind`, `--statement`, and `--login`, and the
+`/connectors` route carries `transport`, `statement`, and `login`.
+
+What is not built: an SMTP receive path, an IMAP delete, a SQL write, a second SQL statement, a
+syslog read or TLS stream, and a manifest that names a non-REST transport.
+
 #### 7.49.339 A response is checked with a real JSON Schema validator
 
 A connector's `response_schema` and a subtask's `output_schema` promised JSON Schema and checked a
@@ -12374,7 +12403,7 @@ a matching answer as `done` and a mismatch as `failed`.
 
 #### 7.49.338 The post-merge backlog closes
 
-The supervisor can now route a queued relay itself with `route_message` (R1, supervisor-only, real sender and `via` preserved); a subtask has a right-rail tree and schema-failure escalation to the parent model; deferred work runs when the broker is idle; project-fit parks a `budget` signal with room alternatives and honours bot project scope; installed, verified MCP plugin tools enter the catalogue at R2 with one card per exact action; and the lab reports `gateway: none` and refuses execute operations rather than implying a hypervisor. Account-to-project mapping is built in §7.49.341; a subtask secret flow, non-HTTP connector adapters, and a real VM gateway remain not built.
+The supervisor can now route a queued relay itself with `route_message` (R1, supervisor-only, real sender and `via` preserved); a subtask has a right-rail tree and schema-failure escalation to the parent model; deferred work runs when the broker is idle; project-fit parks a `budget` signal with room alternatives and honours bot project scope; installed, verified MCP plugin tools enter the catalogue at R2 with one card per exact action; and the lab reports `gateway: none` and refuses execute operations rather than implying a hypervisor. Account-to-project mapping is built in §7.49.341, the non-HTTP connector transports in §7.49.342; a subtask secret flow and a real VM gateway remain not built.
 
 #### 7.49.337 The Phase 8 acceptance pass
 
@@ -12425,10 +12454,11 @@ A connector had one request template and no adapters, so GitHub/Jira/etc. could 
 without hand-writing one path. `ConnectorOperation` gives a connector named operations with a
 semantic op, HTTP method, and path template; a legacy row loads as the old template and keeps
 working, and `precheck` applies to every operation. Built-in presets fill host, port, prefixes,
-scope kind, and operations for GitHub, Azure DevOps, Jira, Linear, ServiceNow, and Zendesk;
-`connector presets` and `add --preset` are the surface, and the route/panel carry them. FreeScout,
-email, SIEM, and read-only SQL are not HTTP request/response adapters, and the signed adapter plugin
-(ADR 0052) is not faked; both remain not built.
+scope kind, and operations for GitHub, Azure DevOps, Jira, Linear, ServiceNow, Zendesk, and
+FreeScout; `connector presets` and `add --preset` are the surface, and the route/panel carry them.
+Email, SIEM, and read-only SQL are not HTTP request/response adapters; §7.49.342 builds them as
+separate transport kinds (ADR 0064), and the signed adapter plugin (ADR 0052) remains a REST-only
+manifest.
 
 #### 7.49.333 A lab snapshot is a record, not a hypervisor call
 
@@ -13689,13 +13719,7 @@ network — while a write is R2 and goes through `Gate` with an action of connec
 the body's hash, so a grant for one publish does not authorise the next. A delete needs `allow_delete`
 on the connector as well as the card. Only a read is retried.
 
-**What is not built, and said.** The optional adapters (GitHub, Azure DevOps, Jira, Linear, ServiceNow,
-FreeScout or Zendesk, email, SIEM, read-only SQL) are not written; a REST connector reaches those APIs.
-A third-party adapter is not a loadable signed plugin. A webhook is inbound and this build receives them
-through `crates/hub/src/hooks.rs`; nothing sends one. `response_schema` is JSON Schema draft 2020-12
-and the whole draft is validated by `crates/hub/src/schema.rs` (§7.49.339, [ADR
-0061](../decisions/0061-a-response-uses-a-real-json-schema-validator.md)). There is no hub route and
-no window panel for a connector.
+**What is not built, and said.** The optional adapters are built: the seven HTTP presets (GitHub, Azure DevOps, Jira, Linear, ServiceNow, Zendesk, and FreeScout) in §7.49.334 and the non-HTTP transports (email through SMTP/IMAP, a SIEM through syslog, and read-only SQL) in §7.49.342. A third-party adapter is a loaded signed REST-only manifest. A webhook is inbound and this build receives them through `crates/hub/src/hooks.rs`; nothing sends one. `response_schema` is JSON Schema draft 2020-12 and the whole draft is validated by `crates/hub/src/schema.rs` (§7.49.339, [ADR 0061](../decisions/0061-a-response-uses-a-real-json-schema-validator.md)). There is a hub route but no window panel for a connector.
 
 **The evidence.** Store tests prove the deny list beating the allow list, the segment-boundary and
 case-insensitive prefix match, the scope and private-address refusals, the credential grammar, the

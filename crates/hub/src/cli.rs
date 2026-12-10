@@ -2309,6 +2309,18 @@ pub struct ConnectorAdd {
     /// Fill the host, port, path prefixes, scope kind, and operations from a built-in adapter.
     #[arg(long)]
     preset: Option<String>,
+    /// The transport kind: `rest` (the default), `sql`, `smtp`, `imap`, or `syslog`.
+    #[arg(long, default_value = "rest")]
+    kind: String,
+    /// A SQL transport's one parameterised read statement.
+    ///
+    /// The statement is checked when the row is written and again before it runs. A write statement
+    /// is refused by construction.
+    #[arg(long, default_value = "")]
+    statement: String,
+    /// An SMTP or IMAP transport's login name. The password is the credential reference's value.
+    #[arg(long, default_value = "")]
+    login: String,
     /// What the connector is scoped to: environment, project, board, queue, or system.
     #[arg(long)]
     scope_kind: Option<String>,
@@ -12916,6 +12928,9 @@ async fn connector_add(pool: &sqlx::AnyPool, args: Box<ConnectorAdd>) -> Result<
     let ConnectorAdd {
         name,
         preset,
+        kind,
+        statement,
+        login,
         scope_kind,
         scope_id,
         host,
@@ -12930,6 +12945,14 @@ async fn connector_add(pool: &sqlx::AnyPool, args: Box<ConnectorAdd>) -> Result<
         rate_limit,
         rate_window,
     } = *args;
+    let kind = kind.trim().to_ascii_lowercase();
+    if !aerie_store::connectors::is_known_kind(&kind) {
+        return Err(AerieError::Invalid(format!(
+            "{kind:?} is not a connector kind; the kinds are {}",
+            aerie_store::connectors::KINDS.join(", ")
+        )));
+    }
+    let is_rest = kind == aerie_store::connectors::KIND_REST;
     // A schema with a typo is a sentence here, not a failed request later.
     crate::schema::validate_schema(&schema)?;
     let built_in = match preset.as_deref().map(str::trim) {
@@ -12974,7 +12997,7 @@ async fn connector_add(pool: &sqlx::AnyPool, args: Box<ConnectorAdd>) -> Result<
             )
         })?,
     };
-    let path_prefixes = if path_prefixes.is_empty() {
+    let mut path_prefixes = if path_prefixes.is_empty() {
         built_in
             .map(|preset| {
                 preset
@@ -12987,6 +13010,9 @@ async fn connector_add(pool: &sqlx::AnyPool, args: Box<ConnectorAdd>) -> Result<
     } else {
         path_prefixes
     };
+    if !is_rest && path_prefixes.is_empty() {
+        path_prefixes.push("/".to_owned());
+    }
     let operation_rows: Vec<(String, String, String, String)> = built_in
         .map(|preset| {
             preset
@@ -13016,6 +13042,7 @@ async fn connector_add(pool: &sqlx::AnyPool, args: Box<ConnectorAdd>) -> Result<
         .collect();
     let template = match template {
         Some(template) if !template.trim().is_empty() => template,
+        _ if !is_rest => "/".to_owned(),
         _ => operation_rows
             .first()
             .map(|(_, _, _, template)| template.clone())
@@ -13030,6 +13057,9 @@ async fn connector_add(pool: &sqlx::AnyPool, args: Box<ConnectorAdd>) -> Result<
         pool,
         &aerie_store::connectors::NewConnector {
             name: &name,
+            kind: &kind,
+            statement: &statement,
+            login: &login,
             scope_kind: &scope_kind,
             scope_id: &scope_id,
             host: &host,
