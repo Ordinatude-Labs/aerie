@@ -498,6 +498,91 @@ fn reaped_elsewhere(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(10)
 }
 
+/// Builds the job process with the clean environment and its own group, and starts it.
+///
+/// The caller drops the descriptors and feeds standard input once this returns, because the
+/// child only has its copies after a successful spawn.
+fn spawn_job(
+    launch: &[String],
+    cwd: &str,
+    prepared: &PreparedSecrets,
+    argv: &[String],
+) -> Result<tokio::process::Child> {
+    let mut command = tokio::process::Command::new(&launch[0]);
+    command
+        .args(&launch[1..])
+        .current_dir(cwd)
+        .stdin(if prepared.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // A clean environment: the job gets PATH and HOME only, plus whatever the
+    // caller added. The agent never passes its own secret down.
+    command.env_clear();
+    if let Ok(path) = std::env::var("PATH") {
+        command.env("PATH", path);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        command.env("HOME", home);
+    }
+    for (name, source) in &prepared.env {
+        command.env(name, source.value());
+    }
+
+    #[cfg(unix)]
+    {
+        // Own process group, so a cancel or a timeout can kill the whole tree.
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        // A new process group, so `taskkill /T` reaches the whole tree.
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+
+    // The sweep stands still from here until the leader is registered, because a leader that leads
+    // its own group looks like a daemon to it until then.
+    #[cfg(unix)]
+    crate::daemon::spawning();
+    let spawned = command.spawn();
+    #[cfg(unix)]
+    if spawned.is_err() {
+        crate::daemon::spawned();
+    }
+    let child = spawned.map_err(|e| AerieError::Storage(format!("spawn {}: {e}", argv[0])))?;
+    // Recorded before the child can run, so a process that appears later and is a
+    // direct child of this agent is one the kernel handed over and not one of
+    // ours (see [`crate::daemon`]).
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            crate::daemon::adopt(pid);
+        }
+        crate::daemon::spawned();
+    }
+    Ok(child)
+}
+
+/// Writes a stdin secret down the pipe and closes it, so the child reads the value then EOF.
+fn pipe_stdin(child: &mut tokio::process::Child, value: Option<String>) {
+    if let Some(value) = value
+        && let Some(mut pipe) = child.stdin.take()
+    {
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let _ = pipe.write_all(value.as_bytes()).await;
+            let _ = pipe.write_all(b"\n").await;
+            let _ = pipe.shutdown().await;
+        });
+    }
+}
+
 /// Runs a job and records it.
 ///
 /// # Errors
@@ -637,81 +722,11 @@ pub async fn run(
     let mut prepared = prepare_secrets(data_dir, secrets)?;
 
     let started = Instant::now();
-    let mut command = tokio::process::Command::new(&launch[0]);
-    command
-        .args(&launch[1..])
-        .current_dir(cwd)
-        .stdin(if prepared.stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // A clean environment: the job gets PATH and HOME only, plus whatever the
-    // caller added. The agent never passes its own secret down.
-    command.env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        command.env("PATH", path);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        command.env("HOME", home);
-    }
-
-    for (name, source) in &prepared.env {
-        command.env(name, source.value());
-    }
-
-    #[cfg(unix)]
-    {
-        // Own process group, so a cancel or a timeout can kill the whole tree.
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        // A new process group, so `taskkill /T` reaches the whole tree.
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-    }
-
-    // The sweep stands still from here until the leader is registered, because a leader that leads
-    // its own group looks like a daemon to it until then.
-    #[cfg(unix)]
-    crate::daemon::spawning();
-    let spawned = command.spawn();
-    #[cfg(unix)]
-    if spawned.is_err() {
-        crate::daemon::spawned();
-    }
-    let mut child = spawned.map_err(|e| AerieError::Storage(format!("spawn {}: {e}", argv[0])))?;
+    let mut child = spawn_job(&launch, cwd, &prepared, argv)?;
     // The child has a copy of every descriptor now, so this one lets go of its own: a value
     // that nobody can read any more is the point of the scope.
     drop(prepared.descriptors);
-    // The value goes down the pipe and the pipe is closed, so a child that reads to the end of
-    // its input sees the value and then an end of file. It is never written to a file, never
-    // put in the environment, and never printed.
-    if let Some(value) = prepared.stdin.take()
-        && let Some(mut pipe) = child.stdin.take()
-    {
-        tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt as _;
-            let _ = pipe.write_all(value.as_bytes()).await;
-            let _ = pipe.write_all(b"\n").await;
-            let _ = pipe.shutdown().await;
-        });
-    }
-    // Recorded before the child can run, so a process that appears later and is a
-    // direct child of this agent is one the kernel handed over and not one of
-    // ours (see [`crate::daemon`]).
-    #[cfg(unix)]
-    {
-        if let Some(pid) = child.id() {
-            crate::daemon::adopt(pid);
-        }
-        crate::daemon::spawned();
-    }
+    pipe_stdin(&mut child, prepared.stdin.take());
 
     let chunks = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // The identifier is read before the wait, because a waited child reports
