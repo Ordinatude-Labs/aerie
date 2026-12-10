@@ -61,7 +61,12 @@ jobs:
         # The JavaScript/TypeScript coverage condition needs the Vitest report; without it every
         # changed UI line counts as uncovered.
         working-directory: ui
-        run: pnpm install --frozen-lockfile && pnpm test:coverage
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test:coverage
+          # Vitest writes `src/...` relative to ui/; Sonar resolves coverage paths from the
+          # repository root, so name the ui/ prefix explicitly.
+          sed -i 's|^SF:src/|SF:ui/src/|' coverage/lcov.info
         timeout-minutes: 15
       - name: Keep the coverage report
         # Sonar reads this report; keeping it lets a reader name the exact lines a
