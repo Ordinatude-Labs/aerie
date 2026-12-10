@@ -5484,6 +5484,13 @@ async fn chat<A: Api>(
     {
         return response;
     }
+    // Does the request name an account the project does not map? A mapped account passes without a
+    // word. An unmapped one parks the same question with the `account` signal, and an absent header
+    // changes nothing.
+    if let Err(response) = apply_account_fit(state, &caller, headers, &mut project, &mut row).await
+    {
+        return response;
+    }
     // The key's model scope is checked before the provider is reached, so a key that
     // may not use a model never spends a token on it.
     if let Some(requested) = requested_model(&raw[end..])
@@ -5622,6 +5629,92 @@ async fn apply_project_fit<A: Api>(
         Ok(FitOutcome::Switch(target)) => {
             // A bound key cannot be switched: the binding is the key's rule and a card is
             // not a second way to change it.
+            if let Some(bound) = caller.project.as_deref()
+                && bound != target
+            {
+                return Err(error_response(
+                    ApiErrorCode::PolicyDenied,
+                    format!("this API key is bound to the project {bound}, not {target}"),
+                ));
+            }
+            *project = Some(target);
+            *row = project_row(state, project.as_deref()).await?;
+            Ok(())
+        }
+        Err(response) => Err(response),
+    }
+}
+
+/// Offers a person the switch when the account a request would use is not mapped to the project.
+///
+/// An absent account header says nothing and changes nothing. A mapped account passes silently. An
+/// unmapped one opens the same waiting question the other signals open, marked `account`, and the
+/// answer moves the request or refuses it; nothing moves by itself.
+async fn apply_account_fit<A: Api>(
+    state: &A,
+    caller: &Caller,
+    headers: &[&str],
+    project: &mut Option<String>,
+    row: &mut Option<aerie_store::projects::Project>,
+) -> std::result::Result<(), Response> {
+    let Some(account) = header_value(headers, ACCOUNT_HEADER).map(str::trim) else {
+        return Ok(());
+    };
+    let Some(pool) = state.pool() else {
+        return Ok(());
+    };
+    let Some(current) = project.clone() else {
+        return Ok(());
+    };
+    if account.is_empty() {
+        return Err(error_response(
+            ApiErrorCode::InvalidRequest,
+            "the account header is empty; name an account or omit it",
+        ));
+    }
+    let kind_text = header_value(headers, ACCOUNT_KIND_HEADER).unwrap_or("mail");
+    let Some(kind) = aerie_store::accounts::Kind::parse(kind_text) else {
+        return Err(error_response(
+            ApiErrorCode::InvalidRequest,
+            format!("{kind_text:?} is not an account kind; use mail or calendar"),
+        ));
+    };
+    let fit = match aerie_store::project_fit::evaluate_account(pool, &current, kind, account).await
+    {
+        Ok(fit) => fit,
+        Err(error) => {
+            return Err(error_response(
+                ApiErrorCode::InvalidRequest,
+                error.message(),
+            ));
+        }
+    };
+    if fit.clear {
+        return Ok(());
+    }
+    let category = header_value(headers, CATEGORY_HEADER).unwrap_or("account");
+    let question = aerie_store::project_fit::open_pending_account(
+        pool,
+        &current,
+        category,
+        &fit,
+        kind,
+        account,
+        PENDING_DECISION_SECS,
+    )
+    .await;
+    let question = match question {
+        Ok(question) => question,
+        Err(_) => {
+            return Err(error_response(
+                ApiErrorCode::Internal,
+                "the project-fit question could not be recorded",
+            ));
+        }
+    };
+    match await_project_fit_question(pool, &current, &fit, &question.id).await {
+        Ok(FitOutcome::Continue) => Ok(()),
+        Ok(FitOutcome::Switch(target)) => {
             if let Some(bound) = caller.project.as_deref()
                 && bound != target
             {
@@ -6007,9 +6100,19 @@ async fn await_project_fit_answer(
             "the project-fit question could not be recorded",
         ));
     };
+    await_project_fit_question(pool, current, fit, &question.id).await
+}
+
+/// Polls one waiting question until a person answers it or its deadline passes.
+async fn await_project_fit_question(
+    pool: &AnyPool,
+    current: &str,
+    fit: &aerie_store::project_fit::Fit,
+    id: &str,
+) -> std::result::Result<FitOutcome, Response> {
     let deadline = aerie_core::now_unix().saturating_add(PENDING_DECISION_SECS);
     loop {
-        let Ok(answered) = aerie_store::project_fit::decision(pool, &question.id).await else {
+        let Ok(answered) = aerie_store::project_fit::decision(pool, id).await else {
             return Err(error_response(
                 ApiErrorCode::Internal,
                 "the project-fit question could not be read",
@@ -6022,10 +6125,10 @@ async fn await_project_fit_answer(
                     answered.switched_to.clone().unwrap_or_default(),
                 )),
                 other => {
-                    let what = if fit.signal == aerie_store::project_fit::Signal::Budget {
-                        "the work cannot run"
-                    } else {
-                        "the work does not fit"
+                    let what = match fit.signal {
+                        aerie_store::project_fit::Signal::Budget => "the work cannot run",
+                        aerie_store::project_fit::Signal::Account => "the account is not mapped to",
+                        aerie_store::project_fit::Signal::Category => "the work does not fit",
                     };
                     Err(error_response(
                         ApiErrorCode::PolicyDenied,
@@ -6173,6 +6276,16 @@ const PROJECT_HEADER: &str = "x-project";
 /// is not a permission and not a measurement: a misfit is answered with the reason and the projects
 /// that do declare the category, and a person's answer is remembered in `project_fit_preferences`.
 const CATEGORY_HEADER: &str = "x-aerie-category";
+
+/// The header that names the mail or calendar account a request would use.
+///
+/// The active project maps the accounts it may use. An account it does not map raises the same
+/// question a category misfit raises, with the `account` signal, rather than running the work under
+/// an account that belongs somewhere else.
+const ACCOUNT_HEADER: &str = "x-aerie-account";
+
+/// The header that names the account's kind: `mail` or `calendar`. It defaults to `mail`.
+const ACCOUNT_KIND_HEADER: &str = "x-aerie-account-kind";
 
 /// The path a window reads waiting project-fit questions from and answers them on.
 const PROJECT_FIT_PATH: &str = "/project-fit";
@@ -12198,6 +12311,156 @@ mod tests {
         let (status, _) = waiting.await.unwrap();
         assert_eq!(status, 200);
         assert_eq!(state.prompts.lock().unwrap().len(), 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_mapped_account_passes_and_an_unmapped_one_parks_with_the_account_signal() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        let (address, state) =
+            project_listener(&store, "Work", aerie_llm::TokenUsage::default()).await;
+        aerie_store::projects::create(store.pool(), "Personal")
+            .await
+            .unwrap();
+        aerie_store::accounts::add(
+            store.pool(),
+            "Work",
+            aerie_store::accounts::Kind::Mail,
+            "work@example.test",
+            "Work mail",
+            "",
+            Some("owner"),
+        )
+        .await
+        .unwrap();
+        aerie_store::accounts::add(
+            store.pool(),
+            "Personal",
+            aerie_store::accounts::Kind::Mail,
+            "me@example.test",
+            "Personal mail",
+            "",
+            Some("owner"),
+        )
+        .await
+        .unwrap();
+
+        let request = |account: &str| {
+            head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len()).replace(
+                "Content-Type:",
+                &format!("x-aerie-account: {account}\r\nContent-Type:"),
+            )
+        };
+
+        // A mapped account passes without a question and reaches the model.
+        let (status, _) = send(address, &request("work@example.test"), AUDIT_BODY).await;
+        assert_eq!(status, 200);
+        assert!(
+            aerie_store::project_fit::pending(store.pool(), aerie_core::now_unix())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(state.prompts.lock().unwrap().len(), 1);
+
+        // An unmapped account parks the request with the account signal and names the account.
+        let chat_head = request("me@example.test");
+        let waiting = tokio::spawn(async move { send(address, &chat_head, AUDIT_BODY).await });
+        let started = std::time::Instant::now();
+        let question = loop {
+            let pending = aerie_store::project_fit::pending(store.pool(), aerie_core::now_unix())
+                .await
+                .unwrap();
+            if let Some(question) = pending.into_iter().next() {
+                break question;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "no account question was raised"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(question.project, "Work");
+        assert_eq!(question.signal, aerie_store::project_fit::Signal::Account);
+        assert_eq!(question.account.as_deref(), Some("me@example.test"));
+        assert_eq!(question.account_kind.as_deref(), Some("mail"));
+        assert!(
+            question.reason.contains("me@example.test"),
+            "the question names the account: {}",
+            question.reason
+        );
+        assert_eq!(question.alternatives, vec!["Personal".to_owned()]);
+        assert_eq!(
+            state.prompts.lock().unwrap().len(),
+            1,
+            "a parked request never reaches the model"
+        );
+
+        // The card can read the signal, and `continue` lets this request run once.
+        let (status, listed) = send(address, &head("GET", PROJECT_FIT_PATH, None, 0), b"").await;
+        assert_eq!(status, 200);
+        assert_eq!(listed["pending"][0]["signal"], "account");
+        let answer =
+            serde_json::to_vec(&serde_json::json!({"id": question.id, "action": "continue"}))
+                .unwrap();
+        let answer_head = format!(
+            "POST {PROJECT_FIT_PATH} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            answer.len()
+        );
+        let (status, body) = send(address, &answer_head, &answer).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, _) = waiting.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(state.prompts.lock().unwrap().len(), 2);
+
+        // The decision is recorded with the account signal and the answer.
+        let decisions = aerie_store::project_fit::decisions(store.pool(), Some("Work"))
+            .await
+            .unwrap();
+        let decided = decisions
+            .iter()
+            .find(|row| row.id == question.id)
+            .expect("the answered question is recorded");
+        assert_eq!(decided.signal, aerie_store::project_fit::Signal::Account);
+        assert_eq!(decided.account.as_deref(), Some("me@example.test"));
+        assert_eq!(decided.action, "continue");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_absent_account_header_changes_nothing() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        let (address, state) =
+            project_listener(&store, "Work", aerie_llm::TokenUsage::default()).await;
+
+        let (status, _) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len()),
+            AUDIT_BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(state.prompts.lock().unwrap().len(), 1);
+        assert!(
+            aerie_store::project_fit::pending(store.pool(), aerie_core::now_unix())
+                .await
+                .unwrap()
+                .is_empty(),
+            "an absent account header raises no question"
+        );
+        assert!(
+            aerie_store::project_fit::decisions(store.pool(), Some("Work"))
+                .await
+                .unwrap()
+                .is_empty(),
+            "an absent account header records no decision"
+        );
         store.close().await;
     }
 

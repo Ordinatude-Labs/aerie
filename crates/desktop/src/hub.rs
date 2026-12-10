@@ -1703,6 +1703,8 @@ pub struct ProjectFitQuestion {
     pub id: String,
     /// The project the request named.
     pub project: String,
+    /// The signal that raised the question: `category`, `budget`, or `account`.
+    pub signal: String,
     /// The category the request stated.
     pub category: String,
     /// Why it does not fit.

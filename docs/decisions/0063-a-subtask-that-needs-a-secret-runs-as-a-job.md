@@ -101,5 +101,5 @@ the parent's job is a different job.
   prompt, and the injection orders.
 - [§7.49.310](../plan/implementation-plan.md#749310-a-subtask-is-text-with-a-kind-and-a-depth):
   the model-only subtask this record narrows for the secret case.
-- [§7.49.339](../plan/implementation-plan.md#749339-a-subtask-that-needs-a-secret-runs-as-a-job):
+- [§7.49.343](../plan/implementation-plan.md#749343-a-subtask-that-needs-a-secret-runs-as-a-job):
   the build record and its tests.

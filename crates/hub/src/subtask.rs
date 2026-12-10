@@ -275,7 +275,7 @@ async fn match_schema_or_escalate(
 /// Returns true when the reply is JSON that matches the schema.
 fn matches_schema_text(reply: &str, schema: &serde_json::Value) -> bool {
     serde_json::from_str::<serde_json::Value>(reply)
-        .is_ok_and(|value| matches_schema(&value, schema))
+        .is_ok_and(|value| crate::schema::matches(&value, schema))
 }
 
 /// Runs one subtask, stores the answer, and returns the row.
@@ -434,61 +434,6 @@ async fn finish_and_audit(
         tracing::warn!(%error, "cannot write the subtask audit row");
     }
     Ok(())
-}
-
-/// Returns true when `value` matches the subset of JSON Schema a subtask's output uses.
-///
-/// The subset is small on purpose: a subtask is a small unit of text work, and the point of the
-/// check is to refuse an answer the parent cannot use — an object where the task promised one, the
-/// required keys, and the type of each field. Unknown keywords are ignored rather than refused, so a
-/// schema written for a fuller validator still means what it says here.
-#[must_use]
-pub fn matches_schema(value: &serde_json::Value, schema: &serde_json::Value) -> bool {
-    if let Some(names) = schema["required"].as_array() {
-        let Some(object) = value.as_object() else {
-            return false;
-        };
-        if names
-            .iter()
-            .filter_map(|name| name.as_str())
-            .any(|name| !object.contains_key(name))
-        {
-            return false;
-        }
-    }
-    if let Some(properties) = schema["properties"].as_object() {
-        let Some(object) = value.as_object() else {
-            return false;
-        };
-        for (name, property) in properties {
-            if let Some(field) = object.get(name)
-                && !matches_schema(field, property)
-            {
-                return false;
-            }
-        }
-    }
-    if let Some(items) = schema["items"].as_object()
-        && let Some(array) = value.as_array()
-        && array
-            .iter()
-            .any(|item| !matches_schema(item, &serde_json::Value::Object(items.clone())))
-    {
-        return false;
-    }
-    let Some(kind) = schema["type"].as_str() else {
-        return true;
-    };
-    match kind {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "number" => value.is_number(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-        "boolean" => value.is_boolean(),
-        "null" => value.is_null(),
-        _ => true,
-    }
 }
 
 #[cfg(test)]
@@ -888,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_subset_checks_type_required_and_fields() {
+    fn the_subtask_check_uses_the_json_schema_validator() {
         let schema = serde_json::json!({
             "type": "object",
             "required": ["answer"],
@@ -899,21 +844,27 @@ mod tests {
             }
         });
         let good = serde_json::json!({"answer": "yes", "signals": ["a", "b"], "count": 3});
-        assert!(matches_schema(&good, &schema));
+        assert!(crate::schema::matches(&good, &schema));
         // A required key that is absent, a field of the wrong type, and a non-object are all
         // mismatches; an unknown property is ignored.
-        assert!(!matches_schema(
+        assert!(!crate::schema::matches(
             &serde_json::json!({"signals": []}),
             &schema
         ));
-        assert!(!matches_schema(&serde_json::json!({"answer": 3}), &schema));
-        assert!(!matches_schema(&serde_json::json!(["answer"]), &schema));
-        assert!(matches_schema(
+        assert!(!crate::schema::matches(
+            &serde_json::json!({"answer": 3}),
+            &schema
+        ));
+        assert!(!crate::schema::matches(
+            &serde_json::json!(["answer"]),
+            &schema
+        ));
+        assert!(crate::schema::matches(
             &serde_json::json!({"answer": "yes", "extra": true}),
             &schema
         ));
         // A schema with no type admits anything, which is how "free text" is spelled.
-        assert!(matches_schema(
+        assert!(crate::schema::matches(
             &serde_json::json!("anything"),
             &serde_json::json!({})
         ));

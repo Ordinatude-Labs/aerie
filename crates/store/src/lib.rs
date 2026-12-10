@@ -19,6 +19,7 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)
 )]
 
+pub mod accounts;
 pub mod api_approvals;
 pub mod api_keys;
 pub mod approvals;

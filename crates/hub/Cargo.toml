@@ -28,6 +28,10 @@ base64 = "0.22"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# JSON Schema draft 2020-12 for a connector response and a subtask output. Default features fetch
+# remote references over HTTP; the hub never reads a schema from the network, so they are off.
+# ADR 0061 records the decision.
+jsonschema = { version = "0.65", default-features = false }
 sqlx.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

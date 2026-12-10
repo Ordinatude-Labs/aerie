@@ -144,7 +144,7 @@ pub async fn install_file(
     }
     let scope_kind = options.scope_kind.unwrap_or(&adapter.scope_kind);
     aerie_store::connectors::ScopeKind::parse(scope_kind)?;
-    crate::connector::validate_schema(&adapter.response_schema)?;
+    crate::schema::validate_schema(&adapter.response_schema)?;
 
     let operations = adapter.operations()?;
     let new_operations: Vec<NewOperation<'_>> = operations
@@ -165,6 +165,9 @@ pub async fn install_file(
         pool,
         &NewConnector {
             name: &adapter.id,
+            kind: aerie_store::connectors::KIND_REST,
+            statement: "",
+            login: "",
             scope_kind,
             scope_id: options.scope_id,
             host: &adapter.host,
