@@ -466,25 +466,39 @@ async fn stream_body(
             vec![std::mem::take(&mut rest)]
         };
         rest.clear();
-        for piece in pieces {
-            if piece.is_empty() {
-                continue;
-            }
-            if sink.send(piece).await.is_err() {
-                return Ok(());
-            }
+        if !send_pieces(&sink, pieces).await {
+            return Ok(());
         }
         if dechunker.done {
             return Ok(());
         }
-        let read = match stream.read(&mut buffer).await {
-            Ok(read) => read,
-            Err(_) => return Ok(()),
-        };
-        if read == 0 {
+        if !read_more(stream, &mut buffer, &mut rest).await {
             return Ok(());
         }
-        rest.extend_from_slice(&buffer[..read]);
+    }
+}
+
+/// Sends the completed pieces, and says whether the sink is still open.
+async fn send_pieces(sink: &tokio::sync::mpsc::Sender<Vec<u8>>, pieces: Vec<Vec<u8>>) -> bool {
+    for piece in pieces {
+        if piece.is_empty() {
+            continue;
+        }
+        if sink.send(piece).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads the next bytes into `rest`, and says whether the stream has more.
+async fn read_more(stream: &mut Box<dyn Stream>, buffer: &mut [u8], rest: &mut Vec<u8>) -> bool {
+    match stream.read(buffer).await {
+        Ok(0) | Err(_) => false,
+        Ok(read) => {
+            rest.extend_from_slice(&buffer[..read]);
+            true
+        }
     }
 }
 
