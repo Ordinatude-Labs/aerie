@@ -211,68 +211,105 @@ pub fn classify_argv(argv: &[String], ctx: &ClassifyContext) -> Classified {
     let binary = basename(&argv[0]);
     let args = &argv[1..];
 
+    if let Some(classified) = binary_class(binary) {
+        return classified;
+    }
+    if let Some(classified) = escape_class(binary, args) {
+        return classified;
+    }
+    if let Some(classified) = tool_class(binary, args, argv, ctx) {
+        return classified;
+    }
+    Classified::Class(RiskClass::R2)
+}
+
+/// Classifies a binary that decides the risk on its name alone.
+///
+/// The checks run in the order the rules were declared, and the first that names
+/// the binary decides. None of them looks at the arguments.
+fn binary_class(binary: &str) -> Option<Classified> {
     if HARD_DENY_BINARIES.contains(&binary) {
-        return Classified::HardDeny(format!("{binary} changes a filesystem"));
+        return Some(Classified::HardDeny(format!(
+            "{binary} changes a filesystem"
+        )));
     }
     if DISK_BINARIES.contains(&binary) {
-        return Classified::Class(RiskClass::R3);
+        return Some(Classified::Class(RiskClass::R3));
     }
     if PRIVILEGE_BINARIES.contains(&binary) {
-        return Classified::Class(RiskClass::R3);
+        return Some(Classified::Class(RiskClass::R3));
     }
     if POWER_BINARIES.contains(&binary) {
-        return Classified::Class(RiskClass::R3);
+        return Some(Classified::Class(RiskClass::R3));
     }
     if FIREWALL_BINARIES.contains(&binary) || SERVICE_MANAGERS.contains(&binary) {
-        return Classified::Class(RiskClass::R3);
+        return Some(Classified::Class(RiskClass::R3));
     }
     if PERSISTENCE_BINARIES.contains(&binary) {
-        return Classified::Class(RiskClass::R3);
+        return Some(Classified::Class(RiskClass::R3));
     }
+    None
+}
+
+/// Classifies a binary that reaches outside its own namespace when its flags do.
+fn escape_class(binary: &str, args: &[String]) -> Option<Classified> {
     if NAMESPACE_BINARIES.contains(&binary) && namespace_escape(binary, args) {
-        return Classified::Class(RiskClass::R3);
+        return Some(Classified::Class(RiskClass::R3));
     }
     if CONTAINER_BINARIES.contains(&binary) && container_is_privileged(args) {
-        return Classified::Class(RiskClass::R3);
-    }
-    if binary == "chmod" {
-        return chmod_class(args);
+        return Some(Classified::Class(RiskClass::R3));
     }
     if SHELLS.contains(&binary) && args.iter().any(|arg| arg == "-c" || arg == "-Command") {
-        return Classified::Class(RiskClass::R3);
+        return Some(Classified::Class(RiskClass::R3));
     }
     if CMD_SHELLS.contains(&binary) && args.iter().any(|arg| arg == "/c" || arg == "/C") {
-        return Classified::Class(RiskClass::R3);
+        return Some(Classified::Class(RiskClass::R3));
+    }
+    None
+}
+
+/// Classifies the remaining binaries, whose flags or targets decide the risk.
+///
+/// The order is the order of the rules: a package manager is not asked for its
+/// targets, and `dd` is not asked whether it reads a credential.
+fn tool_class(
+    binary: &str,
+    args: &[String],
+    argv: &[String],
+    ctx: &ClassifyContext,
+) -> Option<Classified> {
+    if binary == "chmod" {
+        return Some(chmod_class(args));
     }
     if SYSTEM_PACKAGE_MANAGERS.contains(&binary) {
-        return Classified::Class(RiskClass::R3);
+        return Some(Classified::Class(RiskClass::R3));
     }
     if USER_PACKAGE_MANAGERS.contains(&binary) {
-        return Classified::Class(RiskClass::R2);
+        return Some(Classified::Class(RiskClass::R2));
     }
     if METADATA_BINARIES.contains(&binary) {
-        return Classified::Class(RiskClass::R2);
+        return Some(Classified::Class(RiskClass::R2));
     }
     if DELETE_BINARIES.contains(&binary) {
-        return delete_class(args, ctx);
+        return Some(delete_class(args, ctx));
     }
     if WRITE_BINARIES.contains(&binary) {
-        return write_class(args, ctx);
+        return Some(write_class(args, ctx));
     }
     if binary == "git" {
-        return git_class(args);
+        return Some(git_class(args));
     }
     if binary == "dd" {
-        return if argv.iter().any(|arg| arg.starts_with("of=/dev/")) {
+        return Some(if argv.iter().any(|arg| arg.starts_with("of=/dev/")) {
             Classified::HardDeny("dd writes to a block device".to_owned())
         } else {
             Classified::Class(RiskClass::R2)
-        };
+        });
     }
     if READ_ONLY_BINARIES.contains(&binary) {
-        return credential_read_class(args, ctx).unwrap_or(Classified::Class(RiskClass::R0));
+        return Some(credential_read_class(args, ctx).unwrap_or(Classified::Class(RiskClass::R0)));
     }
-    Classified::Class(RiskClass::R2)
+    None
 }
 
 /// Classifies a shell string.

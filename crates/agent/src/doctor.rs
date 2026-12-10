@@ -122,6 +122,24 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
         }
     };
 
+    check_mode(&mut report, &config);
+    check_values(&mut report, &config);
+    check_sandbox(&mut report);
+    check_clients(&mut report, &config);
+    check_data_directory(&mut report, &config);
+    report.push(service_user(&config));
+    check_identity(&mut report, &config);
+    check_kill_switch(&mut report, &config);
+    check_egress(&mut report, &config);
+    check_containers(&mut report, &config);
+    check_roots(&mut report, &config);
+    check_policy_bundle(&mut report)?;
+
+    Ok(report)
+}
+
+/// Reports the mode, and a root that is too wide for hardened mode.
+fn check_mode(report: &mut Report, config: &AgentConfig) {
     report.push(Finding::pass(
         "mode",
         &format!("{} mode", config.mode.as_str()),
@@ -139,6 +157,10 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
             }
         }
     }
+}
+
+/// Reports whether the config values pass validation.
+fn check_values(report: &mut Report, config: &AgentConfig) {
     if let Err(error) = config.validate() {
         report.push(Finding::fail(
             "config-values",
@@ -148,7 +170,10 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
     } else {
         report.push(Finding::pass("config-values", "the values pass validation"));
     }
+}
 
+/// Reports the sandbox that this build and this kernel give a job.
+fn check_sandbox(report: &mut Report) {
     match sandbox::enforcement() {
         Enforcement::Full => report.push(Finding::pass(
             "sandbox",
@@ -165,9 +190,13 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
             "run the agent on Linux to get sandbox limits",
         )),
     }
+}
 
-    // Every client surface is a way into the machine, so each one that is on is named:
-    // a report that says "clients are on" hides which door was opened.
+/// Reports every client surface that is on.
+///
+/// Every client surface is a way into the machine, so each one that is on is named:
+/// a report that says "clients are on" hides which door was opened.
+fn check_clients(report: &mut Report, config: &AgentConfig) {
     let mut enabled = Vec::new();
     for (flag, name) in [
         (config.clients.pty, "terminals"),
@@ -190,7 +219,10 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
             "turn it off unless the machine is dedicated",
         ));
     }
+}
 
+/// Reports whether the data directory exists and keeps the other users out.
+fn check_data_directory(report: &mut Report, config: &AgentConfig) {
     match config.data_dir.as_deref() {
         None => report.push(Finding::warn(
             "data-directory",
@@ -219,9 +251,10 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
             )),
         },
     }
+}
 
-    report.push(service_user(&config));
-
+/// Reports whether this machine holds an identity that can be read.
+fn check_identity(report: &mut Report, config: &AgentConfig) {
     if let Some(dir) = config.data_dir.as_deref() {
         let identity = dir.join(crate::transport::IDENTITY_FILE);
         if !identity.exists() {
@@ -244,7 +277,10 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
             }
         }
     }
+}
 
+/// Reports the state of the local kill switch.
+fn check_kill_switch(report: &mut Report, config: &AgentConfig) {
     match config.data_dir.as_deref().map(crate::switch::state) {
         Some(Ok(Some(held))) => report.push(Finding::warn(
             "kill-switch",
@@ -259,7 +295,10 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
         )),
         None => {}
     }
+}
 
+/// Reports whether egress isolation works on this host.
+fn check_egress(report: &mut Report, config: &AgentConfig) {
     let probe = crate::egress::probe();
     match config.egress {
         crate::egress::EgressMode::Off => report.push(Finding::warn(
@@ -276,88 +315,98 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
             "enable unprivileged user namespaces, or every job will be refused",
         )),
     }
+}
 
-    // A container job needs a runtime on the path and an image the operator has
-    // allowed. Both are checked here, because the failure otherwise arrives as a
-    // refused job with no hint about the machine.
-    if config.containers.enabled() {
-        match crate::container::runtime(&config) {
-            Ok((binary, kind)) => {
-                let unpinned: Vec<&str> = config
-                    .containers
-                    .images
-                    .iter()
-                    .filter(|image| !crate::container::is_pinned(image))
-                    .map(String::as_str)
-                    .collect();
-                report.push(Finding::pass(
-                    "containers",
-                    &format!(
-                        "{binary} ({}) runs {}, with {} image(s) allowed",
-                        kind.as_str(),
-                        config.containers.image.as_deref().unwrap_or(""),
-                        config.containers.images.len()
-                    ),
-                ));
-                // A tag is a name a registry may move. The digest is the image.
-                if !unpinned.is_empty() {
-                    report.push(Finding::warn(
-                        "container-pins",
-                        &format!(
-                            "{} allowlist entr{} not pinned to a digest: {}",
-                            unpinned.len(),
-                            if unpinned.len() == 1 { "y is" } else { "ies are" },
-                            unpinned.join(", ")
-                        ),
-                        "run `aerie-agent image <reference>` and paste the result into containers.images",
-                    ));
-                }
-            }
-            Err(error) => report.push(Finding::fail(
-                "containers",
-                error.message(),
-                "install podman or docker, or remove `containers.image` to leave containers off",
-            )),
-        }
-    } else {
+/// Reports the container runtime and the images the operator allowed.
+///
+/// A container job needs a runtime on the path and an image the operator has
+/// allowed. Both are checked here, because the failure otherwise arrives as a
+/// refused job with no hint about the machine.
+fn check_containers(report: &mut Report, config: &AgentConfig) {
+    if !config.containers.enabled() {
         report.push(Finding::warn(
             "containers",
             "this agent runs no containers",
             "set containers.image and containers.images to let the hub ask for one",
         ));
+        return;
     }
+    match crate::container::runtime(config) {
+        Ok((binary, kind)) => {
+            let unpinned: Vec<&str> = config
+                .containers
+                .images
+                .iter()
+                .filter(|image| !crate::container::is_pinned(image))
+                .map(String::as_str)
+                .collect();
+            report.push(Finding::pass(
+                "containers",
+                &format!(
+                    "{binary} ({}) runs {}, with {} image(s) allowed",
+                    kind.as_str(),
+                    config.containers.image.as_deref().unwrap_or(""),
+                    config.containers.images.len()
+                ),
+            ));
+            // A tag is a name a registry may move. The digest is the image.
+            if !unpinned.is_empty() {
+                report.push(Finding::warn(
+                    "container-pins",
+                    &format!(
+                        "{} allowlist entr{} not pinned to a digest: {}",
+                        unpinned.len(),
+                        if unpinned.len() == 1 { "y is" } else { "ies are" },
+                        unpinned.join(", ")
+                    ),
+                    "run `aerie-agent image <reference>` and paste the result into containers.images",
+                ));
+            }
+        }
+        Err(error) => report.push(Finding::fail(
+            "containers",
+            error.message(),
+            "install podman or docker, or remove `containers.image` to leave containers off",
+        )),
+    }
+}
 
+/// Reports whether every allowed root exists.
+fn check_roots(report: &mut Report, config: &AgentConfig) {
     if config.allowed_roots.is_empty() {
         report.push(Finding::warn(
             "roots",
             "no allowed roots are configured",
             "a job may read and write anywhere the service user can",
         ));
-    } else {
-        let missing: Vec<&str> = config
-            .allowed_roots
-            .iter()
-            .filter(|root| !Path::new(root).exists())
-            .map(String::as_str)
-            .collect();
-        if missing.is_empty() {
-            report.push(Finding::pass(
-                "roots",
-                &format!("{} roots exist", config.allowed_roots.len()),
-            ));
-        } else {
-            report.push(Finding::fail(
-                "roots",
-                &format!(
-                    "{} roots are missing: {}",
-                    missing.len(),
-                    missing.join(", ")
-                ),
-                "create the roots, or remove them from the config",
-            ));
-        }
+        return;
     }
+    let missing: Vec<&str> = config
+        .allowed_roots
+        .iter()
+        .filter(|root| !Path::new(root).exists())
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        report.push(Finding::pass(
+            "roots",
+            &format!("{} roots exist", config.allowed_roots.len()),
+        ));
+    } else {
+        report.push(Finding::fail(
+            "roots",
+            &format!(
+                "{} roots are missing: {}",
+                missing.len(),
+                missing.join(", ")
+            ),
+            "create the roots, or remove them from the config",
+        ));
+    }
+}
 
+/// Reports whether the built-in policy bundle can be read.
+fn check_policy_bundle(report: &mut Report) -> Result<()> {
     match PolicyBundle::from_json(DEFAULT_POLICY_BUNDLE) {
         Ok(bundle) => report.push(Finding::pass(
             "policy-bundle",
@@ -369,8 +418,7 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
             "the binary is damaged; reinstall it",
         )),
     }
-
-    Ok(report)
+    Ok(())
 }
 
 #[cfg(unix)]

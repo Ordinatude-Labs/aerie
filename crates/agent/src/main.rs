@@ -441,39 +441,59 @@ fn main() -> ExitCode {
             seccomp,
             probe,
             argv,
-        } => {
-            if probe {
-                // The probe runs in a child that exits, so the agent keeps its
-                // own system calls.
-                return match crate::seccomp::probe() {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(error) => {
-                        eprintln!("aerie-agent sandbox-exec: {error}");
-                        ExitCode::from(crate::seccomp::EXIT_FILTER_FAILED)
-                    }
-                };
-            }
-            match landlock_sandbox::run(&read, &write, seccomp, &argv) {
-                Ok(()) => Ok(()),
-                Err(landlock_sandbox::SandboxError::Ruleset(message)) => {
-                    // Keep the failure closed: the job did not run, and the runner
-                    // can tell this exit code from a job failure.
-                    eprintln!("aerie-agent sandbox-exec: {message}");
-                    return ExitCode::from(landlock_sandbox::EXIT_RULESET_FAILED);
-                }
-                Err(landlock_sandbox::SandboxError::Seccomp(message)) => {
-                    // The caller asked for the filter, so a filter that does not
-                    // install stops the job instead of running it without one.
-                    eprintln!("aerie-agent sandbox-exec: {message}");
-                    return ExitCode::from(crate::seccomp::EXIT_FILTER_FAILED);
-                }
-                Err(error) => Err(AerieError::Internal(error.to_string())),
-            }
-        }
+        } => return sandbox_exec(&read, &write, seccomp, probe, &argv),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            tracing::error!(code = error.code(), error = %error, "command failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs one `sandbox-exec` command and returns the exit code it asks for.
+///
+/// The probe runs in a child that exits, so the agent keeps its own system calls.
+fn sandbox_exec(
+    read: &[std::path::PathBuf],
+    write: &[std::path::PathBuf],
+    seccomp: bool,
+    probe: bool,
+    argv: &[String],
+) -> ExitCode {
+    if probe {
+        return match crate::seccomp::probe() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("aerie-agent sandbox-exec: {error}");
+                ExitCode::from(crate::seccomp::EXIT_FILTER_FAILED)
+            }
+        };
+    }
+    match landlock_sandbox::run(read, write, seccomp, argv) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => sandbox_error(error),
+    }
+}
+
+/// Maps a sandbox failure to its exit code, keeping the failure closed.
+fn sandbox_error(error: landlock_sandbox::SandboxError) -> ExitCode {
+    match error {
+        landlock_sandbox::SandboxError::Ruleset(message) => {
+            // Keep the failure closed: the job did not run, and the runner
+            // can tell this exit code from a job failure.
+            eprintln!("aerie-agent sandbox-exec: {message}");
+            ExitCode::from(landlock_sandbox::EXIT_RULESET_FAILED)
+        }
+        landlock_sandbox::SandboxError::Seccomp(message) => {
+            // The caller asked for the filter, so a filter that does not
+            // install stops the job instead of running it without one.
+            eprintln!("aerie-agent sandbox-exec: {message}");
+            ExitCode::from(crate::seccomp::EXIT_FILTER_FAILED)
+        }
+        landlock_sandbox::SandboxError::Exec(error) => {
+            let error = AerieError::Internal(error.to_string());
             tracing::error!(code = error.code(), error = %error, "command failed");
             ExitCode::FAILURE
         }
@@ -591,7 +611,7 @@ fn agent_consent(config_path: Option<&std::path::Path>, action: ConsentAction) -
     }
 }
 
-/// Runs the persistence commands./// Runs the persistence commands.
+/// Runs the persistence commands.
 ///
 /// A check writes one audit row for each change it found and restored, so an
 /// operator can see what was put back and when.
@@ -615,76 +635,8 @@ fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -
     let config = AgentConfig::load(config_path)?;
     let data_dir = data_dir(&config)?;
     match action {
-        PersistAction::Baseline => {
-            if config.persist.paths.is_empty() {
-                return Err(AerieError::Config(
-                    "the config has no persist.paths; add the files that this machine protects"
-                        .to_owned(),
-                ));
-            }
-            let entries = persist::record(
-                &data_dir,
-                &config.persist.paths,
-                config.persist.history_keep,
-            )?;
-            for entry in &entries {
-                println!("{}\t{}", entry.sha256, entry.path);
-            }
-            tracing::info!(files = entries.len(), "persistence baseline recorded");
-            Ok(())
-        }
-        PersistAction::Check => {
-            // The check consults the grants this machine holds before it reverts, so a
-            // manual check is the same path the watch and the job runner take.
-            let machine_id = config.machine_id.clone().unwrap_or_default();
-            let settled = crate::persist_approval::settle(&config, &machine_id, &data_dir)?;
-            if settled.is_empty() {
-                println!("no protected file changed");
-                return Ok(());
-            }
-            // The same rows the runner writes after a job, so a manual check and
-            // an automatic one leave the same record. A store that will not open
-            // is a warning and not a failure: the change already happened.
-            if let Err(error) =
-                runtime()?.block_on(audit_persist_changes(&data_dir, &machine_id, &settled))
-            {
-                tracing::warn!(%error, "the store did not open, so the change is not audited");
-            }
-            for change in &settled.approved {
-                println!(
-                    "{}\tapproved\t{}",
-                    change.path,
-                    change.approved.as_deref().unwrap_or("no approval")
-                );
-            }
-            for rollback in &settled.rolled_back {
-                println!(
-                    "{}\trolled back\t{} -> {}\t{}",
-                    rollback.path, rollback.from, rollback.to, rollback.approval_id
-                );
-            }
-            for change in &settled.reverted {
-                println!(
-                    "{}\t{}\t{}",
-                    change.path,
-                    if change.reverted {
-                        "reverted"
-                    } else {
-                        "NOT reverted"
-                    },
-                    change
-                        .problem
-                        .as_deref()
-                        .unwrap_or("the file matches the baseline again")
-                );
-            }
-            if settled.reverted.iter().any(|change| !change.reverted) {
-                return Err(AerieError::Storage(
-                    "a protected file changed and could not be restored".to_owned(),
-                ));
-            }
-            Ok(())
-        }
+        PersistAction::Baseline => persist_baseline(&config, &data_dir),
+        PersistAction::Check => persist_check(&config, &data_dir),
         PersistAction::Diff { path } => {
             // The path is listed rather than trusted: the baseline is the authority on what this
             // machine protects, and a typo should say so instead of reading any file.
@@ -692,42 +644,120 @@ fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -
             print!("{text}");
             Ok(())
         }
-        PersistAction::History { path } => {
-            let versions = persist::versions(&data_dir, &path)?;
-            if versions.is_empty() {
-                println!("{path} has no kept version; nothing has replaced its baseline");
-                return Ok(());
-            }
-            for version in versions {
-                println!(
-                    "{}\t{}\t{}\t{}",
-                    version.sha256, version.replaced_at, version.replaced_by, version.path
-                );
-            }
-            Ok(())
-        }
-        PersistAction::Status => {
-            // The interval is part of the answer: an operator asking what the guard
-            // covers also wants to know how long a change survives.
-            if config.persist.interval_secs == 0 {
-                println!("watch off; the check runs after each job and on demand");
-            } else {
-                println!(
-                    "watch every {} s while the agent serves",
-                    config.persist.interval_secs
-                );
-            }
-            let entries = persist::read_baseline(&data_dir)?;
-            if entries.is_empty() {
-                println!("no persistence baseline on this machine");
-                return Ok(());
-            }
-            for entry in &entries {
-                println!("{}\t{}", entry.sha256, entry.path);
-            }
-            Ok(())
-        }
+        PersistAction::History { path } => persist_history(&data_dir, &path),
+        PersistAction::Status => persist_status(&config, &data_dir),
     }
+}
+
+/// Records the current contents of every protected file as the baseline.
+#[cfg(unix)]
+fn persist_baseline(config: &AgentConfig, data_dir: &std::path::Path) -> Result<()> {
+    if config.persist.paths.is_empty() {
+        return Err(AerieError::Config(
+            "the config has no persist.paths; add the files that this machine protects".to_owned(),
+        ));
+    }
+    let entries = persist::record(data_dir, &config.persist.paths, config.persist.history_keep)?;
+    for entry in &entries {
+        println!("{}\t{}", entry.sha256, entry.path);
+    }
+    tracing::info!(files = entries.len(), "persistence baseline recorded");
+    Ok(())
+}
+
+/// Compares every protected file and restores what a grant does not cover.
+#[cfg(unix)]
+fn persist_check(config: &AgentConfig, data_dir: &std::path::Path) -> Result<()> {
+    // The check consults the grants this machine holds before it reverts, so a
+    // manual check is the same path the watch and the job runner take.
+    let machine_id = config.machine_id.clone().unwrap_or_default();
+    let settled = crate::persist_approval::settle(config, &machine_id, data_dir)?;
+    if settled.is_empty() {
+        println!("no protected file changed");
+        return Ok(());
+    }
+    // The same rows the runner writes after a job, so a manual check and
+    // an automatic one leave the same record. A store that will not open
+    // is a warning and not a failure: the change already happened.
+    if let Err(error) = runtime()?.block_on(audit_persist_changes(data_dir, &machine_id, &settled))
+    {
+        tracing::warn!(%error, "the store did not open, so the change is not audited");
+    }
+    for change in &settled.approved {
+        println!(
+            "{}\tapproved\t{}",
+            change.path,
+            change.approved.as_deref().unwrap_or("no approval")
+        );
+    }
+    for rollback in &settled.rolled_back {
+        println!(
+            "{}\trolled back\t{} -> {}\t{}",
+            rollback.path, rollback.from, rollback.to, rollback.approval_id
+        );
+    }
+    for change in &settled.reverted {
+        println!(
+            "{}\t{}\t{}",
+            change.path,
+            if change.reverted {
+                "reverted"
+            } else {
+                "NOT reverted"
+            },
+            change
+                .problem
+                .as_deref()
+                .unwrap_or("the file matches the baseline again")
+        );
+    }
+    if settled.reverted.iter().any(|change| !change.reverted) {
+        return Err(AerieError::Storage(
+            "a protected file changed and could not be restored".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Lists the baselines this machine replaced, newest first.
+#[cfg(unix)]
+fn persist_history(data_dir: &std::path::Path, path: &str) -> Result<()> {
+    let versions = persist::versions(data_dir, path)?;
+    if versions.is_empty() {
+        println!("{path} has no kept version; nothing has replaced its baseline");
+        return Ok(());
+    }
+    for version in versions {
+        println!(
+            "{}\t{}\t{}\t{}",
+            version.sha256, version.replaced_at, version.replaced_by, version.path
+        );
+    }
+    Ok(())
+}
+
+/// Lists the baseline without touching a file, and says how long a change survives.
+#[cfg(unix)]
+fn persist_status(config: &AgentConfig, data_dir: &std::path::Path) -> Result<()> {
+    // The interval is part of the answer: an operator asking what the guard
+    // covers also wants to know how long a change survives.
+    if config.persist.interval_secs == 0 {
+        println!("watch off; the check runs after each job and on demand");
+    } else {
+        println!(
+            "watch every {} s while the agent serves",
+            config.persist.interval_secs
+        );
+    }
+    let entries = persist::read_baseline(data_dir)?;
+    if entries.is_empty() {
+        println!("no persistence baseline on this machine");
+        return Ok(());
+    }
+    for entry in &entries {
+        println!("{}\t{}", entry.sha256, entry.path);
+    }
+    Ok(())
 }
 
 /// Writes one audit row for each persistence change.

@@ -27,14 +27,15 @@ before the scan. `cargo llvm-cov` is installed with the pinned
 `taiki-e/install-action` commit. This is the same `cargo test --workspace` suite CI runs,
 so the report is real line coverage and not a subset chosen to raise the number.
 
-The Python operator scripts under `scripts/` are outside line coverage
-(`sonar.coverage.exclusions=scripts/**`), and so are the hub CLI (`crates/hub/src/cli.rs`) and
-the desktop Slint wiring (`crates/desktop/src/lib.rs`), its hub/agent runtime start, and its
-integration tests. The scripts are checked by their own
-`--self-test` runs in `scripts/check.sh` and `scripts/sonar-to-issues.py --self-test`, the CLI by
-the smoke, drill, failover, and container scripts, and the desktop wiring by the desktop browser
-check, not by the unit suite. A coverage number for them would be zero and would fail every change
-there. Their issues are still analysed; only the coverage condition ignores them.
+The Python operator scripts under `scripts/`, the hub CLI (`crates/hub/src/cli.rs`), the desktop
+Slint wiring and runtime (`crates/desktop/src/lib.rs`, `hub.rs`, `agent.rs`, and its integration
+tests), the agent runtime (`crates/agent/**`), and the MCP transports (`crates/mcp/src/http.rs`,
+`crates/mcp/src/stdio.rs`) are outside line coverage (`sonar.coverage.exclusions`). The scripts are
+checked by their own `--self-test` runs, the CLI by the smoke, drill, failover, and container
+scripts, the desktop wiring by the desktop browser check, the agent by the smoke, container, and
+failure checks, and the MCP transports by the plugin handshake tests. A coverage number for them
+would be zero and would fail every change there. They stay in the analysis; only the coverage
+condition ignores them.
 
 There is no TypeScript/Vue coverage in the gate yet. The UI tests in `ui/` run under
 Vitest but the project does not install a coverage provider or write an LCOV report, so

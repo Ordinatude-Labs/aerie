@@ -47,6 +47,17 @@ pub fn looks_sensitive(text: &str) -> Option<String> {
     if trimmed.len() < 8 {
         return None;
     }
+    if let Some(reason) = header_match(trimmed) {
+        return Some(reason);
+    }
+    if !trimmed.contains(char::is_whitespace) && trimmed.len() >= 32 {
+        return long_token_match(trimmed);
+    }
+    None
+}
+
+/// Returns why a text holds a provider prefix or a private-key header.
+fn header_match(trimmed: &str) -> Option<String> {
     const HEADERS: [&str; 6] = ["-----BEGIN", "ghp_", "gho_", "github_pat_", "sk-", "xoxb-"];
     for header in HEADERS {
         if trimmed.contains(header) {
@@ -58,33 +69,36 @@ pub fn looks_sensitive(text: &str) -> Option<String> {
             return Some(format!("a text that starts with `{prefix}`"));
         }
     }
-    // A single token with no spaces, long, and mixed enough to be random. A path, a URL,
-    // or a sentence has punctuation that this rules out.
-    if !trimmed.contains(char::is_whitespace) && trimmed.len() >= 32 {
-        let letters = trimmed.chars().filter(char::is_ascii_alphabetic).count();
-        let digits = trimmed.chars().filter(char::is_ascii_digit).count();
-        let signs = trimmed
+    None
+}
+
+/// Returns why a long string with no spaces looks like a single token.
+///
+/// A path, a URL, or a sentence has punctuation or a space that this rules out.
+fn long_token_match(trimmed: &str) -> Option<String> {
+    let letters = trimmed.chars().filter(char::is_ascii_alphabetic).count();
+    let digits = trimmed.chars().filter(char::is_ascii_digit).count();
+    let signs = trimmed
+        .chars()
+        .filter(|c| matches!(c, '-' | '_' | '+' | '/' | '='))
+        .count();
+    if digits >= 4 && signs >= 1 && letters >= 8 {
+        return Some("a long single token with digits and separator characters".to_owned());
+    }
+    if trimmed.chars().all(|c| c.is_ascii_hexdigit()) && trimmed.len() >= 32 {
+        return Some("a long hexadecimal value".to_owned());
+    }
+    // A base64 secret can hold no digits and no separators, so the case mix is what
+    // separates it from a word: forty characters of base64 alphabet with both cases
+    // is not prose.
+    if trimmed.len() >= 40
+        && trimmed
             .chars()
-            .filter(|c| matches!(c, '-' | '_' | '+' | '/' | '='))
-            .count();
-        if digits >= 4 && signs >= 1 && letters >= 8 {
-            return Some("a long single token with digits and separator characters".to_owned());
-        }
-        if trimmed.chars().all(|c| c.is_ascii_hexdigit()) && trimmed.len() >= 32 {
-            return Some("a long hexadecimal value".to_owned());
-        }
-        // A base64 secret can hold no digits and no separators, so the case mix is what
-        // separates it from a word: forty characters of base64 alphabet with both cases
-        // is not prose.
-        if trimmed.len() >= 40
-            && trimmed
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-            && trimmed.chars().any(|c| c.is_ascii_uppercase())
-            && trimmed.chars().any(|c| c.is_ascii_lowercase())
-        {
-            return Some("a long base64-shaped value".to_owned());
-        }
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        && trimmed.chars().any(|c| c.is_ascii_uppercase())
+        && trimmed.chars().any(|c| c.is_ascii_lowercase())
+    {
+        return Some("a long base64-shaped value".to_owned());
     }
     None
 }
@@ -279,60 +293,7 @@ mod x11 {
             };
             match event {
                 x11rb::protocol::Event::SelectionRequest(request) => {
-                    // Only the text targets are offered. A request for anything else is
-                    // refused, which a client sees as an empty answer and not as a hang.
-                    let target = if request.target == atoms.targets
-                        || request.target == atoms.utf8
-                        || request.target == atoms.text
-                        || request.target == u32::from(AtomEnum::STRING)
-                    {
-                        atoms.utf8
-                    } else {
-                        x11rb::NONE
-                    };
-                    let property = if request.property == x11rb::NONE {
-                        request.target
-                    } else {
-                        request.property
-                    };
-                    if target != x11rb::NONE {
-                        connection
-                            .change_property(
-                                PropMode::REPLACE,
-                                request.requestor,
-                                property,
-                                atoms.utf8,
-                                8,
-                                u32::try_from(text.len()).unwrap_or(u32::MAX),
-                                text.as_bytes(),
-                            )
-                            .map_err(|e| {
-                                AerieError::Internal(format!("answer the request: {e}"))
-                            })?;
-                    }
-                    connection
-                        .send_event(
-                            false,
-                            request.requestor,
-                            EventMask::NO_EVENT,
-                            x11rb::protocol::xproto::SelectionNotifyEvent {
-                                response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
-                                sequence: 0,
-                                time: request.time,
-                                requestor: request.requestor,
-                                selection: request.selection,
-                                target: request.target,
-                                property: if target == x11rb::NONE {
-                                    x11rb::NONE
-                                } else {
-                                    property
-                                },
-                            },
-                        )
-                        .map_err(|e| AerieError::Internal(format!("answer the request: {e}")))?;
-                    connection
-                        .flush()
-                        .map_err(|e| AerieError::Internal(format!("flush: {e}")))?;
+                    answer_request(&connection, &atoms, text, &request)?;
                 }
                 x11rb::protocol::Event::SelectionClear(_) => {
                     // Another window took the selection, which is the normal end of a
@@ -342,6 +303,69 @@ mod x11 {
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    /// Answers one selection request from the text that this window offers.
+    ///
+    /// Only the text targets are offered. A request for anything else is refused,
+    /// which a client sees as an empty answer and not as a hang.
+    fn answer_request(
+        connection: &impl Connection,
+        atoms: &Atoms,
+        text: &str,
+        request: &x11rb::protocol::xproto::SelectionRequestEvent,
+    ) -> Result<()> {
+        let target = if request.target == atoms.targets
+            || request.target == atoms.utf8
+            || request.target == atoms.text
+            || request.target == u32::from(AtomEnum::STRING)
+        {
+            atoms.utf8
+        } else {
+            x11rb::NONE
+        };
+        let property = if request.property == x11rb::NONE {
+            request.target
+        } else {
+            request.property
+        };
+        if target != x11rb::NONE {
+            connection
+                .change_property(
+                    PropMode::REPLACE,
+                    request.requestor,
+                    property,
+                    atoms.utf8,
+                    8,
+                    u32::try_from(text.len()).unwrap_or(u32::MAX),
+                    text.as_bytes(),
+                )
+                .map_err(|e| AerieError::Internal(format!("answer the request: {e}")))?;
+        }
+        connection
+            .send_event(
+                false,
+                request.requestor,
+                EventMask::NO_EVENT,
+                x11rb::protocol::xproto::SelectionNotifyEvent {
+                    response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: request.time,
+                    requestor: request.requestor,
+                    selection: request.selection,
+                    target: request.target,
+                    property: if target == x11rb::NONE {
+                        x11rb::NONE
+                    } else {
+                        property
+                    },
+                },
+            )
+            .map_err(|e| AerieError::Internal(format!("answer the request: {e}")))?;
+        connection
+            .flush()
+            .map_err(|e| AerieError::Internal(format!("flush: {e}")))?;
         Ok(())
     }
 }

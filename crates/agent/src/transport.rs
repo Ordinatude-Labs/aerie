@@ -736,38 +736,10 @@ fn on_secret_answer(
     for (job_id, job) in held.iter_mut() {
         let mut touched = false;
         for item in &mut job.items {
-            let matches = item.reply_to == answer.reply_to
-                || item
-                    .lease_id
-                    .as_deref()
-                    .is_some_and(|lease| lease == answer.lease_id);
-            if !matches {
+            if !answer_matches(item, answer) {
                 continue;
             }
-            match answer.state.as_str() {
-                "pending" => {
-                    if item.lease_id.is_none() {
-                        item.lease_id = Some(answer.lease_id.clone());
-                    }
-                }
-                "granted" => match &answer.value {
-                    Some(value) => item.value = Some(value.clone()),
-                    None => {
-                        item.refusal =
-                            Some("the owner allowed the secret and no value arrived".to_owned());
-                    }
-                },
-                other => {
-                    item.refusal = Some(format!(
-                        "the secret was {other}{}",
-                        answer
-                            .reason
-                            .as_deref()
-                            .map(|reason| format!(": {reason}"))
-                            .unwrap_or_default()
-                    ));
-                }
-            }
+            apply_answer(item, answer);
             touched = true;
         }
         if touched && job.items.iter().all(HeldItem::answered) {
@@ -775,6 +747,42 @@ fn on_secret_answer(
         }
     }
     Ok(settled.and_then(|job_id| held.remove(&job_id)))
+}
+
+/// Returns true when the answer names the held item, directly or through its lease.
+fn answer_matches(item: &HeldItem, answer: &aerie_protocol::messages::SecretAnswer) -> bool {
+    item.reply_to == answer.reply_to
+        || item
+            .lease_id
+            .as_deref()
+            .is_some_and(|lease| lease == answer.lease_id)
+}
+
+/// Stores one answer in the held item it names.
+fn apply_answer(item: &mut HeldItem, answer: &aerie_protocol::messages::SecretAnswer) {
+    match answer.state.as_str() {
+        "pending" => {
+            if item.lease_id.is_none() {
+                item.lease_id = Some(answer.lease_id.clone());
+            }
+        }
+        "granted" => match &answer.value {
+            Some(value) => item.value = Some(value.clone()),
+            None => {
+                item.refusal = Some("the owner allowed the secret and no value arrived".to_owned());
+            }
+        },
+        other => {
+            item.refusal = Some(format!(
+                "the secret was {other}{}",
+                answer
+                    .reason
+                    .as_deref()
+                    .map(|reason| format!(": {reason}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
 }
 
 /// Starts a job whose secrets are answered, or reports why it cannot start.
@@ -875,126 +883,38 @@ async fn run_remote_job(job: RemoteJob) {
     // operator who engaged it is not in this process.
     if crate::switch::engaged(&data_dir) {
         tracing::warn!(job_id = %job_id, "the local kill switch refused a job");
-        let exit = JobExit {
-            job_id: aerie_core::JobId::parse(&job_id).unwrap_or_else(|_| aerie_core::JobId::new()),
-            exit_code: None,
-            signal: None,
-            duration_ms: 0,
-            truncated: false,
-            reason: Some(
-                "the local kill switch is engaged on this machine; run `aerie-agent resume`                  on it to take jobs again"
-                    .to_owned(),
-            ),
-        };
-        if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
-            let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        running.finished(&job_id);
+        refuse_job(
+            &sink,
+            &running,
+            &job_id,
+            "the local kill switch is engaged on this machine; run `aerie-agent resume`                  on it to take jobs again"
+                .to_owned(),
+        );
         return;
     }
     // A job may only run inside the allowed roots. The check happens here, before
     // the process starts, and it fails closed when the config sets no root.
     if let Err(error) = crate::guard::check_cwd(&start.cwd, &config.allowed_roots) {
         tracing::warn!(job_id = %job_id, error = %error, "the allowed roots refused a job");
-        let exit = JobExit {
-            job_id: aerie_core::JobId::parse(&job_id).unwrap_or_else(|_| aerie_core::JobId::new()),
-            exit_code: None,
-            signal: None,
-            duration_ms: 0,
-            truncated: false,
-            reason: Some(error.to_string()),
-        };
-        if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
-            let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        running.finished(&job_id);
+        refuse_job(&sink, &running, &job_id, error.to_string());
         return;
     }
     // The value is about to reach the child, so the lease is spent here and the hub is told.
     // A hub that never hears it keeps the lease and refuses to deliver it again, which is the
     // safe direction: the value exists once, in this process, for this job.
-    for (declared, value, lease) in &secrets {
-        if !lease.is_empty() {
-            let used = Envelope::new(Payload::SecretUsed(aerie_protocol::messages::SecretUsed {
-                lease_id: lease.clone(),
-            }));
-            if let Ok(bytes) = used.to_bytes() {
-                let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
-            }
-        }
-        if let Err(error) = aerie_store::append_audit(
-            store.pool(),
-            None,
-            Some(&machine_id),
-            "secret.injected",
-            &serde_json::json!({
-                "job_id": job_id,
-                "reference": declared.reference,
-                "scope": declared.scope,
-                "bytes": value.len(),
-            }),
-        )
-        .await
-        {
-            tracing::warn!(%error, "the injection was not audited");
-        }
-    }
+    spend_secrets(&store, &machine_id, &sink, &job_id, &secrets).await;
     let secret_values: Vec<(aerie_protocol::messages::JobSecret, String)> = secrets
         .iter()
         .map(|(declared, value, _lease)| (declared.clone(), value.clone()))
         .collect();
     let timeout = Duration::from_secs(u64::from(start.timeout_secs.max(1)));
     let spill_root = data_dir.join("job-output");
-    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (events, received) = tokio::sync::mpsc::unbounded_channel();
     let events_ref = events.clone();
-    let forward_job_id = job_id.clone();
-    let forward_sink = sink.clone();
-    let forward = tokio::spawn(async move {
-        let job_id = forward_job_id;
-        let sink = forward_sink;
-        while let Some(event) = received.recv().await {
-            let envelope = match event {
-                RunnerEvent::Started { pid } => Envelope::new(Payload::JobStarted(JobStarted {
-                    job_id: aerie_core::JobId::parse(&job_id)
-                        .unwrap_or_else(|_| aerie_core::JobId::new()),
-                    pid,
-                    started_at: aerie_core::now_unix(),
-                })),
-                RunnerEvent::Chunk {
-                    seq,
-                    stream,
-                    data,
-                    redacted,
-                } => Envelope::new(Payload::JobOutput(JobOutput {
-                    job_id: aerie_core::JobId::parse(&job_id)
-                        .unwrap_or_else(|_| aerie_core::JobId::new()),
-                    seq,
-                    stream: wire_stream(stream),
-                    data_hex: aerie_core::hash::hex_encode(&data),
-                    redacted,
-                })),
-            };
-            if let Ok(bytes) = envelope.to_bytes() {
-                let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
-            }
-        }
-    });
+    let forward = spawn_event_forwarder(received, &sink, job_id.clone());
 
     // A job that is already running must stop when the switch goes in.
-    let watch_dir = data_dir.clone();
-    let watch_id = job_id.clone();
-    let watch_running = running.clone();
-    let watcher = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            if crate::switch::engaged(&watch_dir) {
-                if watch_running.cancel(&watch_id, Cancel::Owner) {
-                    tracing::warn!(job_id = %watch_id, "the local kill switch cancelled a job");
-                }
-                return;
-            }
-        }
-    });
+    let watcher = spawn_switch_watcher(data_dir.clone(), job_id.clone(), running.clone());
 
     let outcome = runner::run(
         &config,
@@ -1040,9 +960,134 @@ async fn run_remote_job(job: RemoteJob) {
     drop(events);
     let _ = forward.await;
 
-    let exit = match outcome {
+    let exit = job_exit(&job_id, outcome);
+    if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
+        let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    running.finished(&job_id);
+}
+
+/// Reports a job that never started and marks it finished.
+fn refuse_job(
+    sink: &tokio::sync::mpsc::UnboundedSender<String>,
+    running: &RunningJobs,
+    job_id: &str,
+    reason: String,
+) {
+    let exit = JobExit {
+        job_id: aerie_core::JobId::parse(job_id).unwrap_or_else(|_| aerie_core::JobId::new()),
+        exit_code: None,
+        signal: None,
+        duration_ms: 0,
+        truncated: false,
+        reason: Some(reason),
+    };
+    if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
+        let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    running.finished(job_id);
+}
+
+/// Tells the hub that each secret's lease is spent and writes its audit row.
+///
+/// A hub that never hears it keeps the lease and refuses to deliver it again, which is the
+/// safe direction: the value exists once, in this process, for this job.
+async fn spend_secrets(
+    store: &aerie_store::Store,
+    machine_id: &str,
+    sink: &tokio::sync::mpsc::UnboundedSender<String>,
+    job_id: &str,
+    secrets: &[(aerie_protocol::messages::JobSecret, String, String)],
+) {
+    for (declared, value, lease) in secrets {
+        if !lease.is_empty() {
+            let used = Envelope::new(Payload::SecretUsed(aerie_protocol::messages::SecretUsed {
+                lease_id: lease.clone(),
+            }));
+            if let Ok(bytes) = used.to_bytes() {
+                let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        if let Err(error) = aerie_store::append_audit(
+            store.pool(),
+            None,
+            Some(machine_id),
+            "secret.injected",
+            &serde_json::json!({
+                "job_id": job_id,
+                "reference": declared.reference,
+                "scope": declared.scope,
+                "bytes": value.len(),
+            }),
+        )
+        .await
+        {
+            tracing::warn!(%error, "the injection was not audited");
+        }
+    }
+}
+
+/// Forwards the runner's events to the hub until the channel closes.
+fn spawn_event_forwarder(
+    mut received: tokio::sync::mpsc::UnboundedReceiver<RunnerEvent>,
+    sink: &tokio::sync::mpsc::UnboundedSender<String>,
+    job_id: String,
+) -> tokio::task::JoinHandle<()> {
+    let sink = sink.clone();
+    tokio::spawn(async move {
+        while let Some(event) = received.recv().await {
+            let envelope = match event {
+                RunnerEvent::Started { pid } => Envelope::new(Payload::JobStarted(JobStarted {
+                    job_id: aerie_core::JobId::parse(&job_id)
+                        .unwrap_or_else(|_| aerie_core::JobId::new()),
+                    pid,
+                    started_at: aerie_core::now_unix(),
+                })),
+                RunnerEvent::Chunk {
+                    seq,
+                    stream,
+                    data,
+                    redacted,
+                } => Envelope::new(Payload::JobOutput(JobOutput {
+                    job_id: aerie_core::JobId::parse(&job_id)
+                        .unwrap_or_else(|_| aerie_core::JobId::new()),
+                    seq,
+                    stream: wire_stream(stream),
+                    data_hex: aerie_core::hash::hex_encode(&data),
+                    redacted,
+                })),
+            };
+            if let Ok(bytes) = envelope.to_bytes() {
+                let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    })
+}
+
+/// Stops a running job when the operator engages the local kill switch.
+fn spawn_switch_watcher(
+    data_dir: std::path::PathBuf,
+    job_id: String,
+    running: RunningJobs,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if crate::switch::engaged(&data_dir) {
+                if running.cancel(&job_id, Cancel::Owner) {
+                    tracing::warn!(job_id = %job_id, "the local kill switch cancelled a job");
+                }
+                return;
+            }
+        }
+    })
+}
+
+/// Builds the exit frame for a job that ran.
+fn job_exit(job_id: &str, outcome: Result<runner::RunOutcome>) -> JobExit {
+    match outcome {
         Ok(outcome) => JobExit {
-            job_id: aerie_core::JobId::parse(&job_id).unwrap_or_else(|_| aerie_core::JobId::new()),
+            job_id: aerie_core::JobId::parse(job_id).unwrap_or_else(|_| aerie_core::JobId::new()),
             exit_code: outcome.exit_code,
             signal: outcome.signal,
             duration_ms: outcome.duration_ms,
@@ -1054,7 +1099,7 @@ async fn run_remote_job(job: RemoteJob) {
             // reason is what tells them apart at the hub.
             tracing::warn!(job_id = %job_id, error = %error, "job refused or failed");
             JobExit {
-                job_id: aerie_core::JobId::parse(&job_id)
+                job_id: aerie_core::JobId::parse(job_id)
                     .unwrap_or_else(|_| aerie_core::JobId::new()),
                 exit_code: None,
                 signal: None,
@@ -1063,11 +1108,7 @@ async fn run_remote_job(job: RemoteJob) {
                 reason: Some(error.to_string()),
             }
         }
-    };
-    if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
-        let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
     }
-    running.finished(&job_id);
 }
 
 /// Why the hub asked to stop a job.

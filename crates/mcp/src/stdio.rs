@@ -628,22 +628,7 @@ where
                 }
                 return Ok(Some(line));
             }
-            match available.iter().position(|byte| *byte == b'\n') {
-                Some(position) => {
-                    if line.len() + position > cap {
-                        return Err(ExchangeError::TooLong);
-                    }
-                    line.extend_from_slice(&available[..position]);
-                    (position + 1, true)
-                }
-                None => {
-                    if line.len() + available.len() > cap {
-                        return Err(ExchangeError::TooLong);
-                    }
-                    line.extend_from_slice(available);
-                    (available.len(), false)
-                }
-            }
+            append_available(&mut line, available, cap)?
         };
         reader.consume(consumed);
         if at_newline {
@@ -651,6 +636,32 @@ where
                 line.pop();
             }
             return Ok(Some(line));
+        }
+    }
+}
+
+/// Copies what the reader offered into the line, refusing a line above the cap.
+///
+/// Returns the bytes consumed and whether a newline ended the line.
+fn append_available(
+    line: &mut Vec<u8>,
+    available: &[u8],
+    cap: usize,
+) -> std::result::Result<(usize, bool), ExchangeError> {
+    match available.iter().position(|byte| *byte == b'\n') {
+        Some(position) => {
+            if line.len() + position > cap {
+                return Err(ExchangeError::TooLong);
+            }
+            line.extend_from_slice(&available[..position]);
+            Ok((position + 1, true))
+        }
+        None => {
+            if line.len() + available.len() > cap {
+                return Err(ExchangeError::TooLong);
+            }
+            line.extend_from_slice(available);
+            Ok((available.len(), false))
         }
     }
 }

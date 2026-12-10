@@ -665,44 +665,14 @@ where
 {
     let mut out = Vec::new();
     loop {
-        let line_end = loop {
-            if let Some(index) = buffer.windows(2).position(|window| window == b"\r\n") {
-                break index;
-            }
-            if buffer.len() > MAX_HEAD_BYTES {
-                return Err(ExchangeError::Protocol(
-                    "the response sent a chunk header above the cap".to_owned(),
-                ));
-            }
-            if read_more(stream, &mut buffer).await? == 0 {
-                return Err(ExchangeError::Protocol(
-                    "the response sent a truncated chunk header".to_owned(),
-                ));
-            }
-        };
-        let line = std::str::from_utf8(&buffer[..line_end]).map_err(|_| {
-            ExchangeError::Protocol("the response sent a chunk header that is not UTF-8".to_owned())
-        })?;
-        let size_text = line.split(';').next().unwrap_or(line).trim();
-        let size = usize::from_str_radix(size_text, 16).map_err(|_| {
-            ExchangeError::Protocol(format!(
-                "the response sent an invalid chunk size: {size_text}"
-            ))
-        })?;
-        buffer.drain(..line_end + 2);
+        let size = read_chunk_size(stream, &mut buffer).await?;
         if size == 0 {
             return Ok(out);
         }
         if out.len().saturating_add(size) > cap {
             return Err(ExchangeError::TooLong);
         }
-        while buffer.len() < size + 2 {
-            if read_more(stream, &mut buffer).await? == 0 {
-                return Err(ExchangeError::Protocol(
-                    "the response sent a truncated chunk".to_owned(),
-                ));
-            }
-        }
+        read_chunk(stream, &mut buffer, size).await?;
         let chunk = buffer.get(..size).ok_or_else(|| {
             ExchangeError::Protocol("the response sent a truncated chunk".to_owned())
         })?;
@@ -714,6 +684,61 @@ where
         }
         buffer.drain(..size + 2);
     }
+}
+
+/// Reads one chunk header and returns the chunk size it names.
+async fn read_chunk_size<S>(
+    stream: &mut S,
+    buffer: &mut Vec<u8>,
+) -> std::result::Result<usize, ExchangeError>
+where
+    S: AsyncRead + Unpin,
+{
+    let line_end = loop {
+        if let Some(index) = buffer.windows(2).position(|window| window == b"\r\n") {
+            break index;
+        }
+        if buffer.len() > MAX_HEAD_BYTES {
+            return Err(ExchangeError::Protocol(
+                "the response sent a chunk header above the cap".to_owned(),
+            ));
+        }
+        if read_more(stream, buffer).await? == 0 {
+            return Err(ExchangeError::Protocol(
+                "the response sent a truncated chunk header".to_owned(),
+            ));
+        }
+    };
+    let line = std::str::from_utf8(&buffer[..line_end]).map_err(|_| {
+        ExchangeError::Protocol("the response sent a chunk header that is not UTF-8".to_owned())
+    })?;
+    let size_text = line.split(';').next().unwrap_or(line).trim();
+    let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+        ExchangeError::Protocol(format!(
+            "the response sent an invalid chunk size: {size_text}"
+        ))
+    })?;
+    buffer.drain(..line_end + 2);
+    Ok(size)
+}
+
+/// Reads the bytes of one chunk and its terminator into the buffer.
+async fn read_chunk<S>(
+    stream: &mut S,
+    buffer: &mut Vec<u8>,
+    size: usize,
+) -> std::result::Result<(), ExchangeError>
+where
+    S: AsyncRead + Unpin,
+{
+    while buffer.len() < size + 2 {
+        if read_more(stream, buffer).await? == 0 {
+            return Err(ExchangeError::Protocol(
+                "the response sent a truncated chunk".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Reads more bytes into the buffer and returns the count.
