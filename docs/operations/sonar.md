@@ -11,7 +11,8 @@ This page records what the Sonar analysis looks at, how coverage is supplied, an
 `docs/architecture/assets/**` and the deliberately hostile samples under `fixtures/**`. The
 mockups are drawings, not product code, and their contrast and ARIA findings are review notes for
 a designer; the fixtures are inert malicious inputs whose security findings are expected by
-construction.
+construction. The UI spec files and test support are also excluded: ESLint and Vitest check them,
+and Sonar's rules and coverage measure the application rather than its tests.
 
 No source directory and no rule is excluded from analysis. A finding is fixed or suppressed at
 the declaration it belongs to, with the reason written beside it. (`sonar.coverage.exclusions`
