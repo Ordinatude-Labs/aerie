@@ -24,6 +24,7 @@ use sqlx::AnyPool;
 /// Returns [`AerieError::PolicyDenied`] when no provider may serve the reference or the job does
 /// not carry the named subtask, [`AerieError::Invalid`] when the scope is not one this build has,
 /// and [`AerieError::Storage`] when the request cannot be recorded.
+#[allow(clippy::too_many_arguments)]
 pub async fn accept(
     pool: &AnyPool,
     machine_id: &str,
