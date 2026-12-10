@@ -1964,7 +1964,7 @@ impl Admin {
             Ok(path) => path,
             Err(said) => return Outcome::refused(said),
         };
-        match crate::connector::call_operation(
+        match crate::connector::call_operation_dispatch(
             &gate.pool,
             &self.data_dir,
             &connector,
@@ -1972,6 +1972,7 @@ impl Admin {
             operation,
             &path,
             None,
+            arguments,
         )
         .await
         {
@@ -2037,7 +2038,7 @@ impl Admin {
             } => risk,
             refused => return refused,
         };
-        let result = crate::connector::call_operation(
+        let result = crate::connector::call_operation_dispatch(
             &gate.pool,
             &self.data_dir,
             &connector,
@@ -2045,6 +2046,7 @@ impl Admin {
             operation,
             &path,
             body,
+            arguments,
         )
         .await;
         if let Ok(answer) = &result {
@@ -8698,6 +8700,9 @@ mod tests {
             store.pool(),
             &aerie_store::connectors::NewConnector {
                 name: "ci",
+                kind: aerie_store::connectors::KIND_REST,
+                statement: "",
+                login: "",
                 scope_kind: "project",
                 scope_id: "aerie",
                 host: "127.0.0.1",

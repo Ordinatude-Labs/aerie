@@ -32,6 +32,7 @@ pub mod cli;
 pub mod collaboration;
 pub mod connector;
 pub mod connector_adapters;
+pub mod connector_transports;
 pub mod connectors;
 pub mod conversations;
 pub mod cron;

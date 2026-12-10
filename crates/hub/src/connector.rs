@@ -222,8 +222,12 @@ async fn precheck(
         return Err(refused);
     }
     // A name that resolves to a private address is refused here, where a resolver can be asked
-    // without making the store reach the network. A literal address was already checked.
-    refuse_private_resolution(connector).await?;
+    // without making the store reach the network. A literal address was already checked. A SQL
+    // connector's host is a label: its target is the operator's connection string, which comes from
+    // the secret reference and is never chosen by the bot.
+    if connector.kind != aerie_store::connectors::KIND_SQL {
+        refuse_private_resolution(connector).await?;
+    }
     Ok(())
 }
 
@@ -355,6 +359,79 @@ pub async fn call_with_operation(
     .await
 }
 
+/// Makes one call through the connector's own transport.
+///
+/// A `rest` row goes through [`call_operation`]; every other kind goes through
+/// [`call_transport`]. Both paths share the same precheck, credential resolver, write queue, and
+/// request row.
+///
+/// # Errors
+///
+/// Returns the same refusals as [`call_operation`] and [`call_transport`].
+#[allow(clippy::too_many_arguments)]
+pub async fn call_operation_dispatch(
+    pool: &AnyPool,
+    data_dir: &Path,
+    connector: &Connector,
+    bot: &str,
+    operation: &ConnectorOperation,
+    path: &str,
+    body: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<Answer> {
+    if connector.kind == aerie_store::connectors::KIND_REST {
+        call_operation(pool, data_dir, connector, bot, operation, path, body).await
+    } else {
+        call_transport(pool, data_dir, connector, bot, operation, arguments).await
+    }
+}
+
+/// Makes one call through a non-HTTP transport, resolving the credential itself.
+///
+/// This is the tool path for `sql`, `smtp`, `imap`, and `syslog`. It runs the same [`precheck`] as
+/// the REST path (the store gate, the deny list, the delete flag, and the credential-reference
+/// check), resolves the same credential reference, and records the same request row.
+///
+/// # Errors
+///
+/// Returns the refusals [`precheck`] makes, the resolver's errors, and the transport's.
+pub async fn call_transport(
+    pool: &AnyPool,
+    data_dir: &Path,
+    connector: &Connector,
+    bot: &str,
+    operation: &ConnectorOperation,
+    arguments: &serde_json::Value,
+) -> Result<Answer> {
+    let reference = if operation.op.is_write() {
+        &connector.write_credential
+    } else {
+        &connector.credential
+    };
+    let secret = credential(pool, data_dir, reference, bot).await?;
+    call_transport_with(pool, connector, bot, operation, arguments, &secret).await
+}
+
+/// Makes one non-HTTP call with the credential already resolved.
+///
+/// # Errors
+///
+/// Returns the same refusals as [`call_transport`].
+pub async fn call_transport_with(
+    pool: &AnyPool,
+    connector: &Connector,
+    bot: &str,
+    operation: &ConnectorOperation,
+    arguments: &serde_json::Value,
+    secret: &Secret,
+) -> Result<Answer> {
+    precheck(pool, connector, bot, operation.op, "/").await?;
+    if operation.op.is_write() {
+        connectors::pace(pool, connector).await?;
+    }
+    crate::connector_transports::call(pool, connector, bot, operation, arguments, secret).await
+}
+
 /// Builds one request and sends it, after [`precheck`] and the pace check have passed.
 #[allow(clippy::too_many_arguments)]
 async fn send(
@@ -428,7 +505,7 @@ async fn send(
 }
 
 /// Waits for the connector's one write slot, or refuses when the queue is too long.
-async fn acquire_write(pool: &AnyPool, connector: &Connector, id: &str) -> Result<()> {
+pub(crate) async fn acquire_write(pool: &AnyPool, connector: &Connector, id: &str) -> Result<()> {
     // One write in flight per connector. The wait is bounded: a queue nobody drains is a call
     // that never answers, and an assistant holding a queue is an assistant nobody can use.
     let deadline = std::time::Instant::now() + QUEUE_PATIENCE;
@@ -861,6 +938,9 @@ mod tests {
             pool,
             &NewConnector {
                 name: "ci",
+                kind: aerie_store::connectors::KIND_REST,
+                statement: "",
+                login: "",
                 scope_kind: "project",
                 scope_id: "aerie",
                 host: "127.0.0.1",
@@ -907,6 +987,9 @@ mod tests {
             pool,
             &NewConnector {
                 name: "ci",
+                kind: aerie_store::connectors::KIND_REST,
+                statement: "",
+                login: "",
                 scope_kind: "project",
                 scope_id: "aerie",
                 host: "127.0.0.1",

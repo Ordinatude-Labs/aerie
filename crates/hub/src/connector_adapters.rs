@@ -165,6 +165,9 @@ pub async fn install_file(
         pool,
         &NewConnector {
             name: &adapter.id,
+            kind: aerie_store::connectors::KIND_REST,
+            statement: "",
+            login: "",
             scope_kind,
             scope_id: options.scope_id,
             host: &adapter.host,

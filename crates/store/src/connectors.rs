@@ -36,8 +36,27 @@
 use aerie_core::{AerieError, Result, now_unix};
 use sqlx::{AnyPool, Row as _};
 
-/// The only adapter kind this build ships.
+/// The HTTP request/response adapter kind.
 pub const KIND_REST: &str = "rest";
+/// A read-only SQL transport: one parameterised query against a configured database.
+pub const KIND_SQL: &str = "sql";
+/// An SMTP submission transport for outbound mail.
+pub const KIND_SMTP: &str = "smtp";
+/// An IMAP transport for inbound mail.
+pub const KIND_IMAP: &str = "imap";
+/// A syslog transport for one security event.
+pub const KIND_SYSLOG: &str = "syslog";
+
+/// The connector kinds this build sends with (ADR 0064).
+pub const KINDS: &[&str] = &[KIND_REST, KIND_SQL, KIND_SMTP, KIND_IMAP, KIND_SYSLOG];
+
+/// True when the kind is one this build sends with.
+#[must_use]
+pub fn is_known_kind(kind: &str) -> bool {
+    KINDS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(kind.trim()))
+}
 
 /// How many writes one connector may make per window, when a row names no limit.
 pub const DEFAULT_RATE_LIMIT: i64 = 30;
@@ -266,10 +285,10 @@ pub struct Preset {
 
 /// The adapters this build ships as HTTP presets.
 ///
-/// These are shapes over the one REST connector, not vendor SDKs. A preset that has no HTTP API is
-/// deliberately absent: email is SMTP/IMAP, a SIEM is usually syslog, and a SQL connector needs a
-/// database wire protocol. FreeScout has an HTTP API but is not one of the six adapters this build
-/// names; the guide says so rather than implying it is here.
+/// These are shapes over the one REST connector, not vendor SDKs. FreeScout is here because it has
+/// an HTTP API. Email, SIEM, and SQL are **not** presets: they are separate transport kinds
+/// ([`KIND_SMTP`], [`KIND_IMAP`], [`KIND_SYSLOG`], [`KIND_SQL`]) with their own target and
+/// credential rules (ADR 0064).
 pub const PRESETS: &[Preset] = &[
     Preset {
         id: "github",
@@ -525,6 +544,53 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
     },
+    Preset {
+        id: "freescout",
+        title: "FreeScout",
+        summary: "Help-desk conversations on a FreeScout instance through its HTTP API.",
+        host: "your-freescout.example.com",
+        port: 443,
+        path_prefixes: &["/api"],
+        scope_kind: "queue",
+        operations: &[
+            PresetOperation {
+                name: "read",
+                op: "read",
+                method: "GET",
+                template: "/api/conversations/{id}",
+            },
+            PresetOperation {
+                name: "query",
+                op: "query",
+                method: "GET",
+                template: "/api/conversations",
+            },
+            PresetOperation {
+                name: "create",
+                op: "create",
+                method: "POST",
+                template: "/api/conversations",
+            },
+            PresetOperation {
+                name: "reply",
+                op: "create",
+                method: "POST",
+                template: "/api/conversations/{id}/threads",
+            },
+            PresetOperation {
+                name: "update",
+                op: "update",
+                method: "PUT",
+                template: "/api/conversations/{id}",
+            },
+            PresetOperation {
+                name: "delete",
+                op: "delete",
+                method: "DELETE",
+                template: "/api/conversations/{id}",
+            },
+        ],
+    },
 ];
 
 /// Returns one preset by identifier, case-insensitively.
@@ -677,6 +743,10 @@ pub struct Connector {
     /// This is the row's old single template. It is kept for a caller that reads it and for a row
     /// written before operations existed; [`Self::operations`] is what a call resolves.
     pub request_template: String,
+    /// A SQL transport's one parameterised read statement, or empty.
+    pub statement: String,
+    /// An SMTP or IMAP transport's login name, or empty.
+    pub login: String,
     /// The named operations the adapter declares, in the order the row lists them.
     pub operations: Vec<ConnectorOperation>,
     /// The response schema, as JSON, or empty.
@@ -738,6 +808,8 @@ pub struct NewOperation<'a> {
 pub struct NewConnector<'a> {
     /// The name a tool argument uses.
     pub name: &'a str,
+    /// The transport kind: `rest`, `sql`, `smtp`, `imap`, or `syslog`.
+    pub kind: &'a str,
     /// What it is scoped to.
     pub scope_kind: &'a str,
     /// The name of that scope.
@@ -753,6 +825,10 @@ pub struct NewConnector<'a> {
     /// When [`Self::operations`] is empty this one template is kept for every read, query, create,
     /// update, and delete, which is the row shape before adapters could declare operations.
     pub request_template: &'a str,
+    /// A SQL transport's one parameterised read statement, or empty.
+    pub statement: &'a str,
+    /// An SMTP or IMAP transport's login name, or empty.
+    pub login: &'a str,
     /// The named operations. Empty means the legacy single-template row.
     pub operations: &'a [NewOperation<'a>],
     /// The response schema, as JSON, or empty.
@@ -954,6 +1030,101 @@ fn check_template(given: &str, operations: &[ConnectorOperation]) -> Result<Stri
 /// Returns [`AerieError::Invalid`] for a field the rules refuse, and [`AerieError::Storage`] when
 /// the row cannot be written.
 pub async fn add(pool: &AnyPool, new: &NewConnector<'_>) -> Result<Connector> {
+    let kind = new.kind.trim().to_ascii_lowercase();
+    match kind.as_str() {
+        KIND_REST => add_rest(pool, new).await,
+        KIND_SQL | KIND_SMTP | KIND_IMAP | KIND_SYSLOG => add_transport(pool, new, &kind).await,
+        other => Err(AerieError::Invalid(format!(
+            "{other:?} is not a connector kind; the kinds are {}",
+            KINDS.join(", ")
+        ))),
+    }
+}
+
+/// Adds one connector of a non-HTTP transport kind (ADR 0064).
+///
+/// The row keeps the same scope, host, port, deny-list match, credential reference, queue, rate
+/// limit, and request log as a REST connector. The transport-specific rules are here:
+///
+///   * SQL needs a read-only statement and a `secret://` or `lease://` reference that holds the
+///     connection string, which is never a column and never a row value.
+///   * SMTP and IMAP need a login and a credential reference; the reference holds the password.
+///   * Syslog needs a target and no credential.
+async fn add_transport(pool: &AnyPool, new: &NewConnector<'_>, kind: &str) -> Result<Connector> {
+    let (name, scope_id, host) = check_target(new)?;
+    let read = Credential::parse(new.credential)?;
+    let write = Credential::parse(new.write_credential)?;
+    if kind == KIND_SQL {
+        is_read_only_statement(new.statement)?;
+        if !matches!(&read, Credential::Vault(_) | Credential::Lease(_)) {
+            return Err(AerieError::Invalid(
+                "a SQL connector takes its connection string from a secret reference; \
+                 `credential` must be a `secret://` or `lease://` reference and never a value"
+                    .to_owned(),
+            ));
+        }
+    }
+    if matches!(kind, KIND_SMTP | KIND_IMAP) && read.is_none() && write.is_none() {
+        return Err(AerieError::Invalid(format!(
+            "a {kind} connector takes its password from a secret reference; the credential is a \
+             `secret://` or `lease://` reference and never a value"
+        )));
+    }
+    if new.allow_delete {
+        return Err(AerieError::Invalid(format!(
+            "a {kind} transport is read-only or appends only; it has no delete to allow"
+        )));
+    }
+    if new.rate_limit <= 0 || new.rate_window <= 0 {
+        return Err(AerieError::Invalid(
+            "a connector's rate limit is a positive number of writes per positive window"
+                .to_owned(),
+        ));
+    }
+    let prefixes = if new.path_prefixes.trim().is_empty() {
+        "/".to_owned()
+    } else {
+        path_prefixes(new.path_prefixes)?.join("\n")
+    };
+    let template = if new.request_template.trim().is_empty() {
+        "/"
+    } else {
+        new.request_template.trim()
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO connectors (id, name, kind, scope_kind, scope_id, host, port, path_prefixes, \
+         request_template, operations, statement, login, response_schema, credential, \
+         write_credential, allow_private, allow_delete, rate_limit, rate_window, enabled, \
+         created_by, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '', $10, $11, '', $12, $13, $14, 0, $15, \
+         $16, 1, $17, $18)",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(kind)
+    .bind(new.scope_kind.trim().to_ascii_lowercase())
+    .bind(scope_id)
+    .bind(&host)
+    .bind(i64::from(new.port))
+    .bind(prefixes)
+    .bind(template)
+    .bind(new.statement.trim())
+    .bind(new.login.trim())
+    .bind(read.as_str())
+    .bind(write.as_str())
+    .bind(i64::from(new.allow_private))
+    .bind(new.rate_limit)
+    .bind(new.rate_window)
+    .bind(new.created_by)
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    get_by_id(pool, &id).await
+}
+
+/// Adds one REST connector: the shape every earlier slice wrote.
+async fn add_rest(pool: &AnyPool, new: &NewConnector<'_>) -> Result<Connector> {
     let ParsedConnector {
         name,
         scope_id,
@@ -1097,10 +1268,16 @@ fn from_row(row: &sqlx::any::AnyRow) -> Connector {
     let prefixes: String = row.get("path_prefixes");
     let request_template: String = row.get("request_template");
     let operations_text: String = row.try_get("operations").unwrap_or_default();
+    let kind: String = row.get("kind");
+    let operations = if kind == KIND_REST {
+        stored_operations_in(&operations_text, &request_template)
+    } else {
+        transport_operations(&kind)
+    };
     Connector {
         id: row.get("id"),
         name: row.get("name"),
-        kind: row.get("kind"),
+        kind,
         scope_kind: row.get("scope_kind"),
         scope_id: row.get("scope_id"),
         host: row.get("host"),
@@ -1111,8 +1288,10 @@ fn from_row(row: &sqlx::any::AnyRow) -> Connector {
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect(),
-        operations: stored_operations_in(&operations_text, &request_template),
+        operations,
         request_template,
+        statement: row.try_get("statement").unwrap_or_default(),
+        login: row.try_get("login").unwrap_or_default(),
         response_schema: row.get("response_schema"),
         credential: row.get("credential"),
         write_credential: row.get("write_credential"),
@@ -1122,6 +1301,97 @@ fn from_row(row: &sqlx::any::AnyRow) -> Connector {
         rate_window: row.get("rate_window"),
         enabled: row.get::<i64, _>("enabled") != 0,
     }
+}
+
+/// The operations a non-HTTP transport offers.
+///
+/// The operation's semantic `op` still decides the credential, the queue, the card, and the retry
+/// rule. The method names the protocol rather than an HTTP verb, so the log and the card say what
+/// the transport will do.
+#[must_use]
+pub fn transport_operations(kind: &str) -> Vec<ConnectorOperation> {
+    let operation = |name: &str, op: Op, method: &str| ConnectorOperation {
+        name: name.to_owned(),
+        op,
+        method: method.to_owned(),
+        template: "/".to_owned(),
+    };
+    match kind.trim().to_ascii_lowercase().as_str() {
+        KIND_SQL => vec![operation("read", Op::Read, "SQL")],
+        KIND_IMAP => vec![operation("read", Op::Read, "IMAP")],
+        KIND_SMTP => vec![operation("send", Op::Create, "SMTP")],
+        KIND_SYSLOG => vec![operation("send", Op::Create, "SYSLOG")],
+        _ => Vec::new(),
+    }
+}
+
+/// Refuses a SQL statement that is not one read query.
+///
+/// The check is the construction that keeps a write out of the SQL transport: one statement, a
+/// `SELECT` or a `WITH` that selects, no second statement, and no write keyword at the start. The
+/// transport checks it again before it runs the statement, and it runs on a read-only connection.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty, compound, or write statement.
+pub fn is_read_only_statement(statement: &str) -> Result<()> {
+    let statement = statement.trim();
+    if statement.is_empty() {
+        return Err(AerieError::Invalid(
+            "a SQL transport needs one read statement".to_owned(),
+        ));
+    }
+    let without_trailing = statement.strip_suffix(';').unwrap_or(statement).trim_end();
+    if without_trailing.contains(';') {
+        return Err(AerieError::Invalid(
+            "a SQL transport runs one statement, and this text holds more than one".to_owned(),
+        ));
+    }
+    let first = without_trailing
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(first.as_str(), "select" | "with") {
+        return Err(AerieError::Invalid(format!(
+            "the SQL transport runs one read query, and {first:?} is not SELECT or WITH; a write \
+             statement is refused by construction"
+        )));
+    }
+    // A `WITH` can still end in a write. A write keyword outside a string is refused; this is a
+    // conservative scan, and the read-only connection is the second check.
+    for word in without_trailing.split_whitespace() {
+        let word = word
+            .trim_matches(|character: char| {
+                matches!(character, '(' | ')' | ',' | '"' | '\'' | '`' | ';')
+            })
+            .to_ascii_lowercase();
+        if matches!(
+            word.as_str(),
+            "insert"
+                | "update"
+                | "delete"
+                | "merge"
+                | "upsert"
+                | "create"
+                | "alter"
+                | "drop"
+                | "truncate"
+                | "grant"
+                | "revoke"
+                | "attach"
+                | "detach"
+                | "pragma"
+                | "vacuum"
+                | "replace"
+        ) {
+            return Err(AerieError::Invalid(format!(
+                "the SQL transport runs one read query, and it names the write keyword {word:?}; a \
+                 write statement is refused by construction"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The operations a row written before operations existed is read as.
@@ -1942,6 +2212,8 @@ mod tests {
             port: 443,
             path_prefixes: vec!["/repos/aerie".to_owned()],
             request_template: "/repos/aerie/issues/{number}".to_owned(),
+            statement: String::new(),
+            login: String::new(),
             operations: legacy_operations("/repos/aerie/issues/{number}"),
             response_schema: String::new(),
             credential: String::new(),
@@ -1959,6 +2231,9 @@ mod tests {
             pool,
             &NewConnector {
                 name: "ci",
+                kind: KIND_REST,
+                statement: "",
+                login: "",
                 scope_kind: "project",
                 scope_id: "aerie",
                 host: "127.0.0.1",
@@ -2303,6 +2578,9 @@ mod tests {
             &pool,
             &NewConnector {
                 name: "issues",
+                kind: KIND_REST,
+                statement: "",
+                login: "",
                 scope_kind: "project",
                 scope_id: "aerie",
                 host: "api.example.test",
@@ -2418,6 +2696,7 @@ mod tests {
             "linear",
             "servicenow",
             "zendesk",
+            "freescout",
         ] {
             assert!(ids.contains(&id), "the preset {id} is missing");
             let preset = preset(id).unwrap();
@@ -2457,5 +2736,86 @@ mod tests {
         assert!(Op::Read.retryable());
         assert_eq!(Op::Update.method(), "PUT");
         assert_eq!(Op::Delete.method(), "DELETE");
+    }
+
+    #[test]
+    fn the_sql_transport_refuses_a_write_statement_at_the_desk() {
+        // The property: only one SELECT or WITH statement gets in, and every write keyword is a
+        // refusal. This is the construction that keeps a write out of the SQL transport.
+        for statement in [
+            "SELECT id, name FROM tickets",
+            "select * from people where id = ?",
+            "WITH recent AS (SELECT id FROM tickets) SELECT id FROM recent",
+            "SELECT id FROM tickets;",
+        ] {
+            is_read_only_statement(statement)
+                .unwrap_or_else(|error| panic!("{statement}: {}", error.message()));
+        }
+        for statement in [
+            "",
+            "DELETE FROM tickets",
+            "UPDATE tickets SET state = 'closed'",
+            "INSERT INTO tickets (id) VALUES (1)",
+            "DROP TABLE tickets",
+            "SELECT 1; DELETE FROM tickets",
+            "WITH gone AS (DELETE FROM tickets RETURNING id) SELECT id FROM gone",
+            "PRAGMA writable_schema = 1",
+            "SELECT * FROM tickets WHERE note = 'delete'",
+        ] {
+            let refused = is_read_only_statement(statement).unwrap_err();
+            assert_eq!(refused.code(), "invalid", "{statement}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sql_connector_requires_a_secret_reference_and_a_read_statement() {
+        let pool = pool().await;
+        let base = |credential: &'static str, statement: &'static str| NewConnector {
+            name: "tickets",
+            kind: KIND_SQL,
+            scope_kind: "system",
+            scope_id: "aerie",
+            host: "sql.example.test",
+            port: 5432,
+            path_prefixes: "/",
+            request_template: "/",
+            statement,
+            login: "",
+            operations: &[],
+            response_schema: "",
+            credential,
+            write_credential: "",
+            allow_private: false,
+            allow_delete: false,
+            rate_limit: 30,
+            rate_window: 60,
+            created_by: None,
+        };
+        let value = add(&pool, &base("a-connection-string", "SELECT 1")).await;
+        assert!(value.unwrap_err().message().contains("secret reference"));
+        let write = add(&pool, &base("secret://ci/sql", "DELETE FROM tickets")).await;
+        assert!(write.unwrap_err().message().contains("write statement"));
+        let made = add(&pool, &base("secret://ci/sql", "SELECT id FROM tickets"))
+            .await
+            .unwrap();
+        assert_eq!(made.kind, KIND_SQL);
+        assert_eq!(made.statement, "SELECT id FROM tickets");
+        assert_eq!(made.operations.len(), 1);
+        assert_eq!(made.operations[0].op, Op::Read);
+        assert_eq!(made.operations[0].method, "SQL");
+    }
+
+    #[test]
+    fn each_transport_kind_names_its_protocol_and_its_readiness() {
+        assert_eq!(transport_operations(KIND_SQL)[0].method, "SQL");
+        assert_eq!(transport_operations(KIND_IMAP)[0].op, Op::Read);
+        assert_eq!(transport_operations(KIND_IMAP)[0].method, "IMAP");
+        assert_eq!(transport_operations(KIND_SMTP)[0].op, Op::Create);
+        assert_eq!(transport_operations(KIND_SMTP)[0].method, "SMTP");
+        assert_eq!(transport_operations(KIND_SYSLOG)[0].method, "SYSLOG");
+        for kind in KINDS {
+            assert!(is_known_kind(kind));
+        }
+        assert!(!is_known_kind("carrier-pigeon"));
     }
 }

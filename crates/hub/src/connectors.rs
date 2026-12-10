@@ -57,6 +57,15 @@ struct Change {
     host: String,
     #[serde(default)]
     port: u16,
+    /// The transport kind: `rest`, `sql`, `smtp`, `imap`, or `syslog`.
+    #[serde(default = "rest_kind")]
+    transport: String,
+    /// A SQL transport's one read statement.
+    #[serde(default)]
+    statement: String,
+    /// An SMTP or IMAP transport's login name.
+    #[serde(default)]
+    login: String,
     #[serde(default)]
     path_prefixes: Vec<String>,
     #[serde(default)]
@@ -87,6 +96,11 @@ struct Change {
     value: String,
     #[serde(default)]
     note: String,
+}
+
+/// The transport a connector add uses when the body names none.
+fn rest_kind() -> String {
+    aerie_store::connectors::KIND_REST.to_owned()
 }
 
 /// One operation the window sends in an add.
@@ -161,8 +175,23 @@ async fn add_connector(pool: &AnyPool, change: &Change) -> aerie_core::Result<()
     // A schema with a typo is a sentence here, not a failed request later.
     crate::connector::validate_schema(&change.schema)?;
     let built_in = preset_of(change)?;
-    let target = target_of(change, built_in);
+    let transport = change.transport.trim().to_ascii_lowercase();
+    if !aerie_store::connectors::is_known_kind(&transport) {
+        return Err(AerieError::Invalid(format!(
+            "{transport:?} is not a connector kind; the kinds are {}",
+            aerie_store::connectors::KINDS.join(", ")
+        )));
+    }
+    let mut target = target_of(change, built_in);
+    if transport != aerie_store::connectors::KIND_REST && target.path_prefixes.is_empty() {
+        target.path_prefixes = vec!["/".to_owned()];
+    }
     let (operation_rows, template) = operations_of(change, built_in);
+    let template = if transport != aerie_store::connectors::KIND_REST && template.is_empty() {
+        "/".to_owned()
+    } else {
+        template
+    };
     let operations: Vec<aerie_store::connectors::NewOperation<'_>> = operation_rows
         .iter()
         .map(
@@ -179,6 +208,9 @@ async fn add_connector(pool: &AnyPool, change: &Change) -> aerie_core::Result<()
         pool,
         &aerie_store::connectors::NewConnector {
             name: &target.name,
+            kind: &transport,
+            statement: &change.statement,
+            login: &change.login,
             scope_kind: &target.scope_kind,
             scope_id: &change.scope_id,
             host: &target.host,
@@ -526,6 +558,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(calls, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_route_adds_a_sql_transport_with_its_statement_and_login() {
+        let store = store().await;
+        let body = serde_json::json!({
+            "action": "add",
+            "name": "tickets",
+            "transport": "sql",
+            "scope_kind": "system",
+            "scope_id": "reporting",
+            "host": "reporting",
+            "port": 5432,
+            "statement": "SELECT id, state FROM tickets",
+            "credential": "secret://ci/reporting/dsn"
+        })
+        .to_string();
+        let made = answer(store.pool(), "POST", body.as_bytes(), loopback()).await;
+        assert_eq!(made.status, 200, "{:?}", made.body);
+        let connector = &made.body["connectors"][0];
+        assert_eq!(connector["kind"], "sql");
+        let stored = aerie_store::connectors::get(store.pool(), "tickets")
+            .await
+            .unwrap();
+        assert_eq!(stored.statement, "SELECT id, state FROM tickets");
+        assert_eq!(stored.operations[0].method, "SQL");
         store.close().await;
     }
 
