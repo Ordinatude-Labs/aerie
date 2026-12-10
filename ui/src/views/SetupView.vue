@@ -94,8 +94,8 @@ async function submit(): Promise<void> {
     apiKey.value = ''
     password.value = ''
     await load()
-  } catch (refused) {
-    error.value = refused instanceof Error ? refused.message : 'the hub refused the first run'
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'the hub refused the first run'
   } finally {
     busy.value = false
   }

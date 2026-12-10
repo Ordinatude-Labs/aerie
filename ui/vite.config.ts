@@ -30,5 +30,12 @@ export default defineConfig({
     setupFiles: ['src/__tests__/setup.ts'],
     include: ['src/**/*.{test,spec}.ts'],
     server: { deps: { inline: ['vuetify'] } },
+    coverage: {
+      provider: 'v8',
+      reporter: ['lcov'],
+      reportsDirectory: 'coverage',
+      include: ['src/**/*.{ts,vue}'],
+      exclude: ['src/**/__tests__/**', 'src/**/*.spec.ts', 'src/e2e/**'],
+    },
   },
 })

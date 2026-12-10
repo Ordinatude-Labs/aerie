@@ -115,7 +115,7 @@ test('the browser client draws a picture from the desktop stream', async ({
   await page.evaluate((value) => {
     const input = document.querySelector('[data-test="desktop-ticket"] input')
     if (!(input instanceof HTMLInputElement)) {
-      throw new Error('the page has no ticket input')
+      throw new TypeError('the page has no ticket input')
     }
     input.value = value
     input.dispatchEvent(new Event('input', { bubbles: true }))

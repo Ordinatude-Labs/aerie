@@ -65,6 +65,42 @@ describe('coseKeyToHex', () => {
     )
   })
 
+
+  it('rejects an EC2 key with the wrong curve', () => {
+    const wrongCurve = 'a50102032620062' + '15820' + 'aa'.repeat(32) + '225820' + 'bb'.repeat(32)
+    expect(errorCode(() => coseKeyToHex(arrayBufferOfHex(wrongCurve)))).toBe(
+      PASSKEY_ERROR_CODE.INVALID_COSE_KEY,
+    )
+  })
+
+  it('rejects a P-256 key with a short y coordinate', () => {
+    const shortY = 'a5010203262001215820' + 'aa'.repeat(32) + '2250' + 'bb'.repeat(16)
+    expect(errorCode(() => coseKeyToHex(arrayBufferOfHex(shortY)))).toBe(
+      PASSKEY_ERROR_CODE.INVALID_COSE_KEY,
+    )
+  })
+
+  it('rejects an OKP key with the P-256 algorithm', () => {
+    const wrongAlg = 'a4010103262006215820' + 'cc'.repeat(32)
+    expect(errorCode(() => coseKeyToHex(arrayBufferOfHex(wrongAlg)))).toBe(
+      PASSKEY_ERROR_CODE.INVALID_COSE_KEY,
+    )
+  })
+
+  it('rejects an OKP key with the P-256 curve', () => {
+    const wrongCurve = 'a4010103272001215820' + 'dd'.repeat(32)
+    expect(errorCode(() => coseKeyToHex(arrayBufferOfHex(wrongCurve)))).toBe(
+      PASSKEY_ERROR_CODE.INVALID_COSE_KEY,
+    )
+  })
+
+  it('rejects an Ed25519 key with a short x coordinate', () => {
+    const shortX = 'a40101032720062150' + 'ee'.repeat(16)
+    expect(errorCode(() => coseKeyToHex(arrayBufferOfHex(shortX)))).toBe(
+      PASSKEY_ERROR_CODE.INVALID_COSE_KEY,
+    )
+  })
+
   it('rejects a key type and algorithm mismatch', () => {
     const mismatch = 'a4010203272006215820' + '22'.repeat(32)
     expect(errorCode(() => coseKeyToHex(arrayBufferOfHex(mismatch)))).toBe(

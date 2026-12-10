@@ -12,11 +12,11 @@ import {
   PASSKEY_PURPOSE,
   PasskeyFailure,
   enrolPasskey,
+  fromHex,
   prfSalt,
   unlockPasskey,
+  type EnrolmentRequest,
 } from '../passkey'
-import type { EnrolmentRequest } from '../passkey'
-import { fromHex } from '../passkey'
 
 interface SavedEnrolment {
   readonly credentialIdHex: string

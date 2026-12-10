@@ -154,7 +154,7 @@ function requireInteger(
   entries: CborEntry[],
 ): number {
   const entry = entries.find((item) => item.key === label)
-  if (entry == null || entry.value.kind !== 'integer') {
+  if (entry?.value.kind !== 'integer') {
     throw invalidCose(`the key map has no integer at label ${label}`)
   }
   return entry.value.value
@@ -165,7 +165,7 @@ function requireBytes(
   entries: CborEntry[],
 ): Uint8Array {
   const entry = entries.find((item) => item.key === label)
-  if (entry == null || entry.value.kind !== 'bytes') {
+  if (entry?.value.kind !== 'bytes') {
     throw invalidCose(`the key map has no byte string at label ${label}`)
   }
   return entry.value.value
@@ -189,33 +189,41 @@ function validateCoseFacts(facts: CoseKeyFacts): void {
     throw unsupportedAlgorithm(facts.alg)
   }
   if (facts.kty === COSE_KTY_EC2) {
-    if (facts.alg !== COSE_ALG_ES256) {
-      throw invalidCose('key type EC2 needs algorithm ES256')
-    }
-    if (facts.crv !== COSE_CRV_P256) {
-      throw invalidCose('EC2 keys must use curve P-256')
-    }
-    if (facts.x.length !== 32) {
-      throw invalidCose('the P-256 x coordinate must be 32 bytes')
-    }
-    if (facts.y == null || facts.y.length !== 32) {
-      throw invalidCose('the P-256 y coordinate must be 32 bytes')
-    }
+    validateEc2Key(facts)
     return
   }
   if (facts.kty === COSE_KTY_OKP) {
-    if (facts.alg !== COSE_ALG_EDDSA) {
-      throw invalidCose('key type OKP needs algorithm EdDSA')
-    }
-    if (facts.crv !== COSE_CRV_ED25519) {
-      throw invalidCose('OKP keys must use curve Ed25519')
-    }
-    if (facts.x.length !== 32) {
-      throw invalidCose('the Ed25519 public key must be 32 bytes')
-    }
+    validateOkpKey(facts)
     return
   }
   throw invalidCose(`key type ${facts.kty} is not supported`)
+}
+
+function validateEc2Key(facts: CoseKeyFacts): void {
+  if (facts.alg !== COSE_ALG_ES256) {
+    throw invalidCose('key type EC2 needs algorithm ES256')
+  }
+  if (facts.crv !== COSE_CRV_P256) {
+    throw invalidCose('EC2 keys must use curve P-256')
+  }
+  if (facts.x.length !== 32) {
+    throw invalidCose('the P-256 x coordinate must be 32 bytes')
+  }
+  if (facts.y?.length !== 32) {
+    throw invalidCose('the P-256 y coordinate must be 32 bytes')
+  }
+}
+
+function validateOkpKey(facts: CoseKeyFacts): void {
+  if (facts.alg !== COSE_ALG_EDDSA) {
+    throw invalidCose('key type OKP needs algorithm EdDSA')
+  }
+  if (facts.crv !== COSE_CRV_ED25519) {
+    throw invalidCose('OKP keys must use curve Ed25519')
+  }
+  if (facts.x.length !== 32) {
+    throw invalidCose('the Ed25519 public key must be 32 bytes')
+  }
 }
 
 function encodeCborInteger(value: number): number[] {
@@ -305,20 +313,20 @@ function readSpkiFacts(data: Uint8Array): CoseKeyFacts {
   const parts = readDerChildren(outer.node.value)
   const algorithm = parts[0]
   const subject = parts[1]
-  if (algorithm == null || algorithm.tag !== DER_TAG_SEQUENCE) {
+  if (algorithm?.tag !== DER_TAG_SEQUENCE) {
     throw invalidCose('the DER key has no algorithm sequence')
   }
-  if (subject == null || subject.tag !== DER_TAG_BIT_STRING) {
+  if (subject?.tag !== DER_TAG_BIT_STRING) {
     throw invalidCose('the DER key has no subject bit string')
   }
   const algorithmParts = readDerChildren(algorithm.value)
   const oid = algorithmParts[0]
-  if (oid == null || oid.tag !== DER_TAG_OID) {
+  if (oid?.tag !== DER_TAG_OID) {
     throw invalidCose('the DER algorithm has no object identifier')
   }
   if (sameBytes(oid.value, OID_EC_PUBLIC_KEY)) {
     const curve = algorithmParts[1]
-    if (curve == null || curve.tag !== DER_TAG_OID || !sameBytes(curve.value, OID_P256)) {
+    if (curve?.tag !== DER_TAG_OID || !sameBytes(curve.value, OID_P256)) {
       throw unsupportedAlgorithm(-1)
     }
     if (subject.value.length !== 66 || subject.value[0] !== 0) {

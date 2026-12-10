@@ -1,8 +1,16 @@
 // JSDOM does not implement the browser observers that Vuetify uses.
 class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
+  observe(): void {
+    // Nothing observes a layout in these tests.
+  }
+
+  unobserve(): void {
+    // Nothing observes a layout in these tests.
+  }
+
+  disconnect(): void {
+    // Nothing observes a layout in these tests.
+  }
 }
 
 Object.defineProperty(globalThis, 'ResizeObserver', {

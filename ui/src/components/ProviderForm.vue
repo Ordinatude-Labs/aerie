@@ -88,8 +88,8 @@ async function submit(): Promise<void> {
     credential.value = ''
     setupToken.value = ''
     emit('created', added.name)
-  } catch (refused) {
-    error.value = refused instanceof Error ? refused.message : 'the hub refused the provider'
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'the hub refused the provider'
   } finally {
     busy.value = false
   }

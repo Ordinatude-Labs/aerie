@@ -91,8 +91,10 @@ export function createHttpChatClient(options: HttpChatClientOptions): ChatClient
       const id = body.id ?? conversation ?? ''
       const reply = body.choices?.[0]?.message?.content ?? ''
       const messages = conversations.get(id) ?? []
-      messages.push({ role: 'user', content: prompt })
-      messages.push({ role: 'assistant', content: reply })
+      messages.push(
+        { role: 'user', content: prompt },
+        { role: 'assistant', content: reply },
+      )
       conversations.set(id, messages)
       return { conversation: id, reply }
     },
@@ -122,8 +124,10 @@ export function createMockChatClient(): ChatClient {
       }
       const messages = conversations.get(id) ?? []
       const reply = `${MOCK_REPLY_PREFIX}${prompt}`
-      messages.push({ role: 'user', content: prompt })
-      messages.push({ role: 'assistant', content: reply })
+      messages.push(
+        { role: 'user', content: prompt },
+        { role: 'assistant', content: reply },
+      )
       conversations.set(id, messages)
       return Promise.resolve({ conversation: id, reply })
     },
