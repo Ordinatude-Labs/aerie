@@ -326,101 +326,29 @@ impl Drop for Database {
     }
 }
 
+/// A parsed and validated KeePass header.
+struct Header {
+    /// The minor version, which decides whether the header has an HMAC.
+    minor: u16,
+    /// The compression flag.
+    compression: u32,
+    /// The master seed.
+    master_seed: [u8; 32],
+    /// The IV for the outer cipher.
+    iv: [u8; 16],
+    /// The KDF parameters block, when the file names one.
+    kdf_parameters: Option<Vec<u8>>,
+    /// The inner random stream identifier.
+    inner_stream: u32,
+}
+
 impl Database {
     /// Parses the header, derives the key, and verifies the header's integrity.
     fn open(bytes: &[u8], credential: &Credential) -> Result<Self> {
-        if bytes.len() < FIXED + 2 || bytes[..4] != SIGNATURE {
-            return Err(AerieError::Invalid(
-                "the file is not a KeePass KDBX database".to_owned(),
-            ));
-        }
-        let second = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        if SIGNATURE_KDBX3.contains(&second) {
-            return Err(AerieError::Invalid(
-                "this is a KDBX 3.x database, whose header is a different format; this build \
-                 reads KDBX 4, which KeePass 2.35 and later writes"
-                    .to_owned(),
-            ));
-        }
-        if second != SIGNATURE_KDBX4 {
-            return Err(AerieError::Invalid(
-                "the file is not a KeePass KDBX database".to_owned(),
-            ));
-        }
-        // The version is two `u16` values after the two signatures: the minor number first, then
-        // the major one.
-        let major = u16::from_le_bytes([bytes[10], bytes[11]]);
-        if major != 4 {
-            return Err(AerieError::Invalid(format!(
-                "KDBX version {major} is not supported; this build reads KDBX 4 (KeePass 2.35 and \
-                 later), and a 3.x file has a different header"
-            )));
-        }
-        let minor = u16::from_le_bytes([bytes[8], bytes[9]]);
-        let mut index = FIXED;
-        let mut cipher_ok = false;
-        let mut compression = 0_u32;
-        let mut master_seed = [0_u8; 32];
-        let mut iv = [0_u8; 16];
-        let mut kdf_parameters: Option<Vec<u8>> = None;
-        let mut inner_stream = 0_u32;
-
-        loop {
-            if index + 5 > bytes.len() {
-                return Err(AerieError::Invalid(
-                    "the KDBX header ends before its terminator".to_owned(),
-                ));
-            }
-            let kind = bytes[index];
-            let length = u32::from_le_bytes([
-                bytes[index + 1],
-                bytes[index + 2],
-                bytes[index + 3],
-                bytes[index + 4],
-            ]) as usize;
-            index += 5;
-            if index + length > bytes.len() {
-                return Err(AerieError::Invalid(
-                    "a KDBX header block runs past the end of the file".to_owned(),
-                ));
-            }
-            let data = &bytes[index..index + length];
-            index += length;
-            match kind {
-                block::END => break,
-                block::CIPHER => {
-                    cipher_ok = data == CIPHER_AES256;
-                    if !cipher_ok {
-                        return Err(AerieError::Invalid(
-                            "this KeePass database uses an outer cipher other than AES-256-CBC, \
-                             which this build does not read"
-                                .to_owned(),
-                        ));
-                    }
-                }
-                block::COMPRESSION => {
-                    compression = read_u32(data)?;
-                }
-                block::MASTER_SEED => {
-                    master_seed.copy_from_slice(&exactly::<32>(data, "master seed")?);
-                }
-                block::IV => {
-                    iv.copy_from_slice(&exactly::<16>(data, "IV")?);
-                }
-                block::KDF_PARAMETERS => {
-                    kdf_parameters = Some(data.to_vec());
-                }
-                block::INNER_RANDOM_STREAM => {
-                    inner_stream = read_u32(data)?;
-                }
-                _ => {}
-            }
-        }
-        let _ = cipher_ok;
+        let (header, header_end) = parse_header(bytes)?;
         // The header is the block sequence including its terminator; the two 32-byte values after
         // it are its SHA-256 and, in 4.1, its HMAC. They are not blocks, and a parser that read
         // them as blocks would misread the payload.
-        let header_end = index;
         if bytes.len() < header_end + 64 {
             return Err(AerieError::Invalid(
                 "the KDBX file ends before its header hash and HMAC".to_owned(),
@@ -456,17 +384,17 @@ impl Database {
         // which the payload block HMACs are bound to; the AES key is SHA-256 of the master seed
         // followed by the transformed key. A parser that used one for both decrypted nothing and
         // still verified every block.
-        let transformed = derive(&composite, kdf_parameters.as_deref())?;
+        let transformed = derive(&composite, header.kdf_parameters.as_deref())?;
         let mut cipher_input = Vec::with_capacity(64);
-        cipher_input.extend_from_slice(&master_seed);
+        cipher_input.extend_from_slice(&header.master_seed);
         cipher_input.extend_from_slice(&transformed);
         let key = aerie_core::hash::sha256(&cipher_input);
 
         // 4.1 signs the header with an HMAC keyed by SHA-512 of the master seed, the key, and a
         // fixed block index, so a header edited by somebody who can recompute the hash is still
         // refused.
-        if minor >= 1 {
-            let hmac_key = header_hmac_key(&master_seed, &transformed);
+        if header.minor >= 1 {
+            let hmac_key = header_hmac_key(&header.master_seed, &transformed);
             let actual = hmac_sha256(&hmac_key, header_bytes);
             if actual.as_slice() != header_hmac {
                 return Err(AerieError::Crypto(
@@ -477,52 +405,12 @@ impl Database {
             }
         }
 
-        // The payload is a sequence of blocks, each `[32-byte HMAC][u32 length][data]`, ending
-        // with a block of length zero. The HMAC of each block names its index and the derived key,
-        // so a block that was removed, reordered, or edited fails.
-        let mut payload = Vec::new();
-        let mut at = payload_at;
-        let mut block_index = 0_u64;
-        loop {
-            if at + 36 > bytes.len() {
-                return Err(AerieError::Protocol(
-                    "the KeePass payload ends before its terminator block".to_owned(),
-                ));
-            }
-            let stored_hmac = &bytes[at..at + 32];
-            let length = u32::from_le_bytes([
-                bytes[at + 32],
-                bytes[at + 33],
-                bytes[at + 34],
-                bytes[at + 35],
-            ]) as usize;
-            at += 36;
-            if at + length > bytes.len() {
-                return Err(AerieError::Protocol(
-                    "a KeePass payload block runs past the end of the file".to_owned(),
-                ));
-            }
-            let data = &bytes[at..at + length];
-            let expected = payload_block_hmac(&master_seed, &transformed, block_index, data);
-            if expected.as_slice() != stored_hmac {
-                return Err(AerieError::Crypto(
-                    "a KeePass payload block does not match its HMAC: the password is wrong, or \
-                     the file was edited outside KeePass"
-                        .to_owned(),
-                ));
-            }
-            at += length;
-            if length == 0 {
-                break;
-            }
-            payload.extend_from_slice(data);
-            block_index += 1;
-        }
+        let payload = read_payload(bytes, payload_at, &header.master_seed, &transformed)?;
         Ok(Self {
             key,
-            iv,
-            compressed: compression == 1,
-            inner_stream,
+            iv: header.iv,
+            compressed: header.compression == 1,
+            inner_stream: header.inner_stream,
             payload,
         })
     }
@@ -554,6 +442,158 @@ impl Database {
         let mut stream = ProtectedStream::new(inner.stream, &inner.key)?;
         parse_tree(tree, Some(&mut stream))
     }
+}
+
+/// Parses the header blocks and returns the validated header and its end offset.
+fn parse_header(bytes: &[u8]) -> Result<(Header, usize)> {
+    if bytes.len() < FIXED + 2 || bytes[..4] != SIGNATURE {
+        return Err(AerieError::Invalid(
+            "the file is not a KeePass KDBX database".to_owned(),
+        ));
+    }
+    let second = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if SIGNATURE_KDBX3.contains(&second) {
+        return Err(AerieError::Invalid(
+            "this is a KDBX 3.x database, whose header is a different format; this build \
+             reads KDBX 4, which KeePass 2.35 and later writes"
+                .to_owned(),
+        ));
+    }
+    if second != SIGNATURE_KDBX4 {
+        return Err(AerieError::Invalid(
+            "the file is not a KeePass KDBX database".to_owned(),
+        ));
+    }
+    // The version is two `u16` values after the two signatures: the minor number first, then
+    // the major one.
+    let major = u16::from_le_bytes([bytes[10], bytes[11]]);
+    if major != 4 {
+        return Err(AerieError::Invalid(format!(
+            "KDBX version {major} is not supported; this build reads KDBX 4 (KeePass 2.35 and \
+             later), and a 3.x file has a different header"
+        )));
+    }
+    let minor = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let mut index = FIXED;
+    let mut compression = 0_u32;
+    let mut master_seed = [0_u8; 32];
+    let mut iv = [0_u8; 16];
+    let mut kdf_parameters: Option<Vec<u8>> = None;
+    let mut inner_stream = 0_u32;
+
+    loop {
+        if index + 5 > bytes.len() {
+            return Err(AerieError::Invalid(
+                "the KDBX header ends before its terminator".to_owned(),
+            ));
+        }
+        let kind = bytes[index];
+        let length = u32::from_le_bytes([
+            bytes[index + 1],
+            bytes[index + 2],
+            bytes[index + 3],
+            bytes[index + 4],
+        ]) as usize;
+        index += 5;
+        if index + length > bytes.len() {
+            return Err(AerieError::Invalid(
+                "a KDBX header block runs past the end of the file".to_owned(),
+            ));
+        }
+        let data = &bytes[index..index + length];
+        index += length;
+        match kind {
+            block::END => break,
+            block::CIPHER => {
+                if data != CIPHER_AES256 {
+                    return Err(AerieError::Invalid(
+                        "this KeePass database uses an outer cipher other than AES-256-CBC, \
+                         which this build does not read"
+                            .to_owned(),
+                    ));
+                }
+            }
+            block::COMPRESSION => {
+                compression = read_u32(data)?;
+            }
+            block::MASTER_SEED => {
+                master_seed.copy_from_slice(&exactly::<32>(data, "master seed")?);
+            }
+            block::IV => {
+                iv.copy_from_slice(&exactly::<16>(data, "IV")?);
+            }
+            block::KDF_PARAMETERS => {
+                kdf_parameters = Some(data.to_vec());
+            }
+            block::INNER_RANDOM_STREAM => {
+                inner_stream = read_u32(data)?;
+            }
+            _ => {}
+        }
+    }
+    Ok((
+        Header {
+            minor,
+            compression,
+            master_seed,
+            iv,
+            kdf_parameters,
+            inner_stream,
+        },
+        index,
+    ))
+}
+
+/// Reads and verifies the payload blocks, returning the encrypted payload.
+///
+/// The payload is a sequence of blocks, each `[32-byte HMAC][u32 length][data]`, ending
+/// with a block of length zero. The HMAC of each block names its index and the derived key,
+/// so a block that was removed, reordered, or edited fails.
+fn read_payload(
+    bytes: &[u8],
+    payload_at: usize,
+    master_seed: &[u8; 32],
+    transformed: &[u8; 32],
+) -> Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    let mut at = payload_at;
+    let mut block_index = 0_u64;
+    loop {
+        if at + 36 > bytes.len() {
+            return Err(AerieError::Protocol(
+                "the KeePass payload ends before its terminator block".to_owned(),
+            ));
+        }
+        let stored_hmac = &bytes[at..at + 32];
+        let length = u32::from_le_bytes([
+            bytes[at + 32],
+            bytes[at + 33],
+            bytes[at + 34],
+            bytes[at + 35],
+        ]) as usize;
+        at += 36;
+        if at + length > bytes.len() {
+            return Err(AerieError::Protocol(
+                "a KeePass payload block runs past the end of the file".to_owned(),
+            ));
+        }
+        let data = &bytes[at..at + length];
+        let expected = payload_block_hmac(master_seed, transformed, block_index, data);
+        if expected.as_slice() != stored_hmac {
+            return Err(AerieError::Crypto(
+                "a KeePass payload block does not match its HMAC: the password is wrong, or \
+                 the file was edited outside KeePass"
+                    .to_owned(),
+            ));
+        }
+        at += length;
+        if length == 0 {
+            break;
+        }
+        payload.extend_from_slice(data);
+        block_index += 1;
+    }
+    Ok(payload)
 }
 
 /// The identifier of the AES-KDF, as the KDF parameters store it.
@@ -915,140 +955,199 @@ impl ProtectedStream {
 fn parse_tree(xml: &[u8], stream: Option<&mut ProtectedStream>) -> Result<Vec<Entry>> {
     let text = std::str::from_utf8(xml)
         .map_err(|_| AerieError::Protocol("the KeePass XML payload is not UTF-8".to_owned()))?;
-    let mut entries = Vec::new();
-    let mut groups: Vec<String> = Vec::new();
-    let mut root_seen = false;
-    let mut current: Option<Entry> = None;
-    let mut pending_key: Option<String> = None;
-    let mut in_string = false;
-    let mut stream = stream;
+    let mut state = TreeState {
+        entries: Vec::new(),
+        groups: Vec::new(),
+        root_seen: false,
+        current: None,
+        pending_key: None,
+        in_string: false,
+        stream,
+    };
 
     let mut rest = text;
     while let Some(start) = rest.find('<') {
         rest = &rest[start..];
         if let Some(after) = rest.strip_prefix("<!--") {
-            let close = after.find("-->").ok_or_else(|| {
-                AerieError::Protocol("a KeePass XML comment is not closed".to_owned())
-            })?;
-            rest = &after[close + 3..];
+            rest = skip_past(after, "-->", "a KeePass XML comment is not closed")?;
             continue;
         }
         if rest.starts_with("<?") || rest.starts_with("<!") {
-            let close = rest.find('>').ok_or_else(|| {
-                AerieError::Protocol("a KeePass XML declaration is not closed".to_owned())
-            })?;
-            rest = &rest[close + 1..];
+            rest = skip_past(rest, ">", "a KeePass XML declaration is not closed")?;
             continue;
         }
         let close = rest
             .find('>')
             .ok_or_else(|| AerieError::Protocol("a KeePass XML tag is not closed".to_owned()))?;
         let tag = &rest[1..close];
+        rest = &rest[close + 1..];
         let self_closing = tag.ends_with('/');
         let closing = tag.starts_with('/');
         let body = tag.trim_start_matches('/').trim_end_matches('/');
         let name = body.split_whitespace().next().unwrap_or_default();
-        rest = &rest[close + 1..];
 
         // The text between this tag and the next one belongs to this element.
         let text_until = rest.find('<').unwrap_or(rest.len());
         let value_text = &rest[..text_until];
         let protected = body.contains("Protected=\"True\"") || body.contains("Protected='True'");
+        state.tag(closing, name, self_closing, value_text, protected)?;
+    }
+    state.finish()
+}
 
+/// Skips past `marker`, returning the text after it.
+fn skip_past<'a>(rest: &'a str, marker: &str, message: &str) -> Result<&'a str> {
+    let close = rest
+        .find(marker)
+        .ok_or_else(|| AerieError::Protocol(message.to_owned()))?;
+    Ok(&rest[close + marker.len()..])
+}
+
+/// The state of one walk over the KeePass XML tree.
+struct TreeState<'a> {
+    /// The entries closed so far.
+    entries: Vec<Entry>,
+    /// The open group path.
+    groups: Vec<String>,
+    /// True once the document's root group has opened.
+    root_seen: bool,
+    /// The entry that is open, when one is.
+    current: Option<Entry>,
+    /// The key of the `String` that is open.
+    pending_key: Option<String>,
+    /// True while a `String` block is open.
+    in_string: bool,
+    /// The stream that unlocks protected values, when the file has one.
+    stream: Option<&'a mut ProtectedStream>,
+}
+
+impl TreeState<'_> {
+    /// Handles one tag.
+    fn tag(
+        &mut self,
+        closing: bool,
+        name: &str,
+        self_closing: bool,
+        value_text: &str,
+        protected: bool,
+    ) -> Result<()> {
         match (closing, name) {
-            (false, "Group") if !self_closing => {
-                if let Some(entry) = current.take() {
-                    entries.push(entry);
-                }
-                // The first group in the document is the database itself, and KeePass's own
-                // tools show its entries at the top level, so its name starts no path component.
-                if root_seen {
-                    groups.push(String::new());
-                }
-                root_seen = true;
-            }
-            (true, "Group") => {
-                if let Some(entry) = current.take() {
-                    entries.push(entry);
-                }
-                // The root group's close has nothing to pop, because its open pushed nothing.
-                let _ = groups.pop();
-            }
-            (false, "Entry") if !self_closing => {
-                if let Some(entry) = current.take() {
-                    entries.push(entry);
-                }
-                current = Some(Entry {
-                    groups: groups.join("/"),
-                    fields: Vec::new(),
-                });
-            }
-            (true, "Entry") => {
-                if let Some(entry) = current.take() {
-                    entries.push(entry);
-                }
-            }
+            (false, "Group") if !self_closing => self.begin_group(),
+            (true, "Group") => self.end_group(),
+            (false, "Entry") if !self_closing => self.begin_entry(),
+            (true, "Entry") => self.flush_current(),
             (false, "String") if !self_closing => {
-                in_string = true;
-                pending_key = None;
+                self.in_string = true;
+                self.pending_key = None;
             }
             (true, "String") => {
-                in_string = false;
-                pending_key = None;
+                self.in_string = false;
+                self.pending_key = None;
             }
-            (false, "Name") => {
-                // A group's own name, which arrives before its entries. The root group's name is
-                // not recorded: it is the database, and a path that began with it would not be the
-                // path KeePass's own tools show.
-                if !groups.is_empty()
-                    && let Some(group) = groups.last_mut()
-                {
-                    let name = unescape(value_text);
-                    if !name.is_empty() {
-                        *group = name;
-                    }
-                }
+            (false, "Name") => self.name(value_text),
+            (false, "Key") if self.in_string => {
+                self.pending_key = Some(unescape(value_text));
             }
-            (false, "Key") if in_string => {
-                pending_key = Some(unescape(value_text));
-            }
-            (false, "Value") => {
-                let Some(key) = pending_key.clone() else {
-                    continue;
-                };
-                let Some(entry) = current.as_mut() else {
-                    continue;
-                };
-                let value = if protected {
-                    // A protected value is base64 of the bytes the stream unlocks.
-                    let bytes = decode_base64(value_text.trim()).ok_or_else(|| {
-                        AerieError::Protocol(format!(
-                            "the protected KeePass value of {key} is not base64"
-                        ))
-                    })?;
-                    let mut bytes = bytes;
-                    if let Some(stream) = stream.as_deref_mut() {
-                        stream.apply(&mut bytes);
-                    }
-                    String::from_utf8(bytes).map_err(|_| {
-                        AerieError::Protocol(format!(
-                            "the protected KeePass value of {key} is not UTF-8, so the protected \
-                             stream did not unlock it"
-                        ))
-                    })?
-                } else {
-                    unescape(value_text)
-                };
-                entry.fields.push(Field { key, value });
-            }
+            (false, "Value") => self.value(value_text, protected)?,
             _ => {}
         }
+        Ok(())
     }
-    if let Some(entry) = current.take() {
-        entries.push(entry);
+
+    /// Opens a group.
+    fn begin_group(&mut self) {
+        self.flush_current();
+        // The first group in the document is the database itself, and KeePass's own
+        // tools show its entries at the top level, so its name starts no path component.
+        if self.root_seen {
+            self.groups.push(String::new());
+        }
+        self.root_seen = true;
     }
-    entries.retain(|entry| entry.title().is_some());
-    Ok(entries)
+
+    /// Closes a group.
+    fn end_group(&mut self) {
+        self.flush_current();
+        // The root group's close has nothing to pop, because its open pushed nothing.
+        let _ = self.groups.pop();
+    }
+
+    /// Opens an entry.
+    fn begin_entry(&mut self) {
+        self.flush_current();
+        self.current = Some(Entry {
+            groups: self.groups.join("/"),
+            fields: Vec::new(),
+        });
+    }
+
+    /// Records the open entry, if there is one.
+    fn flush_current(&mut self) {
+        if let Some(entry) = self.current.take() {
+            self.entries.push(entry);
+        }
+    }
+
+    /// Records a group's own name.
+    fn name(&mut self, value_text: &str) {
+        // A group's own name, which arrives before its entries. The root group's name is
+        // not recorded: it is the database, and a path that began with it would not be the
+        // path KeePass's own tools show.
+        if let Some(group) = self.groups.last_mut() {
+            let name = unescape(value_text);
+            if !name.is_empty() {
+                *group = name;
+            }
+        }
+    }
+
+    /// Records one field of the open entry.
+    fn value(&mut self, value_text: &str, protected: bool) -> Result<()> {
+        let Some(key) = self.pending_key.clone() else {
+            return Ok(());
+        };
+        let Some(entry) = self.current.as_mut() else {
+            return Ok(());
+        };
+        let value = if protected {
+            decode_protected(&key, value_text, self.stream.as_deref_mut())?
+        } else {
+            unescape(value_text)
+        };
+        entry.fields.push(Field { key, value });
+        Ok(())
+    }
+
+    /// Returns every entry that has a title.
+    fn finish(mut self) -> Result<Vec<Entry>> {
+        self.flush_current();
+        self.entries.retain(|entry| entry.title().is_some());
+        Ok(self.entries)
+    }
+}
+
+/// Decodes one protected value with the stream, when the file has one.
+fn decode_protected(
+    key: &str,
+    value_text: &str,
+    stream: Option<&mut ProtectedStream>,
+) -> Result<String> {
+    // A protected value is base64 of the bytes the stream unlocks.
+    let bytes = decode_base64(value_text.trim()).ok_or_else(|| {
+        AerieError::Protocol(format!(
+            "the protected KeePass value of {key} is not base64"
+        ))
+    })?;
+    let mut bytes = bytes;
+    if let Some(stream) = stream {
+        stream.apply(&mut bytes);
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        AerieError::Protocol(format!(
+            "the protected KeePass value of {key} is not UTF-8, so the protected \
+             stream did not unlock it"
+        ))
+    })
 }
 
 /// Decodes standard base64, with or without padding.

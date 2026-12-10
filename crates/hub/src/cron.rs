@@ -18,7 +18,7 @@
 //! `0 0 1 * 1` — the first of the month and every Monday.
 
 use aerie_core::{AerieError, Result};
-use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 
 /// How far ahead the search looks before it gives up.
@@ -118,48 +118,7 @@ fn field(text: &str, low: u32, high: u32, name: &str) -> Result<Field> {
     }
     let mut values = Vec::new();
     for part in text.split(',') {
-        if part.is_empty() {
-            return Err(AerieError::Invalid(format!(
-                "the {name} field {text} holds an empty entry"
-            )));
-        }
-        let (range, step) = match part.split_once('/') {
-            Some((range, step)) => {
-                let step: u32 = step.parse().map_err(|_| {
-                    AerieError::Invalid(format!("the {name} step {step} is not a number"))
-                })?;
-                if step == 0 {
-                    return Err(AerieError::Invalid(format!(
-                        "the {name} field {text} has a step of zero"
-                    )));
-                }
-                (range, Some(step))
-            }
-            None => (part, None),
-        };
-        let (start, end) = if range == "*" {
-            (low, high)
-        } else if let Some((start, end)) = range.split_once('-') {
-            let start = number(start, low, high, name)?;
-            let end = number(end, low, high, name)?;
-            if start > end {
-                return Err(AerieError::Invalid(format!(
-                    "the {name} range {range} runs backwards"
-                )));
-            }
-            (start, end)
-        } else {
-            let single = number(range, low, high, name)?;
-            // `5/10` means "from 5, every 10" in some cron dialects and "5" in
-            // others. This build refuses it rather than guess.
-            if step.is_some() {
-                return Err(AerieError::Invalid(format!(
-                    "the {name} field {text} needs a range before a step, as in */{step:?} or 1-30/2"
-                )));
-            }
-            (single, single)
-        };
-        let step = step.unwrap_or(1);
+        let (start, end, step) = field_part(text, part, low, high, name)?;
         let mut value = start;
         while value <= end {
             values.push(value);
@@ -177,6 +136,52 @@ fn field(text: &str, low: u32, high: u32, name: &str) -> Result<Field> {
         )));
     }
     Ok(Field::Values(values))
+}
+
+/// Parses one comma-separated entry into its inclusive bounds and its step.
+fn field_part(text: &str, part: &str, low: u32, high: u32, name: &str) -> Result<(u32, u32, u32)> {
+    if part.is_empty() {
+        return Err(AerieError::Invalid(format!(
+            "the {name} field {text} holds an empty entry"
+        )));
+    }
+    let (range, step) = match part.split_once('/') {
+        Some((range, step)) => {
+            let step: u32 = step.parse().map_err(|_| {
+                AerieError::Invalid(format!("the {name} step {step} is not a number"))
+            })?;
+            if step == 0 {
+                return Err(AerieError::Invalid(format!(
+                    "the {name} field {text} has a step of zero"
+                )));
+            }
+            (range, Some(step))
+        }
+        None => (part, None),
+    };
+    let (start, end) = if range == "*" {
+        (low, high)
+    } else if let Some((start, end)) = range.split_once('-') {
+        let start = number(start, low, high, name)?;
+        let end = number(end, low, high, name)?;
+        if start > end {
+            return Err(AerieError::Invalid(format!(
+                "the {name} range {range} runs backwards"
+            )));
+        }
+        (start, end)
+    } else {
+        let single = number(range, low, high, name)?;
+        // `5/10` means "from 5, every 10" in some cron dialects and "5" in
+        // others. This build refuses it rather than guess.
+        if step.is_some() {
+            return Err(AerieError::Invalid(format!(
+                "the {name} field {text} needs a range before a step, as in */{step:?} or 1-30/2"
+            )));
+        }
+        (single, single)
+    };
+    Ok((start, end, step.unwrap_or(1)))
 }
 
 /// Parses one number inside its range.
@@ -266,30 +271,38 @@ impl Cron {
             if !self.day_matches(&probe) {
                 continue;
             }
-            for hour in self.hours() {
-                for minute in self.minutes() {
-                    let Some(local) = day.and_hms_opt(hour, minute, 0) else {
-                        continue;
-                    };
-                    let resolved = match zone.from_local_datetime(&local) {
-                        chrono::LocalResult::Single(time) => Some(time),
-                        // A time that exists twice: the earlier one is the run.
-                        chrono::LocalResult::Ambiguous(first, _) => Some(first),
-                        // A time the clock skipped.
-                        chrono::LocalResult::None => None,
-                    };
-                    let Some(resolved) = resolved else { continue };
-                    let stamp = resolved.timestamp();
-                    if stamp > after {
-                        return Ok(stamp);
-                    }
-                }
+            if let Some(stamp) = self.first_run_on_day(day, after, zone) {
+                return Ok(stamp);
             }
         }
         Err(AerieError::Invalid(format!(
             "the cron expression {} never fires in {zone}",
             self.text
         )))
+    }
+
+    /// Returns the earliest run on local calendar day `day` strictly after `after`.
+    fn first_run_on_day(&self, day: NaiveDate, after: i64, zone: Tz) -> Option<i64> {
+        for hour in self.hours() {
+            for minute in self.minutes() {
+                let Some(local) = day.and_hms_opt(hour, minute, 0) else {
+                    continue;
+                };
+                let resolved = match zone.from_local_datetime(&local) {
+                    chrono::LocalResult::Single(time) => Some(time),
+                    // A time that exists twice: the earlier one is the run.
+                    chrono::LocalResult::Ambiguous(first, _) => Some(first),
+                    // A time the clock skipped.
+                    chrono::LocalResult::None => None,
+                };
+                let Some(resolved) = resolved else { continue };
+                let stamp = resolved.timestamp();
+                if stamp > after {
+                    return Some(stamp);
+                }
+            }
+        }
+        None
     }
 
     /// Returns the hours the expression names.

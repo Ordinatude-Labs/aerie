@@ -434,52 +434,64 @@ fn expect(reply: &Reply, step: &str, expected: &[u16]) -> Result<()> {
 /// Reads one reply, including the continuation lines.
 async fn read_reply(stream: &mut Box<dyn IoStream>, max_line: usize) -> Result<Reply> {
     loop {
-        let mut line = Vec::new();
-        loop {
-            let mut byte = [0_u8; 1];
-            let read = stream
-                .read(&mut byte)
-                .await
-                .map_err(|error| io_error("reply", &error))?;
-            if read == 0 {
-                return Err(AerieError::Protocol(
-                    "the SMTP server closed the connection before the reply ended".to_owned(),
-                ));
-            }
-            if byte[0] == b'\n' {
-                break;
-            }
-            line.push(byte[0]);
-            if line.len() > max_line {
-                return Err(AerieError::Protocol(format!(
-                    "the SMTP server sent a reply line above the cap of {max_line} bytes"
-                )));
-            }
-        }
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        let line = String::from_utf8_lossy(&line).into_owned();
-        let digits = line
-            .get(..3)
-            .filter(|text| text.len() == 3 && text.bytes().all(|byte| byte.is_ascii_digit()));
-        let Some(digits) = digits else {
-            return Err(AerieError::Protocol(format!(
-                "the SMTP server sent a reply line that does not start with a code: {}",
-                truncate(&line)
-            )));
-        };
-        let code = digits.parse::<u16>().map_err(|_| {
-            AerieError::Protocol(format!(
-                "the SMTP server sent a reply code that does not parse: {digits}"
-            ))
-        })?;
-        let separator = line.as_bytes().get(3).copied();
-        let text = line.get(4..).unwrap_or_default().to_owned();
-        if separator != Some(b'-') {
+        let line = read_reply_line(stream, max_line).await?;
+        let (code, text, continues) = parse_reply_line(&line)?;
+        if !continues {
             return Ok(Reply { code, text });
         }
     }
+}
+
+/// Reads one physical reply line, without its line ending.
+async fn read_reply_line(stream: &mut Box<dyn IoStream>, max_line: usize) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0_u8; 1];
+        let read = stream
+            .read(&mut byte)
+            .await
+            .map_err(|error| io_error("reply", &error))?;
+        if read == 0 {
+            return Err(AerieError::Protocol(
+                "the SMTP server closed the connection before the reply ended".to_owned(),
+            ));
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+        if line.len() > max_line {
+            return Err(AerieError::Protocol(format!(
+                "the SMTP server sent a reply line above the cap of {max_line} bytes"
+            )));
+        }
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(line)
+}
+
+/// Parses one reply line into its code, text, and whether more lines follow.
+fn parse_reply_line(line: &[u8]) -> Result<(u16, String, bool)> {
+    let line = String::from_utf8_lossy(line).into_owned();
+    let digits = line
+        .get(..3)
+        .filter(|text| text.len() == 3 && text.bytes().all(|byte| byte.is_ascii_digit()));
+    let Some(digits) = digits else {
+        return Err(AerieError::Protocol(format!(
+            "the SMTP server sent a reply line that does not start with a code: {}",
+            truncate(&line)
+        )));
+    };
+    let code = digits.parse::<u16>().map_err(|_| {
+        AerieError::Protocol(format!(
+            "the SMTP server sent a reply code that does not parse: {digits}"
+        ))
+    })?;
+    let separator = line.as_bytes().get(3).copied();
+    let text = line.get(4..).unwrap_or_default().to_owned();
+    Ok((code, text, separator == Some(b'-')))
 }
 
 /// Frames one message for `DATA`.
@@ -559,7 +571,7 @@ fn truncate(text: &str) -> String {
 mod tests {
     use std::time::Duration;
 
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinHandle;
 
@@ -621,10 +633,7 @@ mod tests {
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
         let mut seen: Vec<String> = Vec::new();
-        if let Some(delay) = script.greeting_delay {
-            tokio::time::sleep(delay).await;
-        }
-        if write.write_all(script.greeting.as_bytes()).await.is_err() {
+        if !greet(&mut write, &script).await {
             return seen;
         }
         if script.silent_after_greeting {
@@ -635,54 +644,100 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(5)).await;
             return seen;
         }
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                break;
-            }
-            let command = line.trim_end_matches(['\r', '\n']).to_owned();
+        while let Some(command) = read_command(&mut reader).await {
             seen.push(command.clone());
-            let reply = if command.starts_with("EHLO") {
-                script.ehlo
-            } else if command.starts_with("AUTH ") {
-                script.auth
-            } else if command.starts_with("MAIL FROM:") {
-                script.mail_from
-            } else if command.starts_with("RCPT TO:") {
-                script.rcpt
-            } else if command == "DATA" {
-                script.data
-            } else if command == "QUIT" {
-                script.quit
-            } else {
-                ""
-            };
-            if !reply.is_empty() && write.write_all(reply.as_bytes()).await.is_err() {
-                break;
-            }
-            if command == "DATA" && reply.starts_with("354") {
-                loop {
-                    let mut body_line = String::new();
-                    if reader.read_line(&mut body_line).await.unwrap_or(0) == 0 {
-                        return seen;
-                    }
-                    let body_line = body_line.trim_end_matches(['\r', '\n']).to_owned();
-                    let end = body_line == ".";
-                    seen.push(body_line);
-                    if end {
-                        let _ = write.write_all(script.data_final.as_bytes()).await;
-                        break;
-                    }
-                }
-            }
-            if command.starts_with("RCPT TO:") && !reply.starts_with("25") {
-                break;
-            }
-            if command == "QUIT" {
+            if !answer(&mut reader, &mut write, &script, &command, &mut seen).await {
                 break;
             }
         }
         seen
+    }
+
+    /// Sends the greeting, after any scripted delay. False when the write failed.
+    async fn greet(write: &mut tokio::net::tcp::OwnedWriteHalf, script: &Script) -> bool {
+        if let Some(delay) = script.greeting_delay {
+            tokio::time::sleep(delay).await;
+        }
+        write.write_all(script.greeting.as_bytes()).await.is_ok()
+    }
+
+    /// Reads one command line, without its terminator. None at end of stream.
+    async fn read_command(
+        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    ) -> Option<String> {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return None;
+        }
+        Some(line.trim_end_matches(['\r', '\n']).to_owned())
+    }
+
+    /// Answers one command. False ends the dialogue.
+    async fn answer(
+        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+        write: &mut tokio::net::tcp::OwnedWriteHalf,
+        script: &Script,
+        command: &str,
+        seen: &mut Vec<String>,
+    ) -> bool {
+        let reply = reply_for(command, script);
+        if !reply.is_empty() && write.write_all(reply.as_bytes()).await.is_err() {
+            return false;
+        }
+        if command == "DATA" && reply.starts_with("354") {
+            return relay_body(reader, write, script, seen).await;
+        }
+        if command.starts_with("RCPT TO:") && !reply.starts_with("25") {
+            return false;
+        }
+        command != "QUIT"
+    }
+
+    /// Returns the canned answer that one command receives.
+    fn reply_for(command: &str, script: &Script) -> &'static str {
+        if command.starts_with("EHLO") {
+            script.ehlo
+        } else if command.starts_with("AUTH ") {
+            script.auth
+        } else if command.starts_with("MAIL FROM:") {
+            script.mail_from
+        } else if command.starts_with("RCPT TO:") {
+            script.rcpt
+        } else if command == "DATA" {
+            script.data
+        } else if command == "QUIT" {
+            script.quit
+        } else {
+            ""
+        }
+    }
+
+    /// Reads the `DATA` body until its terminating dot.
+    ///
+    /// Returns false when the connection closed before the terminator.
+    async fn relay_body<R, W>(
+        reader: &mut R,
+        write: &mut W,
+        script: &Script,
+        seen: &mut Vec<String>,
+    ) -> bool
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        loop {
+            let mut body_line = String::new();
+            if reader.read_line(&mut body_line).await.unwrap_or(0) == 0 {
+                return false;
+            }
+            let body_line = body_line.trim_end_matches(['\r', '\n']).to_owned();
+            let end = body_line == ".";
+            seen.push(body_line);
+            if end {
+                let _ = write.write_all(script.data_final.as_bytes()).await;
+                return true;
+            }
+        }
     }
 
     fn limits() -> Limits {
