@@ -20,7 +20,7 @@ fi
 
 mkdir -p dist/windows
 
-args=(--build-arg "APP_VERSION=${version}" --output type=local,dest=dist/windows)
+args=(--build-arg "APP_VERSION=${version}" --build-arg "INNOSETUP_IMAGE=${INNOSETUP_IMAGE:-amake/innosetup:latest}" --output type=local,dest=dist/windows)
 if [[ "${1:-}" == "--no-cache" ]]; then
   args+=(--no-cache)
 fi

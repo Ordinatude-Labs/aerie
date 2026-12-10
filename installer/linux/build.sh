@@ -17,7 +17,7 @@ fi
 
 mkdir -p dist/linux
 
-args=(--build-arg "APP_VERSION=${version}" --output type=local,dest=dist/linux)
+args=(--build-arg "APP_VERSION=${version}" --build-arg "FEDORA_IMAGE=${FEDORA_IMAGE:-fedora:latest}" --output type=local,dest=dist/linux)
 if [[ "${1:-}" == "--no-cache" ]]; then
   args+=(--no-cache)
 fi

@@ -46,9 +46,19 @@ two things:
    [`installer/windows/aerie.iss`](../../installer/windows/aerie.iss).
 
 The last stage holds only the setup executable, so `docker build --output`
-writes one file and no layers. A release should pin the Inno Setup image by
-digest; this file uses `latest` because the digest changes with each release and
-a wrong pin fails the build with no useful message.
+writes one file and no layers. A release pins the Inno Setup image by digest
+through `INNOSETUP_IMAGE`; the registry publishes no numbered tags, so a digest
+is the only reproducible pin:
+
+```bash
+INNOSETUP_IMAGE="amake/innosetup@sha256:<digest>" installer/windows/build.sh
+```
+
+Record the Inno Setup version and the digest in the release notes. Ordinary
+builds use `latest`; a wrong digest fails the build with no useful message, so
+the pinned digest is recorded before the release. Read one with `docker pull
+amake/innosetup:latest && docker inspect --format '{{index .RepoDigests 0}}'
+amake/innosetup:latest`.
 
 ## Build it with Dokploy
 
