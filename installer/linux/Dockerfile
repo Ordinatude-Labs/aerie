@@ -9,6 +9,12 @@
 # `%systemd_*` macros live there.
 #
 # Usage: installer/linux/build.sh
+#
+# A release pins the RPM stage to a Fedora image by digest, so the RPM's %{?dist} suffix is
+# stable across builds. Ordinary builds keep `latest`; installer/linux/build.sh passes
+# FEDORA_IMAGE through when it is set.
+
+ARG FEDORA_IMAGE=fedora:latest
 
 FROM rust:1-bookworm AS build
 
@@ -81,7 +87,7 @@ RUN set -eu; \
     tar -C /work/archive -czf "/out/aerie-${APP_VERSION}-linux-x86_64.tar.gz" \
         "aerie-${APP_VERSION}-linux-x86_64"
 
-FROM fedora:latest AS rpm
+FROM ${FEDORA_IMAGE} AS rpm
 
 ARG APP_VERSION=0.0.0
 

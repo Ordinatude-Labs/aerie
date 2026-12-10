@@ -24,7 +24,11 @@ COPY bundles ./bundles
 RUN cargo build --release --locked --target x86_64-pc-windows-gnu \
     -p aerie-hub -p aerie-agent -p aerie-installer
 
-FROM amake/innosetup:latest AS package
+# A release pins the Inno Setup image by digest (the registry publishes no numbered tags).
+# Ordinary builds keep `latest`; installer/windows/build.sh passes INNOSETUP_IMAGE through.
+ARG INNOSETUP_IMAGE=amake/innosetup:latest
+
+FROM ${INNOSETUP_IMAGE} AS package
 
 ARG APP_VERSION=0.0.0
 

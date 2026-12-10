@@ -42,7 +42,17 @@ holds only the artefacts, so `docker build --output` writes three files:
 | `aerie-<version>-linux-x86_64.tar.gz` | `tar -tzf`, then `./install.sh --dry-run` |
 
 The RPM release tag is `%{?dist}`, so the file name depends on the Fedora base
-image. A release that needs a stable name must pin the image.
+image. A release pins it by digest through `FEDORA_IMAGE`, which keeps the
+artifact name reproducible:
+
+```bash
+FEDORA_IMAGE="fedora:42@sha256:<digest>" installer/linux/build.sh
+```
+
+Record the Fedora release and the digest in the release notes. Ordinary builds
+use `fedora:latest` so the next Fedora update is picked up without an edit. To
+read a digest: `docker pull fedora:42 && docker inspect --format
+'{{index .RepoDigests 0}}' fedora:42`.
 
 ## The shell installer
 
