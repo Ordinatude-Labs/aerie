@@ -462,7 +462,7 @@ async fn finish_response(
 ) -> Result<Answer> {
     let body_text = String::from_utf8_lossy(&response.body).into_owned();
     let state = if (200..300).contains(&response.status) {
-        if let Err(invalid) = check_schema(&connector.response_schema, &body_text) {
+        if let Err(invalid) = crate::schema::check(&connector.response_schema, &body_text) {
             connectors::finish(pool, id, Some(response.status), &body_text, "failed").await?;
             return Err(invalid);
         }
@@ -515,228 +515,6 @@ async fn refuse_private_resolution(connector: &Connector) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// Checks a response body against the documented subset of a response schema.
-///
-/// The subset is `type`, `required`, `properties`, and `items`, recursively, and it is documented in
-/// `docs/operations/connectors.md`. It is not a JSON Schema implementation: `$ref`, `enum`, `format`,
-/// `allOf`/`oneOf`/`anyOf`, `additionalProperties`, numeric bounds, and tuple-form `items` are
-/// ignored, and an unknown keyword never fails a response.
-///
-/// # Errors
-///
-/// Returns [`AerieError::Config`] when the schema itself is malformed, and [`AerieError::Protocol`]
-/// when the body is not JSON or does not match, naming the path that did not.
-pub fn check_schema(schema: &str, body: &str) -> Result<()> {
-    let schema = schema.trim();
-    if schema.is_empty() {
-        return Ok(());
-    }
-    let schema: serde_json::Value = serde_json::from_str(schema).map_err(|error| {
-        AerieError::Config(format!(
-            "the connector's response schema is not JSON: {error}"
-        ))
-    })?;
-    check_schema_shape(&schema, "$")?;
-    let body: serde_json::Value = serde_json::from_str(body).map_err(|error| {
-        AerieError::Protocol(format!(
-            "the other system did not answer with JSON, and the connector has a response schema: \
-             {error}"
-        ))
-    })?;
-    validate_at(&body, &schema, "$")
-}
-
-/// Checks that a response schema is one this build understands.
-///
-/// Called when a connector is created, so a schema with a typo is a sentence at the desk rather
-/// than a failed request later. An empty schema is valid and checks nothing.
-///
-/// # Errors
-///
-/// Returns [`AerieError::Config`] when the schema is not an object, a `type` is not a known word,
-/// `required` is not an array of strings, or `properties`/`items` is not an object.
-pub fn validate_schema(schema: &str) -> Result<()> {
-    let schema = schema.trim();
-    if schema.is_empty() {
-        return Ok(());
-    }
-    let schema: serde_json::Value = serde_json::from_str(schema).map_err(|error| {
-        AerieError::Config(format!(
-            "the connector's response schema is not JSON: {error}"
-        ))
-    })?;
-    check_schema_shape(&schema, "$")
-}
-
-/// The valid `type` words.
-const TYPES: [&str; 7] = [
-    "object", "array", "string", "number", "integer", "boolean", "null",
-];
-
-/// Checks one schema node and its children.
-fn check_schema_shape(schema: &serde_json::Value, path: &str) -> Result<()> {
-    let Some(object) = schema.as_object() else {
-        return Err(AerieError::Config(format!(
-            "the response schema at {path} is a JSON object"
-        )));
-    };
-    if let Some(kind) = object.get("type") {
-        for word in type_words(kind).map_err(|message| {
-            AerieError::Config(format!("the response schema at {path}: {message}"))
-        })? {
-            if !TYPES.contains(&word) {
-                return Err(AerieError::Config(format!(
-                    "the response schema at {path} names the type {word:?}; the types are {}",
-                    TYPES.join(", ")
-                )));
-            }
-        }
-    }
-    if let Some(required) = object.get("required") {
-        let Some(names) = required.as_array() else {
-            return Err(AerieError::Config(format!(
-                "the response schema at {path} has a `required` that is an array of names"
-            )));
-        };
-        if names.iter().any(|name| !name.is_string()) {
-            return Err(AerieError::Config(format!(
-                "the response schema at {path} has a `required` with a name that is not a string"
-            )));
-        }
-    }
-    if let Some(properties) = object.get("properties") {
-        let Some(properties) = properties.as_object() else {
-            return Err(AerieError::Config(format!(
-                "the response schema at {path} has a `properties` that is an object"
-            )));
-        };
-        for (name, child) in properties {
-            check_schema_shape(child, &format!("{path}.{name}"))?;
-        }
-    }
-    if let Some(items) = object.get("items") {
-        if !items.is_object() {
-            return Err(AerieError::Config(format!(
-                "the response schema at {path} has an `items` that is an object; tuple-form `items` \
-                 is not checked"
-            )));
-        }
-        check_schema_shape(items, &format!("{path}[]"))?;
-    }
-    Ok(())
-}
-
-/// The type words one node names, as a single word or an array.
-fn type_words(kind: &serde_json::Value) -> std::result::Result<Vec<&str>, String> {
-    match kind {
-        serde_json::Value::String(word) => Ok(vec![word.as_str()]),
-        serde_json::Value::Array(words) => words
-            .iter()
-            .map(|word| {
-                word.as_str()
-                    .ok_or_else(|| "a `type` array holds only words".to_owned())
-            })
-            .collect(),
-        _ => Err("a `type` is a word or an array of words".to_owned()),
-    }
-}
-
-/// Checks one value against one schema node.
-fn validate_at(value: &serde_json::Value, schema: &serde_json::Value, path: &str) -> Result<()> {
-    let object = schema.as_object().ok_or_else(|| {
-        AerieError::Config(format!("the response schema at {path} is a JSON object"))
-    })?;
-    if let Some(kind) = object.get("type") {
-        let words = type_words(kind).map_err(|message| {
-            AerieError::Config(format!("the response schema at {path}: {message}"))
-        })?;
-        if !words.iter().any(|word| matches_type(value, word)) {
-            return Err(AerieError::Protocol(format!(
-                "the answer at {path} is {}, and the schema says {}",
-                actual_type(value),
-                words.join(" or ")
-            )));
-        }
-    }
-    if let (Some(body), Some(required)) = (
-        value.as_object(),
-        object.get("required").and_then(serde_json::Value::as_array),
-    ) {
-        check_required(body, required, path)?;
-    }
-    if let (Some(body), Some(properties)) = (
-        value.as_object(),
-        object
-            .get("properties")
-            .and_then(serde_json::Value::as_object),
-    ) {
-        for (name, child) in properties {
-            if let Some(value) = body.get(name) {
-                validate_at(value, child, &format!("{path}.{name}"))?;
-            }
-        }
-    }
-    if let (Some(items), Some(child)) = (value.as_array(), object.get("items")) {
-        check_items(items, child, path)?;
-    }
-    Ok(())
-}
-
-/// Checks each required name against an object body.
-fn check_required(
-    body: &serde_json::Map<String, serde_json::Value>,
-    required: &[serde_json::Value],
-    path: &str,
-) -> Result<()> {
-    for name in required.iter().filter_map(serde_json::Value::as_str) {
-        if !body.contains_key(name) {
-            return Err(AerieError::Protocol(format!(
-                "the answer at {path} has no {name:?}, which the connector's response schema requires"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Checks each element of an array against the `items` subschema.
-fn check_items(items: &[serde_json::Value], child: &serde_json::Value, path: &str) -> Result<()> {
-    for (index, item) in items.iter().enumerate() {
-        validate_at(item, child, &format!("{path}[{index}]"))?;
-    }
-    Ok(())
-}
-
-/// True when a value is one of the words a `type` names.
-fn matches_type(value: &serde_json::Value, word: &str) -> bool {
-    match word {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "number" => value.is_number(),
-        "integer" => {
-            value.as_i64().is_some()
-                || value.as_u64().is_some()
-                || value.as_f64().is_some_and(|number| number.fract() == 0.0)
-        }
-        "boolean" => value.is_boolean(),
-        "null" => value.is_null(),
-        _ => false,
-    }
-}
-
-/// The word a reader sees for a value's own type.
-fn actual_type(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "boolean",
-        serde_json::Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
-    }
 }
 
 /// The line `requests.md` gains for one call.
@@ -857,6 +635,15 @@ mod tests {
     }
 
     async fn connector_on(pool: &AnyPool, port: u16, allow_delete: bool) -> Connector {
+        connector_with_schema(pool, port, "", allow_delete).await
+    }
+
+    async fn connector_with_schema(
+        pool: &AnyPool,
+        port: u16,
+        response_schema: &str,
+        allow_delete: bool,
+    ) -> Connector {
         connectors::add(
             pool,
             &NewConnector {
@@ -868,7 +655,7 @@ mod tests {
                 path_prefixes: "/repos/aerie",
                 request_template: "/repos/aerie/issues/{number}",
                 operations: &[],
-                response_schema: "",
+                response_schema,
                 credential: "secret://ci/api-read",
                 write_credential: "secret://ci/api-write",
                 allow_private: true,
@@ -1255,84 +1042,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_response_schema_checks_the_keys_it_requires() {
-        assert!(check_schema("", "not json at all").is_ok());
-        assert!(check_schema("{\"required\":[\"id\"]}", "{\"id\":1}").is_ok());
-        let missing = check_schema("{\"required\":[\"id\"]}", "{\"number\":1}").unwrap_err();
-        assert!(
-            missing.message().contains("\"id\""),
-            "{}",
-            missing.message()
-        );
-        let not_json = check_schema("{\"required\":[]}", "<html>").unwrap_err();
-        assert!(
-            not_json.message().contains("JSON"),
-            "{}",
-            not_json.message()
-        );
-    }
-
-    #[test]
-    fn the_response_schema_checks_types_properties_and_items() {
-        // A required key is still checked, and the path names where it was missing.
-        let missing = check_schema(r#"{"required":["id"]}"#, "{}").unwrap_err();
-        assert!(missing.message().contains("$"), "{}", missing.message());
-        // A root type.
-        let wrong = check_schema(r#"{"type":"object"}"#, "[]").unwrap_err();
-        assert!(
-            wrong.message().contains("$ is array"),
-            "{}",
-            wrong.message()
-        );
-        // A typed property, by path.
-        let nested = check_schema(
-            r#"{"type":"object","properties":{"id":{"type":"integer"}}}"#,
-            r#"{"id":"seven"}"#,
+    async fn a_response_schema_checks_the_body_before_the_row_is_done() {
+        // The first answer matches; the second has the required key with the wrong type. The schema
+        // is the full draft, so the second call is a failed request and its row keeps the answer.
+        let (port, _seen) = serve(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"number\":7}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{\"number\":\"seven\"}",
+        ])
+        .await;
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bots::add(store.pool(), "Worker", "", "")
+            .await
+            .unwrap();
+        let schema =
+            r#"{"type":"object","required":["number"],"properties":{"number":{"type":"integer"}}}"#;
+        let connector = connector_with_schema(store.pool(), port, schema, false).await;
+        let answer = call_with(
+            store.pool(),
+            &connector,
+            "Worker",
+            Op::Read,
+            "/repos/aerie/issues/7",
+            None,
+            &Secret::None,
         )
-        .unwrap_err();
-        assert!(nested.message().contains("$.id"), "{}", nested.message());
-        assert!(nested.message().contains("integer"), "{}", nested.message());
-        // An integer is not a fraction, and not a string that looks like one.
-        assert!(check_schema(r#"{"type":"integer"}"#, "3").is_ok());
-        assert!(check_schema(r#"{"type":"integer"}"#, "3.5").is_err());
-        assert!(check_schema(r#"{"type":"integer"}"#, "\"3\"").is_err());
-        // A union type accepts either word.
-        assert!(check_schema(r#"{"type":["string","null"]}"#, "null").is_ok());
-        assert!(check_schema(r#"{"type":["string","null"]}"#, "\"x\"").is_ok());
-        // Items are checked element by element, and the path names the element.
-        let item = check_schema(
-            r#"{"type":"array","items":{"type":"object","required":["id"]}}"#,
-            r#"[{"id":1},{"number":2}]"#,
-        )
-        .unwrap_err();
-        assert!(item.message().contains("$[1]"), "{}", item.message());
-        // A keyword this build does not implement is ignored, not an error.
-        assert!(
-            check_schema(r#"{"enum":["a"],"type":"string"}"#, "\"b\"").is_ok(),
-            "an ignored keyword failed a valid answer"
-        );
-        assert!(check_schema(r#"{"format":"date"}"#, "\"not a date\"").is_ok());
-    }
+        .await
+        .unwrap();
+        let row = connectors::request(store.pool(), &answer.request_id)
+            .await
+            .unwrap();
+        assert_eq!(row.state, "done");
 
-    #[test]
-    fn a_malformed_response_schema_is_refused_at_the_desk() {
-        for schema in [
-            r#"{"type":"rumour"}"#,
-            r#"{"type":7}"#,
-            r#"{"required":"id"}"#,
-            r#"{"properties":[]}"#,
-            r#"{"items":[]}"#,
-            r#"[]"#,
-        ] {
-            assert!(
-                validate_schema(schema).is_err(),
-                "{schema} was accepted as a schema"
-            );
-        }
-        assert!(validate_schema("").is_ok());
+        let refused = call_with(
+            store.pool(),
+            &connector,
+            "Worker",
+            Op::Read,
+            "/repos/aerie/issues/7",
+            None,
+            &Secret::None,
+        )
+        .await
+        .unwrap_err();
         assert!(
-            validate_schema(r#"{"type":"object","properties":{"x":{"type":"string"}}}"#).is_ok()
+            refused.message().contains("$.number"),
+            "{}",
+            refused.message()
         );
+        let (state, response): (String, String) = sqlx::query_as(
+            "SELECT state, response FROM connector_requests WHERE response LIKE '%seven%'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(state, "failed", "a mismatch fails the row that stored it");
+        assert!(response.contains("seven"), "{response}");
     }
 
     #[tokio::test]

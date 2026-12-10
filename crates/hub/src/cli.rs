@@ -12884,7 +12884,7 @@ async fn connector_add(pool: &sqlx::AnyPool, args: Box<ConnectorAdd>) -> Result<
         rate_window,
     } = *args;
     // A schema with a typo is a sentence here, not a failed request later.
-    crate::connector::validate_schema(&schema)?;
+    crate::schema::validate_schema(&schema)?;
     let built_in = match preset.as_deref().map(str::trim) {
         Some(id) if !id.is_empty() => {
             Some(aerie_store::connectors::preset(id).ok_or_else(|| {
