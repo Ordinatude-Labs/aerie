@@ -55,6 +55,8 @@ pub enum Signal {
     Category,
     /// The project has spent its daily budget and cannot fit the next call.
     Budget,
+    /// The request names a mail or calendar account the project does not map.
+    Account,
 }
 
 impl Signal {
@@ -64,6 +66,7 @@ impl Signal {
         match self {
             Self::Category => "category",
             Self::Budget => "budget",
+            Self::Account => "account",
         }
     }
 
@@ -72,6 +75,7 @@ impl Signal {
     pub fn parse(text: &str) -> Self {
         match text.trim() {
             "budget" => Self::Budget,
+            "account" => Self::Account,
             _ => Self::Category,
         }
     }
@@ -122,6 +126,10 @@ pub struct Decision {
     pub switched_to: Option<String>,
     /// The other projects that declare the category, as the question recorded them.
     pub alternatives: Vec<String>,
+    /// The kind of the account a question names, when the signal is [`Signal::Account`].
+    pub account_kind: Option<String>,
+    /// The account a question names, when the signal is [`Signal::Account`].
+    pub account: Option<String>,
 }
 
 fn row_to_decision(row: &sqlx::any::AnyRow) -> Decision {
@@ -150,6 +158,8 @@ fn row_to_decision(row: &sqlx::any::AnyRow) -> Decision {
         expires_at: row.get("expires_at"),
         switched_to: row.get("switched_to"),
         alternatives,
+        account_kind: signals["account_kind"].as_str().map(str::to_owned),
+        account: signals["account"].as_str().map(str::to_owned),
     }
 }
 
@@ -255,6 +265,64 @@ pub async fn evaluate_budget(pool: &AnyPool, project: &str, day: &str) -> Result
         }
         Err(error) => Err(error),
     }
+}
+
+/// Decides whether the account a request would use is mapped to the project it names.
+///
+/// A mapping is operator data, not authority: a project that maps the account fits, and a project
+/// that does not asks a person. The alternatives are the other projects that map the same account,
+/// so a person can move the work where that account belongs.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a blank account name, [`AerieError::NotFound`] when the
+/// project is not there, and [`AerieError::Storage`] when the mapping cannot be read.
+pub async fn evaluate_account(
+    pool: &AnyPool,
+    project: &str,
+    kind: crate::accounts::Kind,
+    account: &str,
+) -> Result<Fit> {
+    let account = account.trim();
+    if account.is_empty() {
+        return Err(AerieError::Invalid(
+            "an account fit check names the account the work would use".to_owned(),
+        ));
+    }
+    let row = crate::projects::get(pool, project).await?;
+    if crate::accounts::get(pool, &row.name, kind, account)
+        .await?
+        .is_some()
+    {
+        return Ok(Fit {
+            clear: true,
+            signal: Signal::Account,
+            reason: format!("{} maps the {} account {account}", row.name, kind.as_str()),
+            alternatives: Vec::new(),
+            preference: None,
+        });
+    }
+    let alternatives = crate::accounts::projects_mapping(pool, kind, account)
+        .await?
+        .into_iter()
+        .filter(|mapped| mapped != &row.name)
+        .collect::<Vec<_>>();
+    let where_it_belongs = if alternatives.is_empty() {
+        format!("no project maps the {} account {account}", kind.as_str())
+    } else {
+        format!("projects that map it: {}", alternatives.join(", "))
+    };
+    Ok(Fit {
+        clear: false,
+        signal: Signal::Account,
+        reason: format!(
+            "{} does not map the {} account {account}; {where_it_belongs}",
+            row.name,
+            kind.as_str()
+        ),
+        alternatives,
+        preference: None,
+    })
 }
 
 /// The other projects that still have room in their budget for one day.
@@ -456,8 +524,57 @@ pub async fn open_pending(
     fit: &Fit,
     seconds: i64,
 ) -> Result<Decision> {
+    open_pending_for(pool, project, category, fit, None, seconds).await
+}
+
+/// Opens the question a request that names an account raises, and returns the row its identifier
+/// names.
+///
+/// The account is recorded with the signal, so the answer can check that a switch names a project
+/// that maps it rather than a project the person happened to type.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be written.
+pub async fn open_pending_account(
+    pool: &AnyPool,
+    project: &str,
+    category: &str,
+    fit: &Fit,
+    kind: crate::accounts::Kind,
+    account: &str,
+    seconds: i64,
+) -> Result<Decision> {
+    open_pending_for(
+        pool,
+        project,
+        category,
+        fit,
+        Some((kind, account.trim())),
+        seconds,
+    )
+    .await
+}
+
+/// Opens one waiting question, with an account when the signal is [`Signal::Account`].
+async fn open_pending_for(
+    pool: &AnyPool,
+    project: &str,
+    category: &str,
+    fit: &Fit,
+    account: Option<(crate::accounts::Kind, &str)>,
+    seconds: i64,
+) -> Result<Decision> {
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_unix();
+    let mut signals = serde_json::json!({
+        "signal": fit.signal.as_str(),
+        "alternatives": fit.alternatives,
+    });
+    if let Some((kind, account)) = account {
+        signals["account_kind"] = serde_json::Value::String(kind.as_str().to_owned());
+        signals["account"] = serde_json::Value::String(account.to_owned());
+    }
     sqlx::query(
         "INSERT INTO project_fit_decisions (id, project, category, verdict, signals_json, action, \
          reason, decided_at, state, expires_at) VALUES ($1, $2, $3, 'mismatch', $4, 'pending', $5, \
@@ -466,13 +583,7 @@ pub async fn open_pending(
     .bind(&id)
     .bind(project)
     .bind(category.trim().to_ascii_lowercase())
-    .bind(
-        serde_json::to_string(&serde_json::json!({
-            "signal": fit.signal.as_str(),
-            "alternatives": fit.alternatives,
-        }))
-        .unwrap_or_else(|_| "{}".to_owned()),
-    )
+    .bind(serde_json::to_string(&signals).unwrap_or_else(|_| "{}".to_owned()))
     .bind(&fit.reason)
     .bind(now)
     .bind(now.saturating_add(seconds))
@@ -546,6 +657,13 @@ pub async fn answer(
             current.state
         )));
     }
+    if action == "allow" && current.signal == Signal::Account {
+        return Err(AerieError::Invalid(
+            "an account signal is not remembered as a category; map the account to the project \
+             with `aerie-hub project account add`"
+                .to_owned(),
+        ));
+    }
     if action == "allow" {
         remember(
             pool,
@@ -562,6 +680,29 @@ pub async fn answer(
         // A switch has to name a project that exists; an answer that points nowhere would run the
         // request in the project the person just rejected.
         let target = crate::projects::get(pool, target).await?.name;
+        // A switch raised by an account has a narrower rule: the target must map that account, or
+        // the same question would ask again the moment the request moved.
+        if current.signal == Signal::Account {
+            let kind = current
+                .account_kind
+                .as_deref()
+                .and_then(crate::accounts::Kind::parse)
+                .ok_or_else(|| {
+                    AerieError::Storage(format!(
+                        "the project-fit decision {id} names an account without a kind"
+                    ))
+                })?;
+            let account = current.account.as_deref().unwrap_or_default();
+            if crate::accounts::get(pool, &target, kind, account)
+                .await?
+                .is_none()
+            {
+                return Err(AerieError::Invalid(format!(
+                    "{target} does not map the {} account {account}",
+                    kind.as_str()
+                )));
+            }
+        }
         Some(target)
     } else {
         None
@@ -774,6 +915,92 @@ mod tests {
         assert_eq!(expire(store.pool(), now_unix() + 2).await.unwrap(), 1);
         let closed = decision(store.pool(), &waiting.id).await.unwrap();
         assert_eq!(closed.action, "expired");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_mapped_account_fits_and_an_unmapped_one_names_where_it_belongs() {
+        let store = store_with_projects().await;
+        crate::accounts::add(
+            store.pool(),
+            "Personal",
+            crate::accounts::Kind::Mail,
+            "me@example.test",
+            "Personal mail",
+            "",
+            Some("owner"),
+        )
+        .await
+        .unwrap();
+
+        let fit = evaluate_account(
+            store.pool(),
+            "Work",
+            crate::accounts::Kind::Mail,
+            "me@example.test",
+        )
+        .await
+        .unwrap();
+        assert!(!fit.clear, "{}", fit.reason);
+        assert_eq!(fit.signal, Signal::Account);
+        assert!(
+            fit.reason.contains("me@example.test"),
+            "the question names the account: {}",
+            fit.reason
+        );
+        assert_eq!(fit.alternatives, vec!["Personal".to_owned()]);
+
+        let fit = evaluate_account(
+            store.pool(),
+            "Personal",
+            crate::accounts::Kind::Mail,
+            "me@example.test",
+        )
+        .await
+        .unwrap();
+        assert!(fit.clear, "{}", fit.reason);
+
+        // The question records the account and its kind, and a switch must name a project that
+        // maps it; a project that does not map it is refused rather than moved to.
+        let fit = evaluate_account(
+            store.pool(),
+            "Work",
+            crate::accounts::Kind::Mail,
+            "me@example.test",
+        )
+        .await
+        .unwrap();
+        let question = open_pending_account(
+            store.pool(),
+            "Work",
+            "change",
+            &fit,
+            crate::accounts::Kind::Mail,
+            "me@example.test",
+            300,
+        )
+        .await
+        .unwrap();
+        assert_eq!(question.signal, Signal::Account);
+        assert_eq!(question.account.as_deref(), Some("me@example.test"));
+        assert_eq!(question.account_kind.as_deref(), Some("mail"));
+        assert!(
+            answer(store.pool(), &question.id, "allow", None, None)
+                .await
+                .is_err(),
+            "an account is mapped by an operator, not remembered as a category"
+        );
+        assert!(
+            answer(store.pool(), &question.id, "switch", None, Some("Work"))
+                .await
+                .is_err(),
+            "a switch must name a project that maps the account"
+        );
+        let switched = answer(store.pool(), &question.id, "switch", None, Some("Personal"))
+            .await
+            .unwrap();
+        assert_eq!(switched.action, "switch");
+        assert_eq!(switched.switched_to.as_deref(), Some("Personal"));
         store.close().await;
     }
 
