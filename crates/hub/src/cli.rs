@@ -14121,26 +14121,17 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             holdout,
             family_separation,
         } => {
-            let steps = if steps.is_empty() {
-                vec!["review".to_owned()]
-            } else {
-                steps
-            };
-            let id = aerie_store::reviews::define(
+            review_define(
                 pool,
-                &aerie_store::reviews::NewProcess {
-                    project_id: &project,
-                    steps: &steps,
-                    quorum,
-                    required_roles: &roles,
-                    holdout_required: holdout,
-                    require_family_separation: family_separation,
-                    updated_by: actor,
-                },
+                actor,
+                &project,
+                quorum,
+                &roles,
+                steps,
+                holdout,
+                family_separation,
             )
-            .await?;
-            println!("{id} {project} quorum {quorum}");
-            Ok(())
+            .await
         }
         ReviewAction::Assign {
             project,
@@ -14169,16 +14160,7 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             assignment,
             approve,
             evidence,
-        } => {
-            let decision = if approve {
-                aerie_store::reviews::Decision::Approved
-            } else {
-                aerie_store::reviews::Decision::ChangesRequested
-            };
-            aerie_store::reviews::decide(pool, &assignment, decision, &evidence).await?;
-            println!("{assignment} {}", decision.as_str());
-            Ok(())
-        }
+        } => review_decide(pool, &assignment, approve, &evidence).await,
         ReviewAction::Reviewer {
             member,
             key,
@@ -14188,78 +14170,139 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
         ReviewAction::Holdout { project, reviewer } => {
             review_holdout(pool, actor, project, reviewer).await
         }
-        ReviewAction::Overdue { json } => {
-            for late in aerie_store::reviews::overdue(pool, aerie_core::now_unix()).await? {
-                if json {
-                    println!(
-                        "{}",
-                        json!({
-                            "assignment": late.assignment,
-                            "project_id": late.project_id,
-                            "job_id": late.job_id,
-                            "required_role": late.required_role,
-                            "assignee_user_id": late.assignee_user_id,
-                            "due_at": late.due_at,
-                            "level": late.level.as_str(),
-                        })
-                    );
-                } else {
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}",
-                        late.assignment,
-                        late.job_id,
-                        late.required_role,
-                        late.due_at,
-                        late.level.as_str()
-                    );
-                }
-            }
-            Ok(())
-        }
-        ReviewAction::Escalate => {
-            let now = aerie_core::now_unix();
-            // One implementation, two callers: the serving hub runs the same sweep on
-            // a timer, so a person who checks by hand and a hub that checks by itself
-            // cannot disagree about who is told.
-            let escalated = crate::escalation::sweep(pool, now).await?;
-            if escalated == 0 {
-                println!("no review is past its due time");
-            } else {
-                println!("{escalated} overdue reviews escalated");
-            }
-            Ok(())
-        }
+        ReviewAction::Overdue { json } => review_overdue(pool, json).await,
+        ReviewAction::Escalate => review_escalate(pool).await,
         ReviewAction::Status { project, job, json } => {
-            let process = aerie_store::reviews::process_of(pool, &project).await?;
-            let status = aerie_store::reviews::status(pool, &process.id, &job).await?;
-            if json {
-                let row = serde_json::json!({
-                    "process": process.id,
-                    "job": job,
-                    "quorum": status.quorum,
-                    "approvals": status.approvals,
-                    "approved_roles": status.approved_roles,
-                    "missing_roles": status.missing_roles,
-                    "satisfied": status.satisfied,
-                    "holdout_required": process.holdout_required,
-                });
-                println!("{row}");
-            } else {
-                println!(
-                    "{} of {} approvals, roles missing {}, satisfied {}",
-                    status.approvals,
-                    status.quorum,
-                    if status.missing_roles.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        status.missing_roles.join(", ")
-                    },
-                    status.satisfied
-                );
-            }
-            Ok(())
+            review_status(pool, &project, &job, json).await
         }
     }
+}
+
+/// Defines a review process, defaulting to one `review` step.
+#[allow(clippy::too_many_arguments)]
+async fn review_define(
+    pool: &sqlx::AnyPool,
+    actor: &str,
+    project: &str,
+    quorum: u32,
+    roles: &[String],
+    steps: Vec<String>,
+    holdout: bool,
+    family_separation: bool,
+) -> Result<()> {
+    let steps = if steps.is_empty() {
+        vec!["review".to_owned()]
+    } else {
+        steps
+    };
+    let id = aerie_store::reviews::define(
+        pool,
+        &aerie_store::reviews::NewProcess {
+            project_id: project,
+            steps: &steps,
+            quorum,
+            required_roles: roles,
+            holdout_required: holdout,
+            require_family_separation: family_separation,
+            updated_by: actor,
+        },
+    )
+    .await?;
+    println!("{id} {project} quorum {quorum}");
+    Ok(())
+}
+
+/// Records one approval or change request.
+async fn review_decide(
+    pool: &sqlx::AnyPool,
+    assignment: &str,
+    approve: bool,
+    evidence: &str,
+) -> Result<()> {
+    let decision = if approve {
+        aerie_store::reviews::Decision::Approved
+    } else {
+        aerie_store::reviews::Decision::ChangesRequested
+    };
+    aerie_store::reviews::decide(pool, assignment, decision, evidence).await?;
+    println!("{assignment} {}", decision.as_str());
+    Ok(())
+}
+
+/// Prints the reviews past their due time, as text or JSON.
+async fn review_overdue(pool: &sqlx::AnyPool, json: bool) -> Result<()> {
+    for late in aerie_store::reviews::overdue(pool, aerie_core::now_unix()).await? {
+        if json {
+            println!(
+                "{}",
+                json!({
+                    "assignment": late.assignment,
+                    "project_id": late.project_id,
+                    "job_id": late.job_id,
+                    "required_role": late.required_role,
+                    "assignee_user_id": late.assignee_user_id,
+                    "due_at": late.due_at,
+                    "level": late.level.as_str(),
+                })
+            );
+        } else {
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                late.assignment,
+                late.job_id,
+                late.required_role,
+                late.due_at,
+                late.level.as_str()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Runs the same escalation sweep the serving hub runs on its timer.
+async fn review_escalate(pool: &sqlx::AnyPool) -> Result<()> {
+    // One implementation, two callers: the serving hub runs the same sweep on
+    // a timer, so a person who checks by hand and a hub that checks by itself
+    // cannot disagree about who is told.
+    let escalated = crate::escalation::sweep(pool, aerie_core::now_unix()).await?;
+    if escalated == 0 {
+        println!("no review is past its due time");
+    } else {
+        println!("{escalated} overdue reviews escalated");
+    }
+    Ok(())
+}
+
+/// Prints the standing of one job's review, as text or JSON.
+async fn review_status(pool: &sqlx::AnyPool, project: &str, job: &str, json: bool) -> Result<()> {
+    let process = aerie_store::reviews::process_of(pool, project).await?;
+    let status = aerie_store::reviews::status(pool, &process.id, job).await?;
+    if json {
+        let row = serde_json::json!({
+            "process": process.id,
+            "job": job,
+            "quorum": status.quorum,
+            "approvals": status.approvals,
+            "approved_roles": status.approved_roles,
+            "missing_roles": status.missing_roles,
+            "satisfied": status.satisfied,
+            "holdout_required": process.holdout_required,
+        });
+        println!("{row}");
+    } else {
+        println!(
+            "{} of {} approvals, roles missing {}, satisfied {}",
+            status.approvals,
+            status.quorum,
+            if status.missing_roles.is_empty() {
+                "none".to_owned()
+            } else {
+                status.missing_roles.join(", ")
+            },
+            status.satisfied
+        );
+    }
+    Ok(())
 }
 
 /// The fields of `review assign`, gathered so the arm passes one value.

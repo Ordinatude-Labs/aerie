@@ -28,9 +28,6 @@ const VERSION_LENGTH = 12
 /** The `ServerInit` header before the name. */
 const SERVER_INIT_HEADER = 24
 
-/** A full version string, for example `RFB 003.008`. */
-export type RfbVersion = string
-
 /** The server's pixel format, as sent in `ServerInit`. */
 export interface PixelFormat {
   bitsPerPixel: number
@@ -98,7 +95,7 @@ const PIXEL_FORMAT_REQUEST: readonly number[] = [
  * Refuse anything that is not `RFB 003.` followed by three digits and a
  * newline. The newline is part of the 12-byte message.
  */
-export function parseVersion(bytes: Uint8Array): RfbVersion {
+export function parseVersion(bytes: Uint8Array): string {
   if (bytes.length !== VERSION_LENGTH) {
     throw new Error(
       `invalid RFB version message: expected ${VERSION_LENGTH} bytes, got ${bytes.length}`,

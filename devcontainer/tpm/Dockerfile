@@ -29,10 +29,8 @@ RUN apt-get update \
       pkg-config \
       swtpm \
       tpm2-tools \
- && rm -rf /var/lib/apt/lists/*
-
-# Rust formatting, linting, and the fuzz toolchain are not needed here.
-RUN rustup component add rustfmt clippy
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup component add rustfmt clippy
 
 # The workspace is mounted here.
 WORKDIR /src/aerie
