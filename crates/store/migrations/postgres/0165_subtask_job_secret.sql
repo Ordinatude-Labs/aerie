@@ -13,7 +13,7 @@
 ALTER TABLE subtasks ADD COLUMN machine_id TEXT;
 ALTER TABLE subtasks ADD COLUMN job_id TEXT;
 ALTER TABLE jobs ADD COLUMN subtask_id TEXT;
-ALTER TABLE jobs ADD COLUMN subtask_depth INTEGER;
+ALTER TABLE jobs ADD COLUMN subtask_depth BIGINT;
 ALTER TABLE jobs ADD COLUMN subtask_budget_micros BIGINT;
 ALTER TABLE secret_leases ADD COLUMN subtask_id TEXT;
 
