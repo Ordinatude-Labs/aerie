@@ -185,23 +185,29 @@ scope is what narrows it.
 - Webhooks **out**: a webhook is inbound, and this build receives them through
   [`crates/hub/src/hooks.rs`](../../crates/hub/src/hooks.rs). `Op::Webhook` is named and refused by
   the outbound path with a sentence.
-- A full JSON Schema check of a response. `response_schema` is checked against the subset below; it
-  is not a validator, and the ignored keywords are named rather than implied.
 
-### The response-schema subset
+### The response schema
 
-| Keyword | Meaning |
-|---|---|
-| `type` | `object`, `array`, `string`, `number`, `integer`, `boolean`, `null`, a word or an array of words. `integer` is a number with no fractional part. |
-| `required` | On an object: each named key must be present. |
-| `properties` | Each present key is checked against its subschema. |
-| `items` | Each array element is checked against the subschema. |
+A `response_schema` is JSON Schema **draft 2020-12**, checked by the `jsonschema` crate through
+[`crates/hub/src/schema.rs`](../../crates/hub/src/schema.rs). The whole draft is available:
+`type`, `required`, `properties`, `items` and `prefixItems`, `enum` and `const`,
+`allOf`/`anyOf`/`oneOf`/`not`, numeric and string bounds, `pattern`, `additionalProperties`,
+`contains`, and the rest. [ADR 0061](../decisions/0061-a-response-uses-a-real-json-schema-validator.md)
+records the decision.
 
-Ignored, and never an error: `$ref`, `enum`, `format`, `allOf`/`oneOf`/`anyOf`,
-`additionalProperties`, numeric bounds, and tuple-form `items`. A malformed schema (an unknown
-`type`, a `required` that is not an array of names, a `properties` or `items` that is not an object)
-is refused when the connector is created, so a typo is a sentence at the desk; a response that does
-not match is a failed request naming the path, such as `$.items[0].id`.
+A schema without `$schema` is read as draft 2020-12. A schema that names another draft is refused
+when it is written, rather than read under the wrong rules. A local `$ref` into `$defs` works. A
+`$ref` to another HTTP or file document is **not** fetched, because the hub does not read a schema
+from the network; such a schema is refused at write time. `format` is an annotation in 2020-12 and
+is not asserted. An unknown keyword is an annotation and is ignored.
+
+A malformed schema is refused when the connector or adapter is written, so a typo is a sentence at
+the desk. A response that does not match is a failed request naming the path, such as
+`$.items[0].id`. These are two distinct sentences: one says the schema is not JSON or not a valid
+2020-12 schema, and the other says the answer does not match.
+
+An empty schema accepts. An empty string means "no check" and the body need not be JSON. An empty
+object `{}` accepts every JSON value, as the draft says.
 
 ## Using one
 
@@ -262,6 +268,14 @@ Store (`crates/store/src/connector_adapters.rs`):
 `the_hash_ignores_the_signature_fields_and_changes_with_content`,
 `a_signed_hash_verifies`.
 
+Schema (`crates/hub/src/schema.rs`):
+`a_valid_instance_passes`, `a_missing_required_key_fails_and_the_sentence_names_it`,
+`a_wrong_type_fails_and_the_sentence_names_the_path`,
+`a_nested_object_and_an_array_item_are_checked`, `an_empty_schema_accepts_everything`,
+`a_malformed_schema_and_a_mismatch_have_distinct_sentences`,
+`a_malformed_schema_is_refused_at_write_time`, `the_full_draft_is_used_not_a_subset`,
+`matches_is_the_subtask_check`.
+
 Hub (`crates/hub/src/connector.rs` and `crates/hub/src/tools.rs`):
 `a_read_reaches_a_loopback_server_and_the_row_stores_the_answer`,
 `a_credential_is_sent_in_a_header_and_never_stored_in_the_log`,
@@ -270,7 +284,7 @@ Hub (`crates/hub/src/connector.rs` and `crates/hub/src/tools.rs`):
 `a_write_is_sent_once_and_a_read_is_retried_once`,
 `a_read_is_retried_once_when_the_first_attempt_fails`,
 `a_delete_needs_the_connector_to_allow_it`,
-`the_response_schema_checks_the_keys_it_requires`,
+`a_response_schema_checks_the_body_before_the_row_is_done`,
 `a_webhook_is_inbound_and_this_module_never_sends_one`,
 `the_requests_log_is_appended_through_the_workspace_and_never_rewritten`,
 `a_connector_write_needs_an_assignment_and_then_a_person`,

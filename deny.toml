@@ -38,6 +38,9 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "MIT",
+    # MIT without the attribution clause, arrived through `fluent-uri` and `referencing` under the
+    # JSON Schema validator. It is OSI-approved and less restrictive than MIT. ADR 0061 records it.
+    "MIT-0",
     "Unicode-3.0",
     "Zlib",
     "Unlicense",
