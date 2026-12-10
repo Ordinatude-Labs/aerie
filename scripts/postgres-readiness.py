@@ -129,8 +129,7 @@ def main() -> None:
         "\nThe port is ADR 0014: two migration directories, one sqlx Any pool, the "
         "append-only triggers as one PL/pgSQL function, and a leader lease for failover."
     )
-    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
