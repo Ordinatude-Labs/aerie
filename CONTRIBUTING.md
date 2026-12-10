@@ -49,11 +49,12 @@ owner makes, not something that arrives with a pull request. Contributors are
 added when their first change is accepted, and their author line stays theirs — a
 history that misattributes a change is worse than a rule with two names in it.
 
-A merge commit is the one exception: the hosting service writes it under its own
-identity (`noreply@github.com`), so that address is accepted **for a merge commit
-only** — a commit with two or more parents. Every non-merge commit must still name
-a person on the list. A squash merge by a third party is a non-merge commit, so it
-is held to the personal rule; merge with a merge commit instead.
+The hosting service writes its own identity (`noreply@github.com`) into the
+committer field when it creates a merge commit, and also when it squashes or
+rebases one. The author line is what names the person, so the host address is
+accepted as a **committer** on any commit, while the **author** must always be on
+the list. A squash merge by a third party still fails, because their address is the
+author.
 
 ## Continuous integration
 

@@ -47,14 +47,22 @@ fi
 allowed="$(printf '%s\n%s\n' "$expected_email" "$(printf '%s' "$contributors" | tr ',' '\n')")"
 allowed_merges="$(printf '%s\n%s\n' "$allowed" "$host_merge_email")"
 
-bad="$(
-  git log HEAD --no-merges --format='%ae%n%ce' \
+# A hosting service also writes the *committer* of a squash or rebase merge, even when the
+# author is the project identity. The author is what names the person, so the committer may be
+# the host on any commit while the author must still be on the personal list.
+bad_authors="$(
+  git log HEAD --no-merges --format='%ae' \
     | grep -v -x -F "$allowed" \
     | sort -u || true
 )"
-if [ -n "$bad" ]; then
+bad_committers="$(
+  git log HEAD --no-merges --format='%ce' \
+    | grep -v -x -F "$allowed_merges" \
+    | sort -u || true
+)"
+if [ -n "$bad_authors" ] || [ -n "$bad_committers" ]; then
   echo "check-identity: a commit carries an email that is not the project identity"
-  echo "$bad" | sed 's/^/  /'
+  printf '%s\n%s\n' "$bad_authors" "$bad_committers" | grep -v '^$' | sed 's/^/  /'
   exit 1
 fi
 
