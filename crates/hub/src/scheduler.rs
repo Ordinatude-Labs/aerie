@@ -284,7 +284,6 @@ pub async fn poll_due(context: &Arc<HubContext>) {
 /// refusal from the dispatch gate is recorded, not returned: one schedule that
 /// cannot run must not stop the others.
 pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> {
-    // NOSONAR: S3776 the tick sequences failure, skip, overlap, routine, and command gates in one order; splitting hides that order
     let pool = context.store.pool();
     let now = now_unix();
     let due = aerie_store::schedules::due(pool, now).await?;
@@ -293,373 +292,498 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
         // The outcome of the last run decides whether the schedule is still
         // working. Three failures in a row pause it: a broken rule must not spend
         // the night retrying into a log nobody reads.
-        if let Some(previous) = schedule.last_task_id.as_deref() {
-            let state = aerie_store::tasks::get(pool, previous).await?.state;
-            if matches!(state.as_str(), "done" | "cancelled") {
-                aerie_store::schedules::clear_failures(pool, &schedule.id, previous).await?;
-            } else if state == "failed" {
-                let failures =
-                    aerie_store::schedules::record_failure(pool, &schedule.id, previous).await?;
-                if failures >= FAILURES_BEFORE_PAUSE {
-                    aerie_store::schedules::set_state(
-                        pool,
-                        &schedule.name,
-                        "paused",
-                        schedule.next_run_at,
-                    )
-                    .await?;
-                    aerie_store::append_audit(
-                        pool,
-                        None,
-                        None,
-                        "schedule.paused_after_failures",
-                        &serde_json::json!({
-                            "schedule": schedule.name,
-                            "schedule_id": schedule.id,
-                            "failures": failures,
-                            "last_task": previous,
-                        }),
-                    )
-                    .await?;
-                    tracing::warn!(
-                        schedule = %schedule.name,
-                        failures,
-                        "the schedule failed three runs in a row and paused"
-                    );
-                    continue;
-                }
-            }
+        if paused_after_failures(pool, &schedule).await? {
+            continue;
         }
         // A window that passed while no tick was running is late. `skip` drops it
         // and waits for the next one; `run_once` fires it now, which is the older
         // behaviour and still the default. `catch_up` is handled on the routine path
         // below, so a command schedule naming it falls through and fires once.
-        if schedule.missed_run == "skip" && now - schedule.next_run_at > MISSED_GRACE_SECS {
-            let skipped_to = next_window(&schedule, now)?;
-            aerie_store::schedules::advance(pool, &schedule.id, now, skipped_to, None).await?;
-            aerie_store::append_audit(
-                pool,
-                None,
-                None,
-                "schedule.skipped",
-                &serde_json::json!({
-                    "schedule": schedule.name,
-                    "schedule_id": schedule.id,
-                    "reason": "the window passed before a tick could fire it",
-                    "planned_at": schedule.next_run_at,
-                    "missed_by_secs": now - schedule.next_run_at,
-                }),
-            )
-            .await?;
-            tracing::info!(
-                schedule = %schedule.name,
-                missed_by_secs = now - schedule.next_run_at,
-                "a missed window was skipped"
-            );
+        if skipped_missed_window(pool, &schedule, now).await? {
             continue;
         }
         // One run at a time, which is the default overlap policy: a schedule
         // that fires every second must not pile up tasks behind a job that takes
         // a minute.
-        if let Some(previous) = schedule.last_task_id.as_deref() {
-            let state = aerie_store::tasks::get(pool, previous).await?.state;
-            if !matches!(state.as_str(), "done" | "failed" | "cancelled") {
-                let skipped_to = next_window(&schedule, now)?;
-                aerie_store::schedules::advance(pool, &schedule.id, now, skipped_to, None).await?;
-                aerie_store::append_audit(
-                    pool,
-                    None,
-                    None,
-                    "schedule.skipped",
-                    &serde_json::json!({
-                        "schedule": schedule.name,
-                        "schedule_id": schedule.id,
-                        "previous_task": previous,
-                        "reason": "the previous run has not ended",
-                    }),
-                )
-                .await?;
-                continue;
-            }
+        if previous_still_running(pool, &schedule, now).await? {
+            continue;
         }
         // A routine's timing row is fired through the assistant's loop, not the task dispatcher: a
         // schedule runs a command, and a routine runs the assistant with instructions (§7.15). The
         // window is spent before the model is called, exactly as the job path spends it before
         // dispatch, so a crash skips the window instead of repeating it. The run's own idempotency
         // key is a second guard for two hubs meeting at the same instant.
-        if let Some(routine_id) = schedule.routine_id.as_deref() {
-            let routine = match aerie_store::routines::get(pool, routine_id).await {
-                Ok(routine) => routine,
-                Err(error) => {
-                    tracing::error!(schedule = %schedule.name, %error, "a routine row is missing");
-                    aerie_store::schedules::advance(
-                        pool,
-                        &schedule.id,
-                        now,
-                        next_window(&schedule, now)?,
-                        None,
-                    )
-                    .await?;
-                    continue;
-                }
-            };
-            // A catch-up routine owes every window that passed while no tick ran, not just the
-            // newest. Each window is spent before the assistant is called, so a crash or a second
-            // tick cannot repeat it, and the run key still names the planned time. A command
-            // schedule with this policy is the ordinary `run_once` below: backfilling a command is
-            // a different decision (it may write, copy, or delete), so only a routine catches up.
-            if schedule.missed_run == "catch_up" && now - schedule.next_run_at > MISSED_GRACE_SECS {
-                let (planned, skipped, truncated, next_after_now) =
-                    catch_up_windows(&schedule, now)?;
-                if skipped > 0 {
-                    aerie_store::append_audit(
-                        pool,
-                        Some(&routine.owner),
-                        None,
-                        "routine.catch_up_limited",
-                        &serde_json::json!({
-                            "routine": routine.name,
-                            "routine_id": routine.id,
-                            "planned_at": schedule.next_run_at,
-                            "fired": planned.len(),
-                            "skipped": skipped,
-                            "limit": CATCH_UP_LIMIT,
-                            "truncated": truncated,
-                        }),
-                    )
-                    .await?;
-                    tracing::warn!(
-                        routine = %routine.name,
-                        fired = planned.len(),
-                        skipped,
-                        limit = CATCH_UP_LIMIT,
-                        truncated,
-                        "a routine outage exceeded the catch-up limit; the rest was skipped"
-                    );
-                }
-                for (index, planned_at) in planned.iter().enumerate() {
-                    // Advance before firing, to the next missed window while there is one and to
-                    // the first window after now for the last. A crash between the two loses this
-                    // window instead of repeating it, and a second tick can never see it again.
-                    let advance_to = if index + 1 < planned.len() {
-                        planned[index + 1]
-                    } else {
-                        next_after_now
-                    };
-                    aerie_store::schedules::advance(pool, &schedule.id, now, advance_to, None)
-                        .await?;
-                    aerie_store::append_audit(
-                        pool,
-                        Some(&routine.owner),
-                        None,
-                        "routine.fired",
-                        &serde_json::json!({
-                            "routine": routine.name,
-                            "routine_id": routine.id,
-                            "planned_at": planned_at,
-                            "fired_at": now,
-                            "catch_up": true,
-                        }),
-                    )
-                    .await?;
-                    let mut firing = schedule.clone();
-                    firing.next_run_at = *planned_at;
-                    match crate::routine::fire(context, &firing, &routine).await {
-                        Ok(Some(run_id)) => {
-                            tracing::info!(
-                                routine = %routine.name,
-                                run_id,
-                                planned_at,
-                                "a missed routine window ran"
-                            );
-                            created.push(run_id);
-                        }
-                        Ok(None) => {
-                            tracing::info!(
-                                routine = %routine.name,
-                                planned_at,
-                                "a routine window was already claimed"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::error!(
-                                routine = %routine.name,
-                                planned_at,
-                                %error,
-                                "a routine could not record its run"
-                            );
-                        }
-                    }
-                    // Two failed runs pause a routine. The rest of the batch is not fired after
-                    // that: a pause is the person's stop, and it is not undone by the catch-up.
-                    let current = aerie_store::schedules::get(pool, &schedule.id).await?;
-                    if current.state != "active" {
-                        tracing::info!(
-                            routine = %routine.name,
-                            "the routine paused during its catch-up; the remaining windows wait"
-                        );
-                        break;
-                    }
-                }
-                continue;
-            }
-            let next_due = next_window(&schedule, now)?;
-            aerie_store::schedules::advance(pool, &schedule.id, now, next_due, None).await?;
+        if schedule.routine_id.is_some() {
+            fire_routine_schedule(context, pool, &schedule, now, &mut created).await?;
+            continue;
+        }
+        fire_command_schedule(context, pool, &schedule, now, &mut created).await?;
+    }
+    Ok(created)
+}
+
+/// Records the previous run's outcome and pauses the schedule after enough failures.
+///
+/// Returns true when the schedule paused, so the tick leaves it for the next one.
+async fn paused_after_failures(
+    pool: &sqlx::AnyPool,
+    schedule: &aerie_store::schedules::Schedule,
+) -> aerie_core::Result<bool> {
+    let Some(previous) = schedule.last_task_id.as_deref() else {
+        return Ok(false);
+    };
+    let state = aerie_store::tasks::get(pool, previous).await?.state;
+    if matches!(state.as_str(), "done" | "cancelled") {
+        aerie_store::schedules::clear_failures(pool, &schedule.id, previous).await?;
+    } else if state == "failed" {
+        let failures = aerie_store::schedules::record_failure(pool, &schedule.id, previous).await?;
+        if failures >= FAILURES_BEFORE_PAUSE {
+            aerie_store::schedules::set_state(pool, &schedule.name, "paused", schedule.next_run_at)
+                .await?;
             aerie_store::append_audit(
                 pool,
-                Some(&routine.owner),
                 None,
-                "routine.fired",
+                None,
+                "schedule.paused_after_failures",
                 &serde_json::json!({
-                    "routine": routine.name,
-                    "routine_id": routine.id,
-                    "planned_at": schedule.next_run_at,
-                    "fired_at": now,
+                    "schedule": schedule.name,
+                    "schedule_id": schedule.id,
+                    "failures": failures,
+                    "last_task": previous,
                 }),
             )
             .await?;
-            match crate::routine::fire(context, &schedule, &routine).await {
-                Ok(Some(run_id)) => {
-                    tracing::info!(routine = %routine.name, run_id, "a routine ran");
-                    created.push(run_id);
-                }
-                Ok(None) => {
-                    tracing::info!(
-                        routine = %routine.name,
-                        "a routine window was already claimed"
-                    );
-                }
-                Err(error) => {
-                    tracing::error!(routine = %routine.name, %error, "a routine could not record its run");
-                }
-            }
-            continue;
+            tracing::warn!(
+                schedule = %schedule.name,
+                failures,
+                "the schedule failed three runs in a row and paused"
+            );
+            return Ok(true);
         }
-        // The window is spent before anything can fail, so a crash or a refusal
-        // skips this run instead of repeating it.
-        let owner = aerie_store::bootstrap::current_owner(pool)
-            .await?
-            .user_id
-            .to_string();
-        let payload = serde_json::json!({
-            "machine": schedule.machine_id,
-            "argv": schedule.argv,
-            "cwd": schedule.cwd,
-            "container": schedule.container,
-        })
-        .to_string();
-        let title = format!("schedule {}", schedule.name);
-        let task_id = aerie_store::tasks::create(pool, &title, None, &owner, &payload).await?;
+    }
+    Ok(false)
+}
+
+/// Skips a window that passed before a tick could fire it.
+///
+/// Returns true when the window was skipped.
+async fn skipped_missed_window(
+    pool: &sqlx::AnyPool,
+    schedule: &aerie_store::schedules::Schedule,
+    now: i64,
+) -> aerie_core::Result<bool> {
+    if schedule.missed_run != "skip" || now - schedule.next_run_at <= MISSED_GRACE_SECS {
+        return Ok(false);
+    }
+    let skipped_to = next_window(schedule, now)?;
+    aerie_store::schedules::advance(pool, &schedule.id, now, skipped_to, None).await?;
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "schedule.skipped",
+        &serde_json::json!({
+            "schedule": schedule.name,
+            "schedule_id": schedule.id,
+            "reason": "the window passed before a tick could fire it",
+            "planned_at": schedule.next_run_at,
+            "missed_by_secs": now - schedule.next_run_at,
+        }),
+    )
+    .await?;
+    tracing::info!(
+        schedule = %schedule.name,
+        missed_by_secs = now - schedule.next_run_at,
+        "a missed window was skipped"
+    );
+    Ok(true)
+}
+
+/// Skips a window while the previous run has not ended.
+///
+/// Returns true when the window was skipped.
+async fn previous_still_running(
+    pool: &sqlx::AnyPool,
+    schedule: &aerie_store::schedules::Schedule,
+    now: i64,
+) -> aerie_core::Result<bool> {
+    let Some(previous) = schedule.last_task_id.as_deref() else {
+        return Ok(false);
+    };
+    let state = aerie_store::tasks::get(pool, previous).await?.state;
+    if matches!(state.as_str(), "done" | "failed" | "cancelled") {
+        return Ok(false);
+    }
+    let skipped_to = next_window(schedule, now)?;
+    aerie_store::schedules::advance(pool, &schedule.id, now, skipped_to, None).await?;
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "schedule.skipped",
+        &serde_json::json!({
+            "schedule": schedule.name,
+            "schedule_id": schedule.id,
+            "previous_task": previous,
+            "reason": "the previous run has not ended",
+        }),
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Fires a schedule that belongs to a routine.
+async fn fire_routine_schedule(
+    context: &Arc<HubContext>,
+    pool: &sqlx::AnyPool,
+    schedule: &aerie_store::schedules::Schedule,
+    now: i64,
+    created: &mut Vec<String>,
+) -> aerie_core::Result<()> {
+    let Some(routine_id) = schedule.routine_id.as_deref() else {
+        return Ok(());
+    };
+    let routine = match aerie_store::routines::get(pool, routine_id).await {
+        Ok(routine) => routine,
+        Err(error) => {
+            tracing::error!(schedule = %schedule.name, %error, "a routine row is missing");
+            aerie_store::schedules::advance(
+                pool,
+                &schedule.id,
+                now,
+                next_window(schedule, now)?,
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    // A catch-up routine owes every window that passed while no tick ran, not just the
+    // newest. Each window is spent before the assistant is called, so a crash or a second
+    // tick cannot repeat it, and the run key still names the planned time. A command
+    // schedule with this policy is the ordinary `run_once` below: backfilling a command is
+    // a different decision (it may write, copy, or delete), so only a routine catches up.
+    if schedule.missed_run == "catch_up" && now - schedule.next_run_at > MISSED_GRACE_SECS {
+        return fire_catch_up(context, pool, schedule, &routine, now, created).await;
+    }
+    let next_due = next_window(schedule, now)?;
+    aerie_store::schedules::advance(pool, &schedule.id, now, next_due, None).await?;
+    aerie_store::append_audit(
+        pool,
+        Some(&routine.owner),
+        None,
+        "routine.fired",
+        &serde_json::json!({
+            "routine": routine.name,
+            "routine_id": routine.id,
+            "planned_at": schedule.next_run_at,
+            "fired_at": now,
+        }),
+    )
+    .await?;
+    match crate::routine::fire(context, schedule, &routine).await {
+        Ok(Some(run_id)) => {
+            tracing::info!(routine = %routine.name, run_id, "a routine ran");
+            created.push(run_id);
+        }
+        Ok(None) => {
+            tracing::info!(
+                routine = %routine.name,
+                "a routine window was already claimed"
+            );
+        }
+        Err(error) => {
+            tracing::error!(routine = %routine.name, %error, "a routine could not record its run");
+        }
+    }
+    Ok(())
+}
+
+/// Fires every missed window of a catch-up routine, up to the limit.
+async fn fire_catch_up(
+    context: &Arc<HubContext>,
+    pool: &sqlx::AnyPool,
+    schedule: &aerie_store::schedules::Schedule,
+    routine: &aerie_store::routines::Routine,
+    now: i64,
+    created: &mut Vec<String>,
+) -> aerie_core::Result<()> {
+    let (planned, skipped, truncated, next_after_now) = catch_up_windows(schedule, now)?;
+    if skipped > 0 {
         aerie_store::append_audit(
             pool,
-            Some(&owner),
+            Some(&routine.owner),
             None,
-            "schedule.fired",
+            "routine.catch_up_limited",
             &serde_json::json!({
-                "schedule": schedule.name,
-                "schedule_id": schedule.id,
-                "task_id": task_id,
+                "routine": routine.name,
+                "routine_id": routine.id,
                 "planned_at": schedule.next_run_at,
-                "fired_at": now,
+                "fired": planned.len(),
+                "skipped": skipped,
+                "limit": CATCH_UP_LIMIT,
+                "truncated": truncated,
             }),
         )
         .await?;
-        let next_due = match next_window(&schedule, now) {
-            Ok(next) => next,
-            Err(error) => {
-                // A spec that cannot produce a next time is a configuration
-                // fault. The task is created either way, so it is ended here
-                // rather than left pending for ever.
-                let result = serde_json::json!({
-                    "status": "failed",
-                    "reason": error.to_string(),
-                })
-                .to_string();
-                aerie_store::tasks::refuse(pool, &task_id, &result).await?;
-                tracing::error!(schedule = %schedule.name, %error, "a schedule has no next run");
-                continue;
-            }
-        };
-        aerie_store::schedules::advance(pool, &schedule.id, now, next_due, Some(&task_id)).await?;
-
-        match crate::tasks::dispatch(context, &task_id).await {
-            Ok(job_id) => {
-                tracing::info!(
-                    schedule = %schedule.name,
-                    task_id,
-                    job_id,
-                    "a schedule fired"
-                );
-                created.push(task_id);
-                // A limit that is reached pauses the schedule. Pausing rather than
-                // deleting keeps the record, and a pause is a state the operator already
-                // knows how to read.
-                if let Some(limit) = schedule.max_runs
-                    && schedule.runs + 1 >= limit
-                {
-                    aerie_store::schedules::set_state(
-                        pool,
-                        &schedule.name,
-                        "paused",
-                        schedule.next_run_at,
-                    )
-                    .await?;
-                    aerie_store::append_audit(
-                        pool,
-                        Some(&owner),
-                        None,
-                        "schedule.completed",
-                        &serde_json::json!({
-                            "schedule": schedule.name,
-                            "schedule_id": schedule.id,
-                            "runs": schedule.runs + 1,
-                            "max_runs": limit,
-                        }),
-                    )
-                    .await?;
-                    tracing::info!(
-                        schedule = %schedule.name,
-                        runs = schedule.runs + 1,
-                        "the schedule reached its run limit and paused"
-                    );
-                }
-            }
-            Err(error) => {
-                // A refusal is a fact about this run, not about the schedule, so
-                // the schedule keeps its interval and the operator gets a row.
-                tracing::warn!(
-                    schedule = %schedule.name,
-                    task_id,
-                    error = %error,
-                    "a schedule could not dispatch its task"
-                );
-                // The task exists already, so a refusal ends it here. A task left
-                // pending would wait for a person to dispatch it, which is not
-                // what a schedule promised.
-                let result = serde_json::json!({
-                    "status": "refused",
-                    "reason": error.to_string(),
-                })
-                .to_string();
-                aerie_store::tasks::refuse(pool, &task_id, &result).await?;
-                aerie_store::append_audit(
-                    pool,
-                    Some(&owner),
-                    None,
-                    "schedule.refused",
-                    &serde_json::json!({
-                        "schedule": schedule.name,
-                        "schedule_id": schedule.id,
-                        "task_id": task_id,
-                        "reason": error.to_string(),
-                        "code": error.code(),
-                    }),
-                )
-                .await?;
-            }
+        tracing::warn!(
+            routine = %routine.name,
+            fired = planned.len(),
+            skipped,
+            limit = CATCH_UP_LIMIT,
+            truncated,
+            "a routine outage exceeded the catch-up limit; the rest was skipped"
+        );
+    }
+    for index in 0..planned.len() {
+        if !fire_one_missed_window(
+            context,
+            pool,
+            schedule,
+            routine,
+            &planned,
+            index,
+            next_after_now,
+            now,
+            created,
+        )
+        .await?
+        {
+            break;
         }
     }
-    Ok(created)
+    Ok(())
+}
+
+/// Fires one missed window and returns false when the routine paused.
+#[allow(clippy::too_many_arguments)]
+async fn fire_one_missed_window(
+    context: &Arc<HubContext>,
+    pool: &sqlx::AnyPool,
+    schedule: &aerie_store::schedules::Schedule,
+    routine: &aerie_store::routines::Routine,
+    planned: &[i64],
+    index: usize,
+    next_after_now: i64,
+    now: i64,
+    created: &mut Vec<String>,
+) -> aerie_core::Result<bool> {
+    let planned_at = planned[index];
+    // Advance before firing, to the next missed window while there is one and to
+    // the first window after now for the last. A crash between the two loses this
+    // window instead of repeating it, and a second tick can never see it again.
+    let advance_to = if index + 1 < planned.len() {
+        planned[index + 1]
+    } else {
+        next_after_now
+    };
+    aerie_store::schedules::advance(pool, &schedule.id, now, advance_to, None).await?;
+    aerie_store::append_audit(
+        pool,
+        Some(&routine.owner),
+        None,
+        "routine.fired",
+        &serde_json::json!({
+            "routine": routine.name,
+            "routine_id": routine.id,
+            "planned_at": planned_at,
+            "fired_at": now,
+            "catch_up": true,
+        }),
+    )
+    .await?;
+    let mut firing = schedule.clone();
+    firing.next_run_at = planned_at;
+    match crate::routine::fire(context, &firing, routine).await {
+        Ok(Some(run_id)) => {
+            tracing::info!(
+                routine = %routine.name,
+                run_id,
+                planned_at,
+                "a missed routine window ran"
+            );
+            created.push(run_id);
+        }
+        Ok(None) => {
+            tracing::info!(
+                routine = %routine.name,
+                planned_at,
+                "a routine window was already claimed"
+            );
+        }
+        Err(error) => {
+            tracing::error!(
+                routine = %routine.name,
+                planned_at,
+                %error,
+                "a routine could not record its run"
+            );
+        }
+    }
+    // Two failed runs pause a routine. The rest of the batch is not fired after
+    // that: a pause is the person's stop, and it is not undone by the catch-up.
+    let current = aerie_store::schedules::get(pool, &schedule.id).await?;
+    if current.state != "active" {
+        tracing::info!(
+            routine = %routine.name,
+            "the routine paused during its catch-up; the remaining windows wait"
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Creates, advances, and dispatches one command schedule.
+async fn fire_command_schedule(
+    context: &Arc<HubContext>,
+    pool: &sqlx::AnyPool,
+    schedule: &aerie_store::schedules::Schedule,
+    now: i64,
+    created: &mut Vec<String>,
+) -> aerie_core::Result<()> {
+    // The window is spent before anything can fail, so a crash or a refusal
+    // skips this run instead of repeating it.
+    let owner = aerie_store::bootstrap::current_owner(pool)
+        .await?
+        .user_id
+        .to_string();
+    let payload = serde_json::json!({
+        "machine": schedule.machine_id,
+        "argv": schedule.argv,
+        "cwd": schedule.cwd,
+        "container": schedule.container,
+    })
+    .to_string();
+    let title = format!("schedule {}", schedule.name);
+    let task_id = aerie_store::tasks::create(pool, &title, None, &owner, &payload).await?;
+    aerie_store::append_audit(
+        pool,
+        Some(&owner),
+        None,
+        "schedule.fired",
+        &serde_json::json!({
+            "schedule": schedule.name,
+            "schedule_id": schedule.id,
+            "task_id": task_id,
+            "planned_at": schedule.next_run_at,
+            "fired_at": now,
+        }),
+    )
+    .await?;
+    let next_due = match next_window(schedule, now) {
+        Ok(next) => next,
+        Err(error) => {
+            // A spec that cannot produce a next time is a configuration
+            // fault. The task is created either way, so it is ended here
+            // rather than left pending for ever.
+            let result = serde_json::json!({
+                "status": "failed",
+                "reason": error.to_string(),
+            })
+            .to_string();
+            aerie_store::tasks::refuse(pool, &task_id, &result).await?;
+            tracing::error!(schedule = %schedule.name, %error, "a schedule has no next run");
+            return Ok(());
+        }
+    };
+    aerie_store::schedules::advance(pool, &schedule.id, now, next_due, Some(&task_id)).await?;
+
+    match crate::tasks::dispatch(context, &task_id).await {
+        Ok(job_id) => dispatch_fired(pool, schedule, &task_id, &job_id, &owner, created).await?,
+        Err(error) => {
+            refuse_schedule_task(pool, schedule, &task_id, &owner, &error).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Records a fired command schedule and pauses it when its run limit is reached.
+async fn dispatch_fired(
+    pool: &sqlx::AnyPool,
+    schedule: &aerie_store::schedules::Schedule,
+    task_id: &str,
+    job_id: &str,
+    owner: &str,
+    created: &mut Vec<String>,
+) -> aerie_core::Result<()> {
+    tracing::info!(
+        schedule = %schedule.name,
+        task_id,
+        job_id,
+        "a schedule fired"
+    );
+    created.push(task_id.to_owned());
+    // A limit that is reached pauses the schedule. Pausing rather than
+    // deleting keeps the record, and a pause is a state the operator already
+    // knows how to read.
+    let Some(limit) = schedule.max_runs else {
+        return Ok(());
+    };
+    if schedule.runs + 1 < limit {
+        return Ok(());
+    }
+    aerie_store::schedules::set_state(pool, &schedule.name, "paused", schedule.next_run_at).await?;
+    aerie_store::append_audit(
+        pool,
+        Some(owner),
+        None,
+        "schedule.completed",
+        &serde_json::json!({
+            "schedule": schedule.name,
+            "schedule_id": schedule.id,
+            "runs": schedule.runs + 1,
+            "max_runs": limit,
+        }),
+    )
+    .await?;
+    tracing::info!(
+        schedule = %schedule.name,
+        runs = schedule.runs + 1,
+        "the schedule reached its run limit and paused"
+    );
+    Ok(())
+}
+
+/// Ends a task whose dispatch was refused, and records the refusal.
+async fn refuse_schedule_task(
+    pool: &sqlx::AnyPool,
+    schedule: &aerie_store::schedules::Schedule,
+    task_id: &str,
+    owner: &str,
+    error: &AerieError,
+) -> aerie_core::Result<()> {
+    // A refusal is a fact about this run, not about the schedule, so
+    // the schedule keeps its interval and the operator gets a row.
+    tracing::warn!(
+        schedule = %schedule.name,
+        task_id,
+        error = %error,
+        "a schedule could not dispatch its task"
+    );
+    // The task exists already, so a refusal ends it here. A task left
+    // pending would wait for a person to dispatch it, which is not
+    // what a schedule promised.
+    let result = serde_json::json!({
+        "status": "refused",
+        "reason": error.to_string(),
+    })
+    .to_string();
+    aerie_store::tasks::refuse(pool, task_id, &result).await?;
+    aerie_store::append_audit(
+        pool,
+        Some(owner),
+        None,
+        "schedule.refused",
+        &serde_json::json!({
+            "schedule": schedule.name,
+            "schedule_id": schedule.id,
+            "task_id": task_id,
+            "reason": error.to_string(),
+            "code": error.code(),
+        }),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Runs [`tick`] on a fixed period until the task is dropped.
