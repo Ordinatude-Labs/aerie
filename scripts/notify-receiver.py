@@ -28,6 +28,7 @@ class Receiver(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, *args):
+        # The receiver writes its verdict to a file; the HTTP log would only add noise.
         pass
 
 

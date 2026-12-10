@@ -82,7 +82,7 @@ def pool_coupling(root: Path) -> tuple[int, Counter]:
     return files, sites
 
 
-def main() -> int:
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=Path(__file__).resolve().parent.parent, type=Path)
     parser.add_argument("--json", action="store_true", help="print the inventory as JSON")
@@ -108,7 +108,7 @@ def main() -> int:
                 sort_keys=True,
             )
         )
-        return 0
+        return
 
     print(f"migrations: {total_migrations}, of which {len(per_file)} hold a SQLite-only construct")
     for name, (_, reason) in SQLITE_ONLY.items():

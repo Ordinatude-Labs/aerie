@@ -194,76 +194,95 @@ export function openDesktopSession(
 
   /** Run one step. Return true when the step consumed bytes. */
   function runStep(): boolean {
-    if (step === STEP.VERSION) {
-      if (pending.length < VERSION_LENGTH) {
-        return false
-      }
-      const version = parseVersion(pending.subarray(0, VERSION_LENGTH))
-      if (version < VERSION_3_7) {
-        throw new Error(`unsupported RFB version ${version}`)
-      }
-      expectSecurityResult = version >= VERSION_3_8
-      pending = pending.subarray(VERSION_LENGTH)
-      send(new TextEncoder().encode(CLIENT_VERSION))
-      step = STEP.SECURITY
-      return true
+    switch (step) {
+      case STEP.VERSION:
+        return runVersionStep()
+      case STEP.SECURITY:
+        return runSecurityStep()
+      case STEP.SECURITY_RESULT:
+        return runSecurityResultStep()
+      case STEP.SERVER_INIT:
+        return runServerInitStep()
+      default:
+        return readFrame()
     }
-    if (step === STEP.SECURITY) {
-      if (pending.length < 1) {
-        return false
-      }
-      const count = pending[0] ?? 0
-      if (pending.length < 1 + count) {
-        return false
-      }
-      const list = pending.subarray(0, 1 + count)
-      parseSecurityTypes(list)
-      pending = pending.subarray(list.length)
-      send(new Uint8Array([SECURITY_TYPE_NONE]))
-      if (expectSecurityResult) {
-        step = STEP.SECURITY_RESULT
-      } else {
-        send(new Uint8Array([CLIENT_SHARED]))
-        step = STEP.SERVER_INIT
-      }
-      return true
+  }
+
+  /** Read the server's version and reply with ours. */
+  function runVersionStep(): boolean {
+    if (pending.length < VERSION_LENGTH) {
+      return false
     }
-    if (step === STEP.SECURITY_RESULT) {
-      if (pending.length < 4) {
-        return false
-      }
-      parseSecurityResult(pending.subarray(0, 4))
-      pending = pending.subarray(4)
+    const version = parseVersion(pending.subarray(0, VERSION_LENGTH))
+    if (version < VERSION_3_7) {
+      throw new Error(`unsupported RFB version ${version}`)
+    }
+    expectSecurityResult = version >= VERSION_3_8
+    pending = pending.subarray(VERSION_LENGTH)
+    send(new TextEncoder().encode(CLIENT_VERSION))
+    step = STEP.SECURITY
+    return true
+  }
+
+  /** Read the security types and choose None. */
+  function runSecurityStep(): boolean {
+    if (pending.length < 1) {
+      return false
+    }
+    const count = pending[0] ?? 0
+    if (pending.length < 1 + count) {
+      return false
+    }
+    const list = pending.subarray(0, 1 + count)
+    parseSecurityTypes(list)
+    pending = pending.subarray(list.length)
+    send(new Uint8Array([SECURITY_TYPE_NONE]))
+    if (expectSecurityResult) {
+      step = STEP.SECURITY_RESULT
+    } else {
       send(new Uint8Array([CLIENT_SHARED]))
       step = STEP.SERVER_INIT
-      return true
     }
-    if (step === STEP.SERVER_INIT) {
-      if (pending.length < SERVER_INIT_HEADER) {
-        return false
-      }
-      const view = new DataView(
-        pending.buffer,
-        pending.byteOffset,
-        pending.byteLength,
-      )
-      const nameLength = view.getUint32(20, false)
-      if (pending.length < SERVER_INIT_HEADER + nameLength) {
-        return false
-      }
-      const init = parseServerInit(
-        pending.subarray(0, SERVER_INIT_HEADER + nameLength),
-      )
-      pending = pending.subarray(SERVER_INIT_HEADER + nameLength)
-      width = init.width
-      height = init.height
-      frame = new Uint8ClampedArray(width * height * BYTES_PER_PIXEL)
-      send(setPixelFormatRequest())
-      send(framebufferUpdateRequest(false, 0, 0, width, height))
-      step = STEP.READY
-      return true
+    return true
+  }
+
+  /** Read the security result and share the session. */
+  function runSecurityResultStep(): boolean {
+    if (pending.length < 4) {
+      return false
     }
-    return readFrame()
+    parseSecurityResult(pending.subarray(0, 4))
+    pending = pending.subarray(4)
+    send(new Uint8Array([CLIENT_SHARED]))
+    step = STEP.SERVER_INIT
+    return true
+  }
+
+  /** Read ServerInit, size the frame, and ask for the pixel format and a frame. */
+  function runServerInitStep(): boolean {
+    if (pending.length < SERVER_INIT_HEADER) {
+      return false
+    }
+    const view = new DataView(
+      pending.buffer,
+      pending.byteOffset,
+      pending.byteLength,
+    )
+    const nameLength = view.getUint32(20, false)
+    if (pending.length < SERVER_INIT_HEADER + nameLength) {
+      return false
+    }
+    const init = parseServerInit(
+      pending.subarray(0, SERVER_INIT_HEADER + nameLength),
+    )
+    pending = pending.subarray(SERVER_INIT_HEADER + nameLength)
+    width = init.width
+    height = init.height
+    frame = new Uint8ClampedArray(width * height * BYTES_PER_PIXEL)
+    send(setPixelFormatRequest())
+    send(framebufferUpdateRequest(false, 0, 0, width, height))
+    step = STEP.READY
+    return true
   }
 
   /** Decode one whole frame from the pending bytes, or wait for more. */

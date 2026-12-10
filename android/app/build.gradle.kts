@@ -29,7 +29,14 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8 renames and removes code in a release build. The native activity and the Rust
+            // library's JNI entry points are looked up by name, so they are kept in
+            // proguard-rules.pro. Configured, not executed: no host builds an APK (ADR 0031).
+            isMinifyEnabled = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 

@@ -90,7 +90,7 @@ def old_size(document):
     raise SystemExit("wrap-icon: the source has no viewBox and no width and height")
 
 
-def wrap(document, body):
+def wrap(document):
     """Returns a square tile with the mark centred in it and the tokens resolved."""
     art = inner(document)
     width, height = old_size(document)
@@ -121,7 +121,7 @@ def main(argv):
         document = handle.read()
     if "var(--body" not in document:
         raise SystemExit("wrap-icon: %s carries no colour tokens" % source)
-    wrapped = resolve(wrap(document, body), body)
+    wrapped = resolve(wrap(document), body)
     with open(output, "w", encoding="utf-8") as handle:
         handle.write(wrapped)
     print("wrap-icon: %s -> %s (%dx%d, body %s)" % (source, output, SIZE, SIZE, body))

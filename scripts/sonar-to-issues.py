@@ -32,6 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HOST = "https://sonarqube.ordinatude.dev"
 LABEL = "sonar"
+STILL_HERE = "still here"
 TOKEN_FILE = Path(
     os.environ.get(
         "SONAR_TOKEN_FILE",
@@ -202,15 +203,15 @@ def self_test() -> int:
     assert "<!-- sonar-finding:rust:S3776:crates/x/apply.rs:48 -->" in markers
     assert close_candidates(
         [
-            {"number": 1, "title": "still here", "body": "<!-- sonar-key:a -->"},
-            {"number": 2, "title": "still here", "body": "<!-- sonar-finding:b -->"},
+            {"number": 1, "title": STILL_HERE, "body": "<!-- sonar-key:a -->"},
+            {"number": 2, "title": STILL_HERE, "body": "<!-- sonar-finding:b -->"},
             {"number": 3, "title": "mine", "body": "no marker"},
         ],
-        {"still here"},
+        {STILL_HERE},
     ) == []
     assert close_candidates(
         [{"number": 4, "title": "gone", "body": "<!-- sonar-key:c -->"}],
-        {"still here"},
+        {STILL_HERE},
     ) == [4]
     print("sonar-to-issues: the title absorbs a changed key, both markers parse, and only filed findings close")
     return 0
@@ -247,6 +248,59 @@ def finding_body(issue: dict, host: str, project: str, marker: str) -> str:
     )
 
 
+def token_for_scan() -> str:
+    """The token from the environment, or the saved file."""
+    return os.environ.get("SONAR_TOKEN", "").strip() or token_from_file()
+
+
+def file_issues(
+    issues: list[dict],
+    host: str,
+    project: str,
+    known_markers: set[str],
+    known_titles: set[str],
+    dry_run: bool,
+) -> tuple[int, int]:
+    """Files the findings that no open issue names. Returns created and skipped counts."""
+    created = 0
+    skipped = 0
+    for issue in issues:
+        title = finding_title(issue)
+        marker = finding_marker(issue)
+        if dry_run:
+            print(f"would create: {title} ({issue['severity']}, {issue['rule']})")
+            created += 1
+            continue
+        if title in known_titles or marker in known_markers:
+            skipped += 1
+            continue
+        gh(
+            "issue",
+            "create",
+            "--title",
+            title,
+            "--body",
+            finding_body(issue, host, project, marker),
+            "--label",
+            LABEL,
+        )
+        known_titles.add(title)
+        known_markers.add(marker)
+        created += 1
+    return created, skipped
+
+
+def close_gone(current_titles: set[str], dry_run: bool) -> int:
+    """Closes the filed issues whose finding the scan no longer reports."""
+    candidates = close_candidates(open_labelled(), current_titles)
+    for number in candidates:
+        if dry_run:
+            print(f"would close: #{number}")
+        else:
+            gh("issue", "close", str(number), "--reason", "not planned")
+    return len(candidates)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pr", help="read this pull request's analysis instead of the branch")
@@ -264,9 +318,7 @@ def main() -> int:
         print("--close-fixed reads the default branch; it cannot be used with --pr", file=sys.stderr)
         return 2
 
-    token = os.environ.get("SONAR_TOKEN", "").strip()
-    if not token:
-        token = token_from_file()
+    token = token_for_scan()
     if not token:
         print(
             f"SONAR_TOKEN is not set and {TOKEN_FILE} is missing or unusable",
@@ -282,48 +334,19 @@ def main() -> int:
         print(f"SonarQube reports no unresolved issues on {scope}.")
         return 0
 
-    if not args.dry_run:
+    if args.dry_run:
+        known_markers, known_titles = set(), set()
+    else:
         ensure_label()
         known_markers, known_titles = open_findings()
-    else:
-        known_markers, known_titles = set(), set()
-    created = 0
-    skipped = 0
-    for issue in issues:
-        title = finding_title(issue)
-        marker = finding_marker(issue)
-        if args.dry_run:
-            print(f"would create: {title} ({issue['severity']}, {issue['rule']})")
-            created += 1
-            continue
-        if title in known_titles or marker in known_markers:
-            skipped += 1
-            continue
-        body = finding_body(issue, host, project, marker)
-        gh(
-            "issue",
-            "create",
-            "--title",
-            title,
-            "--body",
-            body,
-            "--label",
-            LABEL,
-        )
-        known_titles.add(title)
-        known_markers.add(marker)
-        created += 1
-
+    created, skipped = file_issues(
+        issues, host, project, known_markers, known_titles, args.dry_run
+    )
     print(f"created {created}, skipped {skipped} already open")
     if args.close_fixed:
-        candidates = close_candidates(open_labelled(), current_titles)
-        if args.dry_run:
-            for number in candidates:
-                print(f"would close: #{number}")
-        else:
-            for number in candidates:
-                gh("issue", "close", str(number), "--reason", "not planned")
-            print(f"closed {len(candidates)} no longer reported")
+        closed = close_gone(current_titles, args.dry_run)
+        if not args.dry_run:
+            print(f"closed {closed} no longer reported")
     return 0
 
 

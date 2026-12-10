@@ -1,0 +1,6 @@
+projectKey=Ordinatude-Labs_aerie_bdb86666-3a40-4920-a327-842c4864b6f8
+serverUrl=https://sonarqube.ordinatude.dev
+serverVersion=26.5.0.122743
+dashboardUrl=https://sonarqube.ordinatude.dev/dashboard?id=Ordinatude-Labs_aerie_bdb86666-3a40-4920-a327-842c4864b6f8
+ceTaskId=72b952e7-59da-4ae0-b602-99a08e4db404
+ceTaskUrl=https://sonarqube.ordinatude.dev/api/ce/task?id=72b952e7-59da-4ae0-b602-99a08e4db404
