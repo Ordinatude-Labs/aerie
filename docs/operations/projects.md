@@ -1,8 +1,8 @@
 # Projects
 
-Status: repositories, daily budgets, attribution, and the parked fit and budget questions are built.
-The team features in §7.45 — shared projects, membership, review workflows — are Version 2 and are
-not built.
+Status: repositories, daily budgets, attribution, and the parked fit, budget, and account questions
+are built. The team features in §7.45 — shared projects, membership, review workflows — are
+Version 2 and are not built.
 
 A project is the name work is attributed to. An API key can be bound to one, a request can name
 one with `X-Project`, and the hub charges what the request costs to it.
@@ -107,6 +107,41 @@ A project that has no room in its daily budget raises the same parking question 
 signal, and the alternatives are the projects that still have room rather than the projects that
 declare the category. `project fit decisions` prints the signal beside the verdict.
 
-An account-not-mapped signal is not built. The schema maps an API key and a project to a request,
-and a bot's scope to a project list; it has no mapping from a person's account to a project, so
-there is nothing to read for that signal.
+## Map an account to a project
+
+A mail or calendar account can belong to one project. An operator maps it:
+
+```bash
+aerie-hub --data-dir /var/lib/aerie project account add \
+  --project acme --kind mail --name work@example.test --label "Work mail"
+aerie-hub --data-dir /var/lib/aerie project account list --project acme
+aerie-hub --data-dir /var/lib/aerie project account remove \
+  --project acme --kind mail --name work@example.test
+```
+
+The kind is `mail` or `calendar`, and the name is one word because a header carries it. A project
+maps the same name once per kind. The row holds the project, the kind, the name, a label, who wrote
+it, and a created time. It holds no secret: `--secret-ref` is a reference to a secret another table
+holds, and it is empty unless a later build needs one. Every add and remove writes an audit row.
+
+The mapping is **data, not authority**. It does not bind an API key, widen a key's model or machine
+scope, change a budget, or move a request. ADR
+[0062](../decisions/0062-account-to-project-mapping.md) records the decision.
+
+## The account a request names
+
+A request that would use an account names it in `x-aerie-account`, and names the kind in
+`x-aerie-account-kind`. The kind defaults to `mail`. The header is the caller's claim about the
+account the work would use; the map decides whether that account belongs in the active project.
+
+- An account the project maps passes silently.
+- An account the project does not map raises the same **parking question** with the **`account`**
+  signal. The question names the account and the projects that map it.
+- The answers are continue once, switch to a project that maps the account, deny, and cancel.
+  "Allow here" is not offered: an operator maps the account, and a card does not.
+- A switch is the person's answer. The store refuses a switch to a project that does not map the
+  account, and a bound key still cannot be switched.
+- A request with no `x-aerie-account` header changes nothing.
+
+The decision row carries the signal and the account, and `project fit decisions` prints the signal
+beside the verdict.

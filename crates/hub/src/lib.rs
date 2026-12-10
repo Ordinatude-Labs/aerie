@@ -75,6 +75,7 @@ pub mod route;
 pub mod routine;
 pub mod rules;
 pub mod scheduler;
+pub mod schema;
 pub mod secret_leases;
 pub mod secret_provider;
 pub mod secrets;

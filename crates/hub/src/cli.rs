@@ -3286,6 +3286,47 @@ pub enum KeyAction {
     },
 }
 
+/// Account actions: which mail and calendar accounts a project maps.
+#[derive(Clone, Debug, Subcommand)]
+pub enum ProjectAccountAction {
+    /// Map one account to a project.
+    Add {
+        /// The project name.
+        #[arg(long)]
+        project: String,
+        /// The account's kind: mail or calendar.
+        #[arg(long, default_value = "mail")]
+        kind: String,
+        /// The account's name, such as a mail address.
+        #[arg(long = "name")]
+        account: String,
+        /// A label, so a person can tell two accounts apart.
+        #[arg(long, default_value = "")]
+        label: String,
+        /// A reference to a secret another table holds. Empty unless one is needed.
+        #[arg(long = "secret-ref", default_value = "")]
+        secret_ref: String,
+    },
+    /// List the accounts the projects map.
+    List {
+        /// Only this project.
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Remove one mapping.
+    Remove {
+        /// The project name.
+        #[arg(long)]
+        project: String,
+        /// The account's kind: mail or calendar.
+        #[arg(long, default_value = "mail")]
+        kind: String,
+        /// The account's name.
+        #[arg(long = "name")]
+        account: String,
+    },
+}
+
 /// Project actions.
 #[derive(Debug, Subcommand)]
 pub enum ProjectAction {
@@ -3318,6 +3359,12 @@ pub enum ProjectAction {
         /// The fit action.
         #[command(subcommand)]
         action: ProjectFitAction,
+    },
+    /// Map, list, or remove a mail or calendar account a project may use.
+    Account {
+        /// The account action.
+        #[command(subcommand)]
+        action: ProjectAccountAction,
     },
     /// Show one project: its repository, its budget, and today's spend.
     Show {
@@ -12907,7 +12954,7 @@ async fn connector_add(pool: &sqlx::AnyPool, args: Box<ConnectorAdd>) -> Result<
     }
     let is_rest = kind == aerie_store::connectors::KIND_REST;
     // A schema with a typo is a sentence here, not a failed request later.
-    crate::connector::validate_schema(&schema)?;
+    crate::schema::validate_schema(&schema)?;
     let built_in = match preset.as_deref().map(str::trim) {
         Some(id) if !id.is_empty() => {
             Some(aerie_store::connectors::preset(id).ok_or_else(|| {
@@ -14951,6 +14998,7 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
             .await
         }
         ProjectAction::Fit { action } => project_fit(pool, action).await,
+        ProjectAction::Account { action } => project_account(pool, action).await,
         ProjectAction::Show { name } => project_show(pool, &name).await,
         ProjectAction::Share { name, team } => {
             let project = aerie_store::projects::get(pool, &name).await?;
@@ -15180,6 +15228,109 @@ async fn project_fit_decisions(pool: &sqlx::AnyPool, project: Option<&str>) -> R
         );
     }
     Ok(())
+}
+
+async fn project_account(pool: &sqlx::AnyPool, action: ProjectAccountAction) -> Result<()> {
+    match action {
+        ProjectAccountAction::Add {
+            project,
+            kind,
+            account,
+            label,
+            secret_ref,
+        } => {
+            let kind = account_kind(&kind)?;
+            let row = aerie_store::accounts::add(
+                pool,
+                &project,
+                kind,
+                &account,
+                &label,
+                &secret_ref,
+                local_actor(),
+            )
+            .await?;
+            append_audit(
+                pool,
+                local_actor(),
+                None,
+                "project.account.added",
+                &json!({
+                    "project": row.project,
+                    "kind": row.kind.as_str(),
+                    "account": row.account,
+                    "label": row.label,
+                }),
+            )
+            .await?;
+            println!(
+                "{}\t{}\t{}\t{}",
+                row.project,
+                row.kind.as_str(),
+                row.account,
+                row.label
+            );
+            Ok(())
+        }
+        ProjectAccountAction::List { project } => {
+            let rows = aerie_store::accounts::list(pool, project.as_deref()).await?;
+            if rows.is_empty() {
+                println!("no account is mapped");
+            }
+            for row in rows {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    row.project,
+                    row.kind.as_str(),
+                    row.account,
+                    row.label
+                );
+            }
+            Ok(())
+        }
+        ProjectAccountAction::Remove {
+            project,
+            kind,
+            account,
+        } => {
+            let kind = account_kind(&kind)?;
+            if aerie_store::accounts::remove(pool, &project, kind, &account).await? {
+                append_audit(
+                    pool,
+                    local_actor(),
+                    None,
+                    "project.account.removed",
+                    &json!({
+                        "project": project,
+                        "kind": kind.as_str(),
+                        "account": account,
+                    }),
+                )
+                .await?;
+                println!(
+                    "{} no longer maps the {} account {account}",
+                    project,
+                    kind.as_str()
+                );
+            } else {
+                println!(
+                    "{} does not map the {} account {account}",
+                    project,
+                    kind.as_str()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Parses an account kind, or says what the set holds.
+fn account_kind(text: &str) -> Result<aerie_store::accounts::Kind> {
+    aerie_store::accounts::Kind::parse(text).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{text:?} is not an account kind; use mail or calendar"
+        ))
+    })
 }
 
 async fn project_show(pool: &sqlx::AnyPool, name: &str) -> Result<()> {

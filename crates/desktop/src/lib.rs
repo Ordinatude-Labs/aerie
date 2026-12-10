@@ -7542,6 +7542,7 @@ fn paint_project_fit(window: &AppWindow, questions: &[hub::ProjectFitQuestion]) 
         .map(|question| ProjectFitRow {
             id: question.id.clone().into(),
             project: question.project.clone().into(),
+            signal: question.signal.clone().into(),
             category: question.category.clone().into(),
             reason: question.reason.clone().into(),
             switch_to: question

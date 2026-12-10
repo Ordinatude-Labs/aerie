@@ -173,7 +173,7 @@ struct AddedTarget {
 /// Adds one connector from a change body and audits it.
 async fn add_connector(pool: &AnyPool, change: &Change) -> aerie_core::Result<()> {
     // A schema with a typo is a sentence here, not a failed request later.
-    crate::connector::validate_schema(&change.schema)?;
+    crate::schema::validate_schema(&change.schema)?;
     let built_in = preset_of(change)?;
     let transport = change.transport.trim().to_ascii_lowercase();
     if !aerie_store::connectors::is_known_kind(&transport) {
