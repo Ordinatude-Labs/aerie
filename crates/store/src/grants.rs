@@ -300,15 +300,30 @@ pub async fn permits(
     purpose: Purpose,
     day: &str,
 ) -> Result<Grant> {
-    // The owner of a provider does not need a grant to use it, and a provider the
-    // caller does not own is reachable only through a grant. That is why the lookup
-    // is by name and not by the caller's own rows: the grant is the permission, so a
-    // provider the caller cannot see anywhere else is still usable here.
-    //
-    // A provider with no owner is the *installation's*, which every enabled account can see
-    // (`providers::list` says so) and which ADR 0013 makes the hub's own key. Requiring a grant for
-    // it refused every call to the provider the desktop's first run writes, because that row has no
-    // owner to grant from.
+    if let Some(grant) = own_provider_grant(pool, user_id, provider_name).await? {
+        return Ok(grant);
+    }
+    let rows = candidate_grants(pool, provider_name, user_id).await?;
+    let search = search_grants(pool, &rows, model, purpose, day).await?;
+    search.into_answer(provider_name, model, purpose)
+}
+
+/// Returns the grant the provider's owner holds, when the caller owns the provider.
+///
+/// The owner of a provider does not need a grant to use it, and a provider the
+/// caller does not own is reachable only through a grant. That is why the lookup
+/// is by name and not by the caller's own rows: the grant is the permission, so a
+/// provider the caller cannot see anywhere else is still usable here.
+///
+/// A provider with no owner is the *installation's*, which every enabled account can see
+/// (`providers::list` says so) and which ADR 0013 makes the hub's own key. Requiring a grant for
+/// it refused every call to the provider the desktop's first run writes, because that row has no
+/// owner to grant from.
+async fn own_provider_grant(
+    pool: &AnyPool,
+    user_id: &str,
+    provider_name: &str,
+) -> Result<Option<Grant>> {
     let own = sqlx::query_scalar::<_, String>(
         "SELECT id FROM model_providers WHERE name = $1 AND (owner_user_id = $2 OR owner_user_id IS NULL) \
          AND enabled = 1 ORDER BY owner_user_id IS NULL, id LIMIT 1",
@@ -320,9 +335,18 @@ pub async fn permits(
     if let Some(id) = own {
         let provider = crate::providers::resolve(pool, Some(user_id), provider_name).await?;
         if provider.id == id {
-            return Ok(own_grant(&provider));
+            return Ok(Some(own_grant(&provider)));
         }
     }
+    Ok(None)
+}
+
+/// Reads every active, unexpired grant of the provider that names this account.
+async fn candidate_grants(
+    pool: &AnyPool,
+    provider_name: &str,
+    user_id: &str,
+) -> Result<Vec<sqlx::any::AnyRow>> {
     let rows = sqlx::query(
         "SELECT g.id, g.grantor_user_id, g.grantee_team_id, g.grantee_member_id, \
          g.provider_id, g.allowed_models_json, g.allowed_purposes_json, g.token_cap_day, \
@@ -343,91 +367,150 @@ pub async fn permits(
     .bind(user_id)
     .fetch_all(pool)
     .await?;
-    let mut model_named = false;
-    let mut purpose_named = false;
-    let mut other_purposes: Vec<String> = Vec::new();
-    let mut exhausted: Option<String> = None;
-    for row in &rows {
-        let grant = row_to_grant(row)?;
-        if !grant.models.iter().any(|allowed| allowed == model) {
-            continue;
+    Ok(rows)
+}
+
+/// What the search over the candidate grants found.
+struct GrantSearch {
+    /// The first grant that allows the call.
+    found: Option<Grant>,
+    /// True when some grant names the model, whatever the purpose.
+    model_named: bool,
+    /// True when some grant names the model and the purpose.
+    purpose_named: bool,
+    /// The purposes the grants allow instead.
+    other_purposes: Vec<String>,
+    /// The first cap that is spent, with its sentence.
+    exhausted: Option<String>,
+}
+
+impl GrantSearch {
+    /// Returns the grant or the refusal that the search found.
+    fn into_answer(self, provider_name: &str, model: &str, purpose: Purpose) -> Result<Grant> {
+        if let Some(grant) = self.found {
+            return Ok(grant);
         }
-        model_named = true;
-        if !grant.purposes.is_empty()
-            && !grant
-                .purposes
-                .iter()
-                .any(|allowed| allowed == purpose.as_str())
-        {
-            other_purposes.extend(grant.purposes.iter().cloned());
-            continue;
+        // Every grant that named this model and purpose is exhausted, so the answer is
+        // the cap rather than "no grant": the caller has a grant and has used it up.
+        if let Some(reason) = self.exhausted {
+            return Err(AerieError::PolicyDenied(reason));
         }
-        purpose_named = true;
-        // A grant can be exhausted. That is a refusal with a different sentence,
-        // because the caller can act on it — but it is not the end of the search: a
-        // second grant of the same model may still have room, and stopping at the
-        // first exhausted one would refuse a call the installation allowed.
-        let usage = usage_of(pool, &grant.id, day).await?;
-        let spent = if let Some(cap) = grant.caps.tokens_per_day
-            && usage.tokens_today >= cap
-        {
-            Some(format!(
-                "the daily cap of {cap} tokens on {}'s grant is spent; ask them for more",
-                grant.grantor_user_id
-            ))
-        } else if let Some(cap) = grant.caps.tokens_per_month
-            && usage.tokens_this_month >= cap
-        {
-            Some(format!(
-                "the monthly cap of {cap} tokens on {}'s grant is spent; ask them for more",
-                grant.grantor_user_id
-            ))
-        } else if let Some(cap) = grant.caps.micros_per_month
-            && usage.micros_this_month >= cap
-        {
-            Some(format!(
-                "the monthly cost cap on {}'s grant is spent; ask them for more",
-                grant.grantor_user_id
-            ))
-        } else {
-            None
-        };
-        match spent {
-            Some(reason) => {
-                if exhausted.is_none() {
-                    exhausted = Some(reason);
+        if !self.model_named {
+            return Err(AerieError::PolicyDenied(format!(
+                "no grant of {provider_name:?} names the model {model:?}"
+            )));
+        }
+        if !self.purpose_named {
+            let mut other_purposes = self.other_purposes;
+            other_purposes.sort();
+            other_purposes.dedup();
+            return Err(AerieError::PolicyDenied(format!(
+                "no grant of {provider_name:?} allows {model:?} for {}; the grants allow {}",
+                purpose.as_str(),
+                if other_purposes.is_empty() {
+                    "that purpose only".to_owned()
+                } else {
+                    other_purposes.join(", ")
                 }
-                continue;
-            }
-            None => return Ok(grant),
+            )));
+        }
+        Err(AerieError::PolicyDenied(format!(
+            "no grant of {provider_name:?} is available to this account"
+        )))
+    }
+}
+
+/// Searches the candidate grants, in creation order, for one that allows the call.
+async fn search_grants(
+    pool: &AnyPool,
+    rows: &[sqlx::any::AnyRow],
+    model: &str,
+    purpose: Purpose,
+    day: &str,
+) -> Result<GrantSearch> {
+    let mut search = GrantSearch {
+        found: None,
+        model_named: false,
+        purpose_named: false,
+        other_purposes: Vec::new(),
+        exhausted: None,
+    };
+    for row in rows {
+        let grant = row_to_grant(row)?;
+        if let Some(found) = visit_grant(pool, grant, model, purpose, day, &mut search).await? {
+            search.found = Some(found);
+            return Ok(search);
         }
     }
-    // Every grant that named this model and purpose is exhausted, so the answer is
-    // the cap rather than "no grant": the caller has a grant and has used it up.
-    if let Some(reason) = exhausted {
-        return Err(AerieError::PolicyDenied(reason));
+    Ok(search)
+}
+
+/// Applies one grant to the search, returning it when it allows the call.
+async fn visit_grant(
+    pool: &AnyPool,
+    grant: Grant,
+    model: &str,
+    purpose: Purpose,
+    day: &str,
+    search: &mut GrantSearch,
+) -> Result<Option<Grant>> {
+    if !grant.models.iter().any(|allowed| allowed == model) {
+        return Ok(None);
     }
-    if !model_named {
-        return Err(AerieError::PolicyDenied(format!(
-            "no grant of {provider_name:?} names the model {model:?}"
-        )));
+    search.model_named = true;
+    if !grant.purposes.is_empty()
+        && !grant
+            .purposes
+            .iter()
+            .any(|allowed| allowed == purpose.as_str())
+    {
+        search.other_purposes.extend(grant.purposes.iter().cloned());
+        return Ok(None);
     }
-    if !purpose_named {
-        other_purposes.sort();
-        other_purposes.dedup();
-        return Err(AerieError::PolicyDenied(format!(
-            "no grant of {provider_name:?} allows {model:?} for {}; the grants allow {}",
-            purpose.as_str(),
-            if other_purposes.is_empty() {
-                "that purpose only".to_owned()
-            } else {
-                other_purposes.join(", ")
+    search.purpose_named = true;
+    // A grant can be exhausted. That is a refusal with a different sentence,
+    // because the caller can act on it — but it is not the end of the search: a
+    // second grant of the same model may still have room, and stopping at the
+    // first exhausted one would refuse a call the installation allowed.
+    let usage = usage_of(pool, &grant.id, day).await?;
+    match spent_reason(&grant, usage) {
+        Some(reason) => {
+            if search.exhausted.is_none() {
+                search.exhausted = Some(reason);
             }
-        )));
+            Ok(None)
+        }
+        None => Ok(Some(grant)),
     }
-    Err(AerieError::PolicyDenied(format!(
-        "no grant of {provider_name:?} is available to this account"
-    )))
+}
+
+/// Returns the sentence for the first cap the grant has spent, if any.
+fn spent_reason(grant: &Grant, usage: Usage) -> Option<String> {
+    if let Some(cap) = grant.caps.tokens_per_day
+        && usage.tokens_today >= cap
+    {
+        return Some(format!(
+            "the daily cap of {cap} tokens on {}'s grant is spent; ask them for more",
+            grant.grantor_user_id
+        ));
+    }
+    if let Some(cap) = grant.caps.tokens_per_month
+        && usage.tokens_this_month >= cap
+    {
+        return Some(format!(
+            "the monthly cap of {cap} tokens on {}'s grant is spent; ask them for more",
+            grant.grantor_user_id
+        ));
+    }
+    if let Some(cap) = grant.caps.micros_per_month
+        && usage.micros_this_month >= cap
+    {
+        return Some(format!(
+            "the monthly cost cap on {}'s grant is spent; ask them for more",
+            grant.grantor_user_id
+        ));
+    }
+    None
 }
 
 /// What a grant has left of its monthly cost cap, in millionths of a dollar.

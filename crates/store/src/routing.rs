@@ -196,77 +196,13 @@ pub fn choose(candidates: &[Candidate], limits: &Limits, disabled: &[String]) ->
     let mut open: Vec<(&Candidate, Option<i64>)> = Vec::new();
     let mut excluded: Vec<String> = Vec::new();
     for candidate in candidates {
-        if disabled.iter().any(|id| id == &candidate.provider_id) {
-            excluded.push(format!(
-                "{}/{}: the provider is disabled",
-                candidate.provider, candidate.model
-            ));
-            continue;
+        match exclusion(candidate, limits, disabled) {
+            Some(reason) => excluded.push(reason),
+            None => open.push((
+                candidate,
+                candidate.estimate(limits.input_tokens, limits.output_tokens),
+            )),
         }
-        // Residency is asked before price: a model the work may not be sent to is not a candidate,
-        // and the cheapest one in the wrong region is not a saving.
-        if let Some(reason) = limits.requirement.fails(
-            &format!("{}/{}", candidate.provider, candidate.model),
-            candidate.residency.as_ref(),
-        ) {
-            excluded.push(reason);
-            continue;
-        }
-        // Capabilities and the quality bar are asked after residency and before price: a model that
-        // cannot do the work is not cheaper, it is wrong. A model with no recorded traits satisfies
-        // no capability, because "nobody recorded it" is not "it has it".
-        if !limits.capabilities.is_empty() {
-            let satisfies = candidate
-                .traits
-                .as_ref()
-                .is_some_and(|traits| traits.satisfies(&limits.capabilities));
-            if !satisfies {
-                excluded.push(format!(
-                    "{}/{}: cannot do {}",
-                    candidate.provider,
-                    candidate.model,
-                    limits.capabilities.join(", ")
-                ));
-                continue;
-            }
-        }
-        if limits.min_quality > 0 {
-            let quality = candidate.traits.as_ref().map_or(0, |traits| traits.quality);
-            if quality < limits.min_quality {
-                excluded.push(format!(
-                    "{}/{}: quality {quality} is below the bar of {}",
-                    candidate.provider, candidate.model, limits.min_quality
-                ));
-                continue;
-            }
-        }
-        if let Some(maximum) = limits.max_latency {
-            let latency = candidate
-                .traits
-                .as_ref()
-                .map_or(crate::model_fit::Latency::Standard, |traits| traits.latency);
-            if latency > maximum {
-                excluded.push(format!(
-                    "{}/{}: {} is slower than {}",
-                    candidate.provider,
-                    candidate.model,
-                    latency.as_str(),
-                    maximum.as_str()
-                ));
-                continue;
-            }
-        }
-        let estimate = candidate.estimate(limits.input_tokens, limits.output_tokens);
-        if let (Some(estimated), Some(remaining)) = (estimate, candidate.remaining_micros)
-            && estimated > remaining
-        {
-            excluded.push(format!(
-                "{}/{}: an estimated {estimated} exceeds the {remaining} the grant has left",
-                candidate.provider, candidate.model
-            ));
-            continue;
-        }
-        open.push((candidate, estimate));
     }
     if open.is_empty() {
         return Err(AerieError::PolicyDenied(format!(
@@ -326,6 +262,94 @@ pub fn choose(candidates: &[Candidate], limits: &Limits, disabled: &[String]) ->
         estimate_micros: estimate,
         reason,
     })
+}
+
+/// Returns the reason a candidate is excluded, or `None` when it may answer.
+fn exclusion(candidate: &Candidate, limits: &Limits, disabled: &[String]) -> Option<String> {
+    disabled_reason(candidate, disabled)
+        .or_else(|| fit_reason(candidate, limits))
+        .or_else(|| budget_reason(candidate, limits))
+}
+
+/// Returns the reason a disabled provider excludes its candidate.
+fn disabled_reason(candidate: &Candidate, disabled: &[String]) -> Option<String> {
+    disabled
+        .iter()
+        .any(|id| id == &candidate.provider_id)
+        .then(|| {
+            format!(
+                "{}/{}: the provider is disabled",
+                candidate.provider, candidate.model
+            )
+        })
+}
+
+/// Returns the reason a candidate fails the residency, capability, quality, or latency bar.
+fn fit_reason(candidate: &Candidate, limits: &Limits) -> Option<String> {
+    // Residency is asked before price: a model the work may not be sent to is not a candidate,
+    // and the cheapest one in the wrong region is not a saving.
+    if let Some(reason) = limits.requirement.fails(
+        &format!("{}/{}", candidate.provider, candidate.model),
+        candidate.residency.as_ref(),
+    ) {
+        return Some(reason);
+    }
+    // Capabilities and the quality bar are asked after residency and before price: a model that
+    // cannot do the work is not cheaper, it is wrong. A model with no recorded traits satisfies
+    // no capability, because "nobody recorded it" is not "it has it".
+    if !limits.capabilities.is_empty() {
+        let satisfies = candidate
+            .traits
+            .as_ref()
+            .is_some_and(|traits| traits.satisfies(&limits.capabilities));
+        if !satisfies {
+            return Some(format!(
+                "{}/{}: cannot do {}",
+                candidate.provider,
+                candidate.model,
+                limits.capabilities.join(", ")
+            ));
+        }
+    }
+    if limits.min_quality > 0 {
+        let quality = candidate.traits.as_ref().map_or(0, |traits| traits.quality);
+        if quality < limits.min_quality {
+            return Some(format!(
+                "{}/{}: quality {quality} is below the bar of {}",
+                candidate.provider, candidate.model, limits.min_quality
+            ));
+        }
+    }
+    if let Some(maximum) = limits.max_latency {
+        let latency = candidate
+            .traits
+            .as_ref()
+            .map_or(crate::model_fit::Latency::Standard, |traits| traits.latency);
+        if latency > maximum {
+            return Some(format!(
+                "{}/{}: {} is slower than {}",
+                candidate.provider,
+                candidate.model,
+                latency.as_str(),
+                maximum.as_str()
+            ));
+        }
+    }
+    None
+}
+
+/// Returns the reason the grant's remaining budget excludes the candidate.
+fn budget_reason(candidate: &Candidate, limits: &Limits) -> Option<String> {
+    let estimate = candidate.estimate(limits.input_tokens, limits.output_tokens);
+    if let (Some(estimated), Some(remaining)) = (estimate, candidate.remaining_micros)
+        && estimated > remaining
+    {
+        return Some(format!(
+            "{}/{}: an estimated {estimated} exceeds the {remaining} the grant has left",
+            candidate.provider, candidate.model
+        ));
+    }
+    None
 }
 
 /// What one account may route to, split into the three answers a caller has to tell apart.
