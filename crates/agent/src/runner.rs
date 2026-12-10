@@ -819,66 +819,31 @@ pub async fn run(
         CancelFrom::Start,
     )
     .await?;
-    // A job is held once. A second unknown-failure stop after a resume is a job that failed twice,
-    // and the owner has already read its state and decided to continue it: `hold` would ask the
-    // same question again, so the second stop is a kill and not another hold.
-    if stopped.is_some() {
-        // The unknown-failure lane keeps the process state as evidence, so the
-        // group is frozen before the kill. The other reasons kill only.
-        #[cfg(unix)]
-        if matches!(stopped, Some(Stop::Cancel(Cancel::Unclassified))) {
-            // `cancel_after` is the receiver the first race saw the cancel on, so the second race
-            // waits for the next cancel and not for the one that froze the job.
-            let request = StopRequest {
-                store,
-                data_dir,
-                machine_id,
-                job_id: &job_id,
-                leader,
-                timeout: *timeout,
-                started,
-                allowlist: *network_policy == aerie_policy::NetworkPolicy::Allowlist,
-            };
-            if let Some((again, again_abandoned)) =
-                hold_unclassified_stop(&request, &mut readers, &mut child, cancel_after.take())
-                    .await?
-            {
-                stopped = again;
-                streams_abandoned = again_abandoned;
-            }
-        }
-        // A resumed job that ended by itself has no stop here, so this is the kill for a timeout, a
-        // cancel, a refused resume, or a second stop.
-        if stopped.is_some() {
-            let _ = kill_group(&child);
-        }
-        // Killing the group kills the client. A rootless runtime can leave the
-        // container running, so the container is removed by the identifier the
-        // run wrote down.
-        if let Some(binary) = container_binary {
-            let path = crate::container::cidfile(
-                config
-                    .data_dir
-                    .as_deref()
-                    .unwrap_or_else(|| std::path::Path::new(".")),
-                &job_id,
-            );
-            crate::container::remove(binary, &path).await;
-        }
-    }
+    let (next_stopped, next_abandoned) = settle_stop(
+        config,
+        store,
+        data_dir,
+        machine_id,
+        &job_id,
+        leader,
+        *timeout,
+        started,
+        *network_policy,
+        container_binary,
+        stopped,
+        streams_abandoned,
+        &mut readers,
+        &mut child,
+        cancel_after.take(),
+    )
+    .await?;
+    stopped = next_stopped;
+    streams_abandoned = next_abandoned;
     // The readers end when the last writer to the pipes does: at once after a kill, and inside the
     // grace the watchdog allows for a job that left a process behind. Waiting for the handle here is
     // what makes a resumed job's tail part of what the job reported rather than a race with the
     // report. A handle the race already took is finished and must not be polled again.
-    if !readers.is_finished() {
-        match tokio::time::timeout(OUTPUT_GRACE, &mut readers).await {
-            Ok(Ok(Ok(()))) | Err(_) => {}
-            Ok(Ok(Err(error))) => return Err(error),
-            Ok(Err(error)) => {
-                return Err(AerieError::Internal(format!("output task: {error}")));
-            }
-        }
-    }
+    drain_readers(&mut readers).await?;
     let timed_out = matches!(stopped, Some(Stop::Timeout));
     let cancelled = matches!(stopped, Some(Stop::Cancel(_)));
 
@@ -886,11 +851,7 @@ pub async fn run(
     // subreaper and sweeps orphaned processes, so its own sweep can be the one that
     // collects this child after a kill; reporting that as a storage error would turn
     // a finished job into a failure of the runner.
-    let status = match child.wait().await {
-        Ok(status) => Some(status),
-        Err(error) if reaped_elsewhere(&error) => None,
-        Err(error) => return Err(AerieError::Storage(format!("wait: {error}"))),
-    };
+    let status = wait_status(&mut child).await?;
     // A job whose leader somebody else reaped has no status to report, so its exit
     // code and signal are absent rather than invented. The status column still says
     // what happened, because the timeout or the cancel decided it.
@@ -916,6 +877,106 @@ pub async fn run(
         started,
     })
     .await
+}
+
+/// Removes a rootless container that a killed job may have left behind.
+async fn remove_container(config: &AgentConfig, binary: &str, job_id: &str) {
+    let path = crate::container::cidfile(
+        config
+            .data_dir
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(".")),
+        job_id,
+    );
+    crate::container::remove(binary, &path).await;
+}
+
+/// Waits for the output task, bounded by the grace a job that left a process behind gets.
+async fn drain_readers(readers: &mut tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+    if readers.is_finished() {
+        return Ok(());
+    }
+    match tokio::time::timeout(OUTPUT_GRACE, &mut *readers).await {
+        Ok(Ok(Ok(()))) | Err(_) => Ok(()),
+        Ok(Ok(Err(error))) => Err(error),
+        Ok(Err(error)) => Err(AerieError::Internal(format!("output task: {error}"))),
+    }
+}
+
+/// Waits for the leader, treating a child its own sweep reaped as gone rather than a failure.
+async fn wait_status(
+    child: &mut tokio::process::Child,
+) -> Result<Option<std::process::ExitStatus>> {
+    match child.wait().await {
+        Ok(status) => Ok(Some(status)),
+        Err(error) if reaped_elsewhere(&error) => Ok(None),
+        Err(error) => Err(AerieError::Storage(format!("wait: {error}"))),
+    }
+}
+
+/// Applies a stop: holds an unclassified job for the owner, kills the group, and removes a
+/// container that a rootless runtime may have left behind.
+#[allow(clippy::too_many_arguments)]
+async fn settle_stop(
+    config: &AgentConfig,
+    store: &aerie_store::Store,
+    data_dir: &std::path::Path,
+    machine_id: &str,
+    job_id: &str,
+    leader: Option<u32>,
+    timeout: Duration,
+    started: Instant,
+    network_policy: aerie_policy::NetworkPolicy,
+    container_binary: Option<&'static str>,
+    mut stopped: Option<Stop>,
+    mut streams_abandoned: bool,
+    readers: &mut tokio::task::JoinHandle<Result<()>>,
+    child: &mut tokio::process::Child,
+    cancel_after: Option<tokio::sync::watch::Receiver<Option<Cancel>>>,
+) -> Result<(Option<Stop>, bool)> {
+    // A job is held once. A second unknown-failure stop after a resume is a job that failed twice,
+    // and the owner has already read its state and decided to continue it: `hold` would ask the
+    // same question again, so the second stop is a kill and not another hold.
+    if stopped.is_none() {
+        return Ok((stopped, streams_abandoned));
+    }
+    // The unknown-failure lane keeps the process state as evidence, so the
+    // group is frozen before the kill. The other reasons kill only.
+    #[cfg(unix)]
+    if matches!(stopped, Some(Stop::Cancel(Cancel::Unclassified))) {
+        // `cancel_after` is the receiver the first race saw the cancel on, so the second race
+        // waits for the next cancel and not for the one that froze the job.
+        let request = StopRequest {
+            store,
+            data_dir,
+            machine_id,
+            job_id,
+            leader,
+            timeout,
+            started,
+            allowlist: network_policy == aerie_policy::NetworkPolicy::Allowlist,
+        };
+        if let Some((again, again_abandoned)) =
+            hold_unclassified_stop(&request, readers, child, cancel_after).await?
+        {
+            stopped = again;
+            streams_abandoned = again_abandoned;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cancel_after;
+    // A resumed job that ended by itself has no stop here, so this is the kill for a timeout, a
+    // cancel, a refused resume, or a second stop.
+    if stopped.is_some() {
+        let _ = kill_group(child);
+    }
+    // Killing the group kills the client. A rootless runtime can leave the
+    // container running, so the container is removed by the identifier the
+    // run wrote down.
+    if let Some(binary) = container_binary {
+        remove_container(config, binary, job_id).await;
+    }
+    Ok((stopped, streams_abandoned))
 }
 
 /// The parts of one job that the end-of-job reports share.
