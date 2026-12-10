@@ -1362,9 +1362,7 @@ pub fn is_read_only_statement(statement: &str) -> Result<()> {
     // conservative scan, and the read-only connection is the second check.
     for word in without_trailing.split_whitespace() {
         let word = word
-            .trim_matches(|character: char| {
-                matches!(character, '(' | ')' | ',' | '"' | '\'' | '`' | ';')
-            })
+            .trim_matches(|character: char| matches!(character, '(' | ')' | ',' | '\'' | '`' | ';'))
             .to_ascii_lowercase();
         if matches!(
             word.as_str(),
@@ -2744,7 +2742,7 @@ mod tests {
         // refusal. This is the construction that keeps a write out of the SQL transport.
         for statement in [
             "SELECT id, name FROM tickets",
-            "select * from people where id = ?",
+            "select * from people where id = $1",
             "WITH recent AS (SELECT id FROM tickets) SELECT id FROM recent",
             "SELECT id FROM tickets;",
         ] {

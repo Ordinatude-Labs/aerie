@@ -98,7 +98,7 @@ aerie-hub connector add siem --kind syslog --host siem.example.com --port 514 \
   --scope-kind system --scope-id security --write-credential ""
 aerie-hub connector add tickets --kind sql --host reporting --port 5432 \
   --scope-kind system --scope-id reporting --statement \
-  'SELECT id, state FROM tickets WHERE state = ?' --credential secret://ci/reporting/dsn
+  'SELECT id, state FROM tickets WHERE state = $1' --credential secret://ci/reporting/dsn
 ```
 
 A SQL connector is read-only. The statement is checked when the row is written and again before it
