@@ -49,9 +49,42 @@ impl Check {
 /// Returns [`AerieError::Storage`] when a check cannot be read. A missing owner is a **fail row**,
 /// not an error: a hub before its first run is a state the checklist has a sentence for.
 pub async fn snapshot(pool: &AnyPool, data_dir: Option<&Path>) -> Result<serde_json::Value> {
-    let mut checks = Vec::new();
+    let checks = vec![
+        owner_check(pool).await?,
+        provider_check(pool).await?,
+        master_key_check(pool, data_dir).await?,
+        fleet_hold_check(pool).await?,
+        machines_check(pool).await?,
+        audit_check(pool).await?,
+        restore_drill_check(pool).await?,
+    ];
 
-    // 1. The owner. Everything below is about an installation that has somebody to own it.
+    let pass = checks.iter().filter(|check| check.state == "pass").count();
+    let warn = checks.iter().filter(|check| check.state == "warn").count();
+    let fail = checks.iter().filter(|check| check.state == "fail").count();
+    let rows: Vec<serde_json::Value> = checks
+        .into_iter()
+        .map(|check| {
+            serde_json::json!({
+                "id": check.id,
+                "state": check.state,
+                "title": check.title,
+                "detail": check.detail,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "checks": rows,
+        "summary": { "pass": pass, "warn": warn, "fail": fail },
+        "links": {
+            "doctor": "aerie-hub doctor",
+            "tailscale": "https://login.tailscale.com/admin/machines",
+        },
+    }))
+}
+
+/// The owner. Everything below is about an installation that has somebody to own it.
+async fn owner_check(pool: &AnyPool) -> Result<Check> {
     let owner = aerie_store::bootstrap::current_owner(pool).await;
     let (state, detail) = match &owner {
         Ok(owner) => {
@@ -73,10 +106,12 @@ pub async fn snapshot(pool: &AnyPool, data_dir: Option<&Path>) -> Result<serde_j
             "no owner account: the first run has not finished".to_owned(),
         ),
     };
-    checks.push(Check::new("owner", state, "Owner account", detail));
+    Ok(Check::new("owner", state, "Owner account", detail))
+}
 
-    // 2. A model provider. Without one the installation talks and cannot act; with one disabled it
-    //    has a row and no route.
+/// A model provider. Without one the installation talks and cannot act; with one disabled it
+/// has a row and no route.
+async fn provider_check(pool: &AnyPool) -> Result<Check> {
     let providers = aerie_store::providers::list(pool, None).await?;
     let enabled = providers.iter().filter(|provider| provider.enabled).count();
     let (state, detail) = if enabled > 0 {
@@ -92,10 +127,12 @@ pub async fn snapshot(pool: &AnyPool, data_dir: Option<&Path>) -> Result<serde_j
             "every stored provider is disabled, so no model can answer".to_owned(),
         )
     };
-    checks.push(Check::new("provider", state, "Model provider", detail));
+    Ok(Check::new("provider", state, "Model provider", detail))
+}
 
-    // 3. The master key. The platform store is the method ADR 0033 prefers; a 0600 file is a real
-    //    deployment with a narrower guarantee, and the checklist says which rather than hiding it.
+/// The master key. The platform store is the method ADR 0033 prefers; a 0600 file is a real
+/// deployment with a narrower guarantee, and the checklist says which rather than hiding it.
+async fn master_key_check(pool: &AnyPool, data_dir: Option<&Path>) -> Result<Check> {
     let envelope = aerie_store::master_key::has_keystore_envelope(pool)
         .await
         .unwrap_or(false);
@@ -115,10 +152,12 @@ pub async fn snapshot(pool: &AnyPool, data_dir: Option<&Path>) -> Result<serde_j
         "none" => ("fail", "no master key is readable, so sealed credentials cannot be opened".to_owned()),
         _ => ("warn", "the key method is not known to this hub".to_owned()),
     };
-    checks.push(Check::new("master-key", state, "Master key", detail));
+    Ok(Check::new("master-key", state, "Master key", detail))
+}
 
-    // 4. The fleet hold. A hold is a deliberate stop and not a defect, so it is a warning with its
-    //    reason; a person reading the checklist needs to know why nothing runs.
+/// The fleet hold. A hold is a deliberate stop and not a defect, so it is a warning with its
+/// reason; a person reading the checklist needs to know why nothing runs.
+async fn fleet_hold_check(pool: &AnyPool) -> Result<Check> {
     let (state, detail) = match aerie_store::fleet::hold(pool).await? {
         Some(hold) => (
             "warn",
@@ -126,10 +165,12 @@ pub async fn snapshot(pool: &AnyPool, data_dir: Option<&Path>) -> Result<serde_j
         ),
         None => ("pass", "the fleet is not held".to_owned()),
     };
-    checks.push(Check::new("fleet-hold", state, "Fleet hold", detail));
+    Ok(Check::new("fleet-hold", state, "Fleet hold", detail))
+}
 
-    // 5. Machines: a quarantine is a failure, an active machine with no baseline is a warning, and
-    //    no machine at all is a warning rather than a pass — there is nothing yet to run on.
+/// Machines: a quarantine is a failure, an active machine with no baseline is a warning, and
+/// no machine at all is a warning rather than a pass — there is nothing yet to run on.
+async fn machines_check(pool: &AnyPool) -> Result<Check> {
     let machines = aerie_store::jobs::list_machines(pool).await?;
     let quarantined = machines
         .iter()
@@ -166,9 +207,11 @@ pub async fn snapshot(pool: &AnyPool, data_dir: Option<&Path>) -> Result<serde_j
             format!("{active} active with an integrity baseline"),
         )
     };
-    checks.push(Check::new("machines", state, "Machines", detail));
+    Ok(Check::new("machines", state, "Machines", detail))
+}
 
-    // 6. The audit chain. An edited row means the record of what happened is no longer the record.
+/// The audit chain. An edited row means the record of what happened is no longer the record.
+async fn audit_check(pool: &AnyPool) -> Result<Check> {
     let chain = aerie_store::audit::verify_chain(pool).await?;
     let (state, detail) = if chain.ok {
         ("pass", format!("{} rows, the chain verifies", chain.count))
@@ -183,10 +226,12 @@ pub async fn snapshot(pool: &AnyPool, data_dir: Option<&Path>) -> Result<serde_j
             ),
         )
     };
-    checks.push(Check::new("audit", state, "Audit chain", detail));
+    Ok(Check::new("audit", state, "Audit chain", detail))
+}
 
-    // 7. A restore drill is the only evidence that a backup can be used. Recording it is a decision
-    //    an operator makes; the checklist names it rather than assuming it.
+/// A restore drill is the only evidence that a backup can be used. Recording it is a decision
+/// an operator makes; the checklist names it rather than assuming it.
+async fn restore_drill_check(pool: &AnyPool) -> Result<Check> {
     let drills: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM audit_events WHERE action = 'backup.restore_drill'",
     )
@@ -200,32 +245,8 @@ pub async fn snapshot(pool: &AnyPool, data_dir: Option<&Path>) -> Result<serde_j
             "no restore drill is recorded: a backup nobody has restored is a hope".to_owned(),
         )
     };
-    checks.push(Check::new("restore-drill", state, "Restore drill", detail));
-
-    let pass = checks.iter().filter(|check| check.state == "pass").count();
-    let warn = checks.iter().filter(|check| check.state == "warn").count();
-    let fail = checks.iter().filter(|check| check.state == "fail").count();
-    let rows: Vec<serde_json::Value> = checks
-        .into_iter()
-        .map(|check| {
-            serde_json::json!({
-                "id": check.id,
-                "state": check.state,
-                "title": check.title,
-                "detail": check.detail,
-            })
-        })
-        .collect();
-    Ok(serde_json::json!({
-        "checks": rows,
-        "summary": { "pass": pass, "warn": warn, "fail": fail },
-        "links": {
-            "doctor": "aerie-hub doctor",
-            "tailscale": "https://login.tailscale.com/admin/machines",
-        },
-    }))
+    Ok(Check::new("restore-drill", state, "Restore drill", detail))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

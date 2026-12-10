@@ -404,27 +404,7 @@ async fn send(
     .await?;
 
     if op.is_write() {
-        // One write in flight per connector. The wait is bounded: a queue nobody drains is a call
-        // that never answers, and an assistant holding a queue is an assistant nobody can use.
-        let deadline = std::time::Instant::now() + QUEUE_PATIENCE;
-        loop {
-            if connectors::claim(pool, &connector.id).await?.as_deref() == Some(id.as_str()) {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                let ahead = connectors::queued_ahead(pool, &connector.id, &id).await?;
-                let said = format!(
-                    "the connector {:?} had another write in flight for {}s and {} more were \
-                     queued, so this one was not sent",
-                    connector.name,
-                    QUEUE_PATIENCE.as_secs(),
-                    ahead
-                );
-                connectors::failed(pool, &id, &said).await?;
-                return Err(AerieError::Busy(said));
-            }
-            tokio::time::sleep(QUEUE_POLL).await;
-        }
+        acquire_write(pool, connector, &id).await?;
     }
 
     let limits = crate::http::Limits::default();
@@ -434,24 +414,7 @@ async fn send(
     for _ in 0..attempts {
         match crate::http::exchange(&target, &limits, &request).await {
             Ok(response) => {
-                let body_text = String::from_utf8_lossy(&response.body).into_owned();
-                let state = if (200..300).contains(&response.status) {
-                    if let Err(invalid) = check_schema(&connector.response_schema, &body_text) {
-                        connectors::finish(pool, &id, Some(response.status), &body_text, "failed")
-                            .await?;
-                        return Err(invalid);
-                    }
-                    "done"
-                } else {
-                    "failed"
-                };
-                connectors::finish(pool, &id, Some(response.status), &body_text, state).await?;
-                return Ok(Answer {
-                    request_id: id,
-                    status: response.status,
-                    body: body_text,
-                    request: request_text,
-                });
+                return finish_response(pool, connector, &id, &request_text, response).await;
             }
             Err(error) => {
                 last = Some(error);
@@ -462,6 +425,58 @@ async fn send(
         last.unwrap_or_else(|| AerieError::Protocol("the request was not attempted".to_owned()));
     connectors::failed(pool, &id, error.message()).await?;
     Err(error)
+}
+
+/// Waits for the connector's one write slot, or refuses when the queue is too long.
+async fn acquire_write(pool: &AnyPool, connector: &Connector, id: &str) -> Result<()> {
+    // One write in flight per connector. The wait is bounded: a queue nobody drains is a call
+    // that never answers, and an assistant holding a queue is an assistant nobody can use.
+    let deadline = std::time::Instant::now() + QUEUE_PATIENCE;
+    loop {
+        if connectors::claim(pool, &connector.id).await?.as_deref() == Some(id) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let ahead = connectors::queued_ahead(pool, &connector.id, id).await?;
+            let said = format!(
+                "the connector {:?} had another write in flight for {}s and {} more were \
+                 queued, so this one was not sent",
+                connector.name,
+                QUEUE_PATIENCE.as_secs(),
+                ahead
+            );
+            connectors::failed(pool, id, &said).await?;
+            return Err(AerieError::Busy(said));
+        }
+        tokio::time::sleep(QUEUE_POLL).await;
+    }
+}
+
+/// Records one response and checks the body against the connector's schema.
+async fn finish_response(
+    pool: &AnyPool,
+    connector: &Connector,
+    id: &str,
+    request_text: &str,
+    response: crate::http::Response,
+) -> Result<Answer> {
+    let body_text = String::from_utf8_lossy(&response.body).into_owned();
+    let state = if (200..300).contains(&response.status) {
+        if let Err(invalid) = check_schema(&connector.response_schema, &body_text) {
+            connectors::finish(pool, id, Some(response.status), &body_text, "failed").await?;
+            return Err(invalid);
+        }
+        "done"
+    } else {
+        "failed"
+    };
+    connectors::finish(pool, id, Some(response.status), &body_text, state).await?;
+    Ok(Answer {
+        request_id: id.to_owned(),
+        status: response.status,
+        body: body_text,
+        request: request_text.to_owned(),
+    })
 }
 
 /// Refuses a host name that resolves to a private address, unless the connector allows one.

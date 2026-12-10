@@ -1536,114 +1536,17 @@ mod tests {
         let job = new_job(store.pool(), &machine).await;
         // Load on the same runtime and on real threads, because the race this looks for is a
         // file-system write that is still in a buffer when the read arrives.
-        let mut noise = Vec::new();
-        for index in 0..4 {
-            let path = dir.path().join(format!("noise-{index}"));
-            noise.push(std::thread::spawn(move || {
-                for _ in 0..60 {
-                    let _ = std::fs::write(&path, vec![b'n'; 64 * 1024]);
-                    let _ = std::fs::read(&path);
-                }
-            }));
-        }
+        let noise = spawn_noise(&dir);
         // The row's offset is where a person reconstructing the file from the rows would look, so it
         // is checked against the file itself and not against a running total: an offset that is one
         // chunk out reads somebody else's bytes.
         let mut short = 0;
         let mut misplaced = 0;
         for attempt in 0..400u64 {
-            let seq = i64::try_from(attempt).unwrap();
-            // A byte per attempt, so a recorded offset can be checked by what it points at.
-            let chunk = vec![u8::try_from(attempt % 251).unwrap(); INLINE_LIMIT + 10];
-            append_output(store.pool(), dir.path(), &job, seq, Stream::Stdout, &chunk)
-                .await
-                .unwrap();
-            let path = dir.path().join(&job).join("stdout.log");
-            let length = tokio::fs::metadata(&path).await.unwrap().len();
-            let written = u64::try_from(INLINE_LIMIT + 10).unwrap() * (attempt + 1);
-            // Past the cap the file keeps its newest bytes, so the length stops growing.
-            if length != written.min(SPILL_CAP) {
-                short += 1;
-                eprintln!("attempt {attempt}: {length} of {written}");
-            }
-            let (offset, previous, recorded_length): (Option<i64>, Option<i64>, i64) =
-                sqlx::query_as(
-                    "SELECT \
-                       (SELECT spill_offset FROM job_outputs WHERE job_id = $1 AND seq = $2), \
-                       (SELECT spill_offset FROM job_outputs WHERE job_id = $1 AND seq = $3), \
-                       (SELECT CAST(data_len AS BIGINT) FROM job_outputs \
-                         WHERE job_id = $1 AND seq = $2)",
-                )
-                .bind(&job)
-                .bind(seq)
-                .bind(seq - 1)
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-            assert_eq!(recorded_length, 0, "a spilled chunk holds no inline bytes");
-            // Consecutive chunks are one chunk apart, whether or not a trim fell between them: the
-            // trim moves both by the same amount. A row that keeps its old position breaks this the
-            // moment the file is first trimmed.
-            match (offset, previous) {
-                (Some(offset), Some(previous))
-                    if previous + i64::try_from(chunk.len()).unwrap() == offset => {}
-                (Some(offset), Some(previous)) => {
-                    misplaced += 1;
-                    eprintln!(
-                        "attempt {attempt}: chunk at {offset} follows {previous}, not one chunk apart"
-                    );
-                }
-                _ => {}
-            }
-            // The chunk is a distinct byte per attempt, so the offset can be checked by content: a
-            // position that is one chunk out reads another chunk's byte.
-            let Some(offset) = offset.and_then(|offset| u64::try_from(offset).ok()) else {
-                // Only a chunk whose bytes the trim removed has no offset, and that cannot happen
-                // for the chunk just written.
-                misplaced += 1;
-                eprintln!("attempt {attempt}: the newest chunk has no offset");
-                continue;
-            };
-            let ends = offset + u64::try_from(chunk.len()).unwrap();
-            if ends != length {
-                misplaced += 1;
-                eprintln!("attempt {attempt}: the newest chunk ends at {ends}, not {length}");
-            }
-            let mut file = tokio::fs::File::open(&path).await.unwrap();
-            tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(offset))
-                .await
-                .unwrap();
-            let mut found = vec![0u8; chunk.len()];
-            match tokio::io::AsyncReadExt::read_exact(&mut file, &mut found).await {
-                Ok(read) if read == chunk.len() && found == chunk => {}
-                Ok(_) => {
-                    misplaced += 1;
-                    eprintln!("attempt {attempt}: offset {offset} holds another chunk");
-                }
-                Err(error) => {
-                    misplaced += 1;
-                    eprintln!("attempt {attempt}: offset {offset} could not be read: {error}");
-                }
-            }
-            // Every row, not only the newest: a trim moves the position of chunks that were
-            // written long before it, and a row that keeps its old position points past the end of
-            // the file it names.
-            if attempt % 8 == 0 {
-                let past: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM job_outputs WHERE job_id = $1 AND \
-                     spill_offset IS NOT NULL AND spill_offset + $2 > $3",
-                )
-                .bind(&job)
-                .bind(i64::try_from(chunk.len()).unwrap())
-                .bind(i64::try_from(length).unwrap())
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-                if past > 0 {
-                    misplaced += 1;
-                    eprintln!("attempt {attempt}: {past} chunk positions are past the file end");
-                }
-            }
+            let (short_here, misplaced_here) =
+                check_attempt(&store, dir.path(), &job, attempt).await;
+            short += short_here;
+            misplaced += misplaced_here;
         }
         for thread in noise {
             thread.join().unwrap();
@@ -1657,6 +1560,124 @@ mod tests {
             "{misplaced} of 400 offsets pointed past the file"
         );
         store.close().await;
+    }
+
+    /// Starts the writers whose load keeps the filesystem busy during the check.
+    fn spawn_noise(dir: &tempfile::TempDir) -> Vec<std::thread::JoinHandle<()>> {
+        let mut noise = Vec::new();
+        for index in 0..4 {
+            let path = dir.path().join(format!("noise-{index}"));
+            noise.push(std::thread::spawn(move || {
+                for _ in 0..60 {
+                    let _ = std::fs::write(&path, vec![b'n'; 64 * 1024]);
+                    let _ = std::fs::read(&path);
+                }
+            }));
+        }
+        noise
+    }
+
+    /// Appends one chunk and returns how many length and offset checks it failed.
+    async fn check_attempt(
+        store: &Store,
+        dir: &std::path::Path,
+        job: &str,
+        attempt: u64,
+    ) -> (u64, u64) {
+        let mut short = 0;
+        let mut misplaced = 0;
+        let seq = i64::try_from(attempt).unwrap();
+        // A byte per attempt, so a recorded offset can be checked by what it points at.
+        let chunk = vec![u8::try_from(attempt % 251).unwrap(); INLINE_LIMIT + 10];
+        append_output(store.pool(), dir, job, seq, Stream::Stdout, &chunk)
+            .await
+            .unwrap();
+        let path = dir.join(job).join("stdout.log");
+        let length = tokio::fs::metadata(&path).await.unwrap().len();
+        let written = u64::try_from(INLINE_LIMIT + 10).unwrap() * (attempt + 1);
+        // Past the cap the file keeps its newest bytes, so the length stops growing.
+        if length != written.min(SPILL_CAP) {
+            short += 1;
+            eprintln!("attempt {attempt}: {length} of {written}");
+        }
+        let (offset, previous, recorded_length): (Option<i64>, Option<i64>, i64) = sqlx::query_as(
+            "SELECT \
+               (SELECT spill_offset FROM job_outputs WHERE job_id = $1 AND seq = $2), \
+               (SELECT spill_offset FROM job_outputs WHERE job_id = $1 AND seq = $3), \
+               (SELECT CAST(data_len AS BIGINT) FROM job_outputs \
+                 WHERE job_id = $1 AND seq = $2)",
+        )
+        .bind(job)
+        .bind(seq)
+        .bind(seq - 1)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(recorded_length, 0, "a spilled chunk holds no inline bytes");
+        // Consecutive chunks are one chunk apart, whether or not a trim fell between them: the
+        // trim moves both by the same amount. A row that keeps its old position breaks this the
+        // moment the file is first trimmed.
+        match (offset, previous) {
+            (Some(offset), Some(previous))
+                if previous + i64::try_from(chunk.len()).unwrap() == offset => {}
+            (Some(offset), Some(previous)) => {
+                misplaced += 1;
+                eprintln!(
+                    "attempt {attempt}: chunk at {offset} follows {previous}, not one chunk apart"
+                );
+            }
+            _ => {}
+        }
+        // The chunk is a distinct byte per attempt, so the offset can be checked by content: a
+        // position that is one chunk out reads another chunk's byte.
+        let Some(offset) = offset.and_then(|offset| u64::try_from(offset).ok()) else {
+            // Only a chunk whose bytes the trim removed has no offset, and that cannot happen
+            // for the chunk just written.
+            misplaced += 1;
+            eprintln!("attempt {attempt}: the newest chunk has no offset");
+            return (short, misplaced);
+        };
+        let ends = offset + u64::try_from(chunk.len()).unwrap();
+        if ends != length {
+            misplaced += 1;
+            eprintln!("attempt {attempt}: the newest chunk ends at {ends}, not {length}");
+        }
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(offset))
+            .await
+            .unwrap();
+        let mut found = vec![0u8; chunk.len()];
+        match tokio::io::AsyncReadExt::read_exact(&mut file, &mut found).await {
+            Ok(read) if read == chunk.len() && found == chunk => {}
+            Ok(_) => {
+                misplaced += 1;
+                eprintln!("attempt {attempt}: offset {offset} holds another chunk");
+            }
+            Err(error) => {
+                misplaced += 1;
+                eprintln!("attempt {attempt}: offset {offset} could not be read: {error}");
+            }
+        }
+        // Every row, not only the newest: a trim moves the position of chunks that were
+        // written long before it, and a row that keeps its old position points past the end of
+        // the file it names.
+        if attempt.is_multiple_of(8) {
+            let past: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM job_outputs WHERE job_id = $1 AND \
+                 spill_offset IS NOT NULL AND spill_offset + $2 > $3",
+            )
+            .bind(job)
+            .bind(i64::try_from(chunk.len()).unwrap())
+            .bind(i64::try_from(length).unwrap())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            if past > 0 {
+                misplaced += 1;
+                eprintln!("attempt {attempt}: {past} chunk positions are past the file end");
+            }
+        }
+        (short, misplaced)
     }
 
     #[tokio::test]

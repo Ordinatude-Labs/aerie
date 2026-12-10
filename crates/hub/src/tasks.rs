@@ -108,94 +108,32 @@ async fn dispatch_within(
     if payload.argv.is_empty() {
         return Err(AerieError::Invalid(format!("task {task_id} names no argv")));
     }
-    let machine = match payload.machine {
-        Some(machine) => {
-            let machine = MachineId::parse(&machine)
-                .map_err(|error| {
-                    AerieError::Invalid(format!(
-                        "task {task_id} payload: {}: {}",
-                        machine,
-                        error.message()
-                    ))
-                })?
-                .to_string();
-            // The row's decision first: a quarantined machine is refused without waiting, because a
-            // session cannot change it. Then the fact the row cannot record.
-            if let Some(error) = unavailable(pool, task_id, &machine).await? {
-                return Err(error);
-            }
-            if require_session
-                && !crate::dispatch::wait_for_session(&context.registry, &machine, grace).await?
-            {
-                return Err(AerieError::PolicyDenied(format!(
-                    "task {task_id} cannot go to machine {machine}: {}",
-                    crate::dispatch::no_session(&machine)
-                )));
-            }
-            machine
-        }
-        None => {
-            let Some(machine) =
-                crate::dispatch::first(pool, Some(&context.registry), grace).await?
-            else {
-                return Err(AerieError::Busy(format!(
-                    "task {task_id} has no machine that can take work: {}",
-                    crate::dispatch::NO_TARGET
-                )));
-            };
-            machine.id
-        }
-    };
+    let machine = target_machine(
+        context,
+        pool,
+        task_id,
+        payload.machine.as_deref(),
+        grace,
+        require_session,
+    )
+    .await?;
     // Check before the claim, so a refusal leaves the task pending.
     if let Some(error) = unavailable(pool, task_id, &machine).await? {
         return Err(error);
     }
-    if require_session {
-        if !context.registry.is_connected(&machine)? {
-            return Err(AerieError::PolicyDenied(format!(
-                "task {task_id} cannot go to machine {machine}: {}",
-                crate::dispatch::no_session(&machine)
-            )));
-        }
-    } else if !context.registry.is_connected(&machine)? {
-        // Named on purpose for a machine that is down: say so, and queue it. Silence here would be the
-        // same silence the strict rule exists to remove.
-        tracing::warn!(
-            task_id,
-            machine_id = %machine,
-            msg = %crate::dispatch::no_session(&machine),
-            "a person queued a task for a machine with no agent"
-        );
-    }
+    ensure_session(context, task_id, &machine, require_session)?;
     aerie_store::tasks::claim(pool, task_id, &machine).await?;
     let cwd = payload.cwd.as_deref().unwrap_or(".");
-    let job_id = match queue_job(&Queued {
-        pool,
-        registry: &context.registry,
+    let job_id = queue_or_release(
+        context,
         task_id,
-        machine: &machine,
-        argv: &payload.argv,
+        &machine,
+        &payload.argv,
         cwd,
-        container: payload.container.as_deref(),
+        payload.container.as_deref(),
         require_session,
-    })
-    .await
-    {
-        Ok(job_id) => job_id,
-        Err(error) => {
-            // The claim came before the gate. A refusal that left the task
-            // claimed would strand it, and a schedule that retries would strand
-            // one task per window.
-            if let Err(released) = aerie_store::tasks::release(pool, task_id).await {
-                tracing::warn!(
-                    task_id,
-                    error = %released,
-                    "the refused task could not be released"
-                );
-            }
-            return Err(error);
-        }
-    };
+    )
+    .await?;
     aerie_store::tasks::start(pool, task_id).await?;
     set_result(
         pool,
@@ -210,6 +148,116 @@ async fn dispatch_within(
         "task dispatched to a machine"
     );
     Ok(job_id)
+}
+
+/// Returns the machine the task goes to, named or chosen.
+async fn target_machine(
+    context: &Arc<HubContext>,
+    pool: &sqlx::AnyPool,
+    task_id: &str,
+    named: Option<&str>,
+    grace: std::time::Duration,
+    require_session: bool,
+) -> Result<String> {
+    let Some(machine) = named else {
+        let Some(machine) = crate::dispatch::first(pool, Some(&context.registry), grace).await?
+        else {
+            return Err(AerieError::Busy(format!(
+                "task {task_id} has no machine that can take work: {}",
+                crate::dispatch::NO_TARGET
+            )));
+        };
+        return Ok(machine.id);
+    };
+    let machine = MachineId::parse(machine)
+        .map_err(|error| {
+            AerieError::Invalid(format!(
+                "task {task_id} payload: {}: {}",
+                machine,
+                error.message()
+            ))
+        })?
+        .to_string();
+    // The row's decision first: a quarantined machine is refused without waiting, because a
+    // session cannot change it. Then the fact the row cannot record.
+    if let Some(error) = unavailable(pool, task_id, &machine).await? {
+        return Err(error);
+    }
+    if require_session
+        && !crate::dispatch::wait_for_session(&context.registry, &machine, grace).await?
+    {
+        return Err(AerieError::PolicyDenied(format!(
+            "task {task_id} cannot go to machine {machine}: {}",
+            crate::dispatch::no_session(&machine)
+        )));
+    }
+    Ok(machine)
+}
+
+/// Refuses a task whose machine has no session, or warns when one is queued for it.
+fn ensure_session(
+    context: &Arc<HubContext>,
+    task_id: &str,
+    machine: &str,
+    require_session: bool,
+) -> Result<()> {
+    if require_session {
+        if !context.registry.is_connected(machine)? {
+            return Err(AerieError::PolicyDenied(format!(
+                "task {task_id} cannot go to machine {machine}: {}",
+                crate::dispatch::no_session(machine)
+            )));
+        }
+    } else if !context.registry.is_connected(machine)? {
+        // Named on purpose for a machine that is down: say so, and queue it. Silence here would be the
+        // same silence the strict rule exists to remove.
+        tracing::warn!(
+            task_id,
+            machine_id = %machine,
+            msg = %crate::dispatch::no_session(machine),
+            "a person queued a task for a machine with no agent"
+        );
+    }
+    Ok(())
+}
+
+/// Queues the job, releasing the claim when the gate refuses it.
+async fn queue_or_release(
+    context: &Arc<HubContext>,
+    task_id: &str,
+    machine: &str,
+    argv: &[String],
+    cwd: &str,
+    container: Option<&str>,
+    require_session: bool,
+) -> Result<String> {
+    let pool = context.store.pool();
+    let queued = Queued {
+        pool,
+        registry: &context.registry,
+        task_id,
+        machine,
+        argv,
+        cwd,
+        container,
+        require_session,
+    };
+    match queue_job(&queued).await {
+        Ok(job_id) => Ok(job_id),
+        Err(error) => {
+            // The claim came before the gate. A refusal that left the task
+            // claimed would strand it, and a schedule that retries would strand
+            // one task per window.
+            if let Err(released) = aerie_store::tasks::release(pool, task_id).await {
+                tracing::warn!(
+                    task_id,
+                    error = %released,
+                    "the refused task could not be released"
+                );
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Collects the result of one dispatched task.

@@ -384,75 +384,82 @@ pub fn prf_output(auth_data: &[u8]) -> Result<Vec<u8>> {
     let mut offset = 37;
     // Attested credential data, if present.
     if flags & 0x40 != 0 {
-        if auth_data.len() < offset + 18 {
-            return Err(AerieError::Invalid(
-                "attested credential data is truncated".to_owned(),
-            ));
-        }
-        let id_len = usize::from(u16::from_be_bytes([
-            auth_data[offset + 16],
-            auth_data[offset + 17],
-        ]));
-        offset += 18 + id_len;
-        if auth_data.len() <= offset {
-            return Err(AerieError::Invalid(
-                "attested credential data is truncated".to_owned(),
-            ));
-        }
-        // Skip the COSE key by re-reading the CBOR item.
-        let (_, rest) = cbor_item(&auth_data[offset..])?;
-        offset = auth_data.len() - rest.len();
+        offset = after_attested_credential(auth_data, offset)?;
     }
     if auth_data.len() <= offset {
         return Err(AerieError::Invalid("no extension map".to_owned()));
     }
-    let (value, rest) = cbor_item(&auth_data[offset..])?;
-    let _ = rest;
+    let (value, _rest) = cbor_item(&auth_data[offset..])?;
     let ciborium::value::Value::Map(entries) = value else {
         return Err(AerieError::Invalid(
             "extension data is not a map".to_owned(),
         ));
     };
-    for (key, value) in entries {
-        let ciborium::value::Value::Text(name) = key else {
-            continue;
-        };
-        if name != "prf" {
-            continue;
-        }
-        let ciborium::value::Value::Map(results) = value else {
-            continue;
-        };
-        for (key, value) in results {
-            let ciborium::value::Value::Text(field) = key else {
-                continue;
-            };
-            if field != "results" {
-                continue;
-            }
-            let ciborium::value::Value::Map(parts) = value else {
-                continue;
-            };
-            for (key, value) in parts {
-                let ciborium::value::Value::Text(slot) = key else {
-                    continue;
-                };
-                if slot != "first" {
-                    continue;
-                }
-                let bytes = value.as_bytes().cloned().unwrap_or_default();
-                if bytes.len() != 32 {
-                    return Err(AerieError::Invalid(
-                        "the PRF output must be 32 bytes".to_owned(),
-                    ));
-                }
-                return Ok(bytes);
-            }
-        }
+    let Some(prf) = text_field(&entries, "prf") else {
+        return Err(no_prf_result());
+    };
+    let ciborium::value::Value::Map(results) = prf else {
+        return Err(no_prf_result());
+    };
+    let Some(results) = text_field(results, "results") else {
+        return Err(no_prf_result());
+    };
+    let ciborium::value::Value::Map(parts) = results else {
+        return Err(no_prf_result());
+    };
+    let Some(first) = text_field(parts, "first") else {
+        return Err(no_prf_result());
+    };
+    let bytes = first.as_bytes().cloned().unwrap_or_default();
+    if bytes.len() != 32 {
+        return Err(AerieError::Invalid(
+            "the PRF output must be 32 bytes".to_owned(),
+        ));
     }
-    Err(AerieError::Invalid(
-        "the PRF extension returned no result".to_owned(),
-    ))
+    Ok(bytes)
+}
+
+/// Returns the offset past the attested credential data.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the attested credential data is
+/// truncated or its COSE key is malformed.
+fn after_attested_credential(auth_data: &[u8], mut offset: usize) -> Result<usize> {
+    if auth_data.len() < offset + 18 {
+        return Err(AerieError::Invalid(
+            "attested credential data is truncated".to_owned(),
+        ));
+    }
+    let id_len = usize::from(u16::from_be_bytes([
+        auth_data[offset + 16],
+        auth_data[offset + 17],
+    ]));
+    offset += 18 + id_len;
+    if auth_data.len() <= offset {
+        return Err(AerieError::Invalid(
+            "attested credential data is truncated".to_owned(),
+        ));
+    }
+    // Skip the COSE key by re-reading the CBOR item.
+    let (_, rest) = cbor_item(&auth_data[offset..])?;
+    Ok(auth_data.len() - rest.len())
+}
+
+/// Finds the text-keyed value in a CBOR map.
+fn text_field<'a>(
+    entries: &'a [(ciborium::value::Value, ciborium::value::Value)],
+    name: &str,
+) -> Option<&'a ciborium::value::Value> {
+    entries
+        .iter()
+        .find(|(key, _)| key.as_text() == Some(name))
+        .map(|(_, value)| value)
+}
+
+/// The error for an extension map that carries no PRF result.
+fn no_prf_result() -> AerieError {
+    AerieError::Invalid("the PRF extension returned no result".to_owned())
 }
 
 fn cbor_item(bytes: &[u8]) -> Result<(ciborium::value::Value, &[u8])> {

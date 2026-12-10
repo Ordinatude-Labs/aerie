@@ -84,45 +84,76 @@ pub async fn tick(context: &HubContext, data_dir: &Path) -> Result<usize> {
         let detail: serde_json::Value =
             serde_json::from_str(&detail).unwrap_or(serde_json::Value::Null);
         for rule in &rules {
-            if !rule.watches(&action) || !cooled(rule, now) {
-                continue;
-            }
-            if let Some(filter) = rule.filter.as_deref()
-                && !crate::hooks::matches_filter(Some(&detail), filter)
-            {
-                continue;
-            }
-            let severity = Severity::parse(&rule.severity)?;
-            let summary = summary_for(&action, machine.as_deref(), &detail);
-            // Quiet hours hold a notification instead of dropping it: the owner
-            // asked not to be woken, not to be kept ignorant. So does a rule with
-            // a daily digest until its hour comes round.
-            if quiet_now(rule, now) || !digest_due(rule, now) {
-                notification_rules::hold(pool, &rule.id, &action, severity.as_str(), &summary, now)
-                    .await?;
-                continue;
-            }
-            // A window that has just closed sends what it held, as one digest.
-            if !notification_rules::held(pool, &rule.id).await?.is_empty() {
-                if flush(pool, data_dir, rule).await? {
-                    sent += 1;
-                }
-                continue;
-            }
-            let note = Notification::new(&action, severity, &summary, None)?;
-            if send(pool, data_dir, rule, &note).await? {
-                notification_rules::mark_delivered(pool, &rule.id, now).await?;
-                sent += 1;
-            } else {
-                // A failed delivery grows the wait, so a receiver that is down is
-                // not asked again on every tick.
-                let delay = notification_rules::mark_failed(pool, &rule.id, now).await?;
-                tracing::warn!(rule = %rule.name, delay, "the notification failed; retrying later");
-            }
+            sent += fire_rule(
+                pool,
+                data_dir,
+                rule,
+                &action,
+                machine.as_deref(),
+                &detail,
+                now,
+            )
+            .await?;
         }
     }
     notification_rules::advance_cursor(pool, cursor).await?;
     Ok(sent)
+}
+
+/// Applies one rule to one audit row and returns how many notifications it sent.
+async fn fire_rule(
+    pool: &sqlx::AnyPool,
+    data_dir: &Path,
+    rule: &Rule,
+    action: &str,
+    machine: Option<&str>,
+    detail: &serde_json::Value,
+    now: i64,
+) -> Result<usize> {
+    if !rule.watches(action) || !cooled(rule, now) {
+        return Ok(0);
+    }
+    if let Some(filter) = rule.filter.as_deref()
+        && !crate::hooks::matches_filter(Some(detail), filter)
+    {
+        return Ok(0);
+    }
+    let severity = Severity::parse(&rule.severity)?;
+    let summary = summary_for(action, machine, detail);
+    // Quiet hours hold a notification instead of dropping it: the owner
+    // asked not to be woken, not to be kept ignorant. So does a rule with
+    // a daily digest until its hour comes round.
+    if quiet_now(rule, now) || !digest_due(rule, now) {
+        notification_rules::hold(pool, &rule.id, action, severity.as_str(), &summary, now).await?;
+        return Ok(0);
+    }
+    // A window that has just closed sends what it held, as one digest.
+    if !notification_rules::held(pool, &rule.id).await?.is_empty() {
+        return Ok(usize::from(flush(pool, data_dir, rule).await?));
+    }
+    deliver(pool, data_dir, rule, action, severity, &summary, now).await
+}
+
+/// Sends one notification, and records the delivery or the failed retry.
+async fn deliver(
+    pool: &sqlx::AnyPool,
+    data_dir: &Path,
+    rule: &Rule,
+    action: &str,
+    severity: Severity,
+    summary: &str,
+    now: i64,
+) -> Result<usize> {
+    let note = Notification::new(action, severity, summary, None)?;
+    if send(pool, data_dir, rule, &note).await? {
+        notification_rules::mark_delivered(pool, &rule.id, now).await?;
+        return Ok(1);
+    }
+    // A failed delivery grows the wait, so a receiver that is down is
+    // not asked again on every tick.
+    let delay = notification_rules::mark_failed(pool, &rule.id, now).await?;
+    tracing::warn!(rule = %rule.name, delay, "the notification failed; retrying later");
+    Ok(0)
 }
 
 /// Sends one notification for one rule.

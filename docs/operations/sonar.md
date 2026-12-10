@@ -44,13 +44,8 @@ configuration, and `sonar.javascript.lcov.reportPaths` pointing at its report.
 
 ## Suppressions
 
-Each suppression is a `NOSONAR` on the exact declaration line, scoped to the
-cognitive-complexity rule `S3776` by the reason that follows it. They are technical debt:
-prefer extracting a helper when the function can be split without changing its order.
-
-| Declaration | Rule | Why it is suppressed |
-|---|---|---|
-| `crates/hub/src/scheduler.rs` `tick` | `rust:S3776` | One tick deliberately sequences the failure, missed-window, overlap, routine, and command paths in that order. Extracting them would hide the order that decides whether a run is skipped or fired. |
+No function is suppressed. Every cognitive-complexity finding is fixed by extracting helpers;
+where a suppression once stood, the note below records that the split happened.
 
 The functions below were split rather than suppressed: `bot_limits::check`,
 `mailbox::validate`, `mailbox::send`, `schedules::create`, `profiles::apply`,

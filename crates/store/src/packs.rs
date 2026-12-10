@@ -312,6 +312,13 @@ impl Pack {
     /// the rest of the product assumes, a sandbox profile that names an unknown network, or a
     /// duplicate identifier inside one section.
     pub fn check(&self) -> Result<()> {
+        self.check_shape()?;
+        self.check_proposals()?;
+        self.check_unique_ids()
+    }
+
+    /// Checks the pack's own identifier, version, and name.
+    fn check_shape(&self) -> Result<()> {
         if !is_slug(&self.id) {
             return Err(AerieError::Invalid(format!(
                 "the pack id {:?} is not lowercase letters, digits, and hyphens",
@@ -327,6 +334,11 @@ impl Pack {
         if self.name.trim().is_empty() {
             return Err(AerieError::Invalid("a pack needs a name".to_owned()));
         }
+        Ok(())
+    }
+
+    /// Checks that the pack proposes connectors and routines rather than enabling them.
+    fn check_proposals(&self) -> Result<()> {
         // The first rule of §7.19 as a check: a pack proposes, and a proposal that is already on is
         // not a proposal.
         for preset in &self.connector_presets {
@@ -356,22 +368,17 @@ impl Pack {
                 profile.name, profile.network
             )));
         }
+        Ok(())
+    }
+
+    /// Checks that no section names the same identifier twice.
+    fn check_unique_ids(&self) -> Result<()> {
         let mut seen = std::collections::BTreeSet::new();
         for role in &self.roles {
-            if !seen.insert(("role", role.id.as_str())) {
-                return Err(AerieError::Invalid(format!(
-                    "the pack names the role {:?} twice",
-                    role.id
-                )));
-            }
+            insert_id(&mut seen, "role", &role.id)?;
         }
         for task in &self.task_types {
-            if !seen.insert(("task type", task.id.as_str())) {
-                return Err(AerieError::Invalid(format!(
-                    "the pack names the task type {:?} twice",
-                    task.id
-                )));
-            }
+            insert_id(&mut seen, "task type", &task.id)?;
             if !is_slug(&task.id) {
                 return Err(AerieError::Invalid(format!(
                     "the task type {:?} is not a word a task can declare",
@@ -380,20 +387,10 @@ impl Pack {
             }
         }
         for fragment in &self.prompts {
-            if !seen.insert(("prompt", fragment.id.as_str())) {
-                return Err(AerieError::Invalid(format!(
-                    "the pack names the prompt {:?} twice",
-                    fragment.id
-                )));
-            }
+            insert_id(&mut seen, "prompt", &fragment.id)?;
         }
         for checklist in &self.checklists {
-            if !seen.insert(("checklist", checklist.id.as_str())) {
-                return Err(AerieError::Invalid(format!(
-                    "the pack names the checklist {:?} twice",
-                    checklist.id
-                )));
-            }
+            insert_id(&mut seen, "checklist", &checklist.id)?;
         }
         Ok(())
     }
@@ -441,6 +438,20 @@ fn is_slug(text: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !text.starts_with('-')
         && !text.ends_with('-')
+}
+
+/// Records a section identifier and refuses a second use of it.
+fn insert_id<'a>(
+    seen: &mut std::collections::BTreeSet<(&'static str, &'a str)>,
+    kind: &'static str,
+    id: &'a str,
+) -> Result<()> {
+    if !seen.insert((kind, id)) {
+        return Err(AerieError::Invalid(format!(
+            "the pack names the {kind} {id:?} twice"
+        )));
+    }
+    Ok(())
 }
 
 /// Returns true for `major.minor.patch`, with no range, tag, or wildcard.

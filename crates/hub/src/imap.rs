@@ -841,6 +841,7 @@ mod tests {
     }
 
     /// Speaks IMAP with one client and records every line that it receives.
+    /// Speaks IMAP with one client and records every line that it receives.
     async fn exchange(stream: TcpStream, script: Script) -> Vec<String> {
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
@@ -869,22 +870,7 @@ mod tests {
             let Some((tag, rest)) = command.split_once(' ') else {
                 break;
             };
-            let reply = if rest == "CAPABILITY" {
-                script.capability.clone()
-            } else if rest.starts_with("LOGIN ") {
-                script.login.clone()
-            } else if rest.starts_with("SELECT ") {
-                script.select.clone()
-            } else if rest.starts_with("UID SEARCH ") {
-                script.search.clone()
-            } else if rest.starts_with("FETCH ") {
-                String::from_utf8_lossy(&script.fetch).into_owned()
-            } else if rest == "LOGOUT" {
-                "* BYE closing\r\n{tag} OK LOGOUT done\r\n".to_owned()
-            } else {
-                "{tag} BAD unknown command\r\n".to_owned()
-            };
-            let reply = reply.replace("{tag}", tag);
+            let reply = reply_for(&script, rest, tag);
             if write.write_all(reply.as_bytes()).await.is_err() {
                 break;
             }
@@ -893,6 +879,26 @@ mod tests {
             }
         }
         seen
+    }
+
+    /// Builds the reply that the script holds for one command.
+    fn reply_for(script: &Script, rest: &str, tag: &str) -> String {
+        let reply = if rest == "CAPABILITY" {
+            script.capability.clone()
+        } else if rest.starts_with("LOGIN ") {
+            script.login.clone()
+        } else if rest.starts_with("SELECT ") {
+            script.select.clone()
+        } else if rest.starts_with("UID SEARCH ") {
+            script.search.clone()
+        } else if rest.starts_with("FETCH ") {
+            String::from_utf8_lossy(&script.fetch).into_owned()
+        } else if rest == "LOGOUT" {
+            "* BYE closing\r\n{tag} OK LOGOUT done\r\n".to_owned()
+        } else {
+            "{tag} BAD unknown command\r\n".to_owned()
+        };
+        reply.replace("{tag}", tag)
     }
 
     /// Builds a one-part message.

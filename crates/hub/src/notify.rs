@@ -78,6 +78,71 @@ pub struct Notification {
     pub link: Option<String>,
 }
 
+/// Checks that the event name is a dotted lower-case name.
+fn check_event(event: &str) -> Result<()> {
+    if event.is_empty()
+        || event.len() > 64
+        || !event
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(AerieError::Invalid(format!(
+            "{event:?} is not an event name; use lower-case letters, digits, dots, dashes, and underscores"
+        )));
+    }
+    if event.starts_with('.') || event.ends_with('.') {
+        return Err(AerieError::Invalid(
+            "an event name does not start or end with a dot".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that the summary is one line of at most [`MAX_SUMMARY`] characters.
+fn check_summary(summary: &str) -> Result<()> {
+    if summary.is_empty() {
+        return Err(AerieError::Invalid(
+            "a notification needs one line of summary".to_owned(),
+        ));
+    }
+    if summary.chars().count() > MAX_SUMMARY {
+        return Err(AerieError::Invalid(format!(
+            "the summary is longer than {MAX_SUMMARY} characters"
+        )));
+    }
+    // A newline would let one field become two lines in whatever reads it,
+    // and a control character is never part of a summary a person wrote.
+    if summary.chars().any(char::is_control) {
+        return Err(AerieError::Invalid(
+            "the summary must be one line without control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the link and returns it trimmed, or `None` when it is blank.
+fn check_link(link: Option<&str>) -> Result<Option<String>> {
+    let Some(text) = link.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    if text.len() > MAX_LINK {
+        return Err(AerieError::Invalid(format!(
+            "the link is longer than {MAX_LINK} characters"
+        )));
+    }
+    if !(text.starts_with("https://") || text.starts_with("http://")) {
+        return Err(AerieError::Invalid(
+            "the link must start with http:// or https://".to_owned(),
+        ));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(AerieError::Invalid(
+            "the link must not hold a control character".to_owned(),
+        ));
+    }
+    Ok(Some(text.to_owned()))
+}
+
 impl Notification {
     /// Builds a notification and checks every field.
     ///
@@ -88,60 +153,10 @@ impl Notification {
     /// the link is not `http` or `https`.
     pub fn new(event: &str, severity: Severity, summary: &str, link: Option<&str>) -> Result<Self> {
         let event = event.trim();
-        if event.is_empty()
-            || event.len() > 64
-            || !event.chars().all(|c| {
-                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
-            })
-        {
-            return Err(AerieError::Invalid(format!(
-                "{event:?} is not an event name; use lower-case letters, digits, dots, dashes, and underscores"
-            )));
-        }
-        if event.starts_with('.') || event.ends_with('.') {
-            return Err(AerieError::Invalid(
-                "an event name does not start or end with a dot".to_owned(),
-            ));
-        }
+        check_event(event)?;
         let summary = summary.trim();
-        if summary.is_empty() {
-            return Err(AerieError::Invalid(
-                "a notification needs one line of summary".to_owned(),
-            ));
-        }
-        if summary.chars().count() > MAX_SUMMARY {
-            return Err(AerieError::Invalid(format!(
-                "the summary is longer than {MAX_SUMMARY} characters"
-            )));
-        }
-        // A newline would let one field become two lines in whatever reads it,
-        // and a control character is never part of a summary a person wrote.
-        if summary.chars().any(char::is_control) {
-            return Err(AerieError::Invalid(
-                "the summary must be one line without control characters".to_owned(),
-            ));
-        }
-        let link = match link.map(str::trim).filter(|text| !text.is_empty()) {
-            Some(text) => {
-                if text.len() > MAX_LINK {
-                    return Err(AerieError::Invalid(format!(
-                        "the link is longer than {MAX_LINK} characters"
-                    )));
-                }
-                if !(text.starts_with("https://") || text.starts_with("http://")) {
-                    return Err(AerieError::Invalid(
-                        "the link must start with http:// or https://".to_owned(),
-                    ));
-                }
-                if text.chars().any(char::is_control) {
-                    return Err(AerieError::Invalid(
-                        "the link must not hold a control character".to_owned(),
-                    ));
-                }
-                Some(text.to_owned())
-            }
-            None => None,
-        };
+        check_summary(summary)?;
+        let link = check_link(link)?;
         Ok(Self {
             event: event.to_owned(),
             severity,

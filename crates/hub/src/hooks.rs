@@ -360,44 +360,26 @@ pub async fn poll_once(
         return Ok(());
     };
     let interval = trigger.poll_interval_secs.unwrap_or(60).max(1);
-    let header = trigger.poll_cursor_header.as_deref().unwrap_or("X-Cursor");
     let path = trigger.poll_cursor_path.as_deref().unwrap_or("next");
     // The stored cursor is read here rather than trusted from the caller's copy: a
     // snapshot that predates the last poll would make every poll look like an event.
     let current = aerie_store::triggers::get_by_name(pool, &trigger.name)
         .await?
         .poll_cursor;
-    // A credential is opened here, used for this request, and dropped. It is never
-    // logged, audited, or placed in a job.
-    let mut credential = match open_credential_for(data_dir, pool, &trigger.id).await {
-        Ok(credential) => credential,
-        Err(reason) => {
-            fail_poll(pool, trigger, now + interval, &reason).await?;
-            return Ok(());
-        }
-    };
-    // An expired credential is renewed before the request rather than after a refusal.
-    let expired = aerie_store::triggers::credential_state(pool, &trigger.id)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|state| state.expires_at.is_some_and(|at| at <= now));
-    if expired && let Err(reason) = refresh(data_dir, pool, &trigger.id, now).await {
-        fail_poll(pool, trigger, now + interval, &reason).await?;
+    let Some(mut credential) = open_or_refresh(data_dir, pool, trigger, now, interval).await?
+    else {
         return Ok(());
-    }
-    let mut answer = poll_request(url, header, current.as_deref(), &credential).await;
-    // A `401` means the token expired before its stated time, which providers do. One
-    // refresh and one retry is the whole of the recovery: a loop would hammer the
-    // endpoint and the token issuer.
-    if matches!(&answer, Ok((401 | 403, _)))
-        && refresh(data_dir, pool, &trigger.id, now).await.is_ok()
-    {
-        credential = open_credential_for(data_dir, pool, &trigger.id)
-            .await
-            .unwrap_or(None);
-        answer = poll_request(url, header, current.as_deref(), &credential).await;
-    }
+    };
+    let answer = poll_with_retry(
+        data_dir,
+        pool,
+        trigger,
+        url,
+        current.as_deref(),
+        &mut credential,
+        now,
+    )
+    .await;
     let (status, body) = match answer {
         Ok(answer) => answer,
         Err(error) => {
@@ -417,28 +399,8 @@ pub async fn poll_once(
         .await?;
         return Ok(());
     }
-    let body: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(body) => body,
-        Err(error) => {
-            fail_poll(
-                pool,
-                trigger,
-                now + interval,
-                &format!("the answer was not JSON: {error}"),
-            )
-            .await?;
-            return Ok(());
-        }
-    };
-    let events = match events_of(&body, path) {
-        Ok(events) => events,
-        Err(reason) => {
-            // A schema the poller cannot read is a fault of the connector or of the
-            // operator's path, and it is refused rather than guessed at: work from a
-            // half-read answer is worse than no work.
-            fail_poll(pool, trigger, now + interval, &reason).await?;
-            return Ok(());
-        }
+    let Some((body, events)) = parse_poll(pool, trigger, now, interval, &body).await? else {
+        return Ok(());
     };
     let cursor = cursor_of(&body, path);
     let changed = cursor.is_some() && cursor != current;
@@ -449,53 +411,158 @@ pub async fn poll_once(
         return Ok(());
     }
     for event_id in events {
-        // An event that this connector already reported is skipped, so a poll that
-        // answers its whole window every time does not run its work twice.
-        match aerie_store::triggers::accept_event(
-            pool,
-            &trigger.id,
-            &event_id,
-            now,
-            CONNECTOR_WINDOW_SECS,
-        )
-        .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::debug!(trigger = %trigger.name, event = %event_id, "a connector repeated an event");
-                continue;
-            }
-            Err(error) => {
-                tracing::error!(%error, trigger = %trigger.name, "recording a connector event failed");
-                continue;
-            }
-        }
-        aerie_store::append_audit(
-            pool,
-            None,
-            None,
-            "trigger.polled",
-            &serde_json::json!({
-                "trigger": trigger.name,
-                "trigger_id": trigger.id,
-                "cursor": event_id,
-            }),
-        )
-        .await?;
-        match act(data_dir, pool, trigger, &event_id, now).await {
-            Ok(Outcome::Accepted) => {
-                tracing::info!(trigger = %trigger.name, event = %event_id, "a connector started work")
-            }
-            Ok(outcome) => {
-                tracing::warn!(trigger = %trigger.name, event = %event_id, ?outcome, "a connector did not start work")
-            }
-            Err(error) => {
-                tracing::error!(%error, trigger = %trigger.name, "a connector failed")
-            }
-        }
+        handle_event(data_dir, pool, trigger, &event_id, now).await?;
     }
     if !changed && events_seen(&body) {
         tracing::debug!(trigger = %trigger.name, "the cursor did not move and the events were already run");
+    }
+    Ok(())
+}
+
+/// Opens the trigger's credential, renewing it first when the stored one expired.
+///
+/// Returns `None` when the poll cannot go ahead, with the reason already recorded.
+async fn open_or_refresh(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    trigger: &aerie_store::triggers::Trigger,
+    now: i64,
+    interval: i64,
+) -> Result<Option<Option<(String, String)>>> {
+    // A credential is opened here, used for this request, and dropped. It is never
+    // logged, audited, or placed in a job.
+    let credential = match open_credential_for(data_dir, pool, &trigger.id).await {
+        Ok(credential) => credential,
+        Err(reason) => {
+            fail_poll(pool, trigger, now + interval, &reason).await?;
+            return Ok(None);
+        }
+    };
+    // An expired credential is renewed before the request rather than after a refusal.
+    let expired = aerie_store::triggers::credential_state(pool, &trigger.id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|state| state.expires_at.is_some_and(|at| at <= now));
+    if expired && let Err(reason) = refresh(data_dir, pool, &trigger.id, now).await {
+        fail_poll(pool, trigger, now + interval, &reason).await?;
+        return Ok(None);
+    }
+    Ok(Some(credential))
+}
+
+/// Sends the poll request, refreshing the credential once after a `401` or `403`.
+async fn poll_with_retry(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    trigger: &aerie_store::triggers::Trigger,
+    url: &str,
+    current: Option<&str>,
+    credential: &mut Option<(String, String)>,
+    now: i64,
+) -> Result<(u16, Vec<u8>)> {
+    let header = trigger.poll_cursor_header.as_deref().unwrap_or("X-Cursor");
+    let mut answer = poll_request(url, header, current, credential).await;
+    // A `401` means the token expired before its stated time, which providers do. One
+    // refresh and one retry is the whole of the recovery: a loop would hammer the
+    // endpoint and the token issuer.
+    if matches!(&answer, Ok((401 | 403, _)))
+        && refresh(data_dir, pool, &trigger.id, now).await.is_ok()
+    {
+        *credential = open_credential_for(data_dir, pool, &trigger.id)
+            .await
+            .unwrap_or(None);
+        answer = poll_request(url, header, current, credential).await;
+    }
+    answer
+}
+
+/// Reads the answer body and the events it carries, or records why it cannot.
+async fn parse_poll(
+    pool: &sqlx::AnyPool,
+    trigger: &aerie_store::triggers::Trigger,
+    now: i64,
+    interval: i64,
+    body: &[u8],
+) -> Result<Option<(serde_json::Value, Vec<String>)>> {
+    let path = trigger.poll_cursor_path.as_deref().unwrap_or("next");
+    let body: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(body) => body,
+        Err(error) => {
+            fail_poll(
+                pool,
+                trigger,
+                now + interval,
+                &format!("the answer was not JSON: {error}"),
+            )
+            .await?;
+            return Ok(None);
+        }
+    };
+    let events = match events_of(&body, path) {
+        Ok(events) => events,
+        Err(reason) => {
+            // A schema the poller cannot read is a fault of the connector or of the
+            // operator's path, and it is refused rather than guessed at: work from a
+            // half-read answer is worse than no work.
+            fail_poll(pool, trigger, now + interval, &reason).await?;
+            return Ok(None);
+        }
+    };
+    Ok(Some((body, events)))
+}
+
+/// Records one event and starts its work.
+async fn handle_event(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    trigger: &aerie_store::triggers::Trigger,
+    event_id: &str,
+    now: i64,
+) -> Result<()> {
+    // An event that this connector already reported is skipped, so a poll that
+    // answers its whole window every time does not run its work twice.
+    match aerie_store::triggers::accept_event(
+        pool,
+        &trigger.id,
+        event_id,
+        now,
+        CONNECTOR_WINDOW_SECS,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(trigger = %trigger.name, event = %event_id, "a connector repeated an event");
+            return Ok(());
+        }
+        Err(error) => {
+            tracing::error!(%error, trigger = %trigger.name, "recording a connector event failed");
+            return Ok(());
+        }
+    }
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "trigger.polled",
+        &serde_json::json!({
+            "trigger": trigger.name,
+            "trigger_id": trigger.id,
+            "cursor": event_id,
+        }),
+    )
+    .await?;
+    match act(data_dir, pool, trigger, event_id, now).await {
+        Ok(Outcome::Accepted) => {
+            tracing::info!(trigger = %trigger.name, event = %event_id, "a connector started work")
+        }
+        Ok(outcome) => {
+            tracing::warn!(trigger = %trigger.name, event = %event_id, ?outcome, "a connector did not start work")
+        }
+        Err(error) => {
+            tracing::error!(%error, trigger = %trigger.name, "a connector failed")
+        }
     }
     Ok(())
 }

@@ -534,31 +534,7 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 4096];
-                loop {
-                    let read = stream.read(&mut buffer).await.unwrap_or(0);
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buffer[..read]);
-                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-                        let length = head
-                            .lines()
-                            .find_map(|line| line.strip_prefix("content-length:"))
-                            .and_then(|value| value.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        while request.len() < end + 4 + length {
-                            let more = stream.read(&mut buffer).await.unwrap_or(0);
-                            if more == 0 {
-                                break;
-                            }
-                            request.extend_from_slice(&buffer[..more]);
-                        }
-                        break;
-                    }
-                }
+                let request = read_request(&mut stream).await;
                 let _ = stream.write_all(&response).await;
                 let _ = sender
                     .send(String::from_utf8_lossy(&request).into_owned())
@@ -566,6 +542,42 @@ mod tests {
             }
         });
         (address.to_string(), receiver)
+    }
+
+    /// Reads one request, head and announced body.
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let length = content_length(&request[..end]);
+            while request.len() < end + 4 + length {
+                let more = stream.read(&mut buffer).await.unwrap_or(0);
+                if more == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..more]);
+            }
+            break;
+        }
+        request
+    }
+
+    /// Reads the announced body length from a request head.
+    fn content_length(head: &[u8]) -> usize {
+        String::from_utf8_lossy(head)
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0)
     }
 
     fn answer(status: &str, body: &str) -> Vec<u8> {

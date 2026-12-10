@@ -376,6 +376,25 @@ pub async fn stream_post(
     sink: tokio::sync::mpsc::Sender<Vec<u8>>,
 ) -> Result<()> {
     let endpoint = Endpoint::parse(url)?;
+    let bytes = request_bytes(&endpoint, headers, body)?;
+
+    let mut stream = connect_stream(&endpoint).await?;
+    send_request(&mut stream, &endpoint, &bytes).await?;
+    // The head arrives first, and the status is all the caller needs from it.
+    let (head, body_start) = read_head(&mut stream, &endpoint).await?;
+    let code = status_of(&head, &endpoint.host)?;
+    let _ = status.send(code);
+    // A provider frames an event stream with chunk sizes. The client is given its
+    // own framing, so those bytes are removed here rather than forwarded.
+    let chunked = head_is_chunked(&head[..body_start]);
+    let dechunker = Dechunker::default();
+    // Whatever followed the head is the first body bytes.
+    let rest = head[body_start + 4..].to_vec();
+    stream_body(&mut stream, sink, chunked, dechunker, rest).await
+}
+
+/// Builds the request line and headers, with the body appended.
+fn request_bytes(endpoint: &Endpoint, headers: &[(&str, &str)], body: &[u8]) -> Result<Vec<u8>> {
     let mut request = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\
          Content-Type: application/json\r\nUser-Agent: aerie-hub/{}\r\n\
@@ -399,10 +418,11 @@ pub async fn stream_post(
     request.push_str("\r\n");
     let mut bytes = request.into_bytes();
     bytes.extend_from_slice(body);
+    Ok(bytes)
+}
 
-    let mut stream = connect_stream(&endpoint).await?;
-    send_request(&mut stream, &endpoint, &bytes).await?;
-    // The head arrives first, and the status is all the caller needs from it.
+/// Reads until the end of the response head, and returns it with the body's offset.
+async fn read_head(stream: &mut Box<dyn Stream>, endpoint: &Endpoint) -> Result<(Vec<u8>, usize)> {
     let mut head = Vec::new();
     let mut buffer = [0u8; 8192];
     let body_start = loop {
@@ -427,14 +447,18 @@ pub async fn stream_post(
             )));
         }
     };
-    let code = status_of(&head, &endpoint.host)?;
-    let _ = status.send(code);
-    // A provider frames an event stream with chunk sizes. The client is given its
-    // own framing, so those bytes are removed here rather than forwarded.
-    let chunked = head_is_chunked(&head[..body_start]);
-    let mut dechunker = Dechunker::default();
-    // Whatever followed the head is the first body bytes.
-    let mut rest = head[body_start + 4..].to_vec();
+    Ok((head, body_start))
+}
+
+/// Forwards the body pieces to the sink until the provider ends the stream.
+async fn stream_body(
+    stream: &mut Box<dyn Stream>,
+    sink: tokio::sync::mpsc::Sender<Vec<u8>>,
+    chunked: bool,
+    mut dechunker: Dechunker,
+    mut rest: Vec<u8>,
+) -> Result<()> {
+    let mut buffer = [0u8; 8192];
     loop {
         let pieces: Vec<Vec<u8>> = if chunked {
             dechunker.push(&rest)
@@ -442,25 +466,39 @@ pub async fn stream_post(
             vec![std::mem::take(&mut rest)]
         };
         rest.clear();
-        for piece in pieces {
-            if piece.is_empty() {
-                continue;
-            }
-            if sink.send(piece).await.is_err() {
-                return Ok(());
-            }
+        if !send_pieces(&sink, pieces).await {
+            return Ok(());
         }
         if dechunker.done {
             return Ok(());
         }
-        let read = match stream.read(&mut buffer).await {
-            Ok(read) => read,
-            Err(_) => return Ok(()),
-        };
-        if read == 0 {
+        if !read_more(stream, &mut buffer, &mut rest).await {
             return Ok(());
         }
-        rest.extend_from_slice(&buffer[..read]);
+    }
+}
+
+/// Sends the completed pieces, and says whether the sink is still open.
+async fn send_pieces(sink: &tokio::sync::mpsc::Sender<Vec<u8>>, pieces: Vec<Vec<u8>>) -> bool {
+    for piece in pieces {
+        if piece.is_empty() {
+            continue;
+        }
+        if sink.send(piece).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads the next bytes into `rest`, and says whether the stream has more.
+async fn read_more(stream: &mut Box<dyn Stream>, buffer: &mut [u8], rest: &mut Vec<u8>) -> bool {
+    match stream.read(buffer).await {
+        Ok(0) | Err(_) => false,
+        Ok(read) => {
+            rest.extend_from_slice(&buffer[..read]);
+            true
+        }
     }
 }
 

@@ -593,65 +593,21 @@ pub async fn propose(
     window: Window,
     zone: &str,
 ) -> Result<Proposal> {
-    require(calendar, "calendar")?;
-    require(zone, "zone")?;
-    if duration_secs <= 0 {
-        return Err(AerieError::Invalid(
-            "a proposal needs a positive duration".to_owned(),
-        ));
-    }
-    if buffer_secs < 0 {
-        return Err(AerieError::Invalid(
-            "a buffer cannot be negative".to_owned(),
-        ));
-    }
-    if day_end <= day_start {
-        return Err(AerieError::Invalid(format!(
-            "the day end {day_end} is not after the day start {day_start}"
-        )));
-    }
-    if window.is_empty() {
-        return Err(AerieError::Invalid(format!(
-            "the working window is empty: it starts at minute {} and ends at minute {}",
-            window.start_minute, window.end_minute
-        )));
-    }
-    let window_secs = i64::from(window.span_minutes()) * 60;
-    if duration_secs > window_secs {
-        return Err(AerieError::Invalid(format!(
-            "a duration of {duration_secs} seconds does not fit the working window from minute \
-             {} to minute {}, which holds {window_secs} seconds",
-            window.start_minute, window.end_minute
-        )));
-    }
+    let (first, last) = check_bounds(
+        calendar,
+        day_start,
+        day_end,
+        duration_secs,
+        buffer_secs,
+        window,
+        zone,
+    )?;
     let calendar = calendar.trim();
     let zone = zone.trim();
-    let first = day_start.saturating_add(i64::from(window.start_minute) * 60);
-    let last = day_start
-        .saturating_add(i64::from(window.end_minute) * 60)
-        .min(day_end);
-    if first >= last {
-        return Err(AerieError::Invalid(format!(
-            "the working window falls outside the day: it starts at {first} and ends at {last}, \
-             and the day ends at {day_end}. The window is measured from the day start, so the \
-             day start is midnight in the zone that the slots are shown in"
-        )));
-    }
     let now = now_unix();
     let mut conn = pool.acquire().await?;
     let busy = busy(&mut conn, calendar, now).await?;
-    let mut free = Vec::new();
-    let mut candidate = first;
-    while candidate.saturating_add(duration_secs) <= last {
-        let ends_at = candidate + duration_secs;
-        if !busy
-            .iter()
-            .any(|block| block.clashes(candidate, ends_at, buffer_secs))
-        {
-            free.push((candidate, ends_at));
-        }
-        candidate += SLOT_STEP_SECS;
-    }
+    let free = free_slots(&busy, first, last, duration_secs, buffer_secs);
     if free.is_empty() {
         return Err(AerieError::Invalid(format!(
             "calendar {calendar} has no free slot of {duration_secs} seconds in the working \
@@ -659,35 +615,7 @@ pub async fn propose(
             window.start_minute, window.end_minute
         )));
     }
-    let mut chosen = Vec::new();
-    if free.len() <= MAX_SLOTS {
-        chosen.extend(0..free.len());
-    } else {
-        chosen.push(0);
-        chosen.push(free.len() / 2);
-        chosen.push(free.len() - 1);
-    }
-    let last_index = chosen.len() - 1;
-    let slots = chosen
-        .into_iter()
-        .enumerate()
-        .map(|(position, index)| {
-            let (starts_at, ends_at) = free[index];
-            let reason = if position == 0 {
-                REASON_EARLIEST
-            } else if position == last_index {
-                REASON_LATEST
-            } else {
-                REASON_BUFFER
-            };
-            Slot {
-                starts_at,
-                ends_at,
-                zone: zone.to_owned(),
-                reason: reason.to_owned(),
-            }
-        })
-        .collect::<Vec<_>>();
+    let slots = chosen_slots(&free, zone);
     let request = Request {
         calendar: calendar.to_owned(),
         zone: zone.to_owned(),
@@ -720,6 +648,118 @@ pub async fn propose(
         created_at,
         chosen_hold: None,
     })
+}
+
+/// Checks the proposal's arguments and returns the first and last second it may use.
+#[allow(clippy::too_many_arguments)]
+fn check_bounds(
+    calendar: &str,
+    day_start: i64,
+    day_end: i64,
+    duration_secs: i64,
+    buffer_secs: Buffer,
+    window: Window,
+    zone: &str,
+) -> Result<(i64, i64)> {
+    require(calendar, "calendar")?;
+    require(zone, "zone")?;
+    if duration_secs <= 0 {
+        return Err(AerieError::Invalid(
+            "a proposal needs a positive duration".to_owned(),
+        ));
+    }
+    if buffer_secs < 0 {
+        return Err(AerieError::Invalid(
+            "a buffer cannot be negative".to_owned(),
+        ));
+    }
+    if day_end <= day_start {
+        return Err(AerieError::Invalid(format!(
+            "the day end {day_end} is not after the day start {day_start}"
+        )));
+    }
+    if window.is_empty() {
+        return Err(AerieError::Invalid(format!(
+            "the working window is empty: it starts at minute {} and ends at minute {}",
+            window.start_minute, window.end_minute
+        )));
+    }
+    let window_secs = i64::from(window.span_minutes()) * 60;
+    if duration_secs > window_secs {
+        return Err(AerieError::Invalid(format!(
+            "a duration of {duration_secs} seconds does not fit the working window from minute \
+             {} to minute {}, which holds {window_secs} seconds",
+            window.start_minute, window.end_minute
+        )));
+    }
+    let first = day_start.saturating_add(i64::from(window.start_minute) * 60);
+    let last = day_start
+        .saturating_add(i64::from(window.end_minute) * 60)
+        .min(day_end);
+    if first >= last {
+        return Err(AerieError::Invalid(format!(
+            "the working window falls outside the day: it starts at {first} and ends at {last}, \
+             and the day ends at {day_end}. The window is measured from the day start, so the \
+             day start is midnight in the zone that the slots are shown in"
+        )));
+    }
+    Ok((first, last))
+}
+
+/// Walks the window in slot steps and returns every free slot.
+fn free_slots(
+    busy: &[Busy],
+    first: i64,
+    last: i64,
+    duration_secs: i64,
+    buffer_secs: Buffer,
+) -> Vec<(i64, i64)> {
+    let mut free = Vec::new();
+    let mut candidate = first;
+    while candidate.saturating_add(duration_secs) <= last {
+        let ends_at = candidate + duration_secs;
+        if !busy
+            .iter()
+            .any(|block| block.clashes(candidate, ends_at, buffer_secs))
+        {
+            free.push((candidate, ends_at));
+        }
+        candidate += SLOT_STEP_SECS;
+    }
+    free
+}
+
+/// Chooses the earliest, middle, and latest free slots.
+fn chosen_slots(free: &[(i64, i64)], zone: &str) -> Vec<Slot> {
+    let mut chosen = Vec::new();
+    if free.len() <= MAX_SLOTS {
+        chosen.extend(0..free.len());
+    } else {
+        chosen.push(0);
+        chosen.push(free.len() / 2);
+        chosen.push(free.len() - 1);
+    }
+    let last_index = chosen.len() - 1;
+    chosen
+        .into_iter()
+        .enumerate()
+        .map(|(position, index)| {
+            let (starts_at, ends_at) = free[index];
+            let reason = if position == 0 {
+                REASON_EARLIEST
+            } else if position == last_index {
+                REASON_LATEST
+            } else {
+                REASON_BUFFER
+            };
+            Slot {
+                starts_at,
+                ends_at,
+                zone: zone.to_owned(),
+                reason: reason.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
 }
 
 /// Takes a short hold on one slot of a proposal.
