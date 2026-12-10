@@ -7095,7 +7095,7 @@ mod tests {
         let outcome = Executor::run(&agent, &call).await;
         listener.abort();
 
-        let requests = seen.lock().unwrap();
+        let requests = seen.lock().unwrap().clone();
         let run = requests
             .iter()
             .find(|line| line.contains("\"request\":\"run\""))
@@ -7106,7 +7106,6 @@ mod tests {
         assert!(run["subtask"]["id"].as_str().is_some());
         assert_eq!(run["secrets"][0], "-:stdin:");
         let id = run["subtask"]["id"].as_str().unwrap().to_owned();
-        drop(requests);
 
         // The row names the machine and the job, and the model half ran (and failed without a
         // provider), which is the settled state the caller reads.
