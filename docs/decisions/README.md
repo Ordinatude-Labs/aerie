@@ -66,6 +66,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0058](0058-the-native-slint-desktop-is-the-primary-client.md) | The native Slint desktop is the primary client, and the Vue app is a labelled preview | accepted; the preview label is not yet drawn |
 | [0059](0059-a-capability-grant-that-widens-is-not-built.md) | A capability grant that widens a bot is not built | accepted; a deliberate absence |
 | [0060](0060-a-supervisor-chooses-a-relay-target-through-one-gated-tool.md) | A supervisor chooses a relay target through one gated tool | accepted; amends 0057 |
+| [0064](0064-the-transport-set-is-wider-than-rest.md) | The transport set is wider than REST, and each transport keeps the same gate | accepted; amends 0047 |
 
 ## Format
 
