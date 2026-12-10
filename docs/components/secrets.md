@@ -117,6 +117,7 @@ schema a client offers the model:
       "properties": {
         "machine": { "type": "string", "description": "The machine whose job needs it." },
         "job": { "type": "string", "description": "The job that needs it." },
+        "subtask": { "type": "string", "description": "The subtask whose process needs it, when the job carries one. The hub refuses a value that does not match the job." },
         "reference": { "type": "string", "description": "A secret:// reference, or empty when only the purpose is known." },
         "scope": { "type": "string", "enum": ["fd", "stdin", "file"], "description": "How the value reaches the child. fd is the default." },
         "field": { "type": "string", "description": "The variable that holds the descriptor number or the file path." },
@@ -128,7 +129,7 @@ schema a client offers the model:
 ```
 
 The client sends the call to `POST /v1/secrets/request` with an API key, and gets back `201` with
-`{lease, state, machine, job, scope, field}`. `GET /v1/secrets/leases/<lease>` reports the state —
+`{lease, state, machine, job, subtask, scope, field}`. `GET /v1/secrets/leases/<lease>` reports the state —
 `pending`, `granted`, `denied`, `expired`, or `used` — and never the value. The tool's answer to
 the model is "secret granted, lease <id>, injected as <scope>", which is the whole of what the plan
 allows a model to know (§7.21).
@@ -207,6 +208,20 @@ queue, a log, or a model's context.
 A lease is single use: `used_at` is written once, a lease that was not delivered cannot be
 spent, and one machine cannot spend another machine's lease. An owner who does not answer in
 two minutes does not hold the machine: the job fails with that sentence.
+
+## A secret that a subtask's job needs
+
+A subtask that needs a secret runs as a job, so the same lease and the same injector apply. The
+hub starts the subtask, queues one job on the parent turn's machine in the bot's container, and
+attaches the job to the subtask row. The job declares the secret; the agent sends
+`secret.request` with the subtask identifier the job carries, and the hub checks it against the
+job before a lease exists. The card shows the subtask and its kind, and `GET /window/subtasks`
+names the machine and job the subtask ran in.
+
+The value reaches only that job's child. A refusal or an expiry settles the job as failed with the
+owner's sentence, and the subtask records the failed process. The parent and the subtask have
+different job identifiers, so they never share a lease. The subtask model sees the redacted process
+output, never the value. [ADR 0063](../decisions/0063-a-subtask-that-needs-a-secret-runs-as-a-job.md).
 
 Of the three, `fd` is the one to reach for: it leaves the child's standard input free, it puts
 nothing on disk, and the value is the only thing on that descriptor.

@@ -139,9 +139,10 @@ the bot's preference and always shown. It is a preference and not a grant:
 
 ## Typed subtasks
 
-`run_subtask` delegates one closed kind of text work to a cheaper model. It is still one model call with
-no tool catalogue: the subtask row has no tool subset, and the runner passes none. It cannot write a file,
-start a job, approve anything, change policy, or delegate further.
+`run_subtask` delegates one closed kind of text work to a cheaper model. With no secret, it is one
+model call with no tool catalogue: the subtask row has no tool subset, and the runner passes none.
+With a secret, it is one model call plus one job in the bot's container (see below). In both shapes
+it cannot approve anything, change policy, write outside its container, or delegate further.
 
 **The conversation's tree.** The window's right rail has a **Subtasks** tab for the stored conversation
 that is open. It reads `GET /window/subtasks?conversation=<id>`, which is the same loopback read-only
@@ -153,7 +154,9 @@ cost, not for replaying the text the child was given.
 
 The conversation identifier travels in `x-aerie-conversation`, honoured only from loopback, beside the
 existing bot header. A subtask started by a turn is filed under that conversation. A turn with no stored
-conversation still runs the subtask, but the row has no conversation to appear under.
+conversation still runs the subtask, but the row has no conversation to appear under. Each row also
+names the machine and job when the subtask had a process, so the tree and the secret card can be read
+together.
 
 **A failed schema check escalates once.** When a subtask declares an output schema and the cheap model's
 answer does not match it, the runner retries once on the model the parent conversation was using, if that
@@ -163,11 +166,17 @@ the model it came from and the model it went to, and the subtask row stores the 
 answered. With no recorded parent model the subtask fails with the sentence it always used, which the
 design allows.
 
-**What a subtask still cannot do: request a secret.** The secret request flow is a lease a machine-side
-program reads from an inherited descriptor when a job runs. A subtask is not a job and has no machine:
-it is one provider call with no tools, so there is no process to hand a descriptor to and no tool for the
-model to call. Implementing it here would mean giving a subtask a tool catalogue and an execution path,
-which is the one thing the design says not to do. It is left unimplemented and named, not faked.
+**A subtask that needs a secret runs as a job.** The model-only subtask has no process, so a lease
+had nowhere to deliver. `run_subtask` now accepts `argv` and `secret` together: the hub starts the
+subtask with its usual kind, depth, concurrency, and budget rules, queues one job on the parent
+turn's machine in the bot's container, and attaches the job to the subtask row. The job declares the
+secret through the existing flow, the owner answers the same card, and the agent injects the value
+into that job's child. The card names the subtask and its kind, and the tree names the machine and
+job. The model sees the redacted process output, never the value. The job is still a container
+job, never the host; a subtask still cannot approve, change policy, write outside its container, or
+delegate further. A subtask model has no tool catalogue, so the parent turn declares the process
+and the secret rather than the subtask model asking mid-turn. [ADR 0063](../decisions/0063-a-subtask-that-needs-a-secret-runs-as-a-job.md)
+records the boundary.
 
 ## What is not built
 
