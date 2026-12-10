@@ -366,25 +366,10 @@ pub async fn poll_once(
     let current = aerie_store::triggers::get_by_name(pool, &trigger.name)
         .await?
         .poll_cursor;
-    // A credential is opened here, used for this request, and dropped. It is never
-    // logged, audited, or placed in a job.
-    let mut credential = match open_credential_for(data_dir, pool, &trigger.id).await {
-        Ok(credential) => credential,
-        Err(reason) => {
-            fail_poll(pool, trigger, now + interval, &reason).await?;
-            return Ok(());
-        }
-    };
-    // An expired credential is renewed before the request rather than after a refusal.
-    let expired = aerie_store::triggers::credential_state(pool, &trigger.id)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|state| state.expires_at.is_some_and(|at| at <= now));
-    if expired && let Err(reason) = refresh(data_dir, pool, &trigger.id, now).await {
-        fail_poll(pool, trigger, now + interval, &reason).await?;
+    let Some(mut credential) = open_or_refresh(data_dir, pool, trigger, now, interval).await?
+    else {
         return Ok(());
-    }
+    };
     let answer = poll_with_retry(
         data_dir,
         pool,
@@ -432,6 +417,38 @@ pub async fn poll_once(
         tracing::debug!(trigger = %trigger.name, "the cursor did not move and the events were already run");
     }
     Ok(())
+}
+
+/// Opens the trigger's credential, renewing it first when the stored one expired.
+///
+/// Returns `None` when the poll cannot go ahead, with the reason already recorded.
+async fn open_or_refresh(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    trigger: &aerie_store::triggers::Trigger,
+    now: i64,
+    interval: i64,
+) -> Result<Option<Option<(String, String)>>> {
+    // A credential is opened here, used for this request, and dropped. It is never
+    // logged, audited, or placed in a job.
+    let credential = match open_credential_for(data_dir, pool, &trigger.id).await {
+        Ok(credential) => credential,
+        Err(reason) => {
+            fail_poll(pool, trigger, now + interval, &reason).await?;
+            return Ok(None);
+        }
+    };
+    // An expired credential is renewed before the request rather than after a refusal.
+    let expired = aerie_store::triggers::credential_state(pool, &trigger.id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|state| state.expires_at.is_some_and(|at| at <= now));
+    if expired && let Err(reason) = refresh(data_dir, pool, &trigger.id, now).await {
+        fail_poll(pool, trigger, now + interval, &reason).await?;
+        return Ok(None);
+    }
+    Ok(Some(credential))
 }
 
 /// Sends the poll request, refreshing the credential once after a `401` or `403`.

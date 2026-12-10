@@ -213,21 +213,8 @@ pub fn choose(candidates: &[Candidate], limits: &Limits, disabled: &[String]) ->
     // A pin is a request, not a permission: every rule above has already been applied, so what is
     // left is a model the caller may use. If the pinned model is among those, it wins without a
     // price comparison, and the reason says a person chose it.
-    if let Some(pin) = &limits.pin
-        && let Some((pinned, estimate)) = open
-            .iter()
-            .find(|(candidate, _)| {
-                candidate.provider == pin.provider && candidate.model == pin.model
-            })
-            .copied()
-    {
-        return Ok(Choice {
-            provider_id: pinned.provider_id.clone(),
-            provider: pinned.provider.clone(),
-            model: pinned.model.clone(),
-            estimate_micros: estimate,
-            reason: Reason::Pinned,
-        });
+    if let Some(choice) = pinned_choice(&open, limits.pin.as_ref()) {
+        return Ok(choice);
     }
     // A priced model always beats an unpriced one, and cost then decides. The local providers are
     // already `Some(0)`, so they win on the same rule rather than by a special case.
@@ -261,6 +248,25 @@ pub fn choose(candidates: &[Candidate], limits: &Limits, disabled: &[String]) ->
         model: chosen.model.clone(),
         estimate_micros: estimate,
         reason,
+    })
+}
+
+/// Returns the pinned choice when the pin names one of the open candidates.
+fn pinned_choice(
+    open: &[(&Candidate, Option<i64>)],
+    pin: Option<&crate::model_fit::Pin>,
+) -> Option<Choice> {
+    let pin = pin?;
+    let (pinned, estimate) = open
+        .iter()
+        .find(|(candidate, _)| candidate.provider == pin.provider && candidate.model == pin.model)
+        .copied()?;
+    Some(Choice {
+        provider_id: pinned.provider_id.clone(),
+        provider: pinned.provider.clone(),
+        model: pinned.model.clone(),
+        estimate_micros: estimate,
+        reason: Reason::Pinned,
     })
 }
 
