@@ -45,6 +45,10 @@ pub struct Subtask {
     pub parent_conversation: Option<String>,
     /// The subtask that asked for this one, when there is one.
     pub parent_subtask: Option<String>,
+    /// The machine whose agent ran the subtask's process, when it had one.
+    pub machine_id: Option<String>,
+    /// The job that carried the subtask's process, when it had one.
+    pub job_id: Option<String>,
     /// The model the parent conversation was using when it delegated, when one was recorded.
     pub parent_model: String,
     /// One of [`KINDS`].
@@ -101,6 +105,8 @@ fn row_to_subtask(row: &sqlx::any::AnyRow) -> Subtask {
         id: row.get("id"),
         parent_conversation: row.get("parent_conversation"),
         parent_subtask: row.get("parent_subtask"),
+        machine_id: row.get("machine_id"),
+        job_id: row.get("job_id"),
         parent_model: row.get("parent_model"),
         kind: row.get("kind"),
         provider: row.get("provider"),
@@ -211,6 +217,39 @@ pub async fn get(pool: &AnyPool, id: &str) -> Result<Subtask> {
         .await?
         .ok_or_else(|| AerieError::NotFound(format!("the subtask {id}")))?;
     Ok(row_to_subtask(&row))
+}
+
+/// Names the machine and job that carried a subtask's process.
+///
+/// A job-backed subtask is started before its job so the job can carry the subtask identifier.
+/// This is the link once the job exists: the tree can name where the work ran, and the lease can
+/// name the subtask that asked.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a blank machine or job, [`AerieError::NotFound`] when the
+/// subtask is not there, and [`AerieError::Storage`] when the write fails.
+pub async fn attach_job(pool: &AnyPool, id: &str, machine_id: &str, job_id: &str) -> Result<()> {
+    if machine_id.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a subtask process needs the machine that runs it".to_owned(),
+        ));
+    }
+    if job_id.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a subtask process needs the job that carries it".to_owned(),
+        ));
+    }
+    let changed = sqlx::query("UPDATE subtasks SET machine_id = $2, job_id = $3 WHERE id = $1")
+        .bind(id)
+        .bind(machine_id)
+        .bind(job_id)
+        .execute(pool)
+        .await?;
+    if changed.rows_affected() == 0 {
+        return Err(AerieError::NotFound(format!("the subtask {id}")));
+    }
+    Ok(())
 }
 
 /// Finishes one subtask with its answer.
@@ -354,6 +393,34 @@ mod tests {
         let mut ninth = new_input("work");
         ninth.parent_conversation = Some("nine");
         assert!(start(store.pool(), &ninth).await.is_err(), "max parallel 8");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_subtask_names_the_machine_and_job_that_carried_its_process() {
+        let store = store().await;
+        let task = start(store.pool(), &new_input("summarise this"))
+            .await
+            .unwrap();
+        assert!(task.machine_id.is_none());
+        assert!(task.job_id.is_none());
+        attach_job(store.pool(), &task.id, "machine-1", "job-1")
+            .await
+            .unwrap();
+        let held = get(store.pool(), &task.id).await.unwrap();
+        assert_eq!(held.machine_id.as_deref(), Some("machine-1"));
+        assert_eq!(held.job_id.as_deref(), Some("job-1"));
+        // The link is not a blank string, and an unknown subtask is not silently written.
+        assert!(
+            attach_job(store.pool(), &task.id, " ", "job-1")
+                .await
+                .is_err()
+        );
+        assert!(
+            attach_job(store.pool(), "nobody", "machine-1", "job-1")
+                .await
+                .is_err()
+        );
         store.close().await;
     }
 

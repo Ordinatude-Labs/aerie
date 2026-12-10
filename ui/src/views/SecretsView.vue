@@ -228,6 +228,16 @@ onMounted(load)
                 · waiting {{ request.waiting_secs }} s
               </p>
               <p
+                v-if="request.subtask"
+                class="text-body-2"
+                data-test="secrets-subtask"
+              >
+                Asked by subtask <code>{{ request.subtask }}</code>
+                <template v-if="request.subtask_kind">
+                  ({{ request.subtask_kind }})
+                </template>
+              </p>
+              <p
                 v-if="request.reference !== ''"
                 class="text-body-2"
               >

@@ -376,10 +376,19 @@ pub fn secrets(answer: &Value) -> Vec<PanelRow> {
         });
     }
     for request in &requests {
+        let subtask = match (request.get("subtask"), request.get("subtask_kind")) {
+            (Some(subtask), Some(kind)) if !subtask.is_null() => {
+                format!(" · subtask {} ({})", text(Some(subtask)), text(Some(kind)))
+            }
+            (Some(subtask), _) if !subtask.is_null() => {
+                format!(" · subtask {}", text(Some(subtask)))
+            }
+            _ => String::new(),
+        };
         rows.push(PanelRow {
             title: format!("Waiting: {}", text(request.get("purpose"))).into(),
             detail: format!(
-                "{} on {} for job {} · {}, {}",
+                "{} on {} for job {} · {}, {}{subtask}",
                 text(request.get("field")),
                 text(request.get("machine")),
                 text(request.get("job")),

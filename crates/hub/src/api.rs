@@ -3758,6 +3758,8 @@ async fn window_subtasks(pool: &sqlx::AnyPool, target: &str) -> Response {
                         "id": task.id,
                         "parent": task.parent_subtask,
                         "depth": task.depth,
+                        "machine": task.machine_id,
+                        "job": task.job_id,
                         "kind": task.kind,
                         "state": task.status,
                         "input_summary": summary_text(&task.input, 160),
@@ -7576,6 +7578,9 @@ struct SecretRequestBody {
     field: String,
     /// Why the job needs it. Shown to the owner.
     purpose: String,
+    /// The subtask whose process needs it, when the job carries one.
+    #[serde(default)]
+    subtask: Option<String>,
 }
 
 /// The scope a request gets when it names none.
@@ -7637,6 +7642,7 @@ async fn secret_request<A: Api>(
         &body.scope,
         &body.field,
         &body.purpose,
+        body.subtask.as_deref(),
     )
     .await
     {
@@ -7647,6 +7653,7 @@ async fn secret_request<A: Api>(
                 "state": lease.state.as_str(),
                 "machine": lease.machine_id,
                 "job": lease.job_id,
+                "subtask": lease.subtask_id,
                 "scope": lease.scope.as_str(),
                 "field": lease.field,
             }),
@@ -7688,6 +7695,7 @@ async fn secret_state<A: Api>(state: &A, id: &str, headers: &[&str], peer: Socke
             "state": lease.state.as_str(),
             "machine": lease.machine_id,
             "job": lease.job_id,
+            "subtask": lease.subtask_id,
             "reference": lease.reference,
             "scope": lease.scope.as_str(),
             "field": lease.field,

@@ -201,6 +201,8 @@ async fn act(
         secrets: Vec::new(),
         // A trigger's network comes from the machine's own configuration: it is not a bot's policy.
         network: String::new(),
+        subtask: None,
+        requested_by: None,
     };
     let outcome = crate::admin::call(data_dir, &request).await;
 

@@ -359,10 +359,21 @@ async fn secrets(pool: &AnyPool) -> Result<Answer> {
         aerie_store::secret_leases::in_state(pool, aerie_store::secret_leases::State::Pending)
             .await?
     {
+        // A subtask's lease names the subtask and its kind, so the card says which one asks
+        // instead of only which job. A lease without a subtask keeps the empty values.
+        let subtask_kind = match &lease.subtask_id {
+            Some(id) => aerie_store::subtasks::get(pool, id)
+                .await
+                .ok()
+                .map(|subtask| subtask.kind),
+            None => None,
+        };
         requests.push(json!({
             "lease": lease.id,
             "machine": lease.machine_id,
             "job": lease.job_id,
+            "subtask": lease.subtask_id,
+            "subtask_kind": subtask_kind,
             "reference": lease.reference,
             "scope": lease.scope.as_str(),
             "field": lease.field,
@@ -1282,11 +1293,26 @@ mod tests {
         )
         .await
         .unwrap();
+        let sub = aerie_store::subtasks::start(
+            store.pool(),
+            &aerie_store::subtasks::New {
+                kind: "summarize",
+                input: "summarise the build",
+                output_schema: None,
+                parent_conversation: Some("conv-1"),
+                parent_subtask: None,
+                parent_model: None,
+                budget_micros: 0,
+            },
+        )
+        .await
+        .unwrap();
         aerie_store::secret_leases::request(
             store.pool(),
             &aerie_store::secret_leases::NewLease {
                 machine_id: "m-1",
                 job_id: "job-1",
+                subtask_id: Some(&sub.id),
                 reference: "secret://vault/db#password",
                 scope: aerie_store::secret_leases::Scope::Fd,
                 field: "AERIE_SECRET_FD",
@@ -1308,6 +1334,8 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["scope"], "fd");
         assert_eq!(requests[0]["field"], "AERIE_SECRET_FD");
+        assert_eq!(requests[0]["subtask"], sub.id);
+        assert_eq!(requests[0]["subtask_kind"], "summarize");
         assert!(
             requests[0]["purpose"]
                 .as_str()

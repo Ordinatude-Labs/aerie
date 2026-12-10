@@ -16,13 +16,14 @@ use sqlx::AnyPool;
 /// The reference is checked against the provider allowlist and the enabled flag without
 /// resolving it: an owner should not be asked about a secret that this hub would refuse anyway,
 /// and a reference that names no provider is a mistake worth reporting before a person is
-/// interrupted.
+/// interrupted. A subtask identifier is checked against the job that carries it, so a lease can
+/// name the subtask only when the job does.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::PolicyDenied`] when no provider may serve the reference,
-/// [`AerieError::Invalid`] when the scope is not one this build has, and
-/// [`AerieError::Storage`] when the request cannot be recorded.
+/// Returns [`AerieError::PolicyDenied`] when no provider may serve the reference or the job does
+/// not carry the named subtask, [`AerieError::Invalid`] when the scope is not one this build has,
+/// and [`AerieError::Storage`] when the request cannot be recorded.
 pub async fn accept(
     pool: &AnyPool,
     machine_id: &str,
@@ -31,9 +32,29 @@ pub async fn accept(
     scope: &str,
     field: &str,
     purpose: &str,
+    subtask_id: Option<&str>,
 ) -> Result<Lease> {
     let scope = Scope::parse(scope)?;
     let reference = reference.trim();
+    // The job is the authority on which subtask it carries. An agent that names a different
+    // subtask, or omits the one its job carries, is refused before a person is asked. A job that
+    // does not exist is allowed only when the request names no subtask: the model-facing route
+    // creates a lease for a job identifier before the agent has seen it.
+    match aerie_store::jobs::subtask_of(pool, job_id).await {
+        Ok(carried) if carried.as_deref() == subtask_id => {}
+        Ok(_) => {
+            return Err(AerieError::PolicyDenied(format!(
+                "the job {job_id} does not carry the subtask the request names"
+            )));
+        }
+        Err(aerie_core::AerieError::NotFound(_)) if subtask_id.is_none() => {}
+        Err(error) => {
+            return Err(AerieError::PolicyDenied(format!(
+                "the secret request names a job this hub cannot link to a subtask: {}",
+                error.message()
+            )));
+        }
+    }
     // A job may already have a lease for this secret: a caller asked before the job reached
     // the machine, or a reconnect asked again. Reusing it keeps one prompt and one value.
     if let Some(held) =
@@ -49,6 +70,7 @@ pub async fn accept(
             &NewLease {
                 machine_id,
                 job_id,
+                subtask_id,
                 reference: "",
                 scope,
                 field,
@@ -77,6 +99,7 @@ pub async fn accept(
         &NewLease {
             machine_id,
             job_id,
+            subtask_id,
             reference,
             scope,
             field,
@@ -145,6 +168,7 @@ pub async fn allow(
         &serde_json::json!({
             "lease_id": id,
             "job_id": lease.job_id,
+            "subtask_id": lease.subtask_id,
             "reference": lease.reference,
             "scope": lease.scope.as_str(),
             "field": lease.field,
@@ -175,6 +199,7 @@ pub async fn refuse(pool: &AnyPool, id: &str, reason: &str, decided_by: &str) ->
         &serde_json::json!({
             "lease_id": id,
             "job_id": lease.job_id,
+            "subtask_id": lease.subtask_id,
             "reference": lease.reference,
             "reason": reason,
         }),
@@ -235,6 +260,7 @@ pub async fn used(pool: &AnyPool, machine_id: &str, lease_id: &str) -> Result<()
         &serde_json::json!({
             "lease_id": lease.id,
             "job_id": lease.job_id,
+            "subtask_id": lease.subtask_id,
             "reference": lease.reference,
             "scope": lease.scope.as_str(),
         }),
@@ -283,6 +309,7 @@ mod tests {
             "stdin",
             "DB_PASSWORD",
             "the migration needs the database password",
+            None,
         )
         .await
         .unwrap();
@@ -304,6 +331,7 @@ mod tests {
             "fd",
             "AERIE_SECRET_FD",
             "the job needs a token",
+            None,
         )
         .await
         .unwrap();
@@ -323,6 +351,7 @@ mod tests {
             "stdin",
             "DB_PASSWORD",
             "the migration needs it",
+            None,
         )
         .await
         .unwrap_err();
@@ -347,6 +376,7 @@ mod tests {
             "file",
             "DB_PASSWORD_FILE",
             "the migration needs the database password",
+            None,
         )
         .await
         .unwrap();
@@ -409,6 +439,203 @@ mod tests {
         drop(key);
     }
 
+    /// Records one job and, when `subtask` is named, the subtask it carries.
+    async fn job(pool: &AnyPool, machine: &str, id: &str, subtask: Option<&str>) {
+        aerie_store::jobs::create_job(
+            pool,
+            &aerie_store::jobs::NewJob {
+                machine_id: machine,
+                conversation_id: None,
+                argv: &["true".to_owned()],
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: Some("builder"),
+                container: Some(""),
+                secrets_json: "[]",
+            },
+            id,
+        )
+        .await
+        .unwrap();
+        if let Some(subtask) = subtask {
+            aerie_store::jobs::attach_subtask(pool, id, subtask, 1, 0)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subtask_job_lease_names_the_subtask_and_delivers_only_its_value() {
+        let (dir, store, owner) = store().await;
+        key_file(dir.path());
+        let sub = aerie_store::subtasks::start(
+            store.pool(),
+            &aerie_store::subtasks::New {
+                kind: "summarize",
+                input: "summarise the build",
+                output_schema: None,
+                parent_conversation: Some("conv-1"),
+                parent_subtask: None,
+                parent_model: None,
+                budget_micros: 0,
+            },
+        )
+        .await
+        .unwrap();
+        job(store.pool(), "m-1", "job-sub", Some(&sub.id)).await;
+        job(store.pool(), "m-1", "job-parent", None).await;
+
+        let lease = accept(
+            store.pool(),
+            "m-1",
+            "job-sub",
+            "",
+            "stdin",
+            "BUILD_TOKEN",
+            "the subtask reads the build",
+            Some(&sub.id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lease.subtask_id.as_deref(), Some(sub.id.as_str()));
+        assert_eq!(lease.job_id, "job-sub");
+
+        // The parent job cannot claim the subtask's lease, and the subtask cannot name another.
+        let error = accept(
+            store.pool(),
+            "m-1",
+            "job-parent",
+            "",
+            "stdin",
+            "BUILD_TOKEN",
+            "the parent reads the build",
+            Some(&sub.id),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, AerieError::PolicyDenied(_)), "{error}");
+        // A subtask job's request that omits the subtask is refused too: the card must name it.
+        let error = accept(
+            store.pool(),
+            "m-1",
+            "job-sub",
+            "",
+            "stdin",
+            "BUILD_TOKEN",
+            "the subtask reads the build",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, AerieError::PolicyDenied(_)), "{error}");
+
+        allow(
+            store.pool(),
+            dir.path(),
+            &lease.id,
+            Some("token-value"),
+            None,
+            &owner,
+            300,
+        )
+        .await
+        .unwrap();
+        let answers = answers(store.pool(), dir.path(), "m-1").await.unwrap();
+        assert_eq!(answers.len(), 1, "one lease was granted");
+        assert_eq!(answers[0].lease_id, lease.id);
+        assert_eq!(
+            aerie_store::secret_leases::get(store.pool(), &lease.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .job_id,
+            "job-sub"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_subtask_lease_reports_a_refusal_and_an_expiry() {
+        let (dir, store, owner) = store().await;
+        key_file(dir.path());
+        let refused = accept(
+            store.pool(),
+            "m-1",
+            "job-1",
+            "",
+            "stdin",
+            "BUILD_TOKEN",
+            "the subtask reads the build",
+            None,
+        )
+        .await
+        .unwrap();
+        refuse(store.pool(), &refused.id, "not this build", &owner)
+            .await
+            .unwrap();
+        assert_eq!(
+            secret_leases::get(store.pool(), &refused.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            State::Denied
+        );
+        assert!(
+            answers(store.pool(), dir.path(), "m-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let expired = accept(
+            store.pool(),
+            "m-1",
+            "job-2",
+            "",
+            "stdin",
+            "BUILD_TOKEN",
+            "the subtask reads the build",
+            None,
+        )
+        .await
+        .unwrap();
+        allow(
+            store.pool(),
+            dir.path(),
+            &expired.id,
+            Some("token-value"),
+            None,
+            &owner,
+            300,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE secret_leases SET expires_at = $2 WHERE id = $1")
+            .bind(&expired.id)
+            .bind(aerie_core::now_unix() - 1)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(
+            answers(store.pool(), dir.path(), "m-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            secret_leases::get(store.pool(), &expired.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            State::Expired
+        );
+        store.close().await;
+    }
+
     #[tokio::test]
     async fn a_refusal_is_recorded_and_never_delivered() {
         let (dir, store, owner) = store().await;
@@ -421,6 +648,7 @@ mod tests {
             "stdin",
             "DB_PASSWORD",
             "the migration needs it",
+            None,
         )
         .await
         .unwrap();

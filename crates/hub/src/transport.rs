@@ -1623,6 +1623,7 @@ where
         &request.scope,
         &request.field,
         &request.purpose,
+        request.subtask_id.as_deref(),
     )
     .await
     {
@@ -1979,6 +1980,16 @@ where
                 purpose: secret.purpose.clone(),
             })
             .collect(),
+        // The attribution a subtask job carries. The agent copies the identifier into its
+        // secret requests; the hub checks it against this row before a person is asked.
+        subtask: job
+            .subtask
+            .as_ref()
+            .map(|subtask| aerie_protocol::messages::SubtaskJob {
+                id: subtask.id.clone(),
+                depth: subtask.depth,
+                budget_micros: subtask.budget_micros,
+            }),
     }));
     let bytes = start.to_bytes()?;
     sink.send(Message::Text(

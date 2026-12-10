@@ -261,7 +261,11 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Delegate one small, text-only task to a cheaper model: summarise, \
                           classify, extract, draft, review briefly, check a format, synthesize \
                           supplied material, or translate. It has no tools, cannot write, cannot \
-                          start a job, and cannot delegate further, and it returns text."
+                          delegate further, and returns text. When the work needs a secret, give \
+                          `argv` and `secret`: the hub then runs one process in this bot's \
+                          container for the subtask, the owner answers the usual secret card, and \
+                          the process receives the value. The model sees the redacted output, \
+                          never the value."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -282,6 +286,32 @@ pub fn catalogue() -> Vec<ToolSpec> {
                     "output_schema": {
                         "type": "object",
                         "description": "The JSON Schema the answer must match, when the task promises structured output. Omit for free text."
+                    },
+                    "argv": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "One process for the subtask, in this bot's container, and never a shell string. It must be given with `secret`."
+                    },
+                    "secret": {
+                        "type": "object",
+                        "description": "The one secret the process needs. The owner answers it through the existing secret card; the value reaches the process, not the model.",
+                        "properties": {
+                            "reference": {
+                                "type": "string",
+                                "description": "A secret:// reference, or empty when only the purpose is known and the owner will type the value."
+                            },
+                            "scope": {
+                                "type": "string",
+                                "enum": ["fd", "stdin", "file"],
+                                "description": "How the value reaches the process. fd is the default."
+                            },
+                            "field": {
+                                "type": "string",
+                                "description": "The variable the process reads: the descriptor number for fd, or the path for file."
+                            }
+                        },
+                        "required": ["reference"],
+                        "additionalProperties": false
                     }
                 },
                 "required": ["kind", "input"],
@@ -959,6 +989,78 @@ pub async fn catalogue_with_plugins(pool: &AnyPool) -> Vec<ToolSpec> {
     let mut tools = catalogue();
     tools.extend(crate::plugin_tools::catalogue(pool).await);
     tools
+}
+
+/// One secret a subtask's process needs, as the tool arguments name it.
+struct SubtaskSecret {
+    reference: String,
+    scope: String,
+    field: String,
+}
+
+impl SubtaskSecret {
+    /// The declaration the admin channel parses, in the form `<reference>:<scope>:<field>`.
+    fn declaration(&self) -> String {
+        let reference = if self.reference.trim().is_empty() {
+            "-"
+        } else {
+            self.reference.trim()
+        };
+        format!("{reference}:{}:{}", self.scope, self.field)
+    }
+}
+
+/// Reads the optional `argv` of a job-backed subtask.
+fn subtask_argv(
+    arguments: &serde_json::Value,
+) -> std::result::Result<Option<Vec<String>>, Outcome> {
+    let Some(values) = arguments.get("argv").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(values) = values.as_array() else {
+        return Err(Outcome::refused("`argv` has to be an array of strings"));
+    };
+    let mut words = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(word) = value.as_str() else {
+            return Err(Outcome::refused(
+                "every argument in `argv` has to be a string",
+            ));
+        };
+        words.push(word.to_owned());
+    }
+    Ok(Some(words))
+}
+
+/// Reads the optional `secret` of a job-backed subtask, and checks the scope's variable.
+fn subtask_secret(
+    arguments: &serde_json::Value,
+) -> std::result::Result<Option<SubtaskSecret>, Outcome> {
+    let Some(secret) = arguments.get("secret").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let reference = secret["reference"].as_str().unwrap_or_default();
+    let scope = secret["scope"].as_str().unwrap_or("fd");
+    if !matches!(scope, "fd" | "stdin" | "file") {
+        return Err(Outcome::refused("the secret scope is fd, stdin, or file"));
+    }
+    let field = secret["field"].as_str().unwrap_or_default();
+    if matches!(scope, "fd" | "file") && field.trim().is_empty() {
+        return Err(Outcome::refused(format!(
+            "a {scope} secret names the variable the process reads: \
+             {{\"scope\":\"{scope}\",\"field\":\"{}\"}}",
+            if scope == "fd" {
+                "AERIE_SECRET_FD"
+            } else {
+                "DB_PASSWORD_FILE"
+            }
+        )));
+    }
+    Ok(Some(SubtaskSecret {
+        reference: reference.to_owned(),
+        scope: scope.to_owned(),
+        field: field.to_owned(),
+    }))
 }
 
 /// Runs tool calls on a machine, through the hub's admin channel.
@@ -2208,29 +2310,114 @@ impl Admin {
             return Outcome::refused("run_subtask needs `input`");
         };
         let budget_micros = arguments["budget_micros"].as_i64().unwrap_or(0);
-        let task = crate::subtask::run(
-            &gate.pool,
-            &self.data_dir,
-            &aerie_store::subtasks::New {
-                kind,
-                input,
-                // The turn names the conversation it belongs to, so the window can draw the tree
-                // under the transcript. Without one the row is still listable by the command line.
-                parent_conversation: self.conversation.as_deref(),
-                parent_subtask: None,
-                // The model the conversation is using, kept so a failed schema check can retry on
-                // it. Empty means no parent model was recorded and the subtask fails as before.
-                parent_model: Some(self.model.as_str()).filter(|model| !model.trim().is_empty()),
-                budget_micros,
-                output_schema: arguments
-                    .get("output_schema")
-                    .filter(|value| !value.is_null())
-                    .map(|value| value.to_string())
-                    .as_deref(),
-            },
-        )
-        .await;
-        match task {
+        let output_schema = arguments
+            .get("output_schema")
+            .filter(|value| !value.is_null())
+            .map(|value| value.to_string());
+        let argv = subtask_argv(arguments);
+        let secret = subtask_secret(arguments);
+        let (argv, secret) = match (argv, secret) {
+            (Ok(None), Ok(None)) => (None, None),
+            (Ok(Some(argv)), Ok(Some(secret))) if !argv.is_empty() => (Some(argv), Some(secret)),
+            (Ok(_), Ok(_)) => {
+                return Outcome::refused(
+                    "a subtask process needs both `argv` and `secret`; a secret needs a process, \
+                     and this turn has no other place to inject it",
+                );
+            }
+            (Err(refusal), _) | (_, Err(refusal)) => return refusal,
+        };
+        let new = aerie_store::subtasks::New {
+            kind,
+            input,
+            // The turn names the conversation it belongs to, so the window can draw the tree
+            // under the transcript. Without one the row is still listable by the command line.
+            parent_conversation: self.conversation.as_deref(),
+            parent_subtask: None,
+            // The model the conversation is using, kept so a failed schema check can retry on
+            // it. Empty means no parent model was recorded and the subtask fails as before.
+            parent_model: Some(self.model.as_str()).filter(|model| !model.trim().is_empty()),
+            budget_micros,
+            output_schema: output_schema.as_deref(),
+        };
+        // The process is the secret's only destination. Without one, keep the model-only subtask
+        // exactly as it was.
+        let (Some(argv), Some(secret)) = (argv, secret) else {
+            return match crate::subtask::run(&gate.pool, &self.data_dir, &new).await {
+                Ok(task) if task.status == "done" => Outcome {
+                    content: task.output,
+                    decision: Decision::Allowed,
+                    risk: String::new(),
+                },
+                Ok(task) => Outcome::refused(format!(
+                    "the subtask did not finish: {}",
+                    if task.error.is_empty() {
+                        task.status
+                    } else {
+                        task.error
+                    }
+                )),
+                Err(error) => Outcome::refused(error.message().to_owned()),
+            };
+        };
+        if self.machine.trim().is_empty() {
+            return Outcome::refused(
+                "a subtask process runs on this bot's machine, and this turn names none",
+            );
+        }
+        let task = match aerie_store::subtasks::start(&gate.pool, &new).await {
+            Ok(task) => task,
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        };
+        let declaration = secret.declaration();
+        let outcome = self
+            .run_words_secret(
+                self.container(),
+                argv,
+                vec![declaration],
+                crate::admin::SubtaskRef {
+                    id: task.id.clone(),
+                    depth: task.depth,
+                    budget_micros: task.budget_micros,
+                },
+                Some(gate.subject.clone()),
+            )
+            .await;
+        let (outcome, job_id, succeeded) = outcome;
+        let Some(job_id) = job_id else {
+            let reason = format!("the subtask's process did not start: {}", outcome.content);
+            let _ = aerie_store::subtasks::fail(&gate.pool, &task.id, &reason).await;
+            return Outcome::refused(reason);
+        };
+        if let Err(error) =
+            aerie_store::subtasks::attach_job(&gate.pool, &task.id, &self.machine, &job_id).await
+        {
+            let reason = format!(
+                "the subtask's process could not be linked: {}",
+                error.message()
+            );
+            let _ = aerie_store::subtasks::fail(&gate.pool, &task.id, &reason).await;
+            return Outcome::refused(reason);
+        }
+        if !succeeded {
+            let reason = format!("the subtask's process failed: {}", outcome.content);
+            let _ = aerie_store::subtasks::fail(&gate.pool, &task.id, &reason).await;
+            return Outcome::refused(reason);
+        }
+        // The process has run and the agent has already removed the value from its output. The
+        // model gets the redacted result, never the secret.
+        let context = format!("\n\nThe subtask's process produced:\n{}", outcome.content);
+        self.finish_model_subtask(gate, &task, &context).await
+    }
+
+    /// Calls the model for an already-started subtask and renders the answer.
+    async fn finish_model_subtask(
+        &self,
+        gate: &Gate,
+        task: &aerie_store::subtasks::Subtask,
+        context: &str,
+    ) -> Outcome {
+        match crate::subtask::run_started(&gate.pool, &self.data_dir, task, context).await {
             Ok(task) if task.status == "done" => Outcome {
                 content: task.output,
                 decision: Decision::Allowed,
@@ -3562,6 +3749,39 @@ impl Admin {
         words: Vec<String>,
         approval: Option<String>,
     ) -> Outcome {
+        self.run_words_with(container, words, approval, Vec::new(), None, None)
+            .await
+            .0
+    }
+
+    /// Dispatches one argv for a subtask, with its secret declaration and attribution, and waits.
+    ///
+    /// The job is the subtask's process. It declares the secret exactly as an ordinary job does;
+    /// the subtask identifier travels to the agent and back on the lease, so the card names the
+    /// subtask. The return value also carries the job identifier and whether it exited zero.
+    async fn run_words_secret(
+        &self,
+        container: Option<String>,
+        words: Vec<String>,
+        secrets: Vec<String>,
+        subtask: crate::admin::SubtaskRef,
+        requested_by: Option<String>,
+    ) -> (Outcome, Option<String>, bool) {
+        self.run_words_with(container, words, None, secrets, Some(subtask), requested_by)
+            .await
+    }
+
+    /// The one dispatch path for a tool's argv, with the optional secret and subtask fields.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_words_with(
+        &self,
+        container: Option<String>,
+        words: Vec<String>,
+        approval: Option<String>,
+        secrets: Vec<String>,
+        subtask: Option<crate::admin::SubtaskRef>,
+        requested_by: Option<String>,
+    ) -> (Outcome, Option<String>, bool) {
         let seconds = self.timeout.as_secs().max(1);
         let queued = self
             .ask(&crate::admin::Request::Run {
@@ -3570,12 +3790,14 @@ impl Admin {
                 cwd: self.workspace.display().to_string(),
                 timeout_secs: seconds,
                 approval,
-                secrets: Vec::new(),
+                secrets,
                 container,
                 network: self.network.clone(),
+                subtask,
+                requested_by,
             })
             .await;
-        self.wait_for_job(queued).await
+        self.wait_for_job_detail(queued).await
     }
 
     /// The container a call inside the boundary asks for: the bot's image, or empty for the machine's
@@ -3595,14 +3817,24 @@ impl Admin {
     /// The wait is bounded by the call's own timeout plus a margin for the machine to start it, so a
     /// command that ignores its limit cannot hold the turn forever. A job still running at the bound
     /// says so and names itself, because a person can go and look at it.
-    async fn wait_for_job(&self, queued: crate::admin::Response) -> Outcome {
+    /// Polls a job to its end and reports its answer, its identifier, and whether it exited zero.
+    async fn wait_for_job_detail(
+        &self,
+        queued: crate::admin::Response,
+    ) -> (Outcome, Option<String>, bool) {
         let job = match queued {
             crate::admin::Response::Accepted { job_id } => job_id,
-            crate::admin::Response::Rejected { message, .. } => return Outcome::refused(message),
+            crate::admin::Response::Rejected { message, .. } => {
+                return (Outcome::refused(message), None, false);
+            }
             other => {
-                return Outcome::refused(format!(
-                    "the machine answered something a run does not: {other:?}"
-                ));
+                return (
+                    Outcome::refused(format!(
+                        "the machine answered something a run does not: {other:?}"
+                    )),
+                    None,
+                    false,
+                );
             }
         };
         let deadline =
@@ -3620,23 +3852,36 @@ impl Admin {
                 reason,
             } = status
             else {
-                return Outcome::refused("the machine did not answer with a job state".to_owned());
+                return (
+                    Outcome::refused("the machine did not answer with a job state".to_owned()),
+                    Some(job),
+                    false,
+                );
             };
             if aerie_store::jobs::is_terminal(&status) {
-                return Outcome::ran(render_job(
-                    &status,
-                    exit_code,
-                    &stdout,
-                    &stderr,
-                    output_gap,
-                    reason.as_deref(),
-                ));
+                let succeeded = status == "exited" && exit_code == Some(0);
+                return (
+                    Outcome::ran(render_job(
+                        &status,
+                        exit_code,
+                        &stdout,
+                        &stderr,
+                        output_gap,
+                        reason.as_deref(),
+                    )),
+                    Some(job),
+                    succeeded,
+                );
             }
             if std::time::Instant::now() >= deadline {
-                return Outcome::ran(format!(
-                    "still {status} after {}s; the job was left running as {job}",
-                    self.timeout.as_secs()
-                ));
+                return (
+                    Outcome::ran(format!(
+                        "still {status} after {}s; the job was left running as {job}",
+                        self.timeout.as_secs()
+                    )),
+                    Some(job),
+                    false,
+                );
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
@@ -6816,6 +7061,66 @@ mod tests {
             "{}",
             without_store.content
         );
+    }
+
+    #[tokio::test]
+    async fn a_subtask_process_carries_its_subtask_and_secret_to_the_job() {
+        // The model asks for a process and one secret. The job must carry the subtask identifier,
+        // the bot's identity, and the declaration; the row must name the job it ran in.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = serve_fake_admin(dir.path(), std::sync::Arc::clone(&seen));
+        let mut agent = admin(dir.path());
+        agent.delegation = true;
+        agent.gate = Some(Gate {
+            subject: "builder".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(2),
+        });
+        let call = ToolCall {
+            id: "s1".to_owned(),
+            name: "run_subtask".to_owned(),
+            arguments: serde_json::json!({
+                "kind": "summarize",
+                "input": "summarise the build",
+                "argv": ["sh", "-c", "echo hi"],
+                "secret": {"reference": "", "scope": "stdin"}
+            })
+            .to_string(),
+        };
+        let outcome = Executor::run(&agent, &call).await;
+        listener.abort();
+
+        let requests = seen.lock().unwrap();
+        let run = requests
+            .iter()
+            .find(|line| line.contains("\"request\":\"run\""))
+            .expect("one run was asked for");
+        let run: serde_json::Value = serde_json::from_str(run).unwrap();
+        assert_eq!(run["requested_by"], "builder");
+        assert_eq!(run["subtask"]["depth"], 0);
+        assert!(run["subtask"]["id"].as_str().is_some());
+        assert_eq!(run["secrets"][0], "-:stdin:");
+        let id = run["subtask"]["id"].as_str().unwrap().to_owned();
+
+        // The row names the machine and the job, and the model half ran (and failed without a
+        // provider), which is the settled state the caller reads.
+        let held = aerie_store::subtasks::get(store.pool(), &id)
+            .await
+            .expect("the row exists");
+        assert_eq!(held.machine_id.as_deref(), Some("this-one"));
+        assert_eq!(held.job_id.as_deref(), Some("job-1"));
+        assert_eq!(held.status, "failed");
+        assert!(
+            outcome.decision == Decision::Refused,
+            "the model had no provider: {}",
+            outcome.content
+        );
+        store.close().await;
     }
 
     #[test]

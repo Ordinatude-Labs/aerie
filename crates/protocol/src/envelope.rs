@@ -130,7 +130,7 @@ mod tests {
         // wire is meant to fail here, and a test that read the constant would agree with whatever
         // the constant said.
         assert!(
-            text.starts_with(r#"{"protocol":{"major":2,"minor":5},"request_id":""#),
+            text.starts_with(r#"{"protocol":{"major":2,"minor":6},"request_id":""#),
             "{text}"
         );
         assert!(text.contains(r#""message":{"type":"heartbeat","data":"#));

@@ -39,6 +39,21 @@ pub const SOCKET_FILE: &str = "admin.sock";
 /// the JSON around it.
 const MAX_REQUEST: usize = 4 * 1024 * 1024;
 
+/// The subtask a job carries, as the admin request names it.
+///
+/// The job is the subtask's process. The identifier is the attribution the agent copies into a
+/// secret request, and the depth and budget are the subtask's own caps.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubtaskRef {
+    /// The subtask identifier.
+    pub id: String,
+    /// The subtask's depth, zero for work a person asked for.
+    pub depth: i64,
+    /// The subtask's model budget in millionths of a dollar, zero for no ceiling.
+    pub budget_micros: i64,
+}
+
 /// One request from the command line.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
@@ -73,6 +88,15 @@ pub enum Request {
         /// caller before this field meant.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         network: String,
+        /// The subtask this job is the process of, when it is one.
+        ///
+        /// The job carries the identifier to the agent's secret request and to the lease, so the
+        /// card can say which subtask asks. Depth and budget are the subtask's caps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtask: Option<SubtaskRef>,
+        /// Who asked for the job, when a bot did. A subtask runs under the parent bot's identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_by: Option<String>,
     },
     /// Ask a job to stop.
     Cancel {
@@ -740,8 +764,16 @@ fn split_declaration(entry: &str) -> Result<(&str, &str, &str)> {
 ///
 /// Returns [`AerieError::Invalid`] for a scope this build cannot inject, an `fd` or `file`
 /// declaration without a variable, or a reference that is not a `secret://` reference.
-fn declared_secrets(entries: &[String]) -> Result<Vec<aerie_store::jobs::JobSecret>> {
+fn declared_secrets(
+    entries: &[String],
+    subtask: Option<&SubtaskRef>,
+    argv: &[String],
+) -> Result<Vec<aerie_store::jobs::JobSecret>> {
     let mut declared = Vec::with_capacity(entries.len());
+    // The card names the process the value reaches, because an owner who cannot see what runs
+    // with the secret cannot judge the request. The line is capped; the audit and the job row
+    // keep the real argv.
+    let command: String = argv.join(" ").chars().take(200).collect();
     for entry in entries {
         let (reference, scope, field) = split_declaration(entry)?;
         let reference = if reference == "-" { "" } else { reference };
@@ -774,10 +806,18 @@ fn declared_secrets(entries: &[String]) -> Result<Vec<aerie_store::jobs::JobSecr
             reference: reference.to_owned(),
             scope: scope.to_owned(),
             field: field.to_owned(),
-            purpose: format!(
-                "the job {} needs this secret; the owner decides",
-                entries.len()
-            ),
+            // The card names the subtask when the job carries one; an ordinary job keeps the
+            // sentence it always had.
+            purpose: match subtask {
+                Some(subtask) => format!(
+                    "subtask {} needs this secret for `{command}`; the owner decides",
+                    subtask.id
+                ),
+                None => format!(
+                    "the job {} needs this secret; the owner decides",
+                    entries.len()
+                ),
+            },
         });
     }
     Ok(declared)
@@ -1171,6 +1211,8 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             secrets,
             container,
             network,
+            subtask,
+            requested_by,
         } => settle(
             queue(
                 context,
@@ -1182,6 +1224,8 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
                 &secrets,
                 container.as_deref(),
                 &network,
+                subtask.as_ref(),
+                requested_by.as_deref(),
             )
             .await
             .map(|job_id| Response::Accepted { job_id }),
@@ -1799,6 +1843,8 @@ async fn queue(
     secrets: &[String],
     container: Option<&str>,
     network: &str,
+    subtask: Option<&SubtaskRef>,
+    requested_by: Option<&str>,
 ) -> Result<String> {
     if argv.is_empty() {
         return Err(AerieError::Invalid("the command is empty".to_owned()));
@@ -1869,7 +1915,7 @@ async fn queue(
     let job_id = aerie_core::JobId::new().to_string();
     // The declaration is parsed here, so a job that names a scope the agent cannot inject is
     // refused before the machine is woken for it.
-    let declared = declared_secrets(secrets)?;
+    let declared = declared_secrets(secrets, subtask, argv)?;
     let secrets_json = serde_json::to_string(&declared)
         .map_err(|e| AerieError::Internal(format!("render the job's secrets: {e}")))?;
     let network_policy = network_policy(network)?;
@@ -1886,11 +1932,11 @@ async fn queue(
         // checked against three (migration 0004) and SQLite cannot widen a CHECK constraint, and the
         // word would only ever mean "a container with an interface" anyway.
         network_policy,
-        requested_by: None,
+        requested_by,
         container,
         secrets_json: &secrets_json,
     };
-    record_job(pool, &job_id, &new_job, &approval_id).await?;
+    record_job(pool, &job_id, &new_job, &approval_id, subtask).await?;
     // The container's one wide choice, beside the policy rather than inside it: a container has no
     // interface or the runtime's own, and "hub only" and "these hosts" are rules it cannot be given.
     if matches!(network.trim(), "egress" | "on") {
@@ -2005,16 +2051,38 @@ async fn record_job(
     job_id: &str,
     new_job: &aerie_store::jobs::NewJob<'_>,
     approval_id: &Option<String>,
+    subtask: Option<&SubtaskRef>,
 ) -> Result<()> {
-    match approval_id {
-        Some(id) => {
+    match (approval_id, subtask) {
+        (Some(id), None) => {
             if !aerie_store::approvals::consume_and_queue(pool, id, new_job, job_id).await? {
                 return Err(AerieError::PolicyDenied(
                     "the approval was already used or has expired".to_owned(),
                 ));
             }
         }
-        None => aerie_store::jobs::create_job(pool, new_job, job_id).await?,
+        (Some(_), Some(_)) => {
+            // The approval path writes the job itself, and this build has no one statement that
+            // also writes the subtask link. Refusing is the safe direction: the job is not
+            // queued without the attribution its secret request needs.
+            return Err(AerieError::PolicyDenied(
+                "a subtask process cannot use a per-action approval in this build".to_owned(),
+            ));
+        }
+        (None, Some(subtask)) => {
+            aerie_store::jobs::create_job_with_subtask(
+                pool,
+                new_job,
+                job_id,
+                &aerie_store::jobs::SubtaskLink {
+                    id: subtask.id.clone(),
+                    depth: subtask.depth,
+                    budget_micros: subtask.budget_micros,
+                },
+            )
+            .await?;
+        }
+        (None, None) => aerie_store::jobs::create_job(pool, new_job, job_id).await?,
     }
     Ok(())
 }
@@ -2319,17 +2387,23 @@ mod tests {
             secrets: vec!["secret://vault/db#password:fd:AERIE_SECRET_FD".to_owned()],
             container: None,
             network: String::new(),
+            subtask: None,
+            requested_by: None,
         });
     }
 
     #[test]
     fn a_secret_declaration_is_parsed_before_the_machine_is_woken() {
         // The three scopes, and the default: a declaration without a scope is standard input.
-        let parsed = declared_secrets(&[
-            "secret://vault/db#password".to_owned(),
-            "secret://vault/db#token:fd:AERIE_SECRET_FD".to_owned(),
-            "-:file:DB_PASSWORD_FILE".to_owned(),
-        ])
+        let parsed = declared_secrets(
+            &[
+                "secret://vault/db#password".to_owned(),
+                "secret://vault/db#token:fd:AERIE_SECRET_FD".to_owned(),
+                "-:file:DB_PASSWORD_FILE".to_owned(),
+            ],
+            None,
+            &[],
+        )
         .unwrap();
         assert_eq!(parsed[0].scope, "stdin");
         assert_eq!(parsed[0].reference, "secret://vault/db#password");
@@ -2337,6 +2411,26 @@ mod tests {
         assert_eq!(parsed[1].field, "AERIE_SECRET_FD");
         assert_eq!(parsed[2].reference, "", "a dash names no provider");
         assert_eq!(parsed[2].scope, "file");
+        // A subtask's declaration names the subtask in the sentence the owner reads.
+        let for_subtask = declared_secrets(
+            &["secret://vault/db#password".to_owned()],
+            Some(&SubtaskRef {
+                id: "sub-1".to_owned(),
+                depth: 1,
+                budget_micros: 0,
+            }),
+            &[
+                "psql".to_owned(),
+                "--file".to_owned(),
+                "report.sql".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            for_subtask[0].purpose.contains("sub-1"),
+            "{}",
+            for_subtask[0].purpose
+        );
 
         // A descriptor or file secret without a variable cannot be read by any child, and a
         // scope this build has no injector for is refused here rather than on the machine.
@@ -2347,7 +2441,7 @@ mod tests {
             "not-a-reference:stdin",
         ] {
             assert!(
-                declared_secrets(&[bad.to_owned()]).is_err(),
+                declared_secrets(&[bad.to_owned()], None, &[]).is_err(),
                 "{bad} must be refused"
             );
         }
@@ -2408,6 +2502,8 @@ mod tests {
             secrets: Vec::new(),
             container: None,
             network: String::new(),
+            subtask: None,
+            requested_by: None,
         });
         request_round_trips(Request::Run {
             machine: "m-1".to_owned(),
@@ -2418,6 +2514,12 @@ mod tests {
             container: None,
             secrets: Vec::new(),
             network: String::new(),
+            subtask: Some(SubtaskRef {
+                id: "sub-1".to_owned(),
+                depth: 1,
+                budget_micros: 500,
+            }),
+            requested_by: Some("builder".to_owned()),
         });
     }
 
@@ -2432,6 +2534,8 @@ mod tests {
             container: None,
             secrets: Vec::new(),
             network: String::new(),
+            subtask: None,
+            requested_by: None,
         })
         .unwrap();
         assert!(!text.contains("approval"));
@@ -2779,6 +2883,8 @@ mod tests {
                 &[],
                 None,
                 "none",
+                None,
+                None,
             )
             .await
             .unwrap_err();
@@ -2803,6 +2909,8 @@ mod tests {
                 &[],
                 None,
                 "none",
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -2824,6 +2932,8 @@ mod tests {
                 &[],
                 None,
                 "none",
+                None,
+                None,
             )
             .await
             .unwrap_err();
@@ -2853,6 +2963,8 @@ mod tests {
                 &[],
                 None,
                 "none",
+                None,
+                None,
             )
             .await
             .unwrap_err();
@@ -2882,6 +2994,8 @@ mod tests {
                 &[],
                 None,
                 "none",
+                None,
+                None,
             )
             .await
             .unwrap_err();
@@ -3080,6 +3194,8 @@ mod tests {
                 &[],
                 None,
                 "none",
+                None,
+                None,
             )
             .await
             .unwrap_err();
@@ -3112,6 +3228,8 @@ mod tests {
                 &[],
                 None,
                 "none",
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -3141,6 +3259,8 @@ mod tests {
                 &[],
                 None,
                 "none",
+                None,
+                None,
             )
             .await
             .unwrap_err();
@@ -3256,6 +3376,8 @@ mod tests {
                 &[],
                 None,
                 "none",
+                None,
+                None,
             )
             .await
             .unwrap_err();

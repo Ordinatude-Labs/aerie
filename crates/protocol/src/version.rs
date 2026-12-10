@@ -36,11 +36,16 @@ use serde::{Deserialize, Serialize};
 /// with its hash and the approval that replaced it, so an owner can choose one to roll back to.
 /// The copies stay on the machine. The field is additive and optional.
 ///
+/// Version 2.6 adds the optional subtask to `JobStart` and the optional subtask identifier to
+/// `SecretRequest`: a subtask that needs a secret runs as a job, and the lease names the subtask
+/// that asked. Both fields are additive and optional; an agent that predates them sends no
+/// subtask, which is an ordinary job.
+///
 /// An additive bump is not free in the other direction. [`Version::is_compatible_with`]
 /// refuses a peer whose minor is newer, because that peer may send a field this
 /// side rejects, so a 2.0 agent refuses a 2.1 hub at the hello. The order of a
 /// rolling upgrade is therefore the agents first, and then the hub.
-pub const PROTOCOL_VERSION: Version = Version::new(2, 5);
+pub const PROTOCOL_VERSION: Version = Version::new(2, 6);
 
 /// A protocol version.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -81,7 +86,7 @@ mod tests {
 
     #[test]
     fn the_build_speaks_the_version_it_documents() {
-        assert_eq!(PROTOCOL_VERSION, Version::new(2, 5));
+        assert_eq!(PROTOCOL_VERSION, Version::new(2, 6));
     }
 
     #[test]

@@ -342,6 +342,13 @@ pub struct JobStart {
     /// expected, so a value that nobody declared is not something the agent will inject.
     #[serde(default)]
     pub secrets: Vec<JobSecret>,
+    /// The subtask this job is the process of, when it is one.
+    ///
+    /// The identifier travels to the secret request, so the lease and the card name the subtask
+    /// that asked. Depth and budget are the subtask's own caps: the store enforces them when it
+    /// starts the subtask, and the agent refuses an impossible value rather than running it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtask: Option<SubtaskJob>,
     /// Run the job in a container, when the hub asked for one.
     ///
     /// The agent decides whether it can: it owns the runtime and the image
@@ -1040,6 +1047,22 @@ pub struct CertIssued {
     pub not_after: i64,
 }
 
+/// One subtask a job carries, as the wire names it.
+///
+/// A subtask that needs a secret runs as a job. The identifier is the attribution on the job, and
+/// the agent copies it into every secret request for that job; the depth and budget are the
+/// subtask's caps, carried so the agent can refuse a value the store should never have written.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubtaskJob {
+    /// The subtask identifier.
+    pub id: String,
+    /// The subtask's depth, zero for work a person asked for.
+    pub depth: i64,
+    /// The subtask's model budget in millionths of a dollar, zero for no ceiling.
+    pub budget_micros: i64,
+}
+
 /// One secret that a job declared it needs.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1067,6 +1090,12 @@ pub struct SecretRequest {
     pub reply_to: RequestId,
     /// The job that needs the value.
     pub job_id: JobId,
+    /// The subtask whose process needs the value, when the job carries one.
+    ///
+    /// The hub checks it against the job before a person is asked, so a lease names the subtask
+    /// only when the job does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtask_id: Option<String>,
     /// The `secret://` reference, or an empty string when the job names only a purpose.
     pub reference: String,
     /// How the value is handed to the child: `stdin` or `file`.
@@ -1241,6 +1270,7 @@ mod tests {
             grant: Some(signed),
             container: None,
             secrets: Vec::new(),
+            subtask: None,
         }));
         round_trip(Payload::JobOutput(JobOutput {
             job_id,
@@ -1466,6 +1496,7 @@ mod tests {
         round_trip(Payload::SecretRequest(SecretRequest {
             reply_to,
             job_id: JobId::new(),
+            subtask_id: Some("sub-1".to_owned()),
             reference: "secret://vault/db#password".to_owned(),
             scope: "stdin".to_owned(),
             field: "DB_PASSWORD".to_owned(),
@@ -1498,6 +1529,11 @@ mod tests {
                 field: String::new(),
                 purpose: "the migration needs it".to_owned(),
             }],
+            subtask: Some(SubtaskJob {
+                id: "sub-1".to_owned(),
+                depth: 1,
+                budget_micros: 500,
+            }),
         };
         round_trip(Payload::JobStart(start));
         let reply_to = RequestId::new();
