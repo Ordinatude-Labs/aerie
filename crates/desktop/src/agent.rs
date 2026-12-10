@@ -239,13 +239,10 @@ fn supervise(
     stop: &AtomicBool,
     state: &Arc<std::sync::Mutex<State>>,
 ) {
-    let say = |next: State| {
-        *state.lock().expect("the agent state") = next;
-    };
     let binary = match binary() {
         Ok(binary) => binary,
         Err(error) => {
-            say(State::Stopped(error.message().to_owned()));
+            set_state(state, State::Stopped(error.message().to_owned()));
             return;
         }
     };
@@ -253,30 +250,20 @@ fn supervise(
     let config = match write_config(data_dir, &url) {
         Ok(config) => config,
         Err(error) => {
-            say(State::Stopped(error.message().to_owned()));
+            set_state(state, State::Stopped(error.message().to_owned()));
             return;
         }
     };
     let mut delay = RESTART_SECS;
     while !stop.load(Ordering::SeqCst) {
         if !enrolled(data_dir) {
-            say(State::Enrolling);
-            if let Err(error) = enrol(&binary, &config, data_dir, &url) {
-                // A refused enrolment is not retried slowly: the token is single-use and the reason
-                // it failed is what a person needs to read. The state is set before the backoff, so
-                // the footer says "restarting" for the whole wait rather than claiming a session
-                // that is not there.
-                say(State::Restarting {
-                    reason: error.message().to_owned(),
-                });
-                if stopped(stop, delay) {
-                    return;
-                }
-                delay = (delay * 2).min(RESTART_MAX_SECS);
-                continue;
+            match enrol_once(&binary, &config, data_dir, &url, stop, state, &mut delay) {
+                Enrolment::Ready => {}
+                Enrolment::Retry => continue,
+                Enrolment::Stop => return,
             }
         }
-        say(State::Connected);
+        set_state(state, State::Connected);
         let reason = match connect(&binary, &config, data_dir, stop) {
             Ok(()) => {
                 delay = RESTART_SECS;
@@ -285,12 +272,57 @@ fn supervise(
             Err(error) => error.message().to_owned(),
         };
         // A quit is checked inside the backoff, so the window closes without waiting out a delay.
-        say(State::Restarting { reason });
+        set_state(state, State::Restarting { reason });
         if stopped(stop, delay) {
             return;
         }
         delay = (delay * 2).min(RESTART_MAX_SECS);
     }
+}
+
+/// What one enrolment attempt means for the supervisor's loop.
+enum Enrolment {
+    /// The machine is enrolled, so a session can be started.
+    Ready,
+    /// The attempt failed, the backoff has passed, and the loop goes round again.
+    Retry,
+    /// A quit arrived while waiting out the backoff, so the loop is done.
+    Stop,
+}
+
+/// Records what the supervisor is doing, for the footer to read.
+fn set_state(state: &Arc<std::sync::Mutex<State>>, next: State) {
+    *state.lock().expect("the agent state") = next;
+}
+
+/// Enrols the machine once, then waits out the backoff after a refusal.
+fn enrol_once(
+    binary: &Path,
+    config: &Path,
+    data_dir: &Path,
+    url: &str,
+    stop: &AtomicBool,
+    state: &Arc<std::sync::Mutex<State>>,
+    delay: &mut u64,
+) -> Enrolment {
+    set_state(state, State::Enrolling);
+    let Err(error) = enrol(binary, config, data_dir, url) else {
+        return Enrolment::Ready;
+    };
+    // A refused enrolment is not retried slowly: the token is single-use and the reason it failed
+    // is what a person needs to read. The state is set before the backoff, so the footer says
+    // "restarting" for the whole wait rather than claiming a session that is not there.
+    set_state(
+        state,
+        State::Restarting {
+            reason: error.message().to_owned(),
+        },
+    );
+    if stopped(stop, *delay) {
+        return Enrolment::Stop;
+    }
+    *delay = (*delay * 2).min(RESTART_MAX_SECS);
+    Enrolment::Retry
 }
 
 /// True once the agent has written its identity.
