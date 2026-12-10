@@ -11,7 +11,8 @@ This page records what the Sonar analysis looks at, how coverage is supplied, an
 `docs/architecture/assets/**`. They are drawings, not product code, and their contrast and
 ARIA findings are review notes for a designer.
 
-No source directory and no rule is excluded from analysis. A finding is fixed or suppressed at
+The daily filing also closes a labelled issue whose finding the scan no longer reports; an issue
+without a Sonar marker is never closed. No source directory and no rule is excluded from analysis. A finding is fixed or suppressed at
 the declaration it belongs to, with the reason written beside it. (`sonar.coverage.exclusions`
 takes the operator scripts out of the coverage condition only; see Coverage.)
 
