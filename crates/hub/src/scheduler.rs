@@ -1459,6 +1459,7 @@ mod tests {
                 prompt: "Summarise yesterday",
                 scope: "",
                 write_scope: "",
+                reasoning_effort: "",
                 budget_micros: 1_000_000,
                 spec: Spec::Every { interval_secs: 60 },
                 window: Window::default(),
@@ -1523,6 +1524,7 @@ mod tests {
                 prompt: "Summarise yesterday",
                 scope: "",
                 write_scope: "",
+                reasoning_effort: "",
                 budget_micros: 1_000_000,
                 spec: Spec::Every {
                     interval_secs: 3600,

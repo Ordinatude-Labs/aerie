@@ -2626,6 +2626,11 @@ pub struct RoutineAdd {
     /// that needs a card raises one.
     #[arg(long = "write", default_value = "")]
     write_scope: String,
+    /// The reasoning effort each model call asks for: `none`, `minimal`, `low`, `medium`, `high`,
+    /// or `xhigh`. The provider clamps a level it does not support. Empty sends nothing, so the
+    /// provider uses its default.
+    #[arg(long, default_value = "")]
+    reasoning_effort: String,
     /// The most one run may spend, in millionths of a dollar. One dollar is 1,000,000.
     #[arg(long)]
     budget_micros: i64,
@@ -13768,6 +13773,7 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                 prompt,
                 scope,
                 write_scope,
+                reasoning_effort,
                 budget_micros,
                 every,
                 cron,
@@ -13790,6 +13796,7 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                     prompt: &prompt,
                     scope: &scope,
                     write_scope: &write_scope,
+                    reasoning_effort: &reasoning_effort,
                     budget_micros,
                     spec: spec.clone(),
                     window: window.clone(),
@@ -13811,6 +13818,7 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                     "window": window_display(&window),
                     "missed_run": missed_run,
                     "budget_micros": routine.budget_micros,
+                    "reasoning_effort": routine.reasoning_effort,
                     "read_only": routine.write_scope.trim().is_empty(),
                     "next_run_at": next_run_at,
                 }),
@@ -13830,6 +13838,7 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                             "bot": routine.bot,
                             "scope": routine.scope,
                             "write_scope": routine.write_scope,
+                            "reasoning_effort": routine.reasoning_effort,
                             "read_only": routine.write_scope.trim().is_empty(),
                             "budget_micros": routine.budget_micros,
                             "failures": routine.failures,

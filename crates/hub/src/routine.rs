@@ -340,6 +340,14 @@ async fn turn(
     let key_id = routed.key_id.clone();
     let mut config = routed.config;
     config.tools = tools.clone();
+    // The per-job setting Hermes exposes. The value is opaque and the provider clamps a level it
+    // does not support; empty leaves it unset, so the request sends no key and the provider uses
+    // its default. Every call in this run's tool loop reads this one configuration.
+    config.reasoning_effort = if routine.reasoning_effort.trim().is_empty() {
+        None
+    } else {
+        Some(routine.reasoning_effort.trim().to_owned())
+    };
     let metered = Metered {
         pool,
         provider_id: &provider_id,
@@ -660,6 +668,7 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
                         prompt: request.prompt.trim(),
                         scope: request.scope.trim(),
                         write_scope: request.write_scope.trim(),
+                        reasoning_effort: request.reasoning_effort.trim(),
                         budget_micros: request.budget_micros,
                         spec,
                         window,
@@ -704,6 +713,7 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
                 "prompt": routine.prompt,
                 "scope": routine.scope,
                 "write_scope": routine.write_scope,
+                "reasoning_effort": routine.reasoning_effort,
                 "read_only": routine.write_scope.trim().is_empty(),
                 "budget_micros": routine.budget_micros,
                 "failures": routine.failures,
@@ -764,6 +774,9 @@ struct Request {
     /// The write an `add` declares, or empty for read-only.
     #[serde(default)]
     write_scope: String,
+    /// The reasoning effort an `add` asks for, or empty for the provider's default.
+    #[serde(default)]
+    reasoning_effort: String,
     /// The most one run of an `add` may spend, in micro-units.
     #[serde(default)]
     budget_micros: i64,
@@ -899,6 +912,16 @@ mod tests {
         name: &str,
         write: &str,
     ) -> aerie_store::routines::Routine {
+        named_routine_with(store, name, write, "").await
+    }
+
+    /// Adds one routine with the reasoning effort the test asks for.
+    async fn named_routine_with(
+        store: &Store,
+        name: &str,
+        write: &str,
+        reasoning_effort: &str,
+    ) -> aerie_store::routines::Routine {
         let owner = aerie_store::bootstrap::current_owner(store.pool())
             .await
             .unwrap()
@@ -913,6 +936,7 @@ mod tests {
                 prompt: "Summarise yesterday's commits",
                 scope: "the release branch",
                 write_scope: write,
+                reasoning_effort,
                 budget_micros: 2_000_000,
                 spec: aerie_store::schedules::Spec::Cron {
                     text: "0 9 * * *".to_owned(),
@@ -1238,6 +1262,76 @@ mod tests {
         })
     }
 
+    /// A loopback provider that answers each request with final words and keeps the request body.
+    ///
+    /// It lets a test read the body the run actually sent, without a tool call, so the run ends
+    /// `done`.
+    fn serve_fake_chat_final(
+        listener: tokio::net::TcpListener,
+        bodies: Arc<Mutex<Vec<String>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::AsyncWriteExt as _;
+        let final_words = serde_json::json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "finished" }
+            }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 3 }
+        })
+        .to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let request = read_http_request(&mut stream).await;
+                let body = request
+                    .split_once("\r\n\r\n")
+                    .map(|(_, body)| body.to_owned())
+                    .unwrap_or_default();
+                bodies.lock().unwrap().push(body);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{final_words}",
+                    final_words.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_routine_run_passes_its_reasoning_effort_to_every_provider_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let provider = serve_fake_chat_final(listener, Arc::clone(&bodies));
+        let (context, store, _session) = connected_context(address).await;
+        let routine = named_routine_with(&store, "reasoner", "", "high").await;
+        let schedule = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+
+        let id = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fire(&context, &schedule, &routine),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let run = aerie_store::routines::run(store.pool(), &id).await.unwrap();
+        assert_eq!(run.state, "done", "{}", run.error);
+        let bodies = bodies.lock().unwrap().clone();
+        assert!(!bodies.is_empty(), "the run made no provider call");
+        for body in bodies {
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["reasoning_effort"], "high", "{body}");
+        }
+        provider.abort();
+        store.close().await;
+    }
+
     /// Refuses the next `run_host` card the gate raises.
     async fn refuse_one_run_host_card(pool: &sqlx::AnyPool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1512,6 +1606,7 @@ mod tests {
             prompt: "Do the thing".to_owned(),
             scope: "the release branch".to_owned(),
             write_scope: String::new(),
+            reasoning_effort: String::new(),
             budget_micros: 1,
             schedule_id: "schedule".to_owned(),
             failures: 0,
