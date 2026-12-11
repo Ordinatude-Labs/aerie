@@ -441,6 +441,14 @@ pub fn catalogue() -> Vec<ToolSpec> {
                         "type": "string",
                         "description": "The write the routine declares, or empty for a read-only routine."
                     },
+                    "reasoning_effort": {
+                        "type": "string",
+                        "description": "The reasoning effort each model call of the run asks for, such as low or high, or empty for the provider's default."
+                    },
+                    "deliver": {
+                        "type": "string",
+                        "description": "The notification channel a done run delivers its result to, or empty for the inbox only."
+                    },
                     "budget_micros": {
                         "type": "integer",
                         "description": "The most one run may spend, in millionths of a dollar. It must be positive."
@@ -1590,6 +1598,14 @@ impl Admin {
             .as_str()
             .map(str::trim)
             .unwrap_or_default();
+        let reasoning_effort = arguments["reasoning_effort"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default();
+        let deliver = arguments["deliver"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default();
         let budget_micros = arguments["budget_micros"].as_i64().unwrap_or(0);
         let requested_bot = arguments["bot"]
             .as_str()
@@ -1629,6 +1645,8 @@ impl Admin {
             prompt,
             scope,
             write_scope,
+            reasoning_effort,
+            deliver,
             budget_micros,
             spec: spec.clone(),
             window: window.clone(),
@@ -1647,6 +1665,8 @@ impl Admin {
             "prompt": prompt,
             "scope": scope,
             "write_scope": write_scope,
+            "reasoning_effort": reasoning_effort,
+            "deliver": deliver,
             "budget_micros": budget_micros,
             "timing": match &spec {
                 aerie_store::schedules::Spec::Every { interval_secs } => {
@@ -6717,6 +6737,8 @@ mod tests {
                 prompt: "Summarise",
                 scope: "the branch",
                 write_scope: "",
+                reasoning_effort: "",
+                deliver: "",
                 budget_micros: 1_000_000,
                 spec: aerie_store::schedules::Spec::Every {
                     interval_secs: 3600,
