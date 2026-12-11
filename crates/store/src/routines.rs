@@ -711,7 +711,10 @@ mod tests {
         assert_eq!(routine.scope, "the release branch");
         assert_eq!(routine.write_scope, "", "read-only is the default");
         assert_eq!(routine.reasoning_effort, "high");
-        assert_eq!(routine.deliver, "", "an empty destination is the inbox only");
+        assert_eq!(
+            routine.deliver, "",
+            "an empty destination is the inbox only"
+        );
         assert_eq!(routine.budget_micros, 5_000_000);
         // The timing is the schedule engine's row, linked both ways.
         let schedule = schedules::get(store.pool(), &routine.schedule_id)

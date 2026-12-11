@@ -552,7 +552,8 @@ async fn deliver_result(
         }
     };
     if let Err(error) =
-        crate::notify_rules::deliver_channel(pool, &context.data_dir, &channel.id, &note, None).await
+        crate::notify_rules::deliver_channel(pool, &context.data_dir, &channel.id, &note, None)
+            .await
     {
         tracing::warn!(
             routine = %routine.name,
@@ -568,10 +569,7 @@ async fn deliver_result(
 /// A notification is one line of at most [`crate::notify::MAX_SUMMARY`] characters. A result that
 /// holds a secret shape is redacted by the same `Redactor` the inbox uses; the result itself stays
 /// in the workspace and the run record.
-fn notification_summary(
-    routine: &aerie_store::routines::Routine,
-    result: &str,
-) -> Option<String> {
+fn notification_summary(routine: &aerie_store::routines::Routine, result: &str) -> Option<String> {
     let redacted = aerie_core::Redactor::new().redact(result);
     let line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
