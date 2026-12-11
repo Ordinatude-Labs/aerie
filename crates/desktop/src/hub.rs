@@ -1551,6 +1551,7 @@ pub async fn installation_provider(
         base_url: provider.base_url.clone(),
         api_key,
         model,
+        reasoning_effort: None,
         tools: Vec::new(),
         headers,
     }))
@@ -3388,6 +3389,26 @@ pub async fn routine_action(
     routines(address).await
 }
 
+/// The routine-add form, as the window sends it.
+pub struct NewRoutineForm<'a> {
+    /// The handle the other commands use.
+    pub name: &'a str,
+    /// The bot whose assistant runs.
+    pub bot: &'a str,
+    /// What the assistant is told to do.
+    pub prompt: &'a str,
+    /// Minutes between runs.
+    pub every_minutes: &'a str,
+    /// The cap, in dollars as a person types it.
+    pub budget_dollars: &'a str,
+    /// The reasoning effort, or empty for the provider's default.
+    pub reasoning_effort: &'a str,
+    /// The notification channel a done run delivers to, or empty for the inbox only.
+    pub deliver: &'a str,
+    /// Whether a missed window is caught up.
+    pub catch_up: bool,
+}
+
 /// Adds one routine from the window's form, and returns the list as it now stands.
 ///
 /// The interval arrives in minutes because that is what a person types; the hub takes seconds. The
@@ -3398,13 +3419,18 @@ pub async fn routine_action(
 /// Returns [`aerie_core::AerieError`] when a field is not a number or the hub refuses.
 pub async fn add_routine(
     address: &str,
-    name: &str,
-    bot: &str,
-    prompt: &str,
-    every_minutes: &str,
-    budget_dollars: &str,
-    catch_up: bool,
+    form: &NewRoutineForm<'_>,
 ) -> Result<(Vec<RoutineInfo>, String)> {
+    let NewRoutineForm {
+        name,
+        bot,
+        prompt,
+        every_minutes,
+        budget_dollars,
+        reasoning_effort,
+        deliver,
+        catch_up,
+    } = *form;
     let minutes = every_minutes.trim().parse::<i64>().map_err(|_| {
         aerie_core::AerieError::Invalid(format!(
             "{:?} is not a number of minutes",
@@ -3419,6 +3445,8 @@ pub async fn add_routine(
         "prompt": prompt.trim(),
         "scope": "",
         "write_scope": "",
+        "reasoning_effort": reasoning_effort.trim(),
+        "deliver": deliver.trim(),
         "budget_micros": budget,
         "interval_secs": minutes.saturating_mul(60),
         "missed_run": if catch_up { "catch_up" } else { "skip" },

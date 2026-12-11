@@ -44,6 +44,21 @@ The command prints the status code it received and writes one `notification` aud
 exits non-zero when the endpoint answers anything but `200` or `204`, so a caller can tell a
 delivery from a failure.
 
+## A routine result
+
+A routine can name one channel with `--deliver <channel>`. When a run ends `done`, the hub writes the
+workspace record and the inbox message first, then sends one `routine.result` notification through
+that channel. The channel is one of the existing kinds: `local`, `desktop`, `webhook`, `slack`,
+`teams`, or `email`. No new kind is added.
+
+The notification keeps the fixed shape this page describes: one line of summary, no argv, no output
+body, no prompt, and no secret. The run's result is redacted with the same `Redactor` the inbox uses
+and cut to the summary limit. The full result stays in the workspace and the run record.
+
+A routine that names a channel which does not exist, or one that is disabled, is refused when the
+routine is added. A failed run keeps its own alert and posts no result. An empty destination keeps
+the inbox as the only place.
+
 ## Rules
 
 A rule watches audit actions, so a notification arrives without anything calling the command.

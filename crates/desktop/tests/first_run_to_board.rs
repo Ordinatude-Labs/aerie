@@ -151,6 +151,7 @@ fn config(base_url: &str, tools: &[aerie_llm::ToolSpec]) -> aerie_llm::Config {
         base_url: base_url.to_owned(),
         api_key: aerie_llm::SecretKey::new("test-key"),
         model: "test-model".to_owned(),
+        reasoning_effort: None,
         tools: tools.to_vec(),
         headers: Vec::new(),
     }

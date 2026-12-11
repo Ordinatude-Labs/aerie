@@ -12344,6 +12344,32 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+#### 7.49.346 A routine carries a reasoning effort and a delivery channel
+
+`llm::client::Config` now holds an optional `reasoning_effort`, written as `reasoning_effort` in the
+chat request only when it is not empty. An empty value sends no key, so every caller that predates
+the field produces the request it produced before. `prepare_embeddings` is unchanged.
+
+Migration `0168` adds `routines.reasoning_effort`. `routine add` gains `--reasoning-effort`, the
+window form and `POST /routines` carry it, and every model call of a run passes it through the
+provider `Config`, so the tool loop's calls carry the same value. The value is opaque: `none`,
+`minimal`, `low`, `medium`, `high`, and `xhigh` are the levels Hermes exposes, and the provider
+clamps a level it does not support.
+
+Migration `0169` adds `routines.deliver`. It names one existing notification channel; an empty value
+keeps the inbox as the only destination. A done run writes the workspace record and the inbox message,
+then sends the result through `notify_rules::deliver_channel`, which already handles local, desktop,
+webhook, slack, teams, and email. The summary is one line, bounded to the notification limit, and
+redacted with the same `Redactor` the inbox uses. A failed run keeps its existing alert and posts no
+result. An unknown or disabled channel is refused when the routine is added, in a sentence that names
+it.
+
+**Evidence.** The client test proves the body carries `reasoning_effort` and omits it for an empty
+value. A routine test reads the request bodies the fake provider received and finds the level on
+every call. A done run against a loopback provider writes both the inbox message and the channel's
+`notification` row; a failed run writes neither result delivery. The store test proves an unknown and
+a disabled channel are refused at add.
+
 #### 7.49.345 An unattended run cannot schedule itself, and a bot needs a person's opt-in
 
 §7.49.269 gave the assistant `schedule_create` and `schedule_list`. It could not create a routine, and
@@ -12415,6 +12441,7 @@ presets from a started hub. No ADR records this change: a preset fills a form an
 which §7.49.300 and the existing decision text already say.
 
 #### 7.49.343 A subtask that needs a secret runs as a job
+
 
 §7.49.310 built a subtask as one hub-side model call with no process. That shape cannot carry a
 secret: a lease delivers to a job's child on an agent, and a model-only subtask has no child. The

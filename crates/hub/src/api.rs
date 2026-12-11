@@ -874,6 +874,7 @@ impl Hub {
             base_url: configured.base_url.clone(),
             api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
             model: configured.model.clone(),
+            reasoning_effort: None,
             tools: Vec::new(),
             headers: Vec::new(),
         };
@@ -1021,6 +1022,7 @@ impl Api for Hub {
             base_url: configured.base_url.clone(),
             api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
             model: configured.model.clone(),
+            reasoning_effort: None,
             tools: Vec::new(),
             headers: Vec::new(),
         };
@@ -1587,6 +1589,7 @@ async fn forwarded_target(
         base_url: provider.base_url,
         api_key: aerie_llm::SecretKey::new(key),
         model: model.to_owned(),
+        reasoning_effort: None,
         tools: Vec::new(),
         headers,
     };
@@ -4997,6 +5000,7 @@ async fn tools_turn<A: Api>(
             // The body's model, when the destination did not choose one.
             requested_model(body).unwrap_or_else(|| crate::route::AUTO.to_owned())
         }),
+        reasoning_effort: None,
         tools: tools.clone(),
         headers: Vec::new(),
     };
@@ -8197,6 +8201,7 @@ mod tests {
                     base_url: endpoint.base_url.clone(),
                     api_key: aerie_llm::SecretKey::new("provider-key-secret"),
                     model: "test-model".to_owned(),
+                    reasoning_effort: None,
                     tools: Vec::new(),
                     headers: Vec::new(),
                 },

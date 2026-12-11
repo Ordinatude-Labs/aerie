@@ -18,7 +18,7 @@ built in this slice. Where something is not built, it says so plainly instead of
 | **Missed runs are skipped, not backfilled**, unless the routine says otherwise | **Built** | The routine's schedule defaults to `missed_run = skip`, and the engine's `MISSED_GRACE_SECS` rule does the skipping. `--missed-run run_once` fires the newest window late, once. `--missed-run catch_up` fires every missed planned window in order, up to `CATCH_UP_LIMIT` (8); past that it fires the first eight, skips to the next window after now, and records how many it skipped. |
 | **Pause, resume, and run-now** are available in the UI | **Built on the surface that exists**, compile-checked only | The panel's routines section has a switch (pause/resume) and **Run now**; both call `POST /routines`, the same store calls the command line uses. The Slint binding has no automated test: the route, the store calls, and the profile gate are tested. `aerie-hub routine pause|resume|run-now` is the same three actions. |
 | A routine that **fails twice in a row pauses itself and alerts** the human | **Built** | `routine::FAILURES_BEFORE_PAUSE = 2`. The second consecutive failure sets the schedule row to `paused` and writes `routine.paused_after_failures` plus a local `notification` audit row — the existing notification path (`notify_rules` reads the first, the window reads the second). No new channel. |
-| Routine output goes to the **workspace and the inbox**; it does not notify on every run | **Built** | A `done` run writes `routines/<name>/<run id>.md` in the bot's workspace (temporary file then rename) and sends one `inform` message to `human` with the result. A failed run writes its record to the workspace only; the alert above is the only notification. |
+| Routine output goes to the **workspace and the inbox**; it does not notify on every run | **Built** | A `done` run writes `routines/<name>/<run id>.md` in the bot's workspace (temporary file then rename) and sends one `inform` message to `human` with the result. A failed run writes its record to the workspace only; the alert above is the only notification. A routine that names `--deliver <channel>` also sends the redacted, one-line result through that existing notification channel after the inbox message. An empty destination keeps the inbox as the only place. |
 
 ## Where the cap comes from
 The cap is on **spend**, so it uses the cost accounting that already exists. Each model call is priced
@@ -38,6 +38,8 @@ aerie-hub routine add digest --bot planner \
   --prompt "Summarise yesterday's commits on the release branch" \
   --scope "the release branch only" \
   --budget-micros 2000000 \
+  --reasoning-effort high \
+  --deliver ops-slack \
   --cron "0 9 * * 1-5" --timezone Europe/London
 
 aerie-hub routine add publish-notes --bot planner \
@@ -87,6 +89,25 @@ row the panel and `aerie-hub routine pause|resume` move.
 The command line takes `--missed-run skip|run_once|catch_up`. The window's add form and
 `POST /routines` with `action: "add"` do **not** take a missed-run policy: that route stores `skip`.
 `catch_up` is therefore a command-line choice in this build, not a form field.
+
+## Reasoning effort and delivery
+
+A routine may ask its provider for a reasoning effort with `--reasoning-effort`. The value is
+opaque; the levels are `none`, `minimal`, `low`, `medium`, `high`, and `xhigh`, and the provider
+clamps a level it does not support. Every model call in the run's tool loop carries the value in the
+chat request as `reasoning_effort`. An empty value sends **no** `reasoning_effort` key at all, so the
+provider uses its own default. The window's form field and `POST /routines` carry the same value.
+
+A routine may name one existing notification channel with `--deliver <channel>`. A `done` run writes
+the workspace record and the inbox message first, then sends the result through that channel with the
+existing notification path: `local`, `desktop`, `webhook`, `slack`, `teams`, or `email`. The summary
+is one line, bounded to the notification limit, and redacted with the same `Redactor` the inbox uses.
+A failed run keeps its alert and posts no result. An empty destination is the inbox only.
+
+The channel is checked when the routine is added. An unknown name, or a channel that is disabled, is
+refused with a sentence that names the channel, so a run does not discover a missing destination
+after it has spent the budget. The channel list is the existing `aerie-hub notify channel list`; a
+routine never invents a channel kind.
 
 ## Catch-up
 

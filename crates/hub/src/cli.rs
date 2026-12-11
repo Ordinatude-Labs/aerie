@@ -2626,6 +2626,16 @@ pub struct RoutineAdd {
     /// that needs a card raises one.
     #[arg(long = "write", default_value = "")]
     write_scope: String,
+    /// The reasoning effort each model call asks for: `none`, `minimal`, `low`, `medium`, `high`,
+    /// or `xhigh`. The provider clamps a level it does not support. Empty sends nothing, so the
+    /// provider uses its default.
+    #[arg(long, default_value = "")]
+    reasoning_effort: String,
+    /// Deliver a done run's result to this notification channel, by name. Empty (the default)
+    /// keeps the inbox as the only destination. The channel must exist and be enabled when the
+    /// routine is added.
+    #[arg(long, default_value = "")]
+    deliver: String,
     /// The most one run may spend, in millionths of a dollar. One dollar is 1,000,000.
     #[arg(long)]
     budget_micros: i64,
@@ -7824,6 +7834,7 @@ async fn run_provider(action: ProviderAction) -> Result<()> {
                 base_url,
                 api_key: aerie_llm::SecretKey::new(key),
                 model,
+                reasoning_effort: None,
                 tools: Vec::new(),
                 headers: Vec::new(),
             };
@@ -8001,6 +8012,7 @@ async fn store_provider_config(
         base_url: provider.base_url.clone(),
         api_key: aerie_llm::SecretKey::new(key),
         model,
+        reasoning_effort: None,
         tools: Vec::new(),
         headers: Vec::new(),
     };
@@ -8048,6 +8060,7 @@ fn provider_config() -> Result<aerie_llm::Config> {
         base_url,
         api_key: aerie_llm::SecretKey::new(key),
         model,
+        reasoning_effort: None,
         tools: Vec::new(),
         headers: Vec::new(),
     };
@@ -13765,6 +13778,8 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                 prompt,
                 scope,
                 write_scope,
+                reasoning_effort,
+                deliver,
                 budget_micros,
                 every,
                 cron,
@@ -13787,6 +13802,8 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                     prompt: &prompt,
                     scope: &scope,
                     write_scope: &write_scope,
+                    reasoning_effort: &reasoning_effort,
+                    deliver: &deliver,
                     budget_micros,
                     spec: spec.clone(),
                     window: window.clone(),
@@ -13808,6 +13825,8 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                     "window": window_display(&window),
                     "missed_run": missed_run,
                     "budget_micros": routine.budget_micros,
+                    "reasoning_effort": routine.reasoning_effort,
+                    "deliver": routine.deliver,
                     "read_only": routine.write_scope.trim().is_empty(),
                     "next_run_at": next_run_at,
                 }),
@@ -13827,6 +13846,8 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                             "bot": routine.bot,
                             "scope": routine.scope,
                             "write_scope": routine.write_scope,
+                            "reasoning_effort": routine.reasoning_effort,
+                            "deliver": routine.deliver,
                             "read_only": routine.write_scope.trim().is_empty(),
                             "budget_micros": routine.budget_micros,
                             "failures": routine.failures,

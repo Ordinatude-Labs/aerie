@@ -489,6 +489,7 @@ mod tests {
                 base_url: "http://127.0.0.1:9/v1".to_owned(),
                 api_key: aerie_llm::SecretKey::new("test".to_owned()),
                 model: "qwen3-coder".to_owned(),
+                reasoning_effort: None,
                 tools: Vec::new(),
                 headers: Vec::new(),
             },

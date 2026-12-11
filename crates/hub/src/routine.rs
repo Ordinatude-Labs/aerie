@@ -340,6 +340,14 @@ async fn turn(
     let key_id = routed.key_id.clone();
     let mut config = routed.config;
     config.tools = tools.clone();
+    // The per-job setting Hermes exposes. The value is opaque and the provider clamps a level it
+    // does not support; empty leaves it unset, so the request sends no key and the provider uses
+    // its default. Every call in this run's tool loop reads this one configuration.
+    config.reasoning_effort = if routine.reasoning_effort.trim().is_empty() {
+        None
+    } else {
+        Some(routine.reasoning_effort.trim().to_owned())
+    };
     let metered = Metered {
         pool,
         provider_id: &provider_id,
@@ -487,7 +495,95 @@ async fn write_output(
     }
     if output.state == "done" && !output.result.trim().is_empty() {
         send_inbox_message(pool, routine, run_id, output).await;
+        deliver_result(context, routine, output).await;
     }
+}
+
+/// Sends a done run's result through the routine's notification channel.
+///
+/// The inbox message is written first, so a channel that refuses or has been disabled cannot lose
+/// the result. The notification is the existing one-line shape: the result is redacted with the
+/// same `Redactor` the inbox uses, collapsed to one line, and cut to the notification's own bound.
+/// A channel that has disappeared or been disabled since the routine was added is a warning; the
+/// run is already done and must not be rewritten by a delivery problem.
+async fn deliver_result(
+    context: &std::sync::Arc<HubContext>,
+    routine: &aerie_store::routines::Routine,
+    output: &Output,
+) {
+    let channel_name = routine.deliver.trim();
+    if channel_name.is_empty() {
+        return;
+    }
+    let pool = context.store.pool();
+    let channel = match aerie_store::notification_channels::get(pool, channel_name).await {
+        Ok(channel) => channel,
+        Err(error) => {
+            tracing::warn!(
+                routine = %routine.name,
+                channel = %channel_name,
+                %error,
+                "the routine's notification channel is missing"
+            );
+            return;
+        }
+    };
+    if !channel.enabled {
+        tracing::warn!(
+            routine = %routine.name,
+            channel = %channel_name,
+            "the routine's notification channel is disabled"
+        );
+        return;
+    }
+    let Some(summary) = notification_summary(routine, &output.result) else {
+        return;
+    };
+    let note = match crate::notify::Notification::new(
+        "routine.result",
+        crate::notify::Severity::Info,
+        &summary,
+        None,
+    ) {
+        Ok(note) => note,
+        Err(error) => {
+            tracing::warn!(routine = %routine.name, %error, "the routine result notification");
+            return;
+        }
+    };
+    if let Err(error) =
+        crate::notify_rules::deliver_channel(pool, &context.data_dir, &channel.id, &note, None)
+            .await
+    {
+        tracing::warn!(
+            routine = %routine.name,
+            channel = %channel_name,
+            %error,
+            "the routine result was not delivered"
+        );
+    }
+}
+
+/// Returns the one-line notification summary of a run result, bounded and redacted.
+///
+/// A notification is one line of at most [`crate::notify::MAX_SUMMARY`] characters. A result that
+/// holds a secret shape is redacted by the same `Redactor` the inbox uses; the result itself stays
+/// in the workspace and the run record.
+fn notification_summary(routine: &aerie_store::routines::Routine, result: &str) -> Option<String> {
+    let redacted = aerie_core::Redactor::new().redact(result);
+    let line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    let prefix = format!("routine {}", routine.name);
+    let room = crate::notify::MAX_SUMMARY
+        .saturating_sub(prefix.chars().count())
+        .saturating_sub(2);
+    let mut cut: String = line.chars().take(room).collect();
+    if line.chars().count() > room {
+        cut.push('…');
+    }
+    Some(format!("{prefix}: {cut}"))
 }
 
 /// Writes the run's record into the routine's workspace.
@@ -660,6 +756,8 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
                         prompt: request.prompt.trim(),
                         scope: request.scope.trim(),
                         write_scope: request.write_scope.trim(),
+                        reasoning_effort: request.reasoning_effort.trim(),
+                        deliver: request.deliver.trim(),
                         budget_micros: request.budget_micros,
                         spec,
                         window,
@@ -704,6 +802,8 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
                 "prompt": routine.prompt,
                 "scope": routine.scope,
                 "write_scope": routine.write_scope,
+                "reasoning_effort": routine.reasoning_effort,
+                "deliver": routine.deliver,
                 "read_only": routine.write_scope.trim().is_empty(),
                 "budget_micros": routine.budget_micros,
                 "failures": routine.failures,
@@ -764,6 +864,12 @@ struct Request {
     /// The write an `add` declares, or empty for read-only.
     #[serde(default)]
     write_scope: String,
+    /// The reasoning effort an `add` asks for, or empty for the provider's default.
+    #[serde(default)]
+    reasoning_effort: String,
+    /// The notification channel a done run delivers to, or empty for the inbox only.
+    #[serde(default)]
+    deliver: String,
     /// The most one run of an `add` may spend, in micro-units.
     #[serde(default)]
     budget_micros: i64,
@@ -899,6 +1005,17 @@ mod tests {
         name: &str,
         write: &str,
     ) -> aerie_store::routines::Routine {
+        named_routine_with(store, name, write, "", "").await
+    }
+
+    /// Adds one routine with the reasoning effort and delivery the test asks for.
+    async fn named_routine_with(
+        store: &Store,
+        name: &str,
+        write: &str,
+        reasoning_effort: &str,
+        deliver: &str,
+    ) -> aerie_store::routines::Routine {
         let owner = aerie_store::bootstrap::current_owner(store.pool())
             .await
             .unwrap()
@@ -913,6 +1030,8 @@ mod tests {
                 prompt: "Summarise yesterday's commits",
                 scope: "the release branch",
                 write_scope: write,
+                reasoning_effort,
+                deliver,
                 budget_micros: 2_000_000,
                 spec: aerie_store::schedules::Spec::Cron {
                     text: "0 9 * * *".to_owned(),
@@ -1238,6 +1357,186 @@ mod tests {
         })
     }
 
+    /// A loopback provider that answers each request with final words and keeps the request body.
+    ///
+    /// It lets a test read the body the run actually sent, without a tool call, so the run ends
+    /// `done`.
+    fn serve_fake_chat_final(
+        listener: tokio::net::TcpListener,
+        bodies: Arc<Mutex<Vec<String>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::AsyncWriteExt as _;
+        let final_words = serde_json::json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "finished" }
+            }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 3 }
+        })
+        .to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let request = read_http_request(&mut stream).await;
+                let body = request
+                    .split_once("\r\n\r\n")
+                    .map(|(_, body)| body.to_owned())
+                    .unwrap_or_default();
+                bodies.lock().unwrap().push(body);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{final_words}",
+                    final_words.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_routine_run_passes_its_reasoning_effort_to_every_provider_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let provider = serve_fake_chat_final(listener, Arc::clone(&bodies));
+        let (context, store, _session) = connected_context(address).await;
+        let routine = named_routine_with(&store, "reasoner", "", "high", "").await;
+        let schedule = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+
+        let id = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fire(&context, &schedule, &routine),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let run = aerie_store::routines::run(store.pool(), &id).await.unwrap();
+        assert_eq!(run.state, "done", "{}", run.error);
+        let bodies = bodies.lock().unwrap().clone();
+        assert!(!bodies.is_empty(), "the run made no provider call");
+        for body in bodies {
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["reasoning_effort"], "high", "{body}");
+        }
+        provider.abort();
+        store.close().await;
+    }
+
+    /// Adds one enabled local channel, the simplest delivery this build can prove without a socket.
+    async fn local_channel(store: &Store, name: &str) {
+        aerie_store::notification_channels::add(
+            store.pool(),
+            &aerie_store::notification_channels::NewChannel {
+                name,
+                kind: aerie_store::notification_channels::Kind::Local,
+                target: "local",
+                username: None,
+                recipient: None,
+                secret_encrypted: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Returns every audit row whose detail names an event, oldest first.
+    async fn notification_events(store: &Store) -> Vec<String> {
+        let details: Vec<String> = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'notification' ORDER BY id",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        details
+            .iter()
+            .filter_map(|detail| {
+                serde_json::from_str::<serde_json::Value>(detail)
+                    .ok()?
+                    .get("event")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_done_run_delivers_to_its_channel_and_still_writes_the_inbox() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let provider = serve_fake_chat_final(listener, Arc::clone(&bodies));
+        let (context, store, _session) = connected_context(address).await;
+        local_channel(&store, "ops").await;
+        let routine = named_routine_with(&store, "digest", "", "", "ops").await;
+        let schedule = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+
+        let id = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fire(&context, &schedule, &routine),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let run = aerie_store::routines::run(store.pool(), &id).await.unwrap();
+        assert_eq!(run.state, "done", "{}", run.error);
+
+        // The inbox still holds the result: the channel is an addition, not a replacement.
+        let messages = aerie_store::mailbox::read(store.pool(), aerie_store::mailbox::HUMAN, 10)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].body, "finished");
+        assert_eq!(messages[0].kind, "inform");
+
+        // The existing notify path wrote the delivery row, with the fixed notification shape.
+        assert_eq!(
+            notification_events(&store).await,
+            vec!["routine.result".to_owned()]
+        );
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'notification' ORDER BY id DESC \
+             LIMIT 1",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["transport"], "local");
+        assert_eq!(detail["summary"], "routine digest: finished");
+        provider.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_keeps_its_alert_and_does_not_post_the_result() {
+        let (context, store) = context().await;
+        local_channel(&store, "ops").await;
+        let routine = named_routine_with(&store, "digest", "", "", "ops").await;
+        let schedule = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        let id = fire(&context, &schedule, &routine).await.unwrap().unwrap();
+        let run = aerie_store::routines::run(store.pool(), &id).await.unwrap();
+        assert_eq!(run.state, "failed");
+        assert!(
+            notification_events(&store).await.is_empty(),
+            "a failed run posted its result"
+        );
+        let messages = aerie_store::mailbox::read(store.pool(), aerie_store::mailbox::HUMAN, 10)
+            .await
+            .unwrap();
+        assert!(messages.is_empty(), "a failed run wrote an inbox message");
+        store.close().await;
+    }
+
     /// Refuses the next `run_host` card the gate raises.
     async fn refuse_one_run_host_card(pool: &sqlx::AnyPool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1512,6 +1811,8 @@ mod tests {
             prompt: "Do the thing".to_owned(),
             scope: "the release branch".to_owned(),
             write_scope: String::new(),
+            reasoning_effort: String::new(),
+            deliver: String::new(),
             budget_micros: 1,
             schedule_id: "schedule".to_owned(),
             failures: 0,

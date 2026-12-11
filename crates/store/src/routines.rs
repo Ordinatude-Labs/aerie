@@ -57,6 +57,10 @@ pub struct Routine {
     pub scope: String,
     /// The write the routine declares, or empty for a read-only routine.
     pub write_scope: String,
+    /// The reasoning effort each model call asks for, or empty for the provider's default.
+    pub reasoning_effort: String,
+    /// The notification channel a done run delivers to, or empty for the inbox only.
+    pub deliver: String,
     /// The most one run may spend, in micro-units.
     pub budget_micros: i64,
     /// The schedule row that owns the timing.
@@ -70,8 +74,8 @@ pub struct Routine {
 }
 
 /// The columns a [`Routine`] is built from, named once because every read selects all of them.
-const COLUMNS: &str = "id, name, owner_user_id, bot, prompt, scope, write_scope, budget_micros, \
-     schedule_id, failures, created_at, updated_at";
+const COLUMNS: &str = "id, name, owner_user_id, bot, prompt, scope, write_scope, reasoning_effort, \
+     deliver, budget_micros, schedule_id, failures, created_at, updated_at";
 
 /// The values needed to add a routine.
 pub struct NewRoutine<'a> {
@@ -87,6 +91,10 @@ pub struct NewRoutine<'a> {
     pub scope: &'a str,
     /// The write the routine declares, or empty for read-only.
     pub write_scope: &'a str,
+    /// The reasoning effort each model call asks for, or empty for the provider's default.
+    pub reasoning_effort: &'a str,
+    /// The notification channel a done run delivers to, or empty for the inbox only.
+    pub deliver: &'a str,
     /// The most one run may spend, in micro-units.
     pub budget_micros: i64,
     /// When it fires.
@@ -159,6 +167,8 @@ fn row_to_routine(row: &sqlx::any::AnyRow) -> Result<Routine> {
         prompt: row.try_get("prompt")?,
         scope: row.try_get("scope")?,
         write_scope: row.try_get("write_scope")?,
+        reasoning_effort: row.try_get("reasoning_effort")?,
+        deliver: row.try_get("deliver")?,
         budget_micros: row.try_get("budget_micros")?,
         schedule_id: row.try_get("schedule_id")?,
         failures: row.try_get("failures")?,
@@ -277,6 +287,26 @@ pub fn validate(new: &NewRoutine<'_>) -> Result<()> {
 /// already used, and [`AerieError::Storage`] when a row cannot be written.
 pub async fn add(pool: &AnyPool, new: &NewRoutine<'_>) -> Result<Routine> {
     validate(new)?;
+    // The delivery target is checked now, not when a run has already spent its budget: a routine
+    // that names a channel nobody has, or one that is disabled, is refused with the channel's name.
+    let deliver = new.deliver.trim();
+    if !deliver.is_empty() {
+        match crate::notification_channels::get(pool, deliver).await {
+            Ok(channel) if channel.enabled => {}
+            Ok(_) => {
+                return Err(AerieError::Invalid(format!(
+                    "the notification channel {deliver:?} is disabled; enable it or name another"
+                )));
+            }
+            Err(AerieError::NotFound(_)) => {
+                return Err(AerieError::Invalid(format!(
+                    "the routine names the notification channel {deliver:?}, and no channel has \
+                     that name"
+                )));
+            }
+            Err(error) => return Err(error),
+        }
+    }
     let name = new.name.trim();
     // The two rows are written with a compensating delete rather than a transaction: the store's
     // pool is an `Any` pool, and the helper the schedule engine exposes takes the pool rather than a
@@ -330,8 +360,8 @@ pub async fn add(pool: &AnyPool, new: &NewRoutine<'_>) -> Result<Routine> {
     })?;
     let written = sqlx::query(
         "INSERT INTO routines (id, name, owner_user_id, bot, prompt, scope, write_scope, \
-         budget_micros, schedule_id, failures, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, $10)",
+         reasoning_effort, deliver, budget_micros, schedule_id, failures, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 0, $12, $12)",
     )
     .bind(&id)
     .bind(name)
@@ -340,6 +370,8 @@ pub async fn add(pool: &AnyPool, new: &NewRoutine<'_>) -> Result<Routine> {
     .bind(new.prompt.trim())
     .bind(new.scope.trim())
     .bind(new.write_scope.trim())
+    .bind(new.reasoning_effort.trim())
+    .bind(deliver)
     .bind(new.budget_micros)
     .bind(&schedule_id)
     .bind(now)
@@ -650,6 +682,8 @@ mod tests {
             prompt,
             scope: "the release branch",
             write_scope: "",
+            reasoning_effort: "",
+            deliver: "",
             budget_micros: 5_000_000,
             spec: spec(),
             window: Window::default(),
@@ -669,16 +703,18 @@ mod tests {
     #[tokio::test]
     async fn a_routine_is_a_prompt_a_scope_a_schedule_and_a_cap() {
         let store = store().await;
-        let routine = add(
-            store.pool(),
-            &new("morning", "Summarise yesterday's commits"),
-        )
-        .await
-        .unwrap();
+        let mut morning = new("morning", "Summarise yesterday's commits");
+        morning.reasoning_effort = "high";
+        let routine = add(store.pool(), &morning).await.unwrap();
         assert_eq!(routine.name, "morning");
         assert_eq!(routine.prompt, "Summarise yesterday's commits");
         assert_eq!(routine.scope, "the release branch");
         assert_eq!(routine.write_scope, "", "read-only is the default");
+        assert_eq!(routine.reasoning_effort, "high");
+        assert_eq!(
+            routine.deliver, "",
+            "an empty destination is the inbox only"
+        );
         assert_eq!(routine.budget_micros, 5_000_000);
         // The timing is the schedule engine's row, linked both ways.
         let schedule = schedules::get(store.pool(), &routine.schedule_id)
@@ -744,6 +780,56 @@ mod tests {
         assert!(error.message().contains("digest"), "{}", error.message());
         // The refused second add left no timing row behind.
         assert_eq!(list(store.pool()).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_routine_that_names_a_missing_or_disabled_channel_is_refused_by_name() {
+        let store = store().await;
+        let mut missing = new("digest", "One");
+        missing.deliver = "no-such-channel";
+        let error = add(store.pool(), &missing).await.unwrap_err();
+        assert!(
+            error.message().contains("no-such-channel"),
+            "the refusal must name the channel: {}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("no channel"),
+            "{}",
+            error.message()
+        );
+        assert!(list(store.pool()).await.unwrap().is_empty());
+
+        crate::notification_channels::add(
+            store.pool(),
+            &crate::notification_channels::NewChannel {
+                name: "ops",
+                kind: crate::notification_channels::Kind::Local,
+                target: "local",
+                username: None,
+                recipient: None,
+                secret_encrypted: None,
+            },
+        )
+        .await
+        .unwrap();
+        crate::notification_channels::set_enabled(store.pool(), "ops", false)
+            .await
+            .unwrap();
+        let mut disabled = new("digest", "One");
+        disabled.deliver = "ops";
+        let error = add(store.pool(), &disabled).await.unwrap_err();
+        assert!(error.message().contains("ops"), "{}", error.message());
+        assert!(error.message().contains("disabled"), "{}", error.message());
+
+        crate::notification_channels::set_enabled(store.pool(), "ops", true)
+            .await
+            .unwrap();
+        let mut enabled = new("digest", "One");
+        enabled.deliver = "ops";
+        let routine = add(store.pool(), &enabled).await.unwrap();
+        assert_eq!(routine.deliver, "ops");
+        store.close().await;
     }
 
     #[tokio::test]
