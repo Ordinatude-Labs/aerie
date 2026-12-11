@@ -5383,14 +5383,16 @@ fn wire_workspace_routine_add(
             };
             match block_on(hub::add_routine(
                 &address,
-                name.as_str(),
-                bot.as_str(),
-                prompt.as_str(),
-                every.as_str(),
-                budget.as_str(),
-                reasoning_effort.as_str(),
-                deliver.as_str(),
-                catch_up,
+                &hub::NewRoutineForm {
+                    name: name.as_str(),
+                    bot: bot.as_str(),
+                    prompt: prompt.as_str(),
+                    every_minutes: every.as_str(),
+                    budget_dollars: budget.as_str(),
+                    reasoning_effort: reasoning_effort.as_str(),
+                    deliver: deliver.as_str(),
+                    catch_up,
+                },
             )) {
                 Ok((rows, message)) => {
                     paint_routines(&window, &rows, &message, &workspace);
