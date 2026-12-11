@@ -36,7 +36,7 @@ The plan keeps a small seam for that future: objects carry a `workspace_id`, but
 - Work in any domain. Domain packs supply templates for software, IT operations, electrical engineering, security operations, support, and research. The core makes no assumption about code or ticketing.
 - Extend the system with signed plugins and MCP servers that declare their permissions.
 - Ask the human for a secret when a job needs one. The value never reaches the model or the agent logic.
-- Configure any OpenAI-compatible provider during setup: OpenAI, NeuralWatt, OpenRouter, Ollama, or a custom base URL.
+- Configure any OpenAI-compatible provider during setup: OpenAI, NeuralWatt, OpenRouter, Nous Portal, Ollama, vLLM, or a custom base URL.
 - Expose an OpenAI-compatible API from the hub so external tools can use the fleet as a model provider.
 - Stream command output and interactive terminals to the browser and desktop app.
 - Read, write, and patch files with diff review.
@@ -4559,7 +4559,7 @@ notification channel, and where fuzzing runs — are decided in
 | 343 | `scripts/check.sh` asked `command -v cargo-deny`, which is blind on a host where the binary is in `$CARGO_HOME/bin` and not on `PATH`, so the whole supply-chain policy was skipped there — and once it was made to run it failed: Slint's three-way licence was never chosen, four permissive licences were missing, ADR 0048's own git pin counted as a wildcard to `[bans]`, a `RUSTSEC-2023-0071` ignore outlived `rsa`, `async-executor` had been yanked, and `rustls-pemfile` was an unmaintained direct dependency. | The steps ask `cargo deny --version` and `cargo audit --version` instead of the shell, proved by `command -v cargo-deny` printing nothing while `cargo deny --version` prints 0.20.2. `cargo deny check` then reports `advisories ok, bans ok, licenses ok, sources ok`: twelve Slint crates clarified to `LicenseRef-Slint-Royalty-free-2.0` per ADR 0049 with `GPL-3.0-only` still refused, Boost/ISC/CDLA-Permissive-2.0/IJG allowed, `version = "0.9.0"` beside the sqlx revision, the dead ignore deleted, `async-executor` at 1.14.1, and `rustls-pemfile` replaced by `rustls_pki_types::PemObject` at five call sites. | 7.49.297 |
 | 344 | The Phase 3 acceptance asks for a picker that shows price and the routing reason and for right-sizing suggestions a person can answer, and the window's picker drew model names alone: `price` appeared zero times in `crates/desktop/ui/app.slint`, and `provider rightsize` answered only at the command line. | `GET /models/fit` (`crates/hub/src/model_choice.rs`, loopback only) asks the router's own `admitted`/`choose`/`suggest` and answers each admitted model's price per million, free/local flag, confidence, quality, capabilities and estimated call cost, plus the chosen model and its reason. The picker is `big · $10.00/M`, `local · free`, or `mystery · unpriced`; a line above the composer names the reason and the per-call estimate; a suggestion offers **Use**, **Not now**, and **Never**, and `POST /models/fit` remembers the answer at the owner's scope with one `model.preference` audit row. `a_remembered_never_stops_the_question` proves the stored answer silences the question, and the label and sentence functions have their own tests. No window test is claimed for the Slint properties. §7.49.298. | 7.49.298 |
 | 345 | The design asks setup and the security page for a checklist with pass, warn, and fail states and a doctor link; the Security panel drew fleet counts only, and the wizard's summary was never populated. | `GET /window/checklist` (`crates/hub/src/checklist.rs`, loopback) answers seven reads — owner, provider, master key method, fleet hold, machines, audit chain, restore drill — each with a state and a sentence, the summary, and the doctor and Tailscale links. Settings draws it above the fleet facts with a `✓`/`!`/`×` marker per line, and the wizard's summary now carries the answers and the hub address and key method before **Finish**. `the_checklist_fails_before_setup_and_warns_about_what_is_not_done_yet` reads it before and after setup on a real embedded hub. §7.49.299. | 7.49.299 |
-| 346 | The design names provider presets and planner/worker/utility model roles; the wizard opened with an empty address field and no surface said which model plans and which works. | `aerie_store::providers::PRESETS` names OpenAI, NeuralWatt, OpenRouter, Ollama, and Custom, and the wizard draws them as buttons that fill the form and write nothing. `model_roles` (migration `0128`) stores one provider/model per closed role, refuses a missing or disabled provider and a model it does not list, and `GET /providers`, `POST /providers/roles`, `aerie-hub provider role` and the Settings fields read and write it with one `provider.role` audit row. Optional custom headers remain not built and are named in §7.49.300. | 7.49.300 |
+| 346 | The design names provider presets and planner/worker/utility model roles; the wizard opened with an empty address field and no surface said which model plans and which works. | `aerie_store::providers::PRESETS` names OpenAI, NeuralWatt, OpenRouter, Nous Portal, Ollama, vLLM, and Custom, and the wizard draws them as buttons that fill the form and write nothing. `model_roles` (migration `0128`) stores one provider/model per closed role, refuses a missing or disabled provider and a model it does not list, and `GET /providers`, `POST /providers/roles`, `aerie-hub provider role` and the Settings fields read and write it with one `provider.role` audit row. Optional custom headers remain not built and are named in §7.49.300. | 7.49.300 |
 | 347 | A provider that authenticates with a custom header (Azure OpenAI's `api-key` and similar) could not be configured: `aerie_llm::Config` had no header list and the provider page had no field for one. | Migration `0129` and `crates/store/src/provider_headers.rs` store a validated name and a value sealed with the master key; `GET /providers` names them and never returns a value, `aerie-hub provider header set|list|remove` sets one from stdin, and a save with a non-empty map replaces the set while an empty one keeps it. `Config` carries at most 16 headers, refuses the names the client writes itself and any value with a control character, and writes them beside its own. `an_extra_header_is_carried_and_a_reserved_one_is_refused` and `a_header_is_stored_sealed_shown_by_name_and_kept_by_an_empty_save` prove the request and the sealed row. §7.49.301. | 7.49.301 |
 | 348 | `RUSTSEC-2026-0486` was published against `rustix 1.1.5`, which the desktop's windowing and D-Bus stack reaches, and the gate refused the advisory. | `cargo update -p rustix@1.1.5` moves the crate to 1.1.6, the release whose fix returns an empty result for a zero-length buffer. `cargo deny check` reports `advisories ok, bans ok, licenses ok, sources ok`. The lock is the only change. §7.49.302. | 7.49.302 |
 | 349 | The domain packs shipped as content with two of the design's three surfaces absent: the first run never asked what kind of work the person does, and no window panel listed or managed a pack. | The wizard's "How do you work?" step now also asks the work question and offers the seven shipped packs by their own names; the first run installs, approves, and enables the chosen one, and an unknown id is refused before the owner is written. `GET /packs` lists all seven with whether each is installed, and Settings draws the shipped and installed rows with Install, Approve, Enable, Disable, and Remove. `the_first_run_installs_and_enables_the_pack_it_chose` and `a_pack_is_installed_approved_enabled_and_removed_through_the_panel_calls` prove it. A task that resolves its type to a template remains not built. §7.49.303. | 7.49.303 |
@@ -12342,6 +12342,29 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+#### 7.49.344 The provider list names Nous Portal and vLLM
+
+§7.49.300 built the preset list with OpenAI, NeuralWatt, OpenRouter, Ollama, and Custom. The client
+already accepted any OpenAI-compatible endpoint through Custom, so OpenAI, OpenRouter, local models,
+and other compatible services worked. Two services a Hermes user expects were absent from the list,
+and a person had to find their base URL and type it by hand.
+
+**Two more presets, and no new kind.** `aerie_store::providers::PRESETS` now has seven entries. Nous
+Portal is OpenAI-compatible at `https://inference-api.nousresearch.com/v1` and needs a key; it takes
+OpenRouter-style model names. vLLM is a local OpenAI-compatible server at
+`http://127.0.0.1:8000/v1` and needs no key because it is a loopback address. Both use the existing
+`Kind::OpenAICompatible`, so the kind enum, the key-sealing path, and the active-provider rule do not
+change. There is no migration.
+
+**A preset still grants nothing.** It fills the form and writes no row. **Custom** stays the answer
+for any other OpenAI-compatible base URL, and vLLM is the loopback example in the list.
+
+**Evidence.** `the_presets_name_their_endpoints_and_resolve_without_case` asserts the count, the two
+base URLs, the two key answers, the order, and that `preset("nous portal")` and `preset("vllm")`
+resolve without case. `the_provider_page_names_the_presets_and_remembers_a_role` reads the seven
+presets from a started hub. No ADR records this change: a preset fills a form and grants nothing,
+which §7.49.300 and the existing decision text already say.
+
 #### 7.49.343 A subtask that needs a secret runs as a job
 
 §7.49.310 built a subtask as one hub-side model call with no process. That shape cannot carry a
@@ -13366,8 +13389,9 @@ empty address field and a person had to remember whether NeuralWatt ended in `/v
 place to say which model plans and which works.
 
 **Presets are a list and a button.** `aerie_store::providers::PRESETS` names OpenAI, NeuralWatt,
-OpenRouter, Ollama, and Custom with the base URL the design gives and whether a key is needed. The
-wizard's Models step draws them; a click sets the address, selects the provider mode, and clears the
+OpenRouter, Nous Portal, Ollama, vLLM, and Custom with the base URL the design gives and whether a key
+is needed. §7.49.344 adds Nous Portal and vLLM. The wizard's Models step draws them; a click sets the
+address, selects the provider mode, and clears the
 model list, because a list fetched from another endpoint is not a list this one serves. A preset never
 writes a row: `add` is still the only write, and every field stays editable.
 
@@ -13383,7 +13407,7 @@ clears the role, which is the router deciding again.
 
 **Evidence.** Store tests prove a role is remembered and cleared, a model the provider does not list is
 refused, a disabled provider and a missing one are refused, and the role word is closed.
-`the_provider_page_names_the_presets_and_remembers_a_role` starts an embedded hub and reads the five
+`the_provider_page_names_the_presets_and_remembers_a_role` starts an embedded hub and reads the seven
 presets and three roles, sets a role, is refused a typo, and clears it. The Slint fields themselves
 have no automated test, and this build does not claim one.
 

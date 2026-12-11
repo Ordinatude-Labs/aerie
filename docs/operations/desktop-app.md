@@ -147,6 +147,12 @@ at this machine" (ADR 0022). The window never shows the token and no step asks f
 This is the thing people come back for: a key pasted wrong, a key rotated, or a vendor that moved its
 base URL. Settings is the surface for it.
 
+The wizard and the provider form offer seven presets: **OpenAI**, **NeuralWatt**, **OpenRouter**,
+**Nous Portal**, **Ollama**, **vLLM**, and **Custom**. A preset fills the form and writes nothing. You
+may change every field before you save. **Custom** accepts any OpenAI-compatible base URL you type, so
+a service that is not in the list still works. **vLLM** is the loopback example: it points at
+`http://127.0.0.1:8000/v1` and needs no key because the server is on the same machine.
+
 1. Open **Settings** with ☰. The list shows every provider this installation stores: whether it is in
    use or only enabled, its base URL, its models, and whether a key is stored. The one **in use** is
    already in the fields.
