@@ -120,6 +120,8 @@ pub struct Lease {
     pub machine_id: String,
     /// The job that needs the value.
     pub job_id: String,
+    /// The subtask whose process needs the value, when the job carries one.
+    pub subtask_id: Option<String>,
     /// The reference the agent asked for, or the purpose when the agent named none.
     pub reference: String,
     /// How the value will be handed over.
@@ -151,6 +153,8 @@ pub struct NewLease<'a> {
     pub machine_id: &'a str,
     /// The job that needs the value.
     pub job_id: &'a str,
+    /// The subtask whose process needs the value, when the job carries one.
+    pub subtask_id: Option<&'a str>,
     /// The reference, or an empty string when the agent named none.
     pub reference: &'a str,
     /// How the value will be handed over.
@@ -187,12 +191,14 @@ pub async fn request(pool: &AnyPool, new: &NewLease<'_>) -> Result<Lease> {
     let id = uuid::Uuid::new_v4().to_string();
     let requested_at = now_unix();
     sqlx::query(
-        "INSERT INTO secret_leases (id, machine_id, job_id, reference, scope, field, purpose, \
-         state, requested_at, requested_by) VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9)",
+        "INSERT INTO secret_leases (id, machine_id, job_id, subtask_id, reference, scope, field, \
+         purpose, state, requested_at, requested_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
+         'pending', $9, $10)",
     )
     .bind(&id)
     .bind(new.machine_id)
     .bind(new.job_id)
+    .bind(new.subtask_id)
     .bind(new.reference)
     .bind(new.scope.as_str())
     .bind(new.field)
@@ -212,6 +218,7 @@ pub async fn request(pool: &AnyPool, new: &NewLease<'_>) -> Result<Lease> {
         &serde_json::json!({
             "lease_id": id,
             "job_id": new.job_id,
+            "subtask_id": new.subtask_id,
             "reference": new.reference,
             "scope": new.scope.as_str(),
             "field": new.field,
@@ -228,9 +235,9 @@ pub async fn request(pool: &AnyPool, new: &NewLease<'_>) -> Result<Lease> {
 /// Returns [`AerieError::Storage`] when the read fails.
 pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Lease>> {
     let row = sqlx::query(
-        "SELECT id, machine_id, job_id, reference, scope, field, purpose, state, requested_at, \
-         requested_by, decided_at, decided_by, decision, expires_at FROM secret_leases \
-         WHERE id = $1",
+        "SELECT id, machine_id, job_id, subtask_id, reference, scope, field, purpose, state, \
+         requested_at, requested_by, decided_at, decided_by, decision, expires_at \
+         FROM secret_leases WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -240,6 +247,7 @@ pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Lease>> {
             id: row.get("id"),
             machine_id: row.get("machine_id"),
             job_id: row.get("job_id"),
+            subtask_id: row.get("subtask_id"),
             reference: row.get("reference"),
             scope: Scope::parse(row.get::<&str, _>("scope"))?,
             field: row.get("field"),
@@ -503,6 +511,7 @@ mod tests {
         NewLease {
             machine_id: "m-1",
             job_id: "job-1",
+            subtask_id: None,
             reference: "secret://vault/db#password",
             scope: Scope::Stdin,
             field: "DB_PASSWORD",
@@ -597,6 +606,51 @@ mod tests {
             .is_none(),
             "a spent lease is not reused"
         );
+    }
+
+    #[tokio::test]
+    async fn a_subtask_lease_names_its_subtask_and_is_not_the_parent_jobs_lease() {
+        // The parent turn and the subtask have different jobs on one machine. The same reference,
+        // field, and scope must still be two leases, because a value allowed for one process is
+        // not a value allowed for the other.
+        let store = store().await;
+        let mut parent = new_lease();
+        parent.job_id = "job-parent";
+        let parent = request(store.pool(), &parent).await.unwrap();
+        let mut child = new_lease();
+        child.job_id = "job-subtask";
+        child.subtask_id = Some("sub-1");
+        let child = request(store.pool(), &child).await.unwrap();
+
+        assert_eq!(child.subtask_id.as_deref(), Some("sub-1"));
+        assert_ne!(parent.id, child.id);
+        let found = reusable(
+            store.pool(),
+            "m-1",
+            "job-parent",
+            "secret://vault/db#password",
+            Scope::Stdin,
+            "DB_PASSWORD",
+        )
+        .await
+        .unwrap()
+        .expect("the parent has its own lease");
+        assert_eq!(found.id, parent.id);
+        assert_eq!(found.subtask_id, None);
+        let found = reusable(
+            store.pool(),
+            "m-1",
+            "job-subtask",
+            "secret://vault/db#password",
+            Scope::Stdin,
+            "DB_PASSWORD",
+        )
+        .await
+        .unwrap()
+        .expect("the subtask has its own lease");
+        assert_eq!(found.id, child.id);
+        assert_eq!(found.subtask_id.as_deref(), Some("sub-1"));
+        store.close().await;
     }
 
     #[tokio::test]

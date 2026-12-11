@@ -296,21 +296,43 @@ pub async fn run(
     new: &aerie_store::subtasks::New<'_>,
 ) -> Result<aerie_store::subtasks::Subtask> {
     let task = aerie_store::subtasks::start(pool, new).await?;
-    let Some(owner_id) = task_owner(pool, &task).await? else {
+    run_started(pool, data_dir, &task, "").await
+}
+
+/// Calls the model for a subtask that is already started, with optional process output.
+///
+/// A subtask that needs a secret runs as a job first. The job's redacted output is the context the
+/// model answers over; the value that reached the job's process is not in it, because the agent
+/// removed it before the output left the machine.
+///
+/// # Errors
+///
+/// Returns the store's refusal when a row cannot be read or written. A subtask that cannot be
+/// routed or answered is stored as `failed` and returned, so the caller can read the reason.
+pub async fn run_started(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    task: &aerie_store::subtasks::Subtask,
+    context: &str,
+) -> Result<aerie_store::subtasks::Subtask> {
+    let Some(owner_id) = task_owner(pool, task).await? else {
         return aerie_store::subtasks::get(pool, &task.id).await;
     };
     let day = crate::cli::utc_day(now_unix());
     let limits = aerie_store::routing::limits_for(&task.input);
+    let input = if context.trim().is_empty() {
+        task.input.clone()
+    } else {
+        format!("{}\n{context}", task.input)
+    };
     let messages = [
         Message::System {
             content: instruction(&task.kind).to_owned(),
         },
-        Message::User {
-            content: task.input.clone(),
-        },
+        Message::User { content: input },
     ];
     let Some(mut used) =
-        first_attempt(pool, data_dir, &owner_id, &day, &limits, &task, &messages).await?
+        first_attempt(pool, data_dir, &owner_id, &day, &limits, task, &messages).await?
     else {
         return aerie_store::subtasks::get(pool, &task.id).await;
     };
@@ -319,7 +341,7 @@ pub async fn run(
     // model when one was recorded; otherwise it fails with a sentence.
     if !task.output_schema.is_empty() {
         let Some((matched, matched_tokens, matched_cost)) = match_schema_or_escalate(
-            pool, data_dir, &owner_id, &day, &limits, &task, &messages, used, tokens, cost,
+            pool, data_dir, &owner_id, &day, &limits, task, &messages, used, tokens, cost,
         )
         .await?
         else {
@@ -329,7 +351,7 @@ pub async fn run(
         tokens = matched_tokens;
         cost = matched_cost;
     }
-    finish_and_audit(pool, &owner_id, &task, &used, tokens, cost).await?;
+    finish_and_audit(pool, &owner_id, task, &used, tokens, cost).await?;
     aerie_store::subtasks::get(pool, &task.id).await
 }
 

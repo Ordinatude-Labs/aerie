@@ -659,6 +659,11 @@ fn hold_for_secrets(request: HoldRequest) -> Result<()> {
             message: Payload::SecretRequest(aerie_protocol::messages::SecretRequest {
                 reply_to,
                 job_id: request.start.job_id,
+                subtask_id: request
+                    .start
+                    .subtask
+                    .as_ref()
+                    .map(|subtask| subtask.id.clone()),
                 reference: declared.reference.clone(),
                 scope: declared.scope.clone(),
                 field: declared.field.clone(),
@@ -2597,6 +2602,20 @@ pub async fn session(
                         match envelope.message {
                             Payload::JobStart(start) => {
                                 tracing::info!(job_id = %start.job_id, "job accepted");
+                                // The store enforces the subtask caps when it starts the row. The
+                                // wire is a second copy, and a value that could not have come
+                                // from the store is refused here rather than run.
+                                if let Some(subtask) = &start.subtask
+                                    && (subtask.depth > 2 || subtask.budget_micros < 0)
+                                {
+                                    fail_held_job(
+                                        &outgoing,
+                                        &running,
+                                        &start,
+                                        "the subtask carries a depth or budget this agent refuses",
+                                    );
+                                    continue;
+                                }
                                 if !start.secrets.is_empty() {
                                     hold_for_secrets(HoldRequest {
                                         awaiting: awaiting.clone(),
@@ -3329,6 +3348,62 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_subtask_job_puts_its_identifier_on_the_secret_request() {
+        // The job carries the subtask. The request the agent sends must name it, or the hub
+        // cannot link the lease to the subtask and the card cannot say who asks.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (outgoing, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let start = subtask_start();
+        hold_for_secrets(HoldRequest {
+            awaiting: Awaiting::default(),
+            outgoing,
+            running: RunningJobs::new(),
+            config: crate::config::AgentConfig::default(),
+            machine_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            store,
+            data_dir: dir.path().to_path_buf(),
+            bundle: aerie_policy::PolicyBundle::from_json(crate::doctor::DEFAULT_POLICY_BUNDLE)
+                .unwrap(),
+            capabilities: aerie_policy::CapabilitySet::baseline(),
+            start,
+        })
+        .unwrap();
+        let frame = received.try_recv().expect("one secret request was sent");
+        let envelope = aerie_protocol::Envelope::from_bytes(frame.as_bytes()).unwrap();
+        let aerie_protocol::Payload::SecretRequest(request) = envelope.message else {
+            panic!("the agent sent something other than a secret request");
+        };
+        assert_eq!(request.subtask_id.as_deref(), Some("sub-1"));
+        assert_eq!(request.reference, "secret://vault/db#password");
+    }
+
+    fn subtask_start() -> aerie_protocol::messages::JobStart {
+        aerie_protocol::messages::JobStart {
+            job_id: aerie_core::JobId::new(),
+            argv: vec!["true".to_owned()],
+            cwd: "/tmp".to_owned(),
+            env: std::collections::BTreeMap::new(),
+            timeout_secs: 5,
+            network_policy: aerie_policy::NetworkPolicy::None,
+            risk_class: aerie_policy::RiskClass::R0,
+            grant: None,
+            secrets: vec![aerie_protocol::messages::JobSecret {
+                reference: "secret://vault/db#password".to_owned(),
+                scope: "stdin".to_owned(),
+                field: String::new(),
+                purpose: "the subtask needs it".to_owned(),
+            }],
+            subtask: Some(aerie_protocol::messages::SubtaskJob {
+                id: "sub-1".to_owned(),
+                depth: 1,
+                budget_micros: 0,
+            }),
+            container: None,
+        }
+    }
 
     #[test]
     fn a_cancel_code_maps_to_the_closed_set() {

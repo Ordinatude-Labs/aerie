@@ -187,6 +187,8 @@ async fn queue(context: &Context<'_>, machine: &str, argv: &[String]) -> Result<
         secrets: Vec::new(),
         // The planner runs on the host and has no bot's policy to inherit.
         network: String::new(),
+        subtask: None,
+        requested_by: None,
     };
     match crate::admin::call(context.data_dir, &request).await? {
         crate::admin::Response::Accepted { job_id } => Ok(job_id),

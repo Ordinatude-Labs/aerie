@@ -27,6 +27,8 @@ function page(overrides: Partial<AdminSecrets> = {}): AdminSecrets {
         reference: 'secret://vault/db#password',
         scope: 'fd',
         field: 'AERIE_SECRET_FD',
+        subtask: 'sub-1',
+        subtask_kind: 'summarize',
         purpose: 'the migration needs the database password',
         requested_at: 1_700_000_000,
         waiting_secs: 12,
@@ -66,6 +68,8 @@ describe('the secrets view', () => {
     expect(text).toContain('the migration needs the database password')
     expect(text).toContain('m-1')
     expect(text).toContain('job-1')
+    expect(wrapper.find('[data-test="secrets-subtask"]').text()).toContain('sub-1')
+    expect(wrapper.find('[data-test="secrets-subtask"]').text()).toContain('summarize')
     expect(text).toContain('fd')
     expect(text).toContain('AERIE_SECRET_FD')
     expect(text).toContain('waiting 12 s')

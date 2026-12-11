@@ -1598,7 +1598,9 @@ Rules:
 - The parent validates the result against the output schema and a quality check. A failed check escalates to the parent's model or fails the subtask.
 - Subtasks are visible in the conversation as a nested tree with model, duration, cost, and status.
 - A subtask cannot write files, start jobs, or send external writes. It returns text or a structured object.
-- A subtask that needs a secret uses the same secret request flow, and the user sees which subtask asks.
+- A subtask that needs a secret uses the same secret request flow, and the user sees which subtask
+  asks. The subtask runs as a job for that case, so the value reaches its process and not its
+  model ([ADR 0063](../decisions/0063-a-subtask-that-needs-a-secret-runs-as-a-job.md), §7.49.343).
 - Limits: max 8 parallel subtasks, max depth 2, max subtask budget per task.
 - A user can disable subtask delegation for a conversation or globally. The default is on when cost-aware routing is on.
 
@@ -4567,7 +4569,7 @@ notification channel, and where fuzzing runs — are decided in
 | 353 | The design asks the hub to notice a request that does not look like its project and ask a person; a project had no notion of what it was for, so there was nothing to disagree with. | Migration `0133` adds `projects.categories_json`, `project_fit_decisions`, and `project_fit_preferences`; `crates/store/src/project_fit.rs` decides a stated `x-aerie-category` against the project's declaration, names the alternatives, and remembers an `allow`/`deny`. The chat route refuses a misfit with the sentence before the provider and records the decision; `project set --category` and `project fit check|allow|deny|forget|preferences|decisions` are the surface. The window card and the parked decision are built in §7.49.309, and the bot's own proposal in §7.49.314. Not built: other signals. §7.49.307. | 7.49.307 |
 | 354 | §7.19 says a task declares its type and the type resolves to a template with an evidence rule; `packs::task_template` existed and nothing called it, because a board task had no type. | Migration `0134` adds `board_tasks.task_type`; `add_task_typed` stores a validated word (empty is allowed), the hub refuses a type no enabled pack supplies, and reading the board resolves the type across enabled packs to `type_title` and `required_evidence`. The window draws the type on the row. `a_task_type_resolves_to_the_enabled_packs_template` proves the resolution and the refusal. §7.49.308. | 7.49.308 |
 | 355 | The design parks a project misfit until a person answers a card, with Continue once, Switch, Always allow, Deny, and Cancel; the tree refused the request immediately. | Migration `0135` adds `state`, `expires_at`, and `switched_to`; a misfit opens a `pending` row and the chat request polls it for five minutes, while `GET`/`POST /project-fit` lists and answers it and the window draws the card above the composer. A bound key cannot be switched; only a pending row can be answered; an unanswered question expires. `a_stated_category_that_does_not_fit_waits_for_the_cards_answer` parks a real request, answers it through the route, and sees it finish. The bot's own `propose_project_switch` is built in §7.49.314. The other signals are built: budget in §7.49.338 and account in §7.49.341. §7.49.309. | 7.49.309 |
-| 356 | The design lets a bot delegate typed, tool-less, depth- and budget-limited work to a cheaper model; the `cheap-subtask` purpose existed and nothing used it, because a model call was either the conversation or a routine. | Migration `0136` and `crates/store/src/subtasks.rs` hold a subtask with a closed kind, an input, a depth, a budget, and three states; a third level is refused, more than eight running is busy. `crates/hub/src/subtask.rs` routes it for `CheapSubtask`, checks the estimate against the budget, calls the model with no tools, and stores the answer and cost; `run_subtask` is R1 in the catalogue and starts one without a card when delegation is on; `0137` adds an output schema the runner checks, and the delegation preference is stored and settable from the command line. Not built: the window tree, escalation, and the secret flow. §7.49.310. | 7.49.310 |
+| 356 | The design lets a bot delegate typed, tool-less, depth- and budget-limited work to a cheaper model; the `cheap-subtask` purpose existed and nothing used it, because a model call was either the conversation or a routine. | Migration `0136` and `crates/store/src/subtasks.rs` hold a subtask with a closed kind, an input, a depth, a budget, and three states; a third level is refused, more than eight running is busy. `crates/hub/src/subtask.rs` routes it for `CheapSubtask`, checks the estimate against the budget, calls the model with no tools, and stores the answer and cost; `run_subtask` is R1 in the catalogue and starts one without a card when delegation is on; `0137` adds an output schema the runner checks, and the delegation preference is stored and settable from the command line. Not built: the window tree, escalation, and the secret flow. The secret flow is built later, as a job-backed subtask, in §7.49.343. §7.49.310. | 7.49.310 |
 | 357 | The memory store could pin and edit an entry and no tool could reach either, and both functions took an id with no scope; the expiry was a column and not a behaviour. | `memory::pin` and `memory::edit` take the caller's scope key, and `pin_memory`/`edit_memory` are R1 tools using the same scope derivation as `remember`; an edit is redacted. `memory::expire` marks passed entries forgotten and the serving hub's minute loop calls it. `pin_and_edit_only_touch_the_given_scope` and `an_expired_entry_is_hidden_and_the_sweep_marks_it` prove it. Embeddings, peer sync, and a window remain not built. §7.49.311. | 7.49.311 |
 | 358 | The key pool could quarantine a key by hand, and a routed call that the provider refused returned the error: the status was in the sentence and nothing read it, so a pool could be spent on one refused key while another sat healthy. | `aerie_llm::http_status` reads the status from the client's non-2xx error; the routed chat quarantines a key that answered 401, 403, or 429 for fifteen minutes and retries another of the same provider up to three times, using `provider_keys::next_excluding` and the route's skip list. `the_status_of_a_provider_refusal_is_read_from_the_sentence`, `an_excluded_key_is_not_chosen_again`, and the extended pool-route test prove the pieces. Failover on the subtask and deferred paths is built in §7.49.316, on the pass-through in §7.49.317 and §7.49.319, and a whole provider's pool giving way to the next provider in §7.49.318. The window panel is deferred until the design work settles. §7.49.312. | 7.49.312 |
 | 362 | Failover quarantined a refused key only on the routed chat: a subtask and a deferred task took the provider's 401 as their own failure and left healthy pool keys unused, and neither path recorded what a key spent, so the caps the next selection reads were blind to them. | `route::key_refused` and `route::retire_key` are the shared classification and quarantine, and `route::MAX_KEY_ATTEMPTS`/`KEY_QUARANTINE_SECS` moved there so the routed chat, `subtask::run`, and `deferred::run_once` use one rule. Both workers now route through `choose_pinned` with a skip list, quarantine a refused key and try another (three attempts), and record the winning key's spend. `a_refused_key_is_quarantined_and_the_subtask_tries_the_next_one` drives a loopback provider that answers 401 to the first key and 200 to the second. Failover on the pass-through path is built in §7.49.317 and §7.49.319; a whole pool giving way to the next provider is §7.49.318. The window panel is deferred. §7.49.316. | 7.49.316 |
@@ -4600,7 +4602,7 @@ notification channel, and where fuzzing runs — are decided in
 | 386 | A cross-squad message was either impossible or would have been ungated. | `mailbox_squad_grants` stores a directional live grant between two squads; the store refuses a cross-squad bot send without one, `send_message` records `grant_id`, both squad owners can list it, and `message grant\|revoke\|grants` is the audited surface. Cross-squad role/group broadcast remains not built. §7.49.337. | 7.49.337 |
 | 387 | The product had unit tests but no acceptance path from first run to a supervised board. | `crates/desktop/tests/first_run_to_board.rs` drives the real setup, profile, squad, board, supervisor sweep, tool allowlist, budget refusal, and human relay. Small team itself now produces the supervisor, so the test no longer upgrades profiles. §7.49.337. | 7.49.337 |
 | 388 | Plan and migration rules were checked by hand, and duplicate migrations had already happened. | `scripts/check-plan.py` rejects duplicate versions and dialect drift, checks non-done rows name evidence, warns when a non-done phase has no issue URL, and runs in `scripts/check.sh` with a self-test. It found and closed the Phase 9/12 issue-link gaps. §7.49.337. | 7.49.337 |
-| 389 | The post-merge backlog still had supervisor routing, subtask visibility/escalation, idle-provider deferred work, project-fit budget signals, MCP plugin tools, and an implicit lab gateway. | `route_message` lets a supervisor choose a queued relay target; `GET /window/subtasks` and a right-rail tree show typed subtasks and a schema failure escalates once to the parent model; deferred work runs on an idle broker; project-fit parks a `budget` signal with room alternatives and the switch target honours bot scope; installed/verified MCP plugins offer R2-carded tools; the lab reports `gateway: none` and refuses execute operations. Account-mapping is built in §7.49.341; the non-HTTP connector transports are built in §7.49.342; a subtask secret flow and a real hypervisor remain not built. §7.49.338. | 7.49.338 |
+| 389 | The post-merge backlog still had supervisor routing, subtask visibility/escalation, idle-provider deferred work, project-fit budget signals, MCP plugin tools, and an implicit lab gateway. | `route_message` lets a supervisor choose a queued relay target; `GET /window/subtasks` and a right-rail tree show typed subtasks and a schema failure escalates once to the parent model; deferred work runs on an idle broker; project-fit parks a `budget` signal with room alternatives and the switch target honours bot scope; installed/verified MCP plugins offer R2-carded tools; the lab reports `gateway: none` and refuses execute operations. Account-mapping is built in §7.49.341; the non-HTTP connector transports are built in §7.49.342; the subtask secret flow is built in §7.49.343; a real hypervisor remains not built. §7.49.338. | 7.49.338 |
 | 390 | A connector response and a subtask output were checked against a hand-rolled subset of JSON Schema, so a schema that said `enum`, `minimum`, `additionalProperties`, or `allOf` accepted a value it forbade. | `crates/hub/src/schema.rs` compiles draft 2020-12 with the `jsonschema` crate and the connector write path, adapter install path, command-line add path, response path, and subtask match test all call it; the old walkers are gone. A malformed schema, another draft, and a remote `$ref` are refused at write time; a mismatch is a failed request naming the path. ADR 0061 records the dependency policy. §7.49.339. | 7.49.291, 7.49.334, 7.49.339, ADR 0061 |
 | 391 | A connector could only speak HTTP, so FreeScout was not a preset and email, a SIEM, and read-only SQL had no transport. | ADR 0064 and migration `0166` widen `connectors.kind` to `rest`, `sql`, `smtp`, `imap`, and `syslog`; every kind keeps `authorise`, the deny list, the credential reference, the write queue, the rate limit, and the request row. FreeScout ships as an ordinary HTTP preset. The SQL transport runs one parameterised read statement from `sqlx`, refuses a write statement at the desk and again before it runs, takes the connection string from a resolved secret, and bounds rows and time. Email sends through SMTP and reads through IMAP, the SIEM sends one RFC 5424 UDP datagram bounded to 8 KiB, and `connector add --kind` plus the `/connectors` route carry the surface. Tests cover the SQL refusal and row mapping against local SQLite, message building, the mail refusal rules, and the syslog cap and loopback send. §7.49.342. | 7.49.342 |
 | 392 | The SQL transport's own test statements used `?` placeholders and a bare `"` char literal, so `scripts/sql-placeholders.py` failed the gate for a SQL dialect this tree converts to Postgres. | The tests use `$1`, the trim set no longer names a double quote, and the guide's example uses `$1`. `scripts/sql-placeholders.py --enforce` reports 0 literals in 0 files. §7.49.342. | 7.49.342 |
@@ -12340,6 +12342,51 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+#### 7.49.343 A subtask that needs a secret runs as a job
+
+§7.49.310 built a subtask as one hub-side model call with no process. That shape cannot carry a
+secret: a lease delivers to a job's child on an agent, and a model-only subtask has no child. The
+design line stays true only when the subtask has a process. [ADR 0063](../decisions/0063-a-subtask-that-needs-a-secret-runs-as-a-job.md)
+decides the narrow case: the subtask keeps its model call, and gains one job as its process.
+
+**The row comes first, then the job.** Migration `0165` adds `subtasks.machine_id` and
+`subtasks.job_id`, `jobs.subtask_id`, `jobs.subtask_depth`, and `jobs.subtask_budget_micros`, and
+`secret_leases.subtask_id`. `run_subtask` starts the subtask with the store's existing kind, depth,
+concurrency, and budget rules; queues one job on the parent turn's machine, in the bot's container,
+under the bot's identity; then attaches the job identifier to the row. A command-only subtask is
+refused: a secret needs a process.
+
+**The wire carries the attribution, not the value.** Protocol 2.6 adds the optional `subtask` to
+`JobStart` and the optional `subtask_id` to `SecretRequest`. The agent copies the job's subtask
+identifier into each secret request. `secret_leases::accept` checks it against the job row, and a
+request that names a different subtask, or omits the one the job carries, is refused before a
+person is asked. The lease records the identifier, so `/admin/secrets`, the window card, and the
+subtask tree name the same subtask.
+
+**One flow, one injector.** Approval, refusal, and expiry are the states the lease already had.
+An approval is delivered once on the machine session and injected into the subtask job's child; a
+refusal or an expiry settles the job as failed with the owner's sentence, and the subtask row
+records the failed process. The hub never opens the sealed value, and the agent's existing
+redactor removes it from the job output before the model sees the text.
+
+**The caps and the boundary.** Depth, the eight-running cap, the negative-budget refusal, and the
+schema check are still the store's. The job carries depth and budget for the agent's own bound and
+for the audit, and the model call still checks the budget. The process runs inside the bot's
+container, never on the host; it is the same `run` boundary as any container job. A subtask cannot
+approve, change policy, write outside its container, or delegate further. The parent turn and the
+subtask have different job identifiers, so `reusable` cannot hand one's lease to the other.
+
+**What is not built.** A subtask model still has no tool catalogue, so it cannot request a secret
+mid-turn. The parent turn declares the `argv` and the secret; the process is the whole action. A
+subtask started from the command line with no machine keeps the model-only path.
+
+**Evidence.** Store tests prove the job carries its subtask, the subtask row names its job and
+machine, the lease names its subtask, and the parent and subtask have different leases for the same
+secret. Hub tests prove a job-backed subtask asks for a job with the subtask, the bot's identity,
+and the declaration; a lease for a subtask job names the subtask; a request that names another
+subtask, or omits it, is refused; an approval is delivered once for that job; and a refusal and an
+expiry are reported. The protocol round trip covers the two new optional fields.
+
 #### 7.49.342 The transport set is wider than REST, and FreeScout ships
 
 ADR 0064 widens `connectors.kind` to `rest`, `sql`, `smtp`, `imap`, and `syslog`. Every kind goes
@@ -13037,9 +13084,10 @@ executor, while a read-only routine passes false regardless.
 
 **The surface, and what is missing.** `aerie-hub subtask run|list|show` runs one and reads the rows,
 and `run_subtask` is in the assistant's catalogue: a turn with delegation on may start one without a
-card. Not built, and said: the conversation's nested tree in the window, escalation to the parent's
-model when validation fails (the design allows failing instead, and this fails), and the secret request
-flow for a subtask.
+card. Not built in this step, and said: the conversation's nested tree in the window, escalation to
+the parent's model when validation fails (the design allows failing instead, and this fails), and the
+secret request flow for a subtask. The secret case is built in §7.49.343 as a job-backed subtask;
+the model-only shape described here remains the default for work that needs no secret.
 
 **Evidence.** Store tests prove a closed kind, a settled row, depth 0→1→2 with a third level refused,
 eight running and a ninth busy, and an unknown parent, blank input, negative budget, and malformed

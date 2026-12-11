@@ -99,6 +99,20 @@ standby as healthy.
 The budget is per process, like an API key's bucket: a restart refills it, and two hubs on one
 store count separately.
 
+## A subtask that needs a secret
+
+A subtask that needs a secret runs as a job, because a lease delivers to a job's child process. The
+hub starts the subtask row, queues one job on the parent turn's machine in the bot's container, and
+attaches the job to the row. The job declares the secret; the agent holds it until the owner answers
+the same card. The card names the subtask and its kind, and the request carries the subtask
+identifier, which the hub checks against the job before a lease exists.
+
+The value reaches only that job's child. Refusal and expiry settle the job as failed with the
+owner's sentence, and the subtask row records the failed process. The job's output is redacted
+before it leaves the machine, so the subtask model sees the result and never the value. A parent
+job and a subtask job never share a lease: the store keys a reusable lease on the job identifier.
+[ADR 0063](../decisions/0063-a-subtask-that-needs-a-secret-runs-as-a-job.md).
+
 ## What this does not do
 
 - It does not prompt, unlock, or store anything. The caller reads the secret; this hands it

@@ -68,6 +68,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0060](0060-a-supervisor-chooses-a-relay-target-through-one-gated-tool.md) | A supervisor chooses a relay target through one gated tool | accepted; amends 0057 |
 | [0061](0061-a-response-uses-a-real-json-schema-validator.md) | A connector response and a subtask output use a real JSON Schema validator | draft |
 | [0062](0062-account-to-project-mapping.md) | An account is mapped to a project by an operator, and a mapping is data, not authority | draft |
+| [0063](0063-a-subtask-that-needs-a-secret-runs-as-a-job.md) | A subtask that needs a secret runs as a job on the agent | accepted; narrows 7.49.310 for the secret case |
 | [0064](0064-the-transport-set-is-wider-than-rest.md) | The transport set is wider than REST, and each transport keeps the same gate | accepted; amends 0047 |
 
 ## Format

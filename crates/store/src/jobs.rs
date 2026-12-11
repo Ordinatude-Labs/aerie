@@ -172,11 +172,28 @@ pub struct MachineRow {
     pub last_seen: Option<i64>,
 }
 
+/// The subtask a job carries, when it carries one.
+///
+/// The job is the subtask's process. The identifier is what the agent copies into a secret
+/// request, so the lease names the subtask that asked; the depth and budget are the subtask's own
+/// caps, sent for the agent's bound and for the audit row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubtaskLink {
+    /// The subtask identifier.
+    pub id: String,
+    /// The subtask's depth, zero for work a person asked for.
+    pub depth: i64,
+    /// The subtask's model budget in millionths of a dollar, zero for no ceiling.
+    pub budget_micros: i64,
+}
+
 /// A job that the hub has queued for a machine.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueuedJob {
     /// The job identifier.
     pub id: String,
+    /// The subtask this job is the process of, when it is one.
+    pub subtask: Option<SubtaskLink>,
     /// The argument vector.
     pub argv: Vec<String>,
     /// The working directory.
@@ -227,8 +244,8 @@ pub struct JobSecret {
 pub async fn next_queued(pool: &AnyPool, machine_id: &str) -> Result<Option<QueuedJob>> {
     let row = sqlx::query(
         "SELECT id, argv_json, cwd, risk_class, network_policy, container, container_image, \
-         epoch, secrets_json FROM jobs WHERE machine_id = $1 AND status = 'queued' \
-         ORDER BY created_at, id LIMIT 1",
+         epoch, secrets_json, subtask_id, subtask_depth, subtask_budget_micros FROM jobs \
+         WHERE machine_id = $1 AND status = 'queued' ORDER BY created_at, id LIMIT 1",
     )
     .bind(machine_id)
     .fetch_optional(pool)
@@ -240,8 +257,16 @@ pub async fn next_queued(pool: &AnyPool, machine_id: &str) -> Result<Option<Queu
     let argv: Vec<String> = serde_json::from_str(&argv_json)
         .map_err(|e| AerieError::Storage(format!("job argv: {e}")))?;
     let container: i64 = row.try_get("container")?;
+    let subtask: Option<String> = row.try_get("subtask_id")?;
+    let subtask_depth: Option<i64> = row.try_get("subtask_depth")?;
+    let subtask_budget: Option<i64> = row.try_get("subtask_budget_micros")?;
     Ok(Some(QueuedJob {
         id: row.try_get("id")?,
+        subtask: subtask.map(|id| SubtaskLink {
+            id,
+            depth: subtask_depth.unwrap_or(0),
+            budget_micros: subtask_budget.unwrap_or(0),
+        }),
         argv,
         cwd: row.try_get("cwd")?,
         risk_class: row.try_get("risk_class")?,
@@ -817,6 +842,107 @@ async fn create_job_epoch(
     Ok(())
 }
 
+/// Records a job and its subtask in one row, so the dispatcher cannot see the job first.
+///
+/// The job is the subtask's process. Writing the link with the job matters: a second write would
+/// let a dispatcher tick send `JobStart` before the identifier was there, and the agent would ask
+/// for the secret without it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the argv cannot be rendered, and [`AerieError::Storage`]
+/// when the insert fails.
+pub async fn create_job_with_subtask(
+    pool: &AnyPool,
+    job: &NewJob<'_>,
+    job_id: &str,
+    subtask: &SubtaskLink,
+) -> Result<()> {
+    let argv_json =
+        serde_json::to_string(job.argv).map_err(|e| AerieError::Invalid(format!("argv: {e}")))?;
+    sqlx::query(
+        "INSERT INTO jobs (id, machine_id, conversation_id, kind, argv_json, cwd, env_json, \
+         risk_class, network_policy, status, requested_by, created_at, container, \
+         container_image, epoch, secrets_json, subtask_id, subtask_depth, subtask_budget_micros) \
+         VALUES ($1, $2, $3, 'exec', $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13, $14, \
+         $15, $16, $17) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(job_id)
+    .bind(job.machine_id)
+    .bind(job.conversation_id)
+    .bind(argv_json)
+    .bind(job.cwd)
+    .bind(job.env_json)
+    .bind(job.risk_class)
+    .bind(job.network_policy)
+    .bind(job.requested_by)
+    .bind(now_unix())
+    .bind(i64::from(job.container.is_some()))
+    .bind(job.container.unwrap_or(""))
+    .bind(crate::term::current().map(|term| term.epoch))
+    .bind(job.secrets_json)
+    .bind(&subtask.id)
+    .bind(subtask.depth)
+    .bind(subtask.budget_micros)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Names the subtask a job is the process of.
+///
+/// The job is created first, because the subtask row must exist before the job can carry its
+/// identifier. The depth and budget are the subtask's, and they travel with the job so the agent
+/// can refuse an impossible one and the audit can name it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a blank subtask identifier, [`AerieError::NotFound`] when
+/// the job is not there, and [`AerieError::Storage`] when the write fails.
+pub async fn attach_subtask(
+    pool: &AnyPool,
+    job_id: &str,
+    subtask_id: &str,
+    depth: i64,
+    budget_micros: i64,
+) -> Result<()> {
+    if subtask_id.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a job that carries a subtask names it".to_owned(),
+        ));
+    }
+    let changed = sqlx::query(
+        "UPDATE jobs SET subtask_id = $2, subtask_depth = $3, subtask_budget_micros = $4 \
+         WHERE id = $1",
+    )
+    .bind(job_id)
+    .bind(subtask_id)
+    .bind(depth)
+    .bind(budget_micros)
+    .execute(pool)
+    .await?;
+    if changed.rows_affected() == 0 {
+        return Err(AerieError::NotFound(format!("the job {job_id}")));
+    }
+    Ok(())
+}
+
+/// Returns the subtask that a job carries, or `None` for an ordinary job.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the job does not exist, and
+/// [`AerieError::Storage`] when the read fails.
+pub async fn subtask_of(pool: &AnyPool, job_id: &str) -> Result<Option<String>> {
+    let row = sqlx::query("SELECT subtask_id FROM jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("the job {job_id}")))?;
+    let subtask: Option<String> = row.try_get("subtask_id")?;
+    Ok(subtask)
+}
+
 /// Sets a job to running.
 ///
 /// The writer names no hub, which is what an agent records for its own local run.
@@ -1330,6 +1456,68 @@ mod tests {
         let queued = next_queued(store.pool(), &machine).await.unwrap().unwrap();
         assert_eq!(queued.id, stamped);
         assert_eq!(queued.epoch, Some(5));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_job_carries_the_subtask_it_is_the_process_of() {
+        let store = Store::open_memory().await.unwrap();
+        insert_machine(&store, "m-1").await;
+        let job = new_job(store.pool(), "m-1").await;
+        assert_eq!(subtask_of(store.pool(), &job).await.unwrap(), None);
+        attach_subtask(store.pool(), &job, "sub-1", 1, 500)
+            .await
+            .unwrap();
+        assert_eq!(
+            subtask_of(store.pool(), &job).await.unwrap().as_deref(),
+            Some("sub-1")
+        );
+        let queued = next_queued(store.pool(), "m-1").await.unwrap().unwrap();
+        assert_eq!(
+            queued.subtask,
+            Some(SubtaskLink {
+                id: "sub-1".to_owned(),
+                depth: 1,
+                budget_micros: 500,
+            })
+        );
+        assert!(attach_subtask(store.pool(), &job, " ", 0, 0).await.is_err());
+        assert!(
+            attach_subtask(store.pool(), "nobody", "sub-1", 0, 0)
+                .await
+                .is_err()
+        );
+
+        // The one-statement form is what the admin channel uses, so a dispatcher can never see
+        // the job before its subtask link exists.
+        let atomic = uuid::Uuid::new_v4().to_string();
+        create_job_with_subtask(
+            store.pool(),
+            &NewJob {
+                machine_id: "m-1",
+                conversation_id: None,
+                argv: &argv(),
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: Some("builder"),
+                container: Some(""),
+                secrets_json: "[]",
+            },
+            &atomic,
+            &SubtaskLink {
+                id: "sub-2".to_owned(),
+                depth: 2,
+                budget_micros: 7,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            subtask_of(store.pool(), &atomic).await.unwrap().as_deref(),
+            Some("sub-2")
+        );
         store.close().await;
     }
 

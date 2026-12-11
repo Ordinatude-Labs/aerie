@@ -10797,6 +10797,8 @@ async fn run_job(
             container,
             secrets,
             network: network.to_owned(),
+            subtask: None,
+            requested_by: None,
         },
     )
     .await?

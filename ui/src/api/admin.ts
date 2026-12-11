@@ -149,6 +149,10 @@ export interface AdminSecretRequest {
   scope: string
   /** The variable the child reads, for `fd` and `file`. */
   field: string
+  /** The subtask whose process asked, when the job carries one. */
+  subtask?: string | null
+  /** The kind of that subtask, when it is still in the store. */
+  subtask_kind?: string | null
   purpose: string
   requested_at: number
   waiting_secs: number
