@@ -60,6 +60,30 @@ tokens, cost, and result; `--json` prints one object per line.
 A routine's timing row is named `routine:<name>` and is **not** in `aerie-hub schedule list`: it has no
 command, and offering it there would be a row that cannot run as a schedule.
 
+## Created by the assistant
+
+The assistant can create a routine at a person's request with the `routine_create` tool: a name, a
+prompt, a scope, its own bot, an optional declared write, a positive `budget_micros`, and cron with a
+timezone or `every_secs`. The model turns "every weekday at 09:00" into `0 9 * * 1-5`; there is no
+natural-language parser. An empty write means read-only, which is the default. The action the card is
+bound to carries the whole routine, so an approval is for that prompt, scope, bot, write, cap, and
+timing and for nothing else.
+
+Two rules stand in front of it, and [ADR 0065](../decisions/0065-unattended-work-is-opt-in-and-never-recursive.md)
+records them:
+
+- **The bot is opted in by a person.** `aerie-hub bot cron on <bot>` writes the audited per-bot setting.
+  Off is the default, grants nothing else, and makes `routine_create` refuse with one sentence naming
+  the command.
+- **A run cannot schedule itself.** A turn the routine runner starts has no model on its executor, and
+  `routine_create` refuses when it sees that. A declared-write routine that tries to create another
+  routine, pause one, or remove one is refused; it says what it wanted in its answer instead.
+
+`cronjob_manage` lists (R1), and pauses, resumes, or removes (R2) the caller bot's own routines and
+command schedules. It never touches another bot's rows. A remove is destructive, is carded, and writes
+`cronjob.removed` naming what was deleted. A routine paused or resumed this way moves the same timing
+row the panel and `aerie-hub routine pause|resume` move.
+
 The command line takes `--missed-run skip|run_once|catch_up`. The window's add form and
 `POST /routines` with `action: "add"` do **not** take a missed-run policy: that route stores `skip`.
 `catch_up` is therefore a command-line choice in this build, not a form field.

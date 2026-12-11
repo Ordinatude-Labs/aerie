@@ -4606,6 +4606,7 @@ notification channel, and where fuzzing runs — are decided in
 | 390 | A connector response and a subtask output were checked against a hand-rolled subset of JSON Schema, so a schema that said `enum`, `minimum`, `additionalProperties`, or `allOf` accepted a value it forbade. | `crates/hub/src/schema.rs` compiles draft 2020-12 with the `jsonschema` crate and the connector write path, adapter install path, command-line add path, response path, and subtask match test all call it; the old walkers are gone. A malformed schema, another draft, and a remote `$ref` are refused at write time; a mismatch is a failed request naming the path. ADR 0061 records the dependency policy. §7.49.339. | 7.49.291, 7.49.334, 7.49.339, ADR 0061 |
 | 391 | A connector could only speak HTTP, so FreeScout was not a preset and email, a SIEM, and read-only SQL had no transport. | ADR 0064 and migration `0166` widen `connectors.kind` to `rest`, `sql`, `smtp`, `imap`, and `syslog`; every kind keeps `authorise`, the deny list, the credential reference, the write queue, the rate limit, and the request row. FreeScout ships as an ordinary HTTP preset. The SQL transport runs one parameterised read statement from `sqlx`, refuses a write statement at the desk and again before it runs, takes the connection string from a resolved secret, and bounds rows and time. Email sends through SMTP and reads through IMAP, the SIEM sends one RFC 5424 UDP datagram bounded to 8 KiB, and `connector add --kind` plus the `/connectors` route carry the surface. Tests cover the SQL refusal and row mapping against local SQLite, message building, the mail refusal rules, and the syslog cap and loopback send. §7.49.342. | 7.49.342 |
 | 392 | The SQL transport's own test statements used `?` placeholders and a bare `"` char literal, so `scripts/sql-placeholders.py` failed the gate for a SQL dialect this tree converts to Postgres. | The tests use `$1`, the trim set no longer names a double quote, and the guide's example uses `$1`. `scripts/sql-placeholders.py --enforce` reports 0 literals in 0 files. §7.49.342. | 7.49.342 |
+| 393 | A bot could create a command schedule but not a routine, and it could not list, pause, resume, or remove its own work. Nothing stopped a scheduled run from scheduling itself, and no per-bot setting said whether a bot might ask at all. | `schedule_create` accepts a five-field `cron` with an IANA `timezone`, validated by the scheduler's parser; `routine_create` (R2) creates a routine with a read-only default, a declared write, a cap, and cron or interval timing; `cronjob_manage` lists (R1) and pauses, resumes, and removes (R2) only the caller's rows. Migration `0167` adds the off-by-default per-bot opt-in, set by the audited `aerie-hub bot cron on\|off`, and all three tools refuse in one sentence when it is off and when a routine started the turn. The remove writes `cronjob.removed` naming what it deleted. ADR 0065. Tests cover cron, the read-only and declared-write routine, both refusals, the card path, manage, and a bad expression. §7.49.345. | 7.49.345, ADR 0065 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12341,6 +12342,53 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.345 An unattended run cannot schedule itself, and a bot needs a person's opt-in
+
+§7.49.269 gave the assistant `schedule_create` and `schedule_list`. It could not create a routine, and
+it could not list, pause, resume, or remove its own unattended work. Hermes' rule was also missing: a
+scheduled run that can create a schedule grows a tree nobody sees.
+
+**A per-bot opt-in, off by default.** Migration `0167` adds `bot_schedule_settings`. A bot with no row
+has not been opted in. `aerie-hub bot cron on <bot>` writes one audited row
+(`bot.schedule_management_changed`) and `aerie-hub bot cron off <bot>` deletes it, so off has one
+spelling. The setting grants no other authority: it does not widen the tool allowlist, the budget, the
+project scope, the network, or the container. It only lets three tools reach their ordinary gate.
+`aerie_store::schedules::may_manage` reads it and `set_may_manage` writes it.
+
+**The three tools.** `schedule_create` now takes `every_secs`, `once` with `after_secs`, or a five-field
+`cron` with an IANA `timezone`. The model turns the sentence into the fields; there is no second parser.
+The expression and the zone are checked by `crate::cron::parse`, `crate::cron::time_zone`, and
+`next_after`, so a typo is refused with the parser's sentence before the gate and before any row exists.
+`routine_create` (R2) passes `name`, `prompt`, `scope`, its own bot, an optional `write_scope`, a
+positive `budget_micros`, and cron or interval timing to `aerie_store::routines::add`; the store's
+`validate` supplies the sentence for a name, prompt, scope, or cap it will not take, and an empty write
+is read-only. The card's action carries the whole routine. `cronjob_manage` lists (R1) and pauses,
+resumes, or removes (R2) the caller's own schedules and routines; `list` raises no card, the other
+actions do, and a remove writes `cronjob.removed` naming the kind, name, and timing it deleted. A name
+that matches both a schedule and a routine is refused rather than guessed at.
+
+**Two refusals in front of the gate.** When the opt-in is off, all three refuse in one sentence naming
+`aerie-hub bot cron on` and draw no card. When the routine runner started the turn, all three refuse
+with a sentence saying an unattended run cannot create or manage unattended work, whatever the opt-in
+says. The runner is the one caller that constructs `Admin` with no model, and `Admin::unattended`
+reads that signal; a read-only routine never sees the tools, and this covers a declared-write routine
+that does. Nothing in this path approves anything: `routine_create` approves a definition, and each
+later run still meets the gate.
+
+**Tests.** `a_cron_schedule_is_created_and_a_bad_expression_is_refused_by_the_parser` proves the cron
+spec is stored, the card path writes nothing while it waits in the routine test, and a four-field
+expression is refused with "five fields" without a card.
+`a_routine_is_read_only_by_default_and_carries_the_write_it_declares` proves the read-only default,
+the declared write, and the store's name-limit sentence.
+`a_scheduling_tool_is_refused_until_a_person_opts_the_bot_in` and
+`an_unattended_run_cannot_create_or_manage_unattended_work` prove both refusals write nothing and draw
+no card. `cronjob_manage_lists_pauses_resumes_and_removes_only_the_callers_rows` proves list, pause,
+resume, remove, the audit row, and that another bot's row is untouched. The store test
+`schedule_management_is_off_until_a_person_opts_the_bot_in` proves the default and the one-spelling
+off, and the policy test `only_a_list_of_the_bots_own_unattended_work_is_not_asked_about` proves the
+list's R1 and the destructive R2. [ADR 0065](../decisions/0065-unattended-work-is-opt-in-and-never-recursive.md)
+records the boundary.
 
 #### 7.49.344 The provider list names Nous Portal and vLLM
 
