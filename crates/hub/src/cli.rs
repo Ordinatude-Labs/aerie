@@ -2631,6 +2631,11 @@ pub struct RoutineAdd {
     /// provider uses its default.
     #[arg(long, default_value = "")]
     reasoning_effort: String,
+    /// Deliver a done run's result to this notification channel, by name. Empty (the default)
+    /// keeps the inbox as the only destination. The channel must exist and be enabled when the
+    /// routine is added.
+    #[arg(long, default_value = "")]
+    deliver: String,
     /// The most one run may spend, in millionths of a dollar. One dollar is 1,000,000.
     #[arg(long)]
     budget_micros: i64,
@@ -13774,6 +13779,7 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                 scope,
                 write_scope,
                 reasoning_effort,
+                deliver,
                 budget_micros,
                 every,
                 cron,
@@ -13797,6 +13803,7 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                     scope: &scope,
                     write_scope: &write_scope,
                     reasoning_effort: &reasoning_effort,
+                    deliver: &deliver,
                     budget_micros,
                     spec: spec.clone(),
                     window: window.clone(),
@@ -13819,6 +13826,7 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                     "missed_run": missed_run,
                     "budget_micros": routine.budget_micros,
                     "reasoning_effort": routine.reasoning_effort,
+                    "deliver": routine.deliver,
                     "read_only": routine.write_scope.trim().is_empty(),
                     "next_run_at": next_run_at,
                 }),
@@ -13839,6 +13847,7 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
                             "scope": routine.scope,
                             "write_scope": routine.write_scope,
                             "reasoning_effort": routine.reasoning_effort,
+                            "deliver": routine.deliver,
                             "read_only": routine.write_scope.trim().is_empty(),
                             "budget_micros": routine.budget_micros,
                             "failures": routine.failures,
