@@ -548,6 +548,55 @@ pub async fn run_now(pool: &AnyPool, name: &str) -> Result<Schedule> {
     get_by_name(pool, name).await
 }
 
+/// Whether one bot may create and manage its own unattended work (ADR 0065).
+///
+/// The default is **off**: a bot with no row has not been opted in. The setting
+/// grants no other authority, and the tool gate still decides every action.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no bot has that name or id, and
+/// [`AerieError::Storage`] when the row cannot be read.
+pub async fn may_manage(pool: &AnyPool, bot: &str) -> Result<bool> {
+    let bot = crate::bots::resolve(pool, bot).await?;
+    let allowed: Option<i64> =
+        sqlx::query_scalar("SELECT may_manage FROM bot_schedule_settings WHERE bot_id = $1")
+            .bind(&bot.id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(allowed == Some(1))
+}
+
+/// Opts one bot in to managing its own schedule, or opts it out.
+///
+/// Opting out deletes the row, so "off" has one spelling and a bot nobody opted
+/// in has nothing to read. The caller audits the change; this never grants a
+/// tool, and every call still goes through the gate.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no bot has that name or id, and
+/// [`AerieError::Storage`] when the row cannot be written.
+pub async fn set_may_manage(pool: &AnyPool, bot: &str, allowed: bool) -> Result<bool> {
+    let bot = crate::bots::resolve(pool, bot).await?;
+    if allowed {
+        sqlx::query(
+            "INSERT INTO bot_schedule_settings (bot_id, may_manage, updated_at) VALUES ($1, 1, $2) \
+             ON CONFLICT (bot_id) DO UPDATE SET may_manage = 1, updated_at = excluded.updated_at",
+        )
+        .bind(&bot.id)
+        .bind(now_unix())
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query("DELETE FROM bot_schedule_settings WHERE bot_id = $1")
+            .bind(&bot.id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(allowed)
+}
+
 /// Removes one schedule.
 ///
 /// # Errors
@@ -774,6 +823,26 @@ mod tests {
         // The scheduler owns the routine-only behaviour; the store keeps the value.
         let read = get(store.pool(), &created.id).await.unwrap();
         assert_eq!(read.missed_run, "catch_up");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn schedule_management_is_off_until_a_person_opts_the_bot_in() {
+        let store = Store::open_memory().await.unwrap();
+        let bot = crate::bots::default_bot(store.pool()).await.unwrap();
+        // No row is the default, and it means off.
+        assert!(!may_manage(store.pool(), &bot.name).await.unwrap());
+        assert!(set_may_manage(store.pool(), &bot.name, true).await.unwrap());
+        assert!(may_manage(store.pool(), &bot.name).await.unwrap());
+        assert!(
+            !set_may_manage(store.pool(), &bot.name, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !may_manage(store.pool(), &bot.name).await.unwrap(),
+            "opting out removes the row, so off has one spelling"
+        );
         store.close().await;
     }
 
