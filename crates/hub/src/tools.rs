@@ -5736,6 +5736,7 @@ mod tests {
             base_url: "http://127.0.0.1:1/v1".to_owned(),
             api_key: aerie_llm::SecretKey::new("k"),
             model: "m".to_owned(),
+            reasoning_effort: None,
             tools: Vec::new(),
             headers: Vec::new(),
         }

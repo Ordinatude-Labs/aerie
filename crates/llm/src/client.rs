@@ -84,6 +84,13 @@ pub struct Config {
     pub api_key: SecretKey,
     /// The model identifier.
     pub model: String,
+    /// The reasoning effort this request asks for, or `None` for the provider's default.
+    ///
+    /// The value is opaque: `none`, `minimal`, `low`, `medium`, `high`, and `xhigh` are the levels
+    /// Hermes exposes, and a provider clamps a level it does not support. An empty value sends no
+    /// `reasoning_effort` key at all, which is the request every caller that predates this field
+    /// sends.
+    pub reasoning_effort: Option<String>,
     /// The tools the model may call, in the order they are offered.
     ///
     /// Empty is a request with no tools, which is what every caller that predates this field sends:
@@ -297,6 +304,16 @@ pub fn prepare(config: &Config, messages: &[Message]) -> Result<PreparedRequest>
                 })
                 .collect(),
         );
+    }
+    if let Some(effort) = config
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+    {
+        // An empty value is the provider's default and sends no key, so a routine that says nothing
+        // produces the request it produced before this field existed.
+        request["reasoning_effort"] = serde_json::Value::String(effort.to_owned());
     }
     let body = serde_json::to_string(&request)
         .map_err(|e| AerieError::Internal(format!("cannot encode the provider request: {e}")))?;
@@ -872,6 +889,7 @@ mod tests {
             base_url: base_url.to_owned(),
             api_key: SecretKey::new("sk-test-secret"),
             model: "gpt-4o-mini".to_owned(),
+            reasoning_effort: None,
             tools: Vec::new(),
             headers: Vec::new(),
         }
@@ -1016,6 +1034,7 @@ mod tests {
                 base_url: base_url.to_owned(),
                 api_key: SecretKey::new(String::new()),
                 model: "llama3".to_owned(),
+                reasoning_effort: None,
                 tools: Vec::new(),
                 headers: Vec::new(),
             };
@@ -1027,6 +1046,7 @@ mod tests {
             base_url: "https://api.example.test/v1".to_owned(),
             api_key: SecretKey::new(String::new()),
             model: "a-model".to_owned(),
+            reasoning_effort: None,
             tools: Vec::new(),
             headers: Vec::new(),
         };
@@ -1087,6 +1107,25 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&prepared.body).unwrap();
         assert!(body.get("tools").is_none(), "{body}");
         assert_eq!(body["messages"][0]["role"], "user");
+    }
+
+    #[test]
+    fn a_reasoning_effort_is_sent_when_it_is_set_and_omitted_when_it_is_empty() {
+        let mut with_effort = config("https://api.example.test/v1");
+        with_effort.reasoning_effort = Some("high".to_owned());
+        let prepared = prepare(&with_effort, &[user("hi")]).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&prepared.body).unwrap();
+        assert_eq!(body["reasoning_effort"], "high", "{body}");
+
+        // An empty value is the provider's default, and the key is absent rather than empty: a
+        // provider that reads `""` as a level would refuse or clamp a request that said nothing.
+        for empty in [Some(String::new()), Some("   ".to_owned()), None] {
+            let mut config = config("https://api.example.test/v1");
+            config.reasoning_effort = empty;
+            let prepared = prepare(&config, &[user("hi")]).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&prepared.body).unwrap();
+            assert!(body.get("reasoning_effort").is_none(), "{body}");
+        }
     }
 
     #[test]

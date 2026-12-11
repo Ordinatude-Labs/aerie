@@ -1551,6 +1551,7 @@ pub async fn installation_provider(
         base_url: provider.base_url.clone(),
         api_key,
         model,
+        reasoning_effort: None,
         tools: Vec::new(),
         headers,
     }))

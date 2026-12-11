@@ -7824,6 +7824,7 @@ async fn run_provider(action: ProviderAction) -> Result<()> {
                 base_url,
                 api_key: aerie_llm::SecretKey::new(key),
                 model,
+                reasoning_effort: None,
                 tools: Vec::new(),
                 headers: Vec::new(),
             };
@@ -8001,6 +8002,7 @@ async fn store_provider_config(
         base_url: provider.base_url.clone(),
         api_key: aerie_llm::SecretKey::new(key),
         model,
+        reasoning_effort: None,
         tools: Vec::new(),
         headers: Vec::new(),
     };
@@ -8048,6 +8050,7 @@ fn provider_config() -> Result<aerie_llm::Config> {
         base_url,
         api_key: aerie_llm::SecretKey::new(key),
         model,
+        reasoning_effort: None,
         tools: Vec::new(),
         headers: Vec::new(),
     };
