@@ -77,6 +77,14 @@ pub fn risk_of(tool: &str) -> Why {
             class: RiskClass::R2,
             reason: "creates work that runs later with nobody watching",
         },
+        "routine_create" => Why {
+            class: RiskClass::R2,
+            reason: "creates a routine that fires the assistant later with nobody watching",
+        },
+        // A manage call can pause, resume, or remove unattended work. The name's class is the
+        // destructive one, and `cronjob_risk` lowers it to R1 only for a list, which is a read of
+        // the bot's own rows. A reader must not mistake the name's floor for the list's class.
+        "cronjob_manage" => cronjob_risk(""),
         // Reading the schedule list is a read of the bot's own rows.
         "schedule_list" => Why {
             class: RiskClass::R0,
@@ -185,6 +193,26 @@ pub fn risk_of(tool: &str) -> Why {
     }
 }
 
+/// Returns the risk class of one `cronjob_manage` action.
+///
+/// The tool's own name is R2 because a `remove` is destructive. `list` reads the
+/// bot's own rows, so it is R1 and does not raise a card. `pause` and `resume`
+/// change work that will run with nobody watching, so they stay R2. Any action
+/// this function does not recognise is treated as the destructive one.
+#[must_use]
+pub fn cronjob_risk(action: &str) -> Why {
+    match action {
+        "list" => Why {
+            class: RiskClass::R1,
+            reason: "lists the bot's own schedules and routines",
+        },
+        _ => Why {
+            class: RiskClass::R2,
+            reason: "pauses, resumes, or removes work that runs with nobody watching",
+        },
+    }
+}
+
 /// A risk class and the sentence that explains it.
 ///
 /// The sentence is not decoration: a refusal that names **which argument** made an action R2 is the
@@ -247,6 +275,8 @@ mod tests {
             ("connector_write", RiskClass::R2),
             ("run_host", RiskClass::R2),
             ("schedule_create", RiskClass::R2),
+            ("routine_create", RiskClass::R2),
+            ("cronjob_manage", RiskClass::R2),
         ] {
             let why = risk_of(tool);
             assert_eq!(why.class, class, "{tool}");
@@ -306,8 +336,27 @@ mod tests {
         ] {
             assert!(!risk_of(tool).needs_a_person(), "{tool} is inside the box");
         }
-        for tool in ["connector_write", "run_host", "schedule_create"] {
+        for tool in [
+            "connector_write",
+            "run_host",
+            "schedule_create",
+            "routine_create",
+            "cronjob_manage",
+        ] {
             assert!(risk_of(tool).needs_a_person(), "{tool} leaves it");
+        }
+    }
+
+    #[test]
+    fn only_a_list_of_the_bots_own_unattended_work_is_not_asked_about() {
+        // The manage tool's name is R2 because one of its actions is a destructive remove. A
+        // list reads the bot's own rows, so it is R1. Any other action, including a misspelling
+        // the model might send, takes the destructive class rather than falling to R1.
+        assert_eq!(cronjob_risk("list").class, RiskClass::R1);
+        assert!(!cronjob_risk("list").needs_a_person());
+        for action in ["pause", "resume", "remove", "", "delete", "LIST"] {
+            assert_eq!(cronjob_risk(action).class, RiskClass::R2, "{action}");
+            assert!(cronjob_risk(action).needs_a_person(), "{action}");
         }
     }
 }
