@@ -5373,7 +5373,7 @@ fn wire_workspace_routine_add(
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |name, bot, prompt, every, budget, catch_up| {
+        move |name, bot, prompt, every, budget, reasoning_effort, deliver, catch_up| {
             let address = slot.lock().expect("the address lock").address.clone();
             if address.is_empty() {
                 return;
@@ -5388,6 +5388,8 @@ fn wire_workspace_routine_add(
                 prompt.as_str(),
                 every.as_str(),
                 budget.as_str(),
+                reasoning_effort.as_str(),
+                deliver.as_str(),
                 catch_up,
             )) {
                 Ok((rows, message)) => {

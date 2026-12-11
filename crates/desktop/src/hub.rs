@@ -3404,6 +3404,8 @@ pub async fn add_routine(
     prompt: &str,
     every_minutes: &str,
     budget_dollars: &str,
+    reasoning_effort: &str,
+    deliver: &str,
     catch_up: bool,
 ) -> Result<(Vec<RoutineInfo>, String)> {
     let minutes = every_minutes.trim().parse::<i64>().map_err(|_| {
@@ -3420,6 +3422,8 @@ pub async fn add_routine(
         "prompt": prompt.trim(),
         "scope": "",
         "write_scope": "",
+        "reasoning_effort": reasoning_effort.trim(),
+        "deliver": deliver.trim(),
         "budget_micros": budget,
         "interval_secs": minutes.saturating_mul(60),
         "missed_run": if catch_up { "catch_up" } else { "skip" },

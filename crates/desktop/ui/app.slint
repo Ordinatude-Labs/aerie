@@ -1662,6 +1662,10 @@ export component AppWindow inherits Window {
     in-out property <string> routine-prompt: "";
     in-out property <string> routine-every: "";
     in-out property <string> routine-budget: "";
+    // The reasoning effort each model call asks for, or empty for the provider's default.
+    in-out property <string> routine-reasoning-effort: "";
+    // The notification channel a done run delivers to, by name, or empty for the inbox only.
+    in-out property <string> routine-deliver: "";
     // Whether a routine catches up windows the hub missed, up to the scheduler's bound.
     in-out property <bool> routine-catch-up: false;
     // The answer as the hub stores it, and the Custom toggles Settings shows.
@@ -1698,6 +1702,8 @@ export component AppWindow inherits Window {
         prompt: string,
         every: string,
         budget: string,
+        reasoning-effort: string,
+        deliver: string,
         catch-up: bool,
     );
 
@@ -7089,6 +7095,21 @@ export component AppWindow inherits Window {
                                             width: 120px;
                                             placeholder-text: "USD/run";
                                         }
+                                        LineEdit {
+                                            text <=> root.routine-reasoning-effort;
+                                            min-height: root.field-height;
+                                            width: 130px;
+                                            placeholder-text: "reasoning effort";
+                                        }
+                                        LineEdit {
+                                            text <=> root.routine-deliver;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "deliver to channel (optional)";
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
                                         catch-up-box := CheckBox {
                                             text: "Catch up missed windows";
                                             checked: root.routine-catch-up;
@@ -7108,6 +7129,8 @@ export component AppWindow inherits Window {
                                                     root.routine-prompt,
                                                     root.routine-every,
                                                     root.routine-budget,
+                                                    root.routine-reasoning-effort,
+                                                    root.routine-deliver,
                                                     root.routine-catch-up,
                                                 );
                                             }
