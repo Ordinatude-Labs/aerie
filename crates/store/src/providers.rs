@@ -87,7 +87,7 @@ pub struct Preset {
 }
 
 /// The presets the wizard and the provider form offer, in the order the design names them.
-pub const PRESETS: [Preset; 5] = [
+pub const PRESETS: [Preset; 7] = [
     Preset {
         name: "OpenAI",
         kind: Kind::OpenAICompatible,
@@ -107,9 +107,23 @@ pub const PRESETS: [Preset; 5] = [
         needs_key: true,
     },
     Preset {
+        // A Nous Portal key is used with OpenRouter-style model names.
+        name: "Nous Portal",
+        kind: Kind::OpenAICompatible,
+        base_url: "https://inference-api.nousresearch.com/v1",
+        needs_key: true,
+    },
+    Preset {
         name: "Ollama",
         kind: Kind::Ollama,
         base_url: "http://127.0.0.1:11434/v1",
+        needs_key: false,
+    },
+    Preset {
+        // vLLM runs on the same machine by default, so it is the loopback example.
+        name: "vLLM",
+        kind: Kind::OpenAICompatible,
+        base_url: "http://127.0.0.1:8000/v1",
         needs_key: false,
     },
     Preset {
@@ -548,6 +562,47 @@ mod tests {
 
     fn models() -> Vec<String> {
         vec!["qwen3-coder".to_owned()]
+    }
+
+    #[test]
+    fn the_presets_name_their_endpoints_and_resolve_without_case() {
+        assert_eq!(PRESETS.len(), 7, "{PRESETS:?}");
+
+        let nous = preset("nous portal").expect("Nous Portal resolves without case");
+        assert_eq!(nous.name, "Nous Portal");
+        assert_eq!(nous.kind, Kind::OpenAICompatible);
+        assert_eq!(
+            nous.base_url, "https://inference-api.nousresearch.com/v1",
+            "the preset points at the documented Nous Portal endpoint"
+        );
+        assert!(nous.needs_key, "a remote endpoint needs a key");
+
+        let vllm = preset("vllm").expect("vLLM resolves without case");
+        assert_eq!(vllm.name, "vLLM");
+        assert_eq!(vllm.kind, Kind::OpenAICompatible);
+        assert_eq!(
+            vllm.base_url, "http://127.0.0.1:8000/v1",
+            "the preset points at the default vLLM server"
+        );
+        assert!(
+            !vllm.needs_key,
+            "a loopback endpoint needs no key: the transport rule allows an empty one"
+        );
+
+        let names: Vec<&str> = PRESETS.iter().map(|preset| preset.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "OpenAI",
+                "NeuralWatt",
+                "OpenRouter",
+                "Nous Portal",
+                "Ollama",
+                "vLLM",
+                "Custom",
+            ],
+            "the wizard offers the presets in the design's order"
+        );
     }
 
     #[tokio::test]

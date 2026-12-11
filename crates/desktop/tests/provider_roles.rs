@@ -21,7 +21,7 @@ fn the_provider_page_names_the_presets_and_remembers_a_role() {
 
     let (presets, roles) =
         block_on(aerie_desktop::hub::provider_meta(&address)).expect("the provider page answered");
-    assert_eq!(presets.len(), 5, "{presets:?}");
+    assert_eq!(presets.len(), 7, "{presets:?}");
     assert!(presets.iter().any(|preset| preset.name == "NeuralWatt"));
     assert!(
         presets
