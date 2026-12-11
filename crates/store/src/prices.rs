@@ -321,6 +321,7 @@ mod tests {
             None,
             "main",
             crate::providers::Kind::OpenAICompatible,
+            crate::providers::ReasoningDialect::OpenAi,
             "https://api.example/v1",
             "sealed",
             &["qwen3-coder".to_owned()],

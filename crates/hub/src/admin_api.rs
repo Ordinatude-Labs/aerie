@@ -1194,6 +1194,7 @@ mod tests {
             None,
             "neuralwatt",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             "https://api.example.test/v1",
             &sealer.seal("sk-the-key").unwrap(),
             &["a-model".to_owned()],

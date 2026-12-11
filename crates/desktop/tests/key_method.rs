@@ -132,6 +132,7 @@ fn a_lost_key_beside_a_sealed_value_is_still_a_refusal() {
             None,
             "default",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             "https://api.example.com/v1",
             "sealed-value",
             &["a-model".to_owned()],

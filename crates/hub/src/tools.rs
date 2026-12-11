@@ -5757,6 +5757,7 @@ mod tests {
             api_key: aerie_llm::SecretKey::new("k"),
             model: "m".to_owned(),
             reasoning_effort: None,
+            reasoning_dialect: aerie_llm::ReasoningDialect::OpenAi,
             tools: Vec::new(),
             headers: Vec::new(),
         }
@@ -10692,6 +10693,7 @@ mod tests {
             None,
             "provider",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             "https://example.test/v1",
             "sealed",
             &["model".to_owned()],

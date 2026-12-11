@@ -309,6 +309,7 @@ pub async fn choose_pinned(
         api_key: aerie_llm::SecretKey::new(key),
         model: choice.model.clone(),
         reasoning_effort: None,
+        reasoning_dialect: crate::provider_config::client_dialect(provider.reasoning),
         tools: Vec::new(),
         headers,
     };
@@ -350,6 +351,7 @@ mod tests {
                 Some(&user),
                 name,
                 aerie_store::providers::Kind::OpenAICompatible,
+                aerie_store::providers::ReasoningDialect::OpenAi,
                 base_url,
                 &sealer.seal(&format!("key-for-{name}")).unwrap(),
                 &[model.to_owned()],
@@ -384,6 +386,7 @@ mod tests {
                 None,
                 name,
                 aerie_store::providers::Kind::OpenAICompatible,
+                aerie_store::providers::ReasoningDialect::OpenAi,
                 "https://api.example/v1",
                 "sealed",
                 &["shared".to_owned()],

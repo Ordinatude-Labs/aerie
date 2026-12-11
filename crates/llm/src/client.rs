@@ -75,6 +75,51 @@ impl Drop for SecretKey {
     }
 }
 
+/// The shape a provider reads the reasoning effort in.
+///
+/// The effort's level is the same everywhere; only the key that carries it differs. OpenRouter documents a
+/// unified `reasoning` object, OpenAI and most OpenAI-compatible servers read a top-level
+/// `reasoning_effort`, and a compatible endpoint that does not know the field rejects it, so it is omitted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReasoningDialect {
+    /// A top-level `"reasoning_effort": <level>`.
+    #[default]
+    OpenAi,
+    /// OpenRouter's `"reasoning": {"effort": <level>}`.
+    OpenRouter,
+    /// No key at all.
+    Omitted,
+}
+
+impl ReasoningDialect {
+    /// The dialect as the store and the provider surface spell it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
+            Self::Omitted => "omitted",
+        }
+    }
+
+    /// Reads a dialect, or `None` when the text is not one.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "openai" => Some(Self::OpenAi),
+            "openrouter" => Some(Self::OpenRouter),
+            "omitted" => Some(Self::Omitted),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ReasoningDialect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The configuration for one provider endpoint.
 #[derive(Debug)]
 pub struct Config {
@@ -91,6 +136,12 @@ pub struct Config {
     /// `reasoning_effort` key at all, which is the request every caller that predates this field
     /// sends.
     pub reasoning_effort: Option<String>,
+    /// The shape this provider reads the reasoning effort in.
+    ///
+    /// The level is passed through unchanged: a provider clamps or refuses a level it does not
+    /// support, and Aerie does not guess a model's ladder. [`ReasoningDialect::Omitted`] sends no key
+    /// because a strict OpenAI-compatible endpoint may reject a field it does not know.
+    pub reasoning_dialect: ReasoningDialect,
     /// The tools the model may call, in the order they are offered.
     ///
     /// Empty is a request with no tools, which is what every caller that predates this field sends:
@@ -313,7 +364,16 @@ pub fn prepare(config: &Config, messages: &[Message]) -> Result<PreparedRequest>
     {
         // An empty value is the provider's default and sends no key, so a routine that says nothing
         // produces the request it produced before this field existed.
-        request["reasoning_effort"] = serde_json::Value::String(effort.to_owned());
+        match config.reasoning_dialect {
+            ReasoningDialect::OpenAi => {
+                request["reasoning_effort"] = serde_json::Value::String(effort.to_owned());
+            }
+            ReasoningDialect::OpenRouter => {
+                // OpenRouter's documented unified shape: the level sits inside a `reasoning` object.
+                request["reasoning"] = json!({ "effort": effort });
+            }
+            ReasoningDialect::Omitted => {}
+        }
     }
     let body = serde_json::to_string(&request)
         .map_err(|e| AerieError::Internal(format!("cannot encode the provider request: {e}")))?;
@@ -890,6 +950,7 @@ mod tests {
             api_key: SecretKey::new("sk-test-secret"),
             model: "gpt-4o-mini".to_owned(),
             reasoning_effort: None,
+            reasoning_dialect: ReasoningDialect::OpenAi,
             tools: Vec::new(),
             headers: Vec::new(),
         }
@@ -1035,6 +1096,7 @@ mod tests {
                 api_key: SecretKey::new(String::new()),
                 model: "llama3".to_owned(),
                 reasoning_effort: None,
+                reasoning_dialect: ReasoningDialect::OpenAi,
                 tools: Vec::new(),
                 headers: Vec::new(),
             };
@@ -1047,6 +1109,7 @@ mod tests {
             api_key: SecretKey::new(String::new()),
             model: "a-model".to_owned(),
             reasoning_effort: None,
+            reasoning_dialect: ReasoningDialect::OpenAi,
             tools: Vec::new(),
             headers: Vec::new(),
         };
@@ -1110,22 +1173,52 @@ mod tests {
     }
 
     #[test]
-    fn a_reasoning_effort_is_sent_when_it_is_set_and_omitted_when_it_is_empty() {
-        let mut with_effort = config("https://api.example.test/v1");
-        with_effort.reasoning_effort = Some("high".to_owned());
-        let prepared = prepare(&with_effort, &[user("hi")]).unwrap();
-        let body: serde_json::Value = serde_json::from_str(&prepared.body).unwrap();
+    fn a_reasoning_effort_is_sent_in_each_dialect_and_omitted_when_it_is_empty() {
+        // OpenAI and the services that follow it read a top-level key.
+        let mut openai = config("https://api.example.test/v1");
+        openai.reasoning_effort = Some("high".to_owned());
+        let body = body_of(&openai);
         assert_eq!(body["reasoning_effort"], "high", "{body}");
+        assert!(body.get("reasoning").is_none(), "{body}");
 
-        // An empty value is the provider's default, and the key is absent rather than empty: a
-        // provider that reads `""` as a level would refuse or clamp a request that said nothing.
-        for empty in [Some(String::new()), Some("   ".to_owned()), None] {
-            let mut config = config("https://api.example.test/v1");
-            config.reasoning_effort = empty;
-            let prepared = prepare(&config, &[user("hi")]).unwrap();
-            let body: serde_json::Value = serde_json::from_str(&prepared.body).unwrap();
-            assert!(body.get("reasoning_effort").is_none(), "{body}");
+        // OpenRouter's documented unified shape puts the level inside a `reasoning` object.
+        let mut openrouter = config("https://api.example.test/v1");
+        openrouter.reasoning_effort = Some("high".to_owned());
+        openrouter.reasoning_dialect = ReasoningDialect::OpenRouter;
+        let body = body_of(&openrouter);
+        assert_eq!(body["reasoning"], json!({ "effort": "high" }), "{body}");
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+
+        // A strict compatible endpoint that does not know the field gets neither key.
+        let mut omitted = config("https://api.example.test/v1");
+        omitted.reasoning_effort = Some("high".to_owned());
+        omitted.reasoning_dialect = ReasoningDialect::Omitted;
+        let body = body_of(&omitted);
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+        assert!(body.get("reasoning").is_none(), "{body}");
+
+        // An empty value is the provider's default, and the key is absent rather than empty in every
+        // dialect: a provider that reads `""` as a level would refuse or clamp a request that said
+        // nothing.
+        for dialect in [
+            ReasoningDialect::OpenAi,
+            ReasoningDialect::OpenRouter,
+            ReasoningDialect::Omitted,
+        ] {
+            for empty in [Some(String::new()), Some("   ".to_owned()), None] {
+                let mut config = config("https://api.example.test/v1");
+                config.reasoning_effort = empty;
+                config.reasoning_dialect = dialect;
+                let body = body_of(&config);
+                assert!(body.get("reasoning_effort").is_none(), "{dialect}: {body}");
+                assert!(body.get("reasoning").is_none(), "{dialect}: {body}");
+            }
         }
+    }
+
+    fn body_of(config: &Config) -> serde_json::Value {
+        let prepared = prepare(config, &[user("hi")]).unwrap();
+        serde_json::from_str(&prepared.body).unwrap()
     }
 
     #[test]

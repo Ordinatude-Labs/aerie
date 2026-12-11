@@ -95,8 +95,18 @@ The command line takes `--missed-run skip|run_once|catch_up`. The window's add f
 A routine may ask its provider for a reasoning effort with `--reasoning-effort`. The value is
 opaque; the levels are `none`, `minimal`, `low`, `medium`, `high`, and `xhigh`, and the provider
 clamps a level it does not support. Every model call in the run's tool loop carries the value in the
-chat request as `reasoning_effort`. An empty value sends **no** `reasoning_effort` key at all, so the
-provider uses its own default. The window's form field and `POST /routines` carry the same value.
+chat request, in the shape the provider row's reasoning dialect names:
+
+- `openai` writes the top-level `reasoning_effort` key. OpenAI, NeuralWatt, Nous Portal, Ollama,
+  vLLM, and Custom start here.
+- `openrouter` writes OpenRouter's `reasoning` object: `{"effort": <level>}`.
+- `omitted` writes no key, for a strict OpenAI-compatible endpoint that rejects a field it does not
+  know.
+
+An empty value sends **no** key at all in every dialect, so the provider uses its own default. The
+window's form field and `POST /routines` carry the same value. The dialect is a provider setting, not
+a routine setting: `provider add --reasoning-dialect` or the provider form writes it, and
+[ADR 0066](../decisions/0066-a-provider-reads-the-reasoning-effort-in-its-own-shape.md) records why.
 
 A routine may name one existing notification channel with `--deliver <channel>`. A `done` run writes
 the workspace record and the inbox message first, then sends the result through that channel with the

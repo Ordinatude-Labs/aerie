@@ -643,6 +643,7 @@ pub async fn spent_month(pool: &AnyPool, key_id: &str, month: &str) -> Result<i6
 mod tests {
     use super::*;
     use crate::providers::Kind;
+    use crate::providers::ReasoningDialect;
 
     async fn store_with_a_provider() -> crate::Store {
         let store = crate::Store::open_memory().await.unwrap();
@@ -651,6 +652,7 @@ mod tests {
             None,
             "provider",
             Kind::OpenAICompatible,
+            ReasoningDialect::OpenAi,
             "https://example.test/v1",
             "sealed",
             &["model".to_owned()],

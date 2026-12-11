@@ -123,6 +123,8 @@ pub struct Provider {
     pub name: String,
     /// `openai-compatible`, `ollama`, or `neuralwatt`.
     pub kind: String,
+    /// `openai`, `openrouter`, or `omitted`: the shape this endpoint reads the reasoning effort in.
+    pub reasoning: String,
     /// The base URL.
     pub base_url: String,
     /// The models it may serve.
@@ -173,6 +175,7 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
     let parsed = match &run.provider {
         Some(provider) => {
             let kind = parse_kind(&provider.kind)?;
+            let reasoning = parse_reasoning(&provider.reasoning)?;
             // The base is stored in one shape: what a client appends to, not the URL a provider's
             // documentation shows for a single request.
             aerie_store::providers::validate(
@@ -180,7 +183,7 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
                 &aerie_store::providers::clean_base_url(&provider.base_url),
                 &provider.models,
             )?;
-            Some(kind)
+            Some((kind, reasoning))
         }
         None => None,
     };
@@ -222,7 +225,7 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
     };
     // `check` refused above if a provider was present and unparseable, and the value is the one
     // that check produced, so the absence here cannot be a missing kind.
-    let Some(kind) = parsed else {
+    let Some((kind, reasoning)) = parsed else {
         return Err(AerieError::Invalid(
             "a provider was validated and then lost".to_owned(),
         ));
@@ -241,6 +244,7 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
         None,
         &provider.name,
         kind,
+        reasoning,
         &aerie_store::providers::clean_base_url(&provider.base_url),
         &sealed,
         &provider.models,
@@ -305,6 +309,7 @@ pub fn check(run: &FirstRun) -> Result<()> {
                 .cloned()
                 .unwrap_or_else(|| "unset".to_owned()),
             reasoning_effort: None,
+            reasoning_dialect: aerie_llm::ReasoningDialect::OpenAi,
             tools: Vec::new(),
             headers: Vec::new(),
         }
@@ -327,6 +332,20 @@ fn parse_kind(text: &str) -> Result<aerie_store::providers::Kind> {
                 .map(|kind| kind.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
+        ))
+    })
+}
+
+/// Reads one reasoning dialect, or says which ones exist.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for anything outside the set.
+fn parse_reasoning(text: &str) -> Result<aerie_store::providers::ReasoningDialect> {
+    aerie_store::providers::ReasoningDialect::parse(text).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{text:?} is not a reasoning dialect; use {}",
+            aerie_store::providers::ReasoningDialect::names()
         ))
     })
 }
@@ -407,6 +426,7 @@ mod tests {
         Provider {
             name: "neuralwatt".to_owned(),
             kind: "openai-compatible".to_owned(),
+            reasoning: "openai".to_owned(),
             base_url: "https://api.example.test/v1".to_owned(),
             models: vec!["a-model".to_owned()],
             api_key: "sk-the-key".to_owned(),
@@ -586,6 +606,7 @@ mod tests {
         let local = Provider {
             name: "ollama".to_owned(),
             kind: "ollama".to_owned(),
+            reasoning: "openai".to_owned(),
             base_url: "http://127.0.0.1:11434/v1".to_owned(),
             models: vec!["llama3".to_owned()],
             api_key: String::new(),

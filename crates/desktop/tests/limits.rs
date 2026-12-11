@@ -49,6 +49,7 @@ async fn started(scratch: &Scratch) -> hub::Running {
             base_url: "http://127.0.0.1:1/v1".to_owned(),
             api_key: "sk-test".to_owned(),
             models: "test-model".to_owned(),
+            reasoning: "openai".to_owned(),
             profile: "solo".to_owned(),
             pack: String::new(),
         },

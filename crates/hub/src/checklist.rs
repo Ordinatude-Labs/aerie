@@ -285,6 +285,7 @@ mod tests {
             None,
             "local",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             "http://127.0.0.1:11434/v1",
             "",
             &["small".to_owned()],

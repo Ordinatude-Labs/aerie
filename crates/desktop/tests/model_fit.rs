@@ -87,6 +87,7 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 async fn bootstrap(data_dir: &std::path::Path) {
     use aerie_store::prices::Price;
     use aerie_store::providers::Kind;
+    use aerie_store::providers::ReasoningDialect;
 
     let store = aerie_store::Store::open(&data_dir.join("hub.db"))
         .await
@@ -99,6 +100,7 @@ async fn bootstrap(data_dir: &std::path::Path) {
         None,
         "dear",
         Kind::OpenAICompatible,
+        ReasoningDialect::OpenAi,
         "https://dear.example/v1",
         "",
         &["big".to_owned()],
@@ -110,6 +112,7 @@ async fn bootstrap(data_dir: &std::path::Path) {
         None,
         "cheap",
         Kind::OpenAICompatible,
+        ReasoningDialect::OpenAi,
         "https://cheap.example/v1",
         "",
         &["small".to_owned()],

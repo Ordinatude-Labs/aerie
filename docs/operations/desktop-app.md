@@ -149,17 +149,21 @@ base URL. Settings is the surface for it.
 
 The wizard and the provider form offer seven presets: **OpenAI**, **NeuralWatt**, **OpenRouter**,
 **Nous Portal**, **Ollama**, **vLLM**, and **Custom**. A preset fills the form and writes nothing. You
-may change every field before you save. **Custom** accepts any OpenAI-compatible base URL you type, so
-a service that is not in the list still works. **vLLM** is the loopback example: it points at
-`http://127.0.0.1:8000/v1` and needs no key because the server is on the same machine.
+may change every field before you save. A preset also fills the **Reasoning dialect**: OpenRouter
+selects `openrouter`, and the other six select `openai`. The dialect is the shape the provider reads
+a routine's reasoning effort in: `openai` writes the top-level `reasoning_effort` key, `openrouter`
+writes the `reasoning` object, and `omitted` sends no key for a strict compatible endpoint. **Custom**
+accepts any OpenAI-compatible base URL you type, so a service that is not in the list still works.
+**vLLM** is the loopback example: it points at `http://127.0.0.1:8000/v1` and needs no key because
+the server is on the same machine.
 
 1. Open **Settings** with ☰. The list shows every provider this installation stores: whether it is in
    use or only enabled, its base URL, its models, and whether a key is stored. The one **in use** is
    already in the fields.
 2. Click one, or type a new name in the fields.
-3. Change the base URL, the model list, or the key. **The key field is empty when a provider is
-   selected, and empty means "keep the stored key"** — the hub never sends a key back, so the window
-   has none to fill in.
+3. Change the base URL, the model list, the reasoning dialect, or the key. **The key field is empty
+   when a provider is selected, and empty means "keep the stored key"** — the hub never sends a key
+   back, so the window has none to fill in.
 4. **Fetch models** asks the endpoint in the fields which models it serves — through the hub, which
    uses the **stored** key when the key field is empty, so it works without re-typing a credential the
    window cannot read back.

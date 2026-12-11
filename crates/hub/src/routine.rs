@@ -1578,6 +1578,7 @@ mod tests {
             None,
             "fake",
             aerie_store::providers::Kind::Ollama,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             &format!("http://{address}/v1"),
             "",
             &["fake-model".to_owned()],

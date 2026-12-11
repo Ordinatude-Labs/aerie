@@ -235,6 +235,7 @@ mod tests {
     use super::*;
     use aerie_store::prices::Price;
     use aerie_store::providers::Kind;
+    use aerie_store::providers::ReasoningDialect;
 
     #[test]
     fn the_path_is_the_one_the_window_asks_for() {
@@ -253,6 +254,7 @@ mod tests {
             None,
             "dear",
             Kind::OpenAICompatible,
+            ReasoningDialect::OpenAi,
             "https://dear.example/v1",
             "",
             &["big".to_owned()],
@@ -264,6 +266,7 @@ mod tests {
             None,
             "cheap",
             Kind::OpenAICompatible,
+            ReasoningDialect::OpenAi,
             "https://cheap.example/v1",
             "",
             &["small".to_owned()],

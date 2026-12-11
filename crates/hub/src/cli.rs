@@ -808,6 +808,9 @@ pub enum ProviderAction {
         /// What it speaks: openai-compatible, ollama, or neuralwatt.
         #[arg(long, default_value = "openai-compatible")]
         kind: String,
+        /// The shape it reads the reasoning effort in: openai, openrouter, or omitted.
+        #[arg(long, default_value = "openai")]
+        reasoning_dialect: String,
         /// Where it is. `https`, or `http` to a loopback address.
         #[arg(long)]
         base_url: String,
@@ -6453,16 +6456,29 @@ async fn run_provider_rows(
         ProviderAction::Add {
             name,
             kind,
+            reasoning_dialect,
             base_url,
             models,
             credential_stdin,
-        } => provider_rows_add(&ctx, name, kind, base_url, models, credential_stdin).await,
+        } => {
+            provider_rows_add(
+                &ctx,
+                name,
+                kind,
+                reasoning_dialect,
+                base_url,
+                models,
+                credential_stdin,
+            )
+            .await
+        }
         ProviderAction::List => {
             for provider in aerie_store::providers::list(pool, Some(actor)).await? {
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     provider.name,
                     provider.kind.as_str(),
+                    provider.reasoning.as_str(),
                     provider.base_url,
                     provider.models.join(","),
                     if provider.enabled {
@@ -6636,6 +6652,7 @@ async fn provider_rows_add(
     ctx: &ProviderCtx<'_>,
     name: String,
     kind: String,
+    reasoning_dialect: String,
     base_url: String,
     models: Vec<String>,
     credential_stdin: bool,
@@ -6646,6 +6663,13 @@ async fn provider_rows_add(
             aerie_store::providers::Kind::names()
         ))
     })?;
+    let reasoning = aerie_store::providers::ReasoningDialect::parse(&reasoning_dialect)
+        .ok_or_else(|| {
+            AerieError::Invalid(format!(
+                "{reasoning_dialect:?} is not a reasoning dialect; use {}",
+                aerie_store::providers::ReasoningDialect::names()
+            ))
+        })?;
     let sealed = if credential_stdin {
         let master = open_master_key(ctx.data_dir)?;
         let mut credential = String::new();
@@ -6667,6 +6691,7 @@ async fn provider_rows_add(
         Some(ctx.actor),
         &name,
         kind,
+        reasoning,
         &base_url,
         &sealed,
         &models,
@@ -6677,7 +6702,8 @@ async fn provider_rows_add(
         Some(ctx.actor),
         None,
         "provider.added",
-        &json!({"provider": name, "provider_id": id, "kind": kind.as_str()}),
+        &json!({"provider": name, "provider_id": id, "kind": kind.as_str(),
+                "reasoning": reasoning.as_str()}),
     )
     .await?;
     println!("{id}\t{name}");
@@ -7835,6 +7861,7 @@ async fn run_provider(action: ProviderAction) -> Result<()> {
                 api_key: aerie_llm::SecretKey::new(key),
                 model,
                 reasoning_effort: None,
+                reasoning_dialect: aerie_llm::ReasoningDialect::OpenAi,
                 tools: Vec::new(),
                 headers: Vec::new(),
             };
@@ -8013,6 +8040,7 @@ async fn store_provider_config(
         api_key: aerie_llm::SecretKey::new(key),
         model,
         reasoning_effort: None,
+        reasoning_dialect: crate::provider_config::client_dialect(provider.reasoning),
         tools: Vec::new(),
         headers: Vec::new(),
     };
@@ -8061,6 +8089,7 @@ fn provider_config() -> Result<aerie_llm::Config> {
         api_key: aerie_llm::SecretKey::new(key),
         model,
         reasoning_effort: None,
+        reasoning_dialect: aerie_llm::ReasoningDialect::OpenAi,
         tools: Vec::new(),
         headers: Vec::new(),
     };
@@ -19623,6 +19652,7 @@ mod tests {
             ProviderAction::Add {
                 name: "mine".to_owned(),
                 kind: "openai-compatible".to_owned(),
+                reasoning_dialect: "openai".to_owned(),
                 base_url: "https://api.example/v1".to_owned(),
                 models: vec!["qwen3-coder".to_owned()],
                 credential_stdin: false,
@@ -19705,6 +19735,7 @@ mod tests {
             ProviderAction::Add {
                 name: "local".to_owned(),
                 kind: "ollama".to_owned(),
+                reasoning_dialect: "openai".to_owned(),
                 base_url: "http://127.0.0.1:11434".to_owned(),
                 models: vec!["qwen3-coder".to_owned()],
                 // No credential: a loopback server needs none.

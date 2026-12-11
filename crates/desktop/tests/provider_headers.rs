@@ -22,6 +22,7 @@ fn a_header_is_stored_sealed_shown_by_name_and_kept_by_an_empty_save() {
     let providers = block_on(aerie_desktop::hub::save_provider(
         &address,
         "azure",
+        "openai",
         "https://azure.test/v1",
         "deployment",
         "sk-provider-secret",
@@ -63,6 +64,7 @@ fn a_header_is_stored_sealed_shown_by_name_and_kept_by_an_empty_save() {
     let providers = block_on(aerie_desktop::hub::save_provider(
         &address,
         "azure",
+        "openai",
         "https://azure.test/v1",
         "deployment",
         "",
@@ -81,6 +83,7 @@ fn a_header_is_stored_sealed_shown_by_name_and_kept_by_an_empty_save() {
         block_on(aerie_desktop::hub::save_provider(
             &address,
             "azure",
+            "openai",
             "https://azure.test/v1",
             "deployment",
             "",

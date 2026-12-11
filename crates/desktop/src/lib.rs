@@ -791,6 +791,7 @@ fn setup_preset(weak: slint::Weak<AppWindow>, name: slint::SharedString) {
         return;
     };
     window.set_setup_base_url(preset.base_url.into());
+    window.set_setup_reasoning(preset.reasoning.as_str().into());
     window.set_setup_provider_mode("provider".into());
     window.set_setup_models(slint::SharedString::default());
     if !preset.needs_key {
@@ -1044,6 +1045,7 @@ fn setup_form(window: &AppWindow, packs: &[(&'static str, String)]) -> hub::Setu
         },
         api_key: window.get_setup_api_key().to_string(),
         models: window.get_setup_models().to_string(),
+        reasoning: window.get_setup_reasoning().to_string(),
         // The answer to "How do you work?" (§7.15). The hub applies it as part of the first run,
         // through the same store call Settings uses afterwards.
         profile: window.get_setup_profile().to_string(),
@@ -9565,6 +9567,11 @@ fn paint_providers(
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn fill_provider_form(window: &AppWindow, provider: &hub::ProviderInfo) {
     window.set_settings_name(provider.name.clone().into());
+    window.set_settings_reasoning(if provider.reasoning.is_empty() {
+        "openai".into()
+    } else {
+        provider.reasoning.clone().into()
+    });
     window.set_settings_base_url(provider.base_url.clone().into());
     window.set_settings_models(provider.models.join(", ").into());
     window.set_settings_enabled(provider.enabled);
@@ -9662,7 +9669,7 @@ fn wire_settings_provider_save(
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let cache = Arc::clone(providers);
-        move |name, base_url, models, api_key, enabled, headers| {
+        move |name, reasoning, base_url, models, api_key, enabled, headers| {
             let address = slot.lock().expect("the address lock").address.clone();
             if address.is_empty() {
                 return;
@@ -9673,6 +9680,7 @@ fn wire_settings_provider_save(
                 let outcome = block_on(hub::save_provider(
                     &address,
                     name.as_str(),
+                    reasoning.as_str(),
                     base_url.as_str(),
                     models.as_str(),
                     api_key.as_str(),

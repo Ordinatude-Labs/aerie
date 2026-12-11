@@ -196,6 +196,7 @@ mod tests {
             None,
             "azure",
             crate::providers::Kind::OpenAICompatible,
+            crate::providers::ReasoningDialect::OpenAi,
             "https://azure.example/v1",
             "sealed",
             &["deployment".to_owned()],

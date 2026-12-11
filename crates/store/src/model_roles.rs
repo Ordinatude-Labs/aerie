@@ -157,6 +157,7 @@ mod tests {
             None,
             "local",
             crate::providers::Kind::OpenAICompatible,
+            crate::providers::ReasoningDialect::OpenAi,
             "http://127.0.0.1:11434/v1",
             "",
             &["small".to_owned(), "big".to_owned()],
