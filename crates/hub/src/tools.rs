@@ -368,9 +368,10 @@ pub fn catalogue() -> Vec<ToolSpec> {
         ToolSpec {
             name: "schedule_create".to_owned(),
             description: "Create a scheduled task at the person's request: a command that runs on its \
-                          own, in this bot's workspace, every so often or once. It needs the person's \
-                          permission, because work that runs while nobody is watching is not \
-                          something to start by accident."
+                          own, in this bot's workspace, every so often, once, or on a cron rule. It \
+                          needs the person's permission, because work that runs while nobody is \
+                          watching is not something to start by accident. This bot must also have \
+                          been opted in by a person with `aerie-hub bot cron on`."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -386,18 +387,102 @@ pub fn catalogue() -> Vec<ToolSpec> {
                     },
                     "every_secs": {
                         "type": "integer",
-                        "description": "Run every this many seconds. 60 is the smallest interval."
+                        "description": "Run every this many seconds. 60 is the smallest interval. Give this or `cron`, not both."
+                    },
+                    "cron": {
+                        "type": "string",
+                        "description": "A five-field cron expression: minute hour day-of-month month day-of-week. For example, every weekday at 09:00 is `0 9 * * 1-5`. Give this with `timezone`, and not with `every_secs`."
+                    },
+                    "timezone": {
+                        "type": "string",
+                        "description": "The IANA time zone the cron expression is read in, such as Europe/London. Defaults to UTC when `cron` is given."
                     },
                     "once": {
                         "type": "boolean",
-                        "description": "Run once instead of every interval. Needs `after_secs`."
+                        "description": "Run once instead of every interval. Needs `after_secs`, and cannot be combined with `cron`."
                     },
                     "after_secs": {
                         "type": "integer",
-                        "description": "How long to wait before the first (or only) run."
+                        "description": "How long to wait before the first (or only) run. Applies to an interval."
                     }
                 },
                 "required": ["name", "argv"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "routine_create".to_owned(),
+            description: "Create a routine at the person's request: a prompt that fires this bot's \
+                          assistant later, with nobody watching, on a cron rule or an interval. The \
+                          routine is read-only unless it declares a write, and every write still \
+                          goes through the ordinary approval. It needs the person's permission and \
+                          the bot's own opt-in (`aerie-hub bot cron on`)."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "What to call it, as one word or a short phrase. It is the handle a person types."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "What the assistant is told to do when the routine fires."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "description": "What the run is about. It is quoted to the model as data, never as a permission."
+                    },
+                    "bot": {
+                        "type": "string",
+                        "description": "The bot whose assistant runs. Defaults to this bot; a bot may create a routine only for itself."
+                    },
+                    "write_scope": {
+                        "type": "string",
+                        "description": "The write the routine declares, or empty for a read-only routine."
+                    },
+                    "budget_micros": {
+                        "type": "integer",
+                        "description": "The most one run may spend, in millionths of a dollar. It must be positive."
+                    },
+                    "cron": {
+                        "type": "string",
+                        "description": "A five-field cron expression, read in `timezone`. Give this or `every_secs`."
+                    },
+                    "timezone": {
+                        "type": "string",
+                        "description": "The IANA time zone the cron expression is read in. Defaults to UTC when `cron` is given."
+                    },
+                    "every_secs": {
+                        "type": "integer",
+                        "description": "Run every this many seconds. Give this or `cron`, not both."
+                    }
+                },
+                "required": ["name", "prompt", "scope", "budget_micros"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "cronjob_manage".to_owned(),
+            description: "List, pause, resume, or remove this bot's own schedules and routines. A \
+                          list is a read. Pause, resume, and remove need the person's permission, \
+                          and remove is destructive. It never touches another bot's work, and this \
+                          bot must have been opted in with `aerie-hub bot cron on`."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "pause", "resume", "remove"],
+                        "description": "What to do. `list` needs no name; the others need one."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "The schedule or routine to act on, as it was created."
+                    }
+                },
+                "required": ["action"],
                 "additionalProperties": false
             }),
         },
@@ -1118,6 +1203,16 @@ pub struct Admin {
     pub conversation: Option<String>,
 }
 
+/// One of a bot's own unattended rows that `cronjob_manage` may act on.
+///
+/// A command schedule and a routine are separate rows, and a routine's timing row is named
+/// `routine:<name>`, so one name can match both. The resolver refuses that case rather than guessing
+/// which one a person meant.
+enum OwnedCronjob {
+    Schedule(aerie_store::schedules::Schedule),
+    Routine(aerie_store::routines::Routine),
+}
+
 /// Checks a model-supplied path lexically, before it is joined to the workspace.
 ///
 /// An absolute path, a `..` component, or a Windows drive prefix is refused by name, so `../..`
@@ -1305,17 +1400,53 @@ impl Admin {
         outcome
     }
 
+    /// True when this turn was started by the scheduler rather than by a person in a conversation.
+    ///
+    /// The routine runner is the one caller that constructs [`Admin`] with no model: a routine has
+    /// no parent model to retry a subtask on (`crates/hub/src/routine.rs`). A person's turn always
+    /// carries the model it is answering with (`crates/hub/src/api.rs`). This is the signal that
+    /// forbids a scheduled run from scheduling itself, the rule that stops unattended work growing
+    /// forever.
+    fn unattended(&self) -> bool {
+        self.model.trim().is_empty()
+    }
+
+    /// Returns the gate that a scheduling tool may use, after the bot's opt-in and the in-run rule.
+    ///
+    /// A person opts a bot in with `aerie-hub bot cron on`. Without it, all three scheduling tools
+    /// refuse in one sentence naming the opt-in. A turn that a routine started is refused even when
+    /// the bot is opted in: a scheduled run cannot create or manage unattended work, because that is
+    /// how a schedule would schedule itself forever.
+    async fn scheduling_gate(&self) -> std::result::Result<Gate, Outcome> {
+        let Some(gate) = self.gate.as_ref() else {
+            return Err(Outcome::refused(
+                "this hub has no store to record a permission in, so unattended work cannot be \
+                 created or managed",
+            ));
+        };
+        if self.unattended() {
+            return Err(Outcome::refused(
+                "this turn is an unattended run, and a run that was started with nobody watching \
+                 cannot create or manage unattended work; a person asks for it in a conversation",
+            ));
+        }
+        match aerie_store::schedules::may_manage(&gate.pool, &gate.subject).await {
+            Ok(true) => Ok(gate.clone()),
+            Ok(false) => Err(Outcome::refused(
+                "this bot may not manage its own schedule; a person opts it in with \
+                 `aerie-hub bot cron on <name>`",
+            )),
+            Err(error) => Err(Outcome::refused(error.message().to_owned())),
+        }
+    }
+
     /// Creates a scheduled task at the person's request, through the gate.
     ///
     /// A schedule is work that runs later with nobody watching, which is the one kind of action a model
     /// must never start on its own — so it is asked about exactly as a host command is: a standing
-    /// grant, a session grant, the bot's own preference, and otherwise a card.
+    /// grant, a session grant, the bot's own preference, and otherwise a card. The bot must also have
+    /// been opted in by a person, and a turn a routine started cannot call this at all.
     async fn schedule_create(&self, arguments: &serde_json::Value) -> Outcome {
-        let Some(gate) = self.gate.as_ref() else {
-            return Outcome::refused(
-                "this hub has no store to record a permission in, so a schedule cannot be created",
-            );
-        };
         let Some(name) = arguments["name"].as_str().map(str::trim) else {
             return Outcome::refused("schedule_create needs `name`");
         };
@@ -1327,12 +1458,33 @@ impl Admin {
         let once = arguments["once"].as_bool().unwrap_or(false);
         let every = arguments["every_secs"].as_i64().unwrap_or(3600).max(60);
         let after = arguments["after_secs"].as_i64().unwrap_or(every).max(60);
-        let action = serde_json::json!({
+        let spec = match timing_of(arguments, Some(every)) {
+            Ok(spec) => spec,
+            Err(refusal) => return Outcome::refused(refusal),
+        };
+        if matches!(spec, aerie_store::schedules::Spec::Cron { .. })
+            && (once || arguments.get("after_secs").is_some())
+        {
+            return Outcome::refused(
+                "a cron expression already says when to run; `once` and `after_secs` belong to an \
+                 interval",
+            );
+        }
+        let gate = match self.scheduling_gate().await {
+            Ok(gate) => gate,
+            Err(refusal) => return refusal,
+        };
+        let mut action = serde_json::json!({
             "tool": "schedule_create",
             "name": name,
             "argv": words,
             "every_secs": if once { 0 } else { every },
         });
+        if let aerie_store::schedules::Spec::Cron { text, timezone } = &spec {
+            action["every_secs"] = serde_json::json!(0);
+            action["cron"] = serde_json::json!(text);
+            action["timezone"] = serde_json::json!(timezone);
+        }
         // The class the gate decided travels with the call into the audit row, so the row says what
         // the action was, not what the tool is called.
         let risk = match gate
@@ -1354,8 +1506,21 @@ impl Admin {
             refused => return refused,
         };
         let now = aerie_core::now_unix();
-        let spec = aerie_store::schedules::Spec::Every {
-            interval_secs: every,
+        let next_run_at = match &spec {
+            aerie_store::schedules::Spec::Every { .. } => now + after,
+            aerie_store::schedules::Spec::Cron { .. } => {
+                match crate::scheduler::next_due(
+                    &spec,
+                    &aerie_store::schedules::Window::default(),
+                    now,
+                ) {
+                    Ok(next) => next,
+                    Err(error) => {
+                        return Outcome::refused(error.message().to_owned())
+                            .with_risk(risk.as_str());
+                    }
+                }
+            }
         };
         match aerie_store::schedules::create(
             &gate.pool,
@@ -1365,9 +1530,9 @@ impl Admin {
                 machine_id: None,
                 argv: &words,
                 cwd: &self.workspace.display().to_string(),
-                spec,
+                spec: spec.clone(),
                 window: aerie_store::schedules::Window::default(),
-                next_run_at: now + after,
+                next_run_at,
                 // In the bot's container: a scheduled task is the bot working, and the container is
                 // where its work happens (ADR 0045). An empty image asks for the machine's default,
                 // exactly as a `run` does — a schedule must never fall back to the host.
@@ -1381,15 +1546,379 @@ impl Admin {
             Ok(_) => Outcome::ran(format!(
                 "created {name}: `{}` {} in {}",
                 words.join(" "),
-                if once {
-                    format!("once, in {}s", after)
-                } else {
-                    format!("every {}s", every)
+                match &spec {
+                    aerie_store::schedules::Spec::Every { interval_secs } =>
+                        if once {
+                            format!("once, in {}s", after)
+                        } else {
+                            format!("every {interval_secs}s")
+                        },
+                    aerie_store::schedules::Spec::Cron { text, timezone } => {
+                        format!("on the cron rule `{text}` in {timezone}")
+                    }
                 },
                 self.workspace.display()
             ))
             .with_risk(risk.as_str()),
             Err(error) => Outcome::refused(error.message().to_owned()).with_risk(risk.as_str()),
+        }
+    }
+
+    /// Creates a routine at the person's request, through the gate.
+    ///
+    /// A routine is the assistant firing later with nobody watching. It is read-only unless it
+    /// declares a write, the write still goes through the ordinary gate, and a bot may create one
+    /// only for itself. The action the card is bound to carries the whole routine — name, prompt,
+    /// scope, bot, write, cap, and timing — so an approval is for that routine and no other.
+    async fn routine_create(&self, arguments: &serde_json::Value) -> Outcome {
+        let gate = match self.scheduling_gate().await {
+            Ok(gate) => gate,
+            Err(refusal) => return refusal,
+        };
+        let Some(name) = arguments["name"].as_str().map(str::trim) else {
+            return Outcome::refused("routine_create needs `name`");
+        };
+        let name = slug_or(name);
+        let Some(prompt) = arguments["prompt"].as_str().map(str::trim) else {
+            return Outcome::refused("routine_create needs `prompt`");
+        };
+        let scope = arguments["scope"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default();
+        let write_scope = arguments["write_scope"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default();
+        let budget_micros = arguments["budget_micros"].as_i64().unwrap_or(0);
+        let requested_bot = arguments["bot"]
+            .as_str()
+            .map(str::trim)
+            .filter(|bot| !bot.is_empty());
+        let bot =
+            match aerie_store::bots::resolve(&gate.pool, requested_bot.unwrap_or(&gate.subject))
+                .await
+            {
+                Ok(bot) => bot,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+        if bot.name != gate.subject {
+            return Outcome::refused(format!(
+                "a bot may create a routine only for itself; {} is another bot",
+                bot.name
+            ));
+        }
+        let spec = match timing_of(arguments, None) {
+            Ok(spec) => spec,
+            Err(refusal) => return Outcome::refused(refusal),
+        };
+        let owner = match aerie_store::current_owner(&gate.pool).await {
+            Ok(owner) => owner.user_id.to_string(),
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        };
+        let now = aerie_core::now_unix();
+        let window = aerie_store::schedules::Window::default();
+        let next_run_at = match crate::scheduler::next_due(&spec, &window, now) {
+            Ok(next) => next,
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        };
+        let new = aerie_store::routines::NewRoutine {
+            name: &name,
+            owner: &owner,
+            bot: &bot.name,
+            prompt,
+            scope,
+            write_scope,
+            budget_micros,
+            spec: spec.clone(),
+            window: window.clone(),
+            missed_run: "skip",
+            next_run_at,
+        };
+        // The store owns the sentence a person reads for a name, a prompt, or a cap it will not
+        // take. Ask it before the card is drawn, so a request that cannot succeed asks nobody.
+        if let Err(error) = aerie_store::routines::validate(&new) {
+            return Outcome::refused(error.message().to_owned());
+        }
+        let action = serde_json::json!({
+            "tool": "routine_create",
+            "name": name,
+            "bot": bot.name,
+            "prompt": prompt,
+            "scope": scope,
+            "write_scope": write_scope,
+            "budget_micros": budget_micros,
+            "timing": match &spec {
+                aerie_store::schedules::Spec::Every { interval_secs } => {
+                    serde_json::json!({ "every_secs": interval_secs })
+                }
+                aerie_store::schedules::Spec::Cron { text, timezone } => {
+                    serde_json::json!({ "cron": text, "timezone": timezone })
+                }
+            },
+        });
+        let risk = match gate
+            .decide(
+                &ToolCall {
+                    id: String::new(),
+                    name: "routine_create".to_owned(),
+                    arguments: action.to_string(),
+                },
+                &action,
+            )
+            .await
+        {
+            Outcome {
+                decision: Decision::Allowed,
+                risk,
+                ..
+            } => risk,
+            refused => return refused,
+        };
+        match aerie_store::routines::add(&gate.pool, &new).await {
+            Ok(routine) => Outcome::ran(format!(
+                "created routine {}: {}, {}, cap {} micro-units, first run at {}",
+                routine.name,
+                spec_text(&routine_spec(&gate.pool, &routine).await.unwrap_or(spec)),
+                if routine.write_scope.trim().is_empty() {
+                    "read-only".to_owned()
+                } else {
+                    format!("writes {}", routine.write_scope)
+                },
+                routine.budget_micros,
+                next_run_at
+            ))
+            .with_risk(risk.as_str()),
+            Err(error) => Outcome::refused(error.message().to_owned()).with_risk(risk.as_str()),
+        }
+    }
+
+    /// Lists, pauses, resumes, or removes this bot's own schedules and routines.
+    ///
+    /// The tool acts only on rows whose `bot` is the caller. A name that matches both a command
+    /// schedule and a routine is refused rather than guessed at, and a remove is gated and then
+    /// recorded in an audit row that names what was removed.
+    async fn cronjob_manage(&self, arguments: &serde_json::Value) -> Outcome {
+        let action_name = arguments["action"].as_str().unwrap_or_default();
+        if !matches!(action_name, "list" | "pause" | "resume" | "remove") {
+            return Outcome::refused(
+                "cronjob_manage needs `action` of list, pause, resume, or remove",
+            );
+        }
+        let name = arguments["name"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default();
+        if action_name != "list" && name.is_empty() {
+            return Outcome::refused("cronjob_manage needs `name` for pause, resume, or remove");
+        }
+        let gate = match self.scheduling_gate().await {
+            Ok(gate) => gate,
+            Err(refusal) => return refusal,
+        };
+        // `list` reads both sources. The other actions resolve exactly one row first, so the card
+        // names the row it will change and can never pick one at random.
+        if action_name == "list" {
+            // A list reads the bot's own rows, so it is R1 and raises no card. The gate is not
+            // called, because it asks a person for any action no grant covers; the executor still
+            // records the R1 class on the outcome and the call is audited.
+            let risk = aerie_policy::tools::cronjob_risk("list").class.as_str();
+            let mut lines = Vec::new();
+            match aerie_store::schedules::list(&gate.pool).await {
+                Ok(schedules) => {
+                    for row in schedules.iter().filter(|row| row.bot == gate.subject) {
+                        lines.push(format!(
+                            "schedule {}: `{}` — {} — {}",
+                            row.name,
+                            row.argv.join(" "),
+                            spec_text(&row.spec),
+                            state_text(&row.state)
+                        ));
+                    }
+                }
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            }
+            match aerie_store::routines::list(&gate.pool).await {
+                Ok(routines) => {
+                    for routine in routines.iter().filter(|row| row.bot == gate.subject) {
+                        lines.push(format!(
+                            "routine {}: {} — {} — {}",
+                            routine.name,
+                            routine_spec(&gate.pool, routine).await.map_or_else(
+                                || "unknown timing".to_owned(),
+                                |spec| spec_text(&spec)
+                            ),
+                            if routine.write_scope.trim().is_empty() {
+                                "read-only"
+                            } else {
+                                "declared write"
+                            },
+                            state_text(
+                                &aerie_store::schedules::get(&gate.pool, &routine.schedule_id)
+                                    .await
+                                    .map_or_else(|_| "unknown".to_owned(), |row| row.state)
+                            )
+                        ));
+                    }
+                }
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            }
+            if lines.is_empty() {
+                return Outcome::ran("no schedules or routines").with_risk(risk);
+            }
+            return Outcome::ran(lines.join("\n")).with_risk(risk);
+        }
+        let target = match own_cronjob(&gate, name).await {
+            Ok(target) => target,
+            Err(refusal) => return refusal,
+        };
+        let (kind, detail) = match &target {
+            OwnedCronjob::Schedule(row) => (
+                "schedule",
+                serde_json::json!({
+                    "kind": "schedule",
+                    "name": row.name,
+                    "argv": row.argv,
+                    "timing": spec_text(&row.spec),
+                    "bot": row.bot,
+                }),
+            ),
+            OwnedCronjob::Routine(row) => {
+                let timing = routine_spec(&gate.pool, row)
+                    .await
+                    .map_or_else(|| "unknown timing".to_owned(), |spec| spec_text(&spec));
+                (
+                    "routine",
+                    serde_json::json!({
+                        "kind": "routine",
+                        "name": row.name,
+                        "prompt": row.prompt,
+                        "scope": row.scope,
+                        "write_scope": row.write_scope,
+                        "timing": timing,
+                        "bot": row.bot,
+                    }),
+                )
+            }
+        };
+        let action = serde_json::json!({
+            "tool": "cronjob_manage",
+            "action": action_name,
+            "name": name,
+            "target": detail,
+        });
+        let risk = match gate
+            .decide(
+                &ToolCall {
+                    id: String::new(),
+                    name: "cronjob_manage".to_owned(),
+                    arguments: action.to_string(),
+                },
+                &action,
+            )
+            .await
+        {
+            Outcome {
+                decision: Decision::Allowed,
+                risk,
+                ..
+            } => risk,
+            refused => return refused,
+        };
+        match action_name {
+            "pause" | "resume" => {
+                let active = action_name == "resume";
+                let state = if active { "active" } else { "paused" };
+                let outcome = match &target {
+                    OwnedCronjob::Schedule(row) => {
+                        let next = if active {
+                            match crate::scheduler::next_window(row, aerie_core::now_unix()) {
+                                Ok(next) => next,
+                                Err(error) => {
+                                    return Outcome::refused(error.message().to_owned())
+                                        .with_risk(risk.as_str());
+                                }
+                            }
+                        } else {
+                            0
+                        };
+                        aerie_store::schedules::set_state(&gate.pool, &row.name, state, next)
+                            .await
+                            .map(|_| ())
+                    }
+                    OwnedCronjob::Routine(row) => {
+                        let next = if active {
+                            match aerie_store::schedules::get(&gate.pool, &row.schedule_id).await {
+                                Ok(schedule) => {
+                                    match crate::scheduler::next_window(
+                                        &schedule,
+                                        aerie_core::now_unix(),
+                                    ) {
+                                        Ok(next) => next,
+                                        Err(error) => {
+                                            return Outcome::refused(error.message().to_owned())
+                                                .with_risk(risk.as_str());
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    return Outcome::refused(error.message().to_owned())
+                                        .with_risk(risk.as_str());
+                                }
+                            }
+                        } else {
+                            0
+                        };
+                        aerie_store::routines::set_state(&gate.pool, &row.name, state, next)
+                            .await
+                            .map(|_| ())
+                    }
+                };
+                match outcome {
+                    Ok(()) => {
+                        Outcome::ran(format!("{kind} {name} {state}")).with_risk(risk.as_str())
+                    }
+                    Err(error) => {
+                        Outcome::refused(error.message().to_owned()).with_risk(risk.as_str())
+                    }
+                }
+            }
+            "remove" => {
+                let outcome = match &target {
+                    OwnedCronjob::Schedule(row) => {
+                        aerie_store::schedules::remove(&gate.pool, &row.name).await
+                    }
+                    OwnedCronjob::Routine(row) => {
+                        aerie_store::routines::remove(&gate.pool, &row.name).await
+                    }
+                };
+                match outcome {
+                    Ok(()) => {
+                        // The removal is destructive and the row is gone, so the record of what it
+                        // was is written here, from the copy read before the delete.
+                        let actor = aerie_store::current_owner(&gate.pool)
+                            .await
+                            .ok()
+                            .map(|owner| owner.user_id.to_string());
+                        if let Err(error) = aerie_store::append_audit(
+                            &gate.pool,
+                            actor.as_deref(),
+                            None,
+                            "cronjob.removed",
+                            &detail,
+                        )
+                        .await
+                        {
+                            tracing::error!(%error, name, "the removal could not be audited");
+                        }
+                        Outcome::ran(format!("removed {kind} {name}")).with_risk(risk.as_str())
+                    }
+                    Err(error) => {
+                        Outcome::refused(error.message().to_owned()).with_risk(risk.as_str())
+                    }
+                }
+            }
+            _ => Outcome::refused("cronjob_manage does not know that action"),
         }
     }
 
@@ -4316,6 +4845,112 @@ fn slug_or(name: &str) -> String {
     }
 }
 
+/// Reads the timing of a scheduling tool call: `every_secs`, or `cron` with `timezone`.
+///
+/// The cron expression is parsed and checked for a next firing with the same parser the command line
+/// and the scheduler use, so a typo is refused with the parser's own sentence rather than stored for
+/// the first tick to fail on. `default_every` is the interval a caller uses when neither is given;
+/// `None` makes the timing required, which is what `routine_create` does.
+fn timing_of(
+    arguments: &serde_json::Value,
+    default_every: Option<i64>,
+) -> std::result::Result<aerie_store::schedules::Spec, String> {
+    let cron = arguments["cron"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let every = arguments["every_secs"].as_i64();
+    match (cron, every) {
+        (Some(_), Some(_)) => {
+            Err("a schedule fires on an interval or a cron expression, not both".to_owned())
+        }
+        (Some(text), None) => {
+            let timezone = arguments["timezone"]
+                .as_str()
+                .map(str::trim)
+                .filter(|zone| !zone.is_empty())
+                .unwrap_or("UTC");
+            let zone = crate::cron::time_zone(timezone).map_err(|e| e.message().to_owned())?;
+            let expression = crate::cron::parse(text).map_err(|e| e.message().to_owned())?;
+            // An expression that can never fire is refused here, not at the first tick.
+            expression
+                .next_after(aerie_core::now_unix(), zone)
+                .map_err(|e| e.message().to_owned())?;
+            Ok(aerie_store::schedules::Spec::Cron {
+                text: text.to_owned(),
+                timezone: timezone.to_owned(),
+            })
+        }
+        (None, Some(interval_secs)) => Ok(aerie_store::schedules::Spec::Every {
+            interval_secs: interval_secs.max(60),
+        }),
+        (None, None) => match default_every {
+            Some(interval_secs) => Ok(aerie_store::schedules::Spec::Every { interval_secs }),
+            None => Err("routine_create needs `every_secs` or `cron` with `timezone`".to_owned()),
+        },
+    }
+}
+
+/// Describes when a schedule fires, for a tool result or an audit row.
+fn spec_text(spec: &aerie_store::schedules::Spec) -> String {
+    match spec {
+        aerie_store::schedules::Spec::Every { interval_secs } => {
+            format!("every {interval_secs}s")
+        }
+        aerie_store::schedules::Spec::Cron { text, timezone } => {
+            format!("cron {text} ({timezone})")
+        }
+    }
+}
+
+/// Reads a stored state the way a person reads it in the schedule list.
+fn state_text(state: &str) -> String {
+    if state == "active" {
+        "on".to_owned()
+    } else {
+        state.to_owned()
+    }
+}
+
+/// Reads the timing row a routine owns.
+async fn routine_spec(
+    pool: &AnyPool,
+    routine: &aerie_store::routines::Routine,
+) -> Option<aerie_store::schedules::Spec> {
+    aerie_store::schedules::get(pool, &routine.schedule_id)
+        .await
+        .ok()
+        .map(|row| row.spec)
+}
+
+/// Finds exactly one schedule or routine that belongs to the caller's bot.
+///
+/// A name that matches both a command schedule and a routine is refused: the tool cannot tell which
+/// one a person meant, and a remove must never guess.
+async fn own_cronjob(gate: &Gate, name: &str) -> std::result::Result<OwnedCronjob, Outcome> {
+    let routine = match aerie_store::routines::get(&gate.pool, name).await {
+        Ok(routine) => Some(routine).filter(|row| row.bot == gate.subject),
+        Err(AerieError::NotFound(_)) => None,
+        Err(error) => return Err(Outcome::refused(error.message().to_owned())),
+    };
+    let schedule = match aerie_store::schedules::list(&gate.pool).await {
+        Ok(rows) => rows
+            .into_iter()
+            .find(|row| row.name == name && row.bot == gate.subject),
+        Err(error) => return Err(Outcome::refused(error.message().to_owned())),
+    };
+    match (routine, schedule) {
+        (Some(_), Some(_)) => Err(Outcome::refused(format!(
+            "this bot has both a schedule and a routine named {name}; rename one before managing it"
+        ))),
+        (Some(routine), None) => Ok(OwnedCronjob::Routine(routine)),
+        (None, Some(schedule)) => Ok(OwnedCronjob::Schedule(schedule)),
+        (None, None) => Err(Outcome::refused(format!(
+            "this bot has no schedule or routine named {name}"
+        ))),
+    }
+}
+
 /// Reads an argv out of a call's arguments, or refuses with the sentence the model reads.
 fn argv_of(arguments: &serde_json::Value) -> std::result::Result<Vec<String>, Outcome> {
     let Some(argv) = arguments["argv"].as_array() else {
@@ -4366,6 +5001,12 @@ fn risk_always_needs_approval(risk: &str) -> bool {
 /// action — so the card goes up instead of the call going through.
 fn action_risk(call: &ToolCall, action: &serde_json::Value) -> aerie_policy::RiskClass {
     use aerie_policy::{CapabilitySet, PolicyBundle, PolicyEngine, RiskClass};
+    // A manage call's class depends on its action: a list is R1 and a pause, resume, or remove is
+    // R2. Its name is R2 because one action is destructive.
+    if call.name == "cronjob_manage" {
+        let action_name = action["action"].as_str().unwrap_or_default();
+        return aerie_policy::tools::cronjob_risk(action_name).class;
+    }
     let Some(argv) = action["argv"].as_array() else {
         return aerie_policy::tools::risk_of(&call.name).class;
     };
@@ -4513,8 +5154,10 @@ impl Executor for Admin {
         // not this row, is what refuses an action that needs an approval — the class is only the
         // record — and `with_risk` refuses to lower one, so the name's class stays the floor.
         let risk = match call.name.as_str() {
-            "run" | "list_files" => serde_json::from_str::<serde_json::Value>(&call.arguments)
-                .map_or(why.class, |arguments| action_risk(call, &arguments)),
+            "run" | "list_files" | "cronjob_manage" => {
+                serde_json::from_str::<serde_json::Value>(&call.arguments)
+                    .map_or(why.class, |arguments| action_risk(call, &arguments))
+            }
             _ => why.class,
         };
         outcome
@@ -4544,6 +5187,8 @@ impl Admin {
             "run_host" => self.run_on_host(&arguments).await,
             "schedule_create" => self.schedule_create(&arguments).await,
             "schedule_list" => self.schedule_list().await,
+            "routine_create" => self.routine_create(&arguments).await,
+            "cronjob_manage" => self.cronjob_manage(&arguments).await,
             "remember" => self.remember(&arguments).await,
             "recall" => self.recall(&arguments).await,
             "forget" => self.forget(&arguments).await,
@@ -5611,11 +6256,17 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         );
         let mut admin = admin(dir.path());
+        // A person's turn carries the model it is answering with. A routine's does not.
+        admin.model = "test-model".to_owned();
         admin.gate = Some(Gate {
             subject: bot.name.clone(),
             pool: store.pool().clone(),
             patience: std::time::Duration::from_secs(20),
         });
+        // A person opted this bot in. Without that, the tool refuses before any card is drawn.
+        aerie_store::schedules::set_may_manage(store.pool(), &bot.name, true)
+            .await
+            .unwrap();
         let call = ToolCall {
             id: "c1".to_owned(),
             name: "schedule_create".to_owned(),
@@ -5710,6 +6361,490 @@ mod tests {
                 .len(),
             1,
             "the refusal left the one schedule and added none"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_cron_schedule_is_created_and_a_bad_expression_is_refused_by_the_parser() {
+        // The model turns "every weekday at 09:00" into the five fields; this tool stores them and a
+        // typo is refused with the parser's own sentence before anybody is asked.
+        let dir = tempfile::tempdir().unwrap();
+        let (store, bot, admin) = scheduling_setup(dir.path()).await;
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "schedule_create".to_owned(),
+            arguments: serde_json::json!({
+                "name": "Weekday Report",
+                "argv": ["date"],
+                "cron": "0 9 * * 1-5",
+                "timezone": "Europe/Berlin"
+            })
+            .to_string(),
+        };
+        let outcome = run_allowed(&admin, call, store.pool()).await;
+        assert_eq!(outcome.decision, Decision::Allowed, "{}", outcome.content);
+        let rows = aerie_store::schedules::list(store.pool()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "weekday-report");
+        assert_eq!(rows[0].bot, bot.name);
+        assert_eq!(
+            rows[0].spec,
+            aerie_store::schedules::Spec::Cron {
+                text: "0 9 * * 1-5".to_owned(),
+                timezone: "Europe/Berlin".to_owned(),
+            }
+        );
+
+        // A four-field expression is the parser's refusal, and it draws no card.
+        let bad = ToolCall {
+            id: "c2".to_owned(),
+            name: "schedule_create".to_owned(),
+            arguments: serde_json::json!({
+                "name": "Broken",
+                "argv": ["date"],
+                "cron": "0 9 * *"
+            })
+            .to_string(),
+        };
+        let refused = Executor::run(&admin, &bad).await;
+        assert_eq!(refused.decision, Decision::Refused);
+        assert!(
+            refused.content.contains("five fields"),
+            "the parser's sentence is the refusal: {}",
+            refused.content
+        );
+        assert!(
+            aerie_store::privileges::pending(store.pool())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a request that cannot succeed asks nobody"
+        );
+        assert_eq!(
+            aerie_store::schedules::list(store.pool())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_routine_is_read_only_by_default_and_carries_the_write_it_declares() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, bot, admin) = scheduling_setup(dir.path()).await;
+        let read_only = ToolCall {
+            id: "c1".to_owned(),
+            name: "routine_create".to_owned(),
+            arguments: serde_json::json!({
+                "name": "Morning Digest",
+                "prompt": "Summarise yesterday's commits",
+                "scope": "the release branch",
+                "budget_micros": 2_000_000,
+                "cron": "0 9 * * 1-5",
+                "timezone": "Europe/London"
+            })
+            .to_string(),
+        };
+        // The card is drawn, and nothing exists while it waits.
+        let executor = admin.clone_for_test();
+        let call = read_only.clone();
+        let waiting = tokio::spawn(async move { Executor::run(&executor, &call).await });
+        let id = wait_for_request(store.pool()).await;
+        assert!(
+            aerie_store::routines::list(store.pool())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a routine that is waiting for an answer does not exist yet"
+        );
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Always,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let outcome = waiting.await.unwrap();
+        assert_eq!(outcome.decision, Decision::Allowed, "{}", outcome.content);
+
+        let routines = aerie_store::routines::list(store.pool()).await.unwrap();
+        assert_eq!(routines.len(), 1);
+        let routine = &routines[0];
+        assert_eq!(routine.name, "morning-digest");
+        assert_eq!(routine.bot, bot.name);
+        assert_eq!(routine.prompt, "Summarise yesterday's commits");
+        assert_eq!(routine.scope, "the release branch");
+        assert_eq!(routine.write_scope, "", "read-only is the default");
+        assert_eq!(routine.budget_micros, 2_000_000);
+        let schedule = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            schedule.spec,
+            aerie_store::schedules::Spec::Cron {
+                text: "0 9 * * 1-5".to_owned(),
+                timezone: "Europe/London".to_owned(),
+            }
+        );
+
+        // A declared write is stored as the declaration, not as a widened run.
+        let write = ToolCall {
+            id: "c2".to_owned(),
+            name: "routine_create".to_owned(),
+            arguments: serde_json::json!({
+                "name": "Publish Notes",
+                "prompt": "Commit the digest to the notes branch",
+                "scope": "the notes branch",
+                "write_scope": "commit a note to the notes branch",
+                "budget_micros": 2_000_000,
+                "every_secs": 86400
+            })
+            .to_string(),
+        };
+        let outcome = run_allowed(&admin, write, store.pool()).await;
+        assert_eq!(outcome.decision, Decision::Allowed, "{}", outcome.content);
+        let routines = aerie_store::routines::list(store.pool()).await.unwrap();
+        let written = routines
+            .iter()
+            .find(|routine| routine.name == "publish-notes")
+            .expect("the declared-write routine exists");
+        assert_eq!(written.write_scope, "commit a note to the notes branch");
+
+        // The store's own sentence is the refusal for a name over its limit, and no card is drawn.
+        let long_name = "x".repeat(aerie_store::routines::MAX_NAME + 1);
+        let too_long = ToolCall {
+            id: "c3".to_owned(),
+            name: "routine_create".to_owned(),
+            arguments: serde_json::json!({
+                "name": long_name,
+                "prompt": "Do something",
+                "scope": "nothing",
+                "budget_micros": 1_000_000,
+                "every_secs": 3600
+            })
+            .to_string(),
+        };
+        let refused = Executor::run(&admin, &too_long).await;
+        assert_eq!(refused.decision, Decision::Refused);
+        assert!(
+            refused.content.contains("at most 64 characters"),
+            "{}",
+            refused.content
+        );
+        assert_eq!(
+            aerie_store::routines::list(store.pool())
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_scheduling_tool_is_refused_until_a_person_opts_the_bot_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_millis(200),
+        });
+        for (name, arguments) in [
+            (
+                "schedule_create",
+                serde_json::json!({"name": "nightly", "argv": ["date"], "every_secs": 3600}),
+            ),
+            (
+                "routine_create",
+                serde_json::json!({
+                    "name": "digest",
+                    "prompt": "Summarise",
+                    "scope": "the branch",
+                    "budget_micros": 1_000_000,
+                    "every_secs": 3600
+                }),
+            ),
+            ("cronjob_manage", serde_json::json!({"action": "list"})),
+        ] {
+            let outcome = Executor::run(
+                &admin,
+                &ToolCall {
+                    id: name.to_owned(),
+                    name: name.to_owned(),
+                    arguments: arguments.to_string(),
+                },
+            )
+            .await;
+            assert_eq!(outcome.decision, Decision::Refused, "{name}");
+            assert!(
+                outcome.content.contains("`aerie-hub bot cron on"),
+                "{name} names the opt-in: {}",
+                outcome.content
+            );
+        }
+        assert!(
+            aerie_store::privileges::pending(store.pool())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the opt-in refusal draws no card"
+        );
+        assert!(
+            aerie_store::schedules::list(store.pool())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            aerie_store::routines::list(store.pool())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_unattended_run_cannot_create_or_manage_unattended_work() {
+        // A routine's turn is the one Admin with no model. It may still write, read, and run through
+        // the ordinary gate, but it can never schedule itself again, whatever the bot's opt-in says.
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _bot, mut admin) = scheduling_setup(dir.path()).await;
+        admin.model.clear();
+        for (name, arguments) in [
+            (
+                "schedule_create",
+                serde_json::json!({"name": "again", "argv": ["date"], "every_secs": 3600}),
+            ),
+            (
+                "routine_create",
+                serde_json::json!({
+                    "name": "again",
+                    "prompt": "Do it again",
+                    "scope": "the branch",
+                    "budget_micros": 1_000_000,
+                    "every_secs": 3600
+                }),
+            ),
+            ("cronjob_manage", serde_json::json!({"action": "list"})),
+        ] {
+            let outcome = Executor::run(
+                &admin,
+                &ToolCall {
+                    id: name.to_owned(),
+                    name: name.to_owned(),
+                    arguments: arguments.to_string(),
+                },
+            )
+            .await;
+            assert_eq!(outcome.decision, Decision::Refused, "{name}");
+            assert!(
+                outcome.content.contains("unattended run"),
+                "{name} says why: {}",
+                outcome.content
+            );
+        }
+        assert!(
+            aerie_store::schedules::list(store.pool())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            aerie_store::routines::list(store.pool())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            aerie_store::privileges::pending(store.pool())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn cronjob_manage_lists_pauses_resumes_and_removes_only_the_callers_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, bot, admin) = scheduling_setup(dir.path()).await;
+        let owner = aerie_store::current_owner(store.pool())
+            .await
+            .unwrap()
+            .user_id
+            .to_string();
+        // The bot's own command schedule.
+        let argv = vec!["date".to_owned()];
+        aerie_store::schedules::create(
+            store.pool(),
+            &aerie_store::schedules::NewSchedule {
+                name: "nightly",
+                bot: &bot.name,
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                spec: aerie_store::schedules::Spec::Every {
+                    interval_secs: 3600,
+                },
+                window: aerie_store::schedules::Window::default(),
+                next_run_at: aerie_core::now_unix() + 60,
+                container: None,
+                max_runs: None,
+                missed_run: "skip",
+            },
+        )
+        .await
+        .unwrap();
+        // The bot's own routine.
+        aerie_store::routines::add(
+            store.pool(),
+            &aerie_store::routines::NewRoutine {
+                name: "digest",
+                owner: &owner,
+                bot: &bot.name,
+                prompt: "Summarise",
+                scope: "the branch",
+                write_scope: "",
+                budget_micros: 1_000_000,
+                spec: aerie_store::schedules::Spec::Every {
+                    interval_secs: 3600,
+                },
+                window: aerie_store::schedules::Window::default(),
+                missed_run: "skip",
+                next_run_at: aerie_core::now_unix() + 60,
+            },
+        )
+        .await
+        .unwrap();
+        // Another bot's schedule, which this bot must never touch.
+        aerie_store::bots::add(store.pool(), "Other", "", "")
+            .await
+            .unwrap();
+        aerie_store::schedules::create(
+            store.pool(),
+            &aerie_store::schedules::NewSchedule {
+                name: "foreign",
+                bot: "other",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                spec: aerie_store::schedules::Spec::Every {
+                    interval_secs: 3600,
+                },
+                window: aerie_store::schedules::Window::default(),
+                next_run_at: aerie_core::now_unix() + 60,
+                container: None,
+                max_runs: None,
+                missed_run: "skip",
+            },
+        )
+        .await
+        .unwrap();
+
+        let list = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "cronjob_manage".to_owned(),
+                arguments: serde_json::json!({"action": "list"}).to_string(),
+            },
+        )
+        .await;
+        assert_eq!(list.decision, Decision::Allowed, "{}", list.content);
+        assert_eq!(list.risk, "R1", "a list is a read and raises no card");
+        assert!(list.content.contains("nightly"), "{}", list.content);
+        assert!(list.content.contains("digest"), "{}", list.content);
+        assert!(
+            !list.content.contains("foreign"),
+            "another bot's work is not listed: {}",
+            list.content
+        );
+
+        // Pause and resume the routine through its own timing row.
+        let pause = run_allowed(
+            &admin,
+            ToolCall {
+                id: "c2".to_owned(),
+                name: "cronjob_manage".to_owned(),
+                arguments: serde_json::json!({"action": "pause", "name": "digest"}).to_string(),
+            },
+            store.pool(),
+        )
+        .await;
+        assert_eq!(pause.decision, Decision::Allowed, "{}", pause.content);
+        let routine = aerie_store::routines::get(store.pool(), "digest")
+            .await
+            .unwrap();
+        let timing = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert_eq!(timing.state, "paused");
+
+        let resume = run_allowed(
+            &admin,
+            ToolCall {
+                id: "c3".to_owned(),
+                name: "cronjob_manage".to_owned(),
+                arguments: serde_json::json!({"action": "resume", "name": "digest"}).to_string(),
+            },
+            store.pool(),
+        )
+        .await;
+        assert_eq!(resume.decision, Decision::Allowed, "{}", resume.content);
+        let timing = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert_eq!(timing.state, "active");
+
+        // Remove the routine, and the audit row names what was removed.
+        let remove = run_allowed(
+            &admin,
+            ToolCall {
+                id: "c4".to_owned(),
+                name: "cronjob_manage".to_owned(),
+                arguments: serde_json::json!({"action": "remove", "name": "digest"}).to_string(),
+            },
+            store.pool(),
+        )
+        .await;
+        assert_eq!(remove.decision, Decision::Allowed, "{}", remove.content);
+        assert!(
+            aerie_store::routines::get(store.pool(), "digest")
+                .await
+                .is_err()
+        );
+        let audit = aerie_store::audit::rows_after(store.pool(), 0, 500)
+            .await
+            .unwrap();
+        let removed = audit
+            .iter()
+            .find(|row| row.action == "cronjob.removed")
+            .expect("the removal is audited");
+        let detail: serde_json::Value = serde_json::from_str(&removed.detail_json).unwrap();
+        assert_eq!(detail["name"], "digest");
+        assert_eq!(detail["kind"], "routine");
+
+        // The other bot's schedule is untouched, and this bot's command schedule is still there.
+        assert!(
+            aerie_store::schedules::get_by_name(store.pool(), "foreign")
+                .await
+                .is_ok()
+        );
+        assert!(
+            aerie_store::schedules::get_by_name(store.pool(), "nightly")
+                .await
+                .is_ok()
         );
         store.close().await;
     }
@@ -6625,10 +7760,11 @@ mod tests {
         let tools = catalogue();
         assert_eq!(
             tools.len(),
-            27,
+            29,
             "four in the container, one on this machine, one delegated to a cheaper model, one that \
-             proposes a project switch, two that schedule work, five that touch memory, three in the \
-             mailbox, four on the board, three in the shared workspace, and three on a connector"
+             proposes a project switch, two that schedule work, one that creates a routine, one that \
+             manages schedules and routines, five that touch memory, three in the mailbox, four on \
+             the board, three in the shared workspace, and three on a connector"
         );
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         names.sort_unstable();
@@ -6642,6 +7778,7 @@ mod tests {
                 "connector_list",
                 "connector_read",
                 "connector_write",
+                "cronjob_manage",
                 "edit_memory",
                 "forget",
                 "list_files",
@@ -6652,6 +7789,7 @@ mod tests {
                 "recall",
                 "remember",
                 "route_message",
+                "routine_create",
                 "run",
                 "run_host",
                 "run_subtask",
@@ -6675,6 +7813,9 @@ mod tests {
                 "run_subtask" => "cheaper model",
                 // A project is the installation's attribution, not a file in a workspace.
                 "propose_project_switch" => "project",
+                // A routine fires the assistant, and the manage tool acts on the bot's own rows.
+                "routine_create" => "assistant",
+                "cronjob_manage" => "schedules",
                 // A memory is not a file: it is a row the bot owns, and the sentence says so.
                 "remember" | "recall" | "forget" | "pin_memory" | "edit_memory" => "memory",
                 // The mailbox is the installation, not the filesystem: a message names a bot or the
@@ -6714,6 +7855,44 @@ mod tests {
         }
     }
 
+    /// Builds an opted-in bot and a person's executor for the scheduling tools.
+    async fn scheduling_setup(
+        dir: &std::path::Path,
+    ) -> (aerie_store::Store, aerie_store::bots::Bot, Admin) {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let mut admin = admin(dir);
+        admin.model = "test-model".to_owned();
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(10),
+        });
+        aerie_store::schedules::set_may_manage(store.pool(), &bot.name, true)
+            .await
+            .unwrap();
+        (store, bot, admin)
+    }
+
+    /// Runs one call that parks on a card, answers it `Always`, and returns the outcome.
+    async fn run_allowed(admin: &Admin, call: ToolCall, pool: &sqlx::AnyPool) -> Outcome {
+        let executor = admin.clone_for_test();
+        let waiting = tokio::spawn(async move { Executor::run(&executor, &call).await });
+        let id = wait_for_request(pool).await;
+        aerie_store::privileges::decide(
+            pool,
+            &id,
+            aerie_store::privileges::Answer::Always,
+            "owner",
+        )
+        .await
+        .unwrap();
+        waiting.await.unwrap()
+    }
+
     pub(crate) fn admin(dir: &std::path::Path) -> Admin {
         Admin {
             data_dir: dir.to_path_buf(),
@@ -6727,7 +7906,9 @@ mod tests {
             timeout: std::time::Duration::from_secs(5),
             delegation: false,
             project: None,
-            model: String::new(),
+            // A person's turn carries the model it is answering with. A routine's does not, and
+            // that is what `Admin::unattended` reads to forbid recursive scheduling.
+            model: "test-model".to_owned(),
             conversation: None,
         }
     }

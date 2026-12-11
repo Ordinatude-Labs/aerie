@@ -33,7 +33,10 @@ what runs. Three statements, and everything below follows from them:
 | `pin_memory` | A memory entry the bot owns | R1 | no |
 | `edit_memory` | A memory entry the bot owns | R1 | no |
 | `run_host` | A command on this machine | the action's class | **yes for R2/R3** |
-| `schedule_create` | A task that will run later | R2 | **yes** |
+| `schedule_create` | A command that will run later | R2 | **yes** |
+| `routine_create` | The assistant that will run later | R2 | **yes** |
+| `cronjob_manage` (list) | This bot's own schedules and routines | R1 | no |
+| `cronjob_manage` (pause, resume, remove) | This bot's own schedules and routines | R2 | **yes** |
 
 The table is `aerie_policy::tools::risk_of`, in code, and a test asserts that every name the catalogue
 offers has a class and a sentence. A name the table does not know is **R2**: an unclassified tool is one
@@ -59,8 +62,45 @@ falls back to, and an action the classifier cannot answer for is R2, never a pas
   to answer its own card.
 - **`schedule_create`** writes a schedule for **this bot**, in **its own workspace**, with **its own
   image**. It cannot schedule work for another bot or another machine, and the schedule appears in the
-  window's Upcoming list as soon as it exists.
+  window's Upcoming list as soon as it exists. It takes `every_secs`, `once` with `after_secs`, or a
+  five-field `cron` expression with an IANA `timezone`; it cannot take an interval and a cron rule
+  together. The cron expression is checked by the parser the scheduler uses, so a typo is refused
+  with that parser's sentence rather than stored for the first tick to fail on.
+- **`routine_create`** writes a routine for **this bot**. It cannot name another bot: a routine runs
+  an assistant, and one bot does not schedule another's. The routine is read-only unless the call
+  declares a write, and a declared write still runs through the ordinary card on every firing. The
+  store's own sentences bound the name, the prompt, the scope, and the cap.
+- **`cronjob_manage`** acts only on rows whose `bot` is the caller. A list is a read. A name that
+  matches both a schedule and a routine is refused rather than guessed at. A remove is destructive,
+  is carded, and writes `cronjob.removed` with the kind, name, and timing of the row it deleted,
+  because the row itself is gone.
 - Nothing here writes a secret, reads one, or can be pointed at one.
+
+## Unattended work is opt-in, and never recursive
+
+Creating or managing work that runs with nobody watching needs two decisions, not one. The first is
+the person's card, exactly as before. The second is a **per-bot opt-in**, off by default:
+
+```
+aerie-hub bot cron on planner     # audited; the bot may now ask for its own schedule
+aerie-hub bot cron off planner    # deletes the opt-in; off has one spelling
+```
+
+The opt-in is not a grant and not a policy mode. It does not widen the bot's tools, budget, projects,
+network, or container. It only lets `schedule_create`, `routine_create`, and `cronjob_manage` reach
+their ordinary gate. When it is off, all three refuse in one sentence naming the opt-in, before any
+card is drawn.
+
+A run that a routine started cannot create or manage unattended work, whatever the bot's opt-in says.
+The routine runner is the one caller that runs the tool loop without a model on the executor, and the
+three tools read that signal. A read-only routine never sees them; a declared-write routine sees the
+ordinary catalogue and is refused by the tools instead. This is the rule that stops a schedule from
+scheduling itself forever. A routine that wants another schedule says so in its answer, and a person
+creates it.
+
+Nothing in this path approves anything. A card for `routine_create` approves the routine's definition
+— its prompt, scope, bot, write, cap, and timing — not an action a later run will ask for. Each run
+still meets the gate.
 
 ## The card
 

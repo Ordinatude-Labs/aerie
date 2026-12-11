@@ -1747,6 +1747,14 @@ pub enum BotAction {
         #[arg(long = "tool")]
         tool: Vec<String>,
     },
+    /// Let a bot create and manage its own schedules, or take that away.
+    Cron {
+        /// The bot's name or identifier.
+        name: String,
+        /// `on` lets the bot manage its own schedule; `off` takes it away. Off is the default.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 /// Vault actions: the secrets a bot, a team, or the installation stores.
@@ -5653,6 +5661,23 @@ async fn run_bot(pool: &sqlx::AnyPool, action: BotAction, actor: Option<&str>) -
                 println!("{name} may ask for every tool");
             } else {
                 println!("{name} may ask for {}", allowed.join(", "));
+            }
+        }
+        BotAction::Cron { name, state } => {
+            let on = state == "on";
+            let allowed = aerie_store::schedules::set_may_manage(pool, &name, on).await?;
+            append_audit(
+                pool,
+                actor,
+                None,
+                "bot.schedule_management_changed",
+                &json!({ "bot": name, "may_manage": allowed }),
+            )
+            .await?;
+            if allowed {
+                println!("{name} may manage its own schedule");
+            } else {
+                println!("{name} may not manage its own schedule");
             }
         }
     }
@@ -17723,6 +17748,19 @@ mod tests {
             } => assert!(project.is_empty()),
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // The scheduling opt-in is a positional `on` or `off`, and a misspelling is refused.
+        let cli = Cli::try_parse_from(["aerie-hub", "bot", "cron", "Builder", "on"]).unwrap();
+        match cli.command {
+            Command::Bot {
+                action: BotAction::Cron { name, state },
+            } => {
+                assert_eq!(name, "Builder");
+                assert_eq!(state, "on");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["aerie-hub", "bot", "cron", "Builder", "yes"]).is_err());
     }
 
     #[test]

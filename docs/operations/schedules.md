@@ -47,6 +47,29 @@ aerie-hub schedule add mornings --cron "0 9 * * 1-5" --timezone Europe/Berlin \
 
 The command prints the name and the first due time.
 
+## From the assistant
+
+The assistant can create a command schedule at a person's request with the `schedule_create` tool. It
+takes `every_secs`, `once` with `after_secs`, or a five-field `cron` expression with an IANA
+`timezone`; an interval and a cron rule cannot be given together. The model turns "every weekday at
+09:00" into `0 9 * * 1-5`; there is no natural-language parser, and the expression is checked by the
+same parser `aerie-hub schedule add` uses, so a typo is refused with that parser's sentence.
+
+The schedule belongs to the caller's bot, runs in its own workspace and image, and can never name
+another machine. Two rules stand in front of it, recorded by
+[ADR 0065](../decisions/0065-unattended-work-is-opt-in-and-never-recursive.md):
+
+- **The bot is opted in.** `aerie-hub bot cron on <bot>` writes the audited per-bot setting; off is the
+  default and grants nothing else. With it off, `schedule_create` refuses in one sentence naming the
+  command, before any card is drawn.
+- **A run cannot schedule itself.** A turn that a routine started cannot call `schedule_create` or
+  `cronjob_manage`, whatever the opt-in says. A schedule created inside a scheduled run would be a
+  tree nobody sees grow.
+
+`cronjob_manage` lists (R1), and pauses, resumes, or removes (R2) the caller bot's own command
+schedules and routines. The card for a remove names the row, and `cronjob.removed` records the kind,
+name, and timing after it is gone.
+
 ## What a schedule can and cannot do
 
 A schedule never approves anything. The task it creates goes through the same gate
