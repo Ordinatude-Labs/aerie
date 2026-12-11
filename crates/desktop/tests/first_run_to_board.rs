@@ -152,6 +152,7 @@ fn config(base_url: &str, tools: &[aerie_llm::ToolSpec]) -> aerie_llm::Config {
         api_key: aerie_llm::SecretKey::new("test-key"),
         model: "test-model".to_owned(),
         reasoning_effort: None,
+        reasoning_dialect: aerie_llm::ReasoningDialect::OpenAi,
         tools: tools.to_vec(),
         headers: Vec::new(),
     }
@@ -198,6 +199,7 @@ async fn the_first_run_reaches_a_supervised_board_and_the_gates_hold() {
             None,
             "default",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             &provider.base_url,
             "",
             &["test-model".to_owned()],
@@ -225,6 +227,7 @@ async fn the_first_run_reaches_a_supervised_board_and_the_gates_hold() {
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
+            reasoning: "openai".to_owned(),
             profile: "small_team".to_owned(),
             pack: String::new(),
         },

@@ -850,6 +850,7 @@ mod tests {
                 Some(&grantor),
                 name,
                 crate::providers::Kind::OpenAICompatible,
+                crate::providers::ReasoningDialect::OpenAi,
                 base_url,
                 "sealed",
                 &[model.to_owned()],

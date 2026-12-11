@@ -1086,6 +1086,9 @@ component Wizard inherits Rectangle {
     in-out property <string> base-url;
     in-out property <string> api-key;
     in-out property <string> models;
+    // The shape this endpoint reads the reasoning effort in. A preset fills it; every value stays
+    // editable, and `omitted` sends no key for a strict OpenAI-compatible endpoint.
+    in-out property <string> reasoning: "openai";
     // The provider presets, as names. A preset fills the form and writes nothing: the address is
     // applied by the window, and every field stays editable.
     in-out property <[string]> presets: [];
@@ -1378,6 +1381,12 @@ component Wizard inherits Rectangle {
                                     text <=> root.models;
                                     min-height: field-height;
                                     placeholder-text: "gpt-4o-mini, gpt-4o";
+                                }
+                                Text { text: "Reasoning dialect (openai, openrouter, omitted)"; color: #9aa4b2; font-size: 13px; }
+                                LineEdit {
+                                    text <=> root.reasoning;
+                                    min-height: field-height;
+                                    placeholder-text: "openai";
                                 }
                                 Button {
                                     text: root.busy ? "Fetching…" : "Fetch models";
@@ -1967,6 +1976,7 @@ export component AppWindow inherits Window {
     // Settings: the provider and its key, the installation, security, and teams.
     in-out property <[PanelRow]> provider-rows: [];
     in-out property <string> settings-name: "";
+    in-out property <string> settings-reasoning: "openai";
     in-out property <string> settings-base-url: "";
     in-out property <string> settings-models: "";
     in-out property <string> settings-api-key: "";
@@ -2387,7 +2397,7 @@ export component AppWindow inherits Window {
     in-out property <string> form-team-project: "";
     callback team-revoke-role(team: string, binding: string);
     callback provider-chosen(name: string);
-    callback provider-save(name: string, base-url: string, models: string, api-key: string, enabled: bool, headers: string);
+    callback provider-save(name: string, reasoning: string, base-url: string, models: string, api-key: string, enabled: bool, headers: string);
     // The name travels with it, because an empty key field means "use the key that is stored for
     // this provider" and the hub is the only thing that can open it.
     callback settings-discover(name: string, base-url: string, api-key: string);
@@ -2475,6 +2485,7 @@ export component AppWindow inherits Window {
     in-out property <string> setup-base-url: "";
     in-out property <string> setup-api-key: "";
     in-out property <string> setup-models: "";
+    in-out property <string> setup-reasoning: "openai";
     in-out property <[string]> setup-presets: [];
     in-out property <string> setup-network-mode: "skip";
     in-out property <string> setup-tailnet-dns: "";
@@ -2826,6 +2837,12 @@ export component AppWindow inherits Window {
                                         min-height: root.field-height;
                                         placeholder-text: "https://api.example.com/v1";
                                     }
+                                    Text { text: "Reasoning dialect (openai, openrouter, omitted)"; color: #a3adbb; font-size: 13px; }
+                                    LineEdit {
+                                        text <=> root.settings-reasoning;
+                                        min-height: root.field-height;
+                                        placeholder-text: "openai";
+                                    }
                                     Text { text: "API key (empty keeps the stored key)"; color: #a3adbb; font-size: 13px; }
                                     LineEdit {
                                         text <=> root.settings-api-key;
@@ -2868,6 +2885,7 @@ export component AppWindow inherits Window {
                                             clicked => {
                                                 root.provider-save(
                                                     root.settings-name,
+                                                    root.settings-reasoning,
                                                     root.settings-base-url,
                                                     root.settings-models,
                                                     root.settings-api-key,
@@ -7769,6 +7787,7 @@ export component AppWindow inherits Window {
         base-url <=> root.setup-base-url;
         api-key <=> root.setup-api-key;
         models <=> root.setup-models;
+        reasoning <=> root.setup-reasoning;
         network-mode <=> root.setup-network-mode;
         tailnet-dns <=> root.setup-tailnet-dns;
         tailscale-credential <=> root.setup-tailscale-credential;

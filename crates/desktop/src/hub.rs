@@ -1410,6 +1410,8 @@ pub struct SetupForm {
     pub api_key: String,
     /// The models it serves, comma separated, or empty when no endpoint was given.
     pub models: String,
+    /// The shape the endpoint reads the reasoning effort in: `openai`, `openrouter`, or `omitted`.
+    pub reasoning: String,
     /// The answer to "How do you work?" (§7.15) — `solo`, `small_team`, `release_squad`, or
     /// `custom` — or empty for Solo.
     pub profile: String,
@@ -1439,6 +1441,11 @@ impl SetupForm {
         Some(serde_json::json!({
             "name": "default",
             "kind": kind,
+            "reasoning": if self.reasoning.trim().is_empty() {
+                "openai"
+            } else {
+                self.reasoning.trim()
+            },
             "base_url": base_url,
             "api_key": self.api_key,
             "models": models,
@@ -1552,6 +1559,7 @@ pub async fn installation_provider(
         api_key,
         model,
         reasoning_effort: None,
+        reasoning_dialect: aerie_hub::provider_config::client_dialect(provider.reasoning),
         tools: Vec::new(),
         headers,
     }))
@@ -1626,6 +1634,8 @@ pub struct ProviderInfo {
     pub name: String,
     /// What it speaks: `openai-compatible`, `ollama`, or `neuralwatt`.
     pub kind: String,
+    /// The shape it reads the reasoning effort in: `openai`, `openrouter`, or `omitted`.
+    pub reasoning: String,
     /// Where it answers.
     pub base_url: String,
     /// The models it may serve.
@@ -1921,6 +1931,7 @@ fn providers_in(body: &serde_json::Value) -> Vec<ProviderInfo> {
                 .map(|row| ProviderInfo {
                     name: text(&row["name"]),
                     kind: text(&row["kind"]),
+                    reasoning: text(&row["reasoning"]),
                     base_url: text(&row["base_url"]),
                     models: row["models"]
                         .as_array()
@@ -1959,9 +1970,11 @@ fn providers_in(body: &serde_json::Value) -> Vec<ProviderInfo> {
 ///
 /// Returns [`aerie_core::AerieError`] when the body cannot be built, the request cannot be made, or
 /// the hub refuses the provider.
+#[allow(clippy::too_many_arguments)]
 pub async fn save_provider(
     address: &str,
     name: &str,
+    reasoning: &str,
     base_url: &str,
     models: &str,
     api_key: &str,
@@ -1998,6 +2011,7 @@ pub async fn save_provider(
     }
     let body = serde_json::json!({
         "name": name,
+        "reasoning": reasoning,
         "base_url": base_url,
         "models": models,
         "api_key": api_key,

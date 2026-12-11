@@ -15,17 +15,34 @@ Parent: [docs/README.md](../README.md).
 
 The provider form and the first-run wizard offer these presets:
 
-| Preset | Kind | Base URL | Needs a key |
-|---|---|---|---|
-| OpenAI | OpenAI-compatible | `https://api.openai.com/v1` | Yes |
-| NeuralWatt | NeuralWatt | `https://api.neuralwatt.com/v1` | Yes |
-| OpenRouter | OpenAI-compatible | `https://openrouter.ai/api/v1` | Yes |
-| Nous Portal | OpenAI-compatible | `https://inference-api.nousresearch.com/v1` | Yes |
-| Ollama | Ollama | `http://127.0.0.1:11434/v1` | No |
-| vLLM | OpenAI-compatible | `http://127.0.0.1:8000/v1` | No |
-| Custom | OpenAI-compatible | Your choice | No |
+| Preset | Kind | Reasoning dialect | Base URL | Needs a key |
+|---|---|---|---|---|
+| OpenAI | OpenAI-compatible | `openai` | `https://api.openai.com/v1` | Yes |
+| NeuralWatt | NeuralWatt | `openai` | `https://api.neuralwatt.com/v1` | Yes |
+| OpenRouter | OpenAI-compatible | `openrouter` | `https://openrouter.ai/api/v1` | Yes |
+| Nous Portal | OpenAI-compatible | `openai` | `https://inference-api.nousresearch.com/v1` | Yes |
+| Ollama | Ollama | `openai` | `http://127.0.0.1:11434/v1` | No |
+| vLLM | OpenAI-compatible | `openai` | `http://127.0.0.1:8000/v1` | No |
+| Custom | OpenAI-compatible | `openai` | Your choice | No |
 
 A preset fills the form and writes nothing. Every field stays editable.
+
+## Reasoning dialect
+
+A routine's reasoning effort is one level, but providers read it in different request shapes. A
+provider row carries a reasoning dialect:
+
+- `openai` writes the top-level `"reasoning_effort": <level>` key. OpenAI, NeuralWatt, Nous Portal,
+  Ollama, vLLM, and Custom start here.
+- `openrouter` writes OpenRouter's `"reasoning": {"effort": <level>}` object.
+- `omitted` writes no reasoning key, for a strict OpenAI-compatible endpoint that rejects a field it
+  does not know.
+
+The dialect is editable on the provider form and on the first-run models step. A person may change
+it when they point a row at a different service. The level itself is passed through: the provider
+clamps or refuses a level its models do not support, and Aerie does not guess a model's ladder. An
+empty level sends no key in every dialect. [ADR 0066](../decisions/0066-a-provider-reads-the-reasoning-effort-in-its-own-shape.md)
+records the decision.
 
 **Custom** accepts any OpenAI-compatible base URL. A provider that is not in this list still works
 through Custom. **vLLM** is a loopback example: its default server runs on the same machine, so the

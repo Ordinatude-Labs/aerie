@@ -12344,6 +12344,40 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+#### 7.49.347 A provider reads the reasoning effort in its own request shape
+
+§7.49.346 sent the per-job reasoning effort as a top-level `"reasoning_effort": <level>` to every
+provider. That is right for OpenAI, NeuralWatt, Nous Portal, Ollama, and vLLM, but OpenRouter
+documents a unified `"reasoning": {"effort": <level>}` object, and a strict OpenAI-compatible
+endpoint may reject a field it does not know.
+
+**A dialect per provider, and a closed parser.** Migration `0170` adds
+`model_providers.reasoning`, default `openai`, and `aerie_store::providers::ReasoningDialect` holds
+`openai`, `openrouter`, and `omitted`. `add`, `update`, `list`, and the row decoder read and write
+it; an unknown value is refused, and a row written before the column existed reads as `openai`.
+`ReasoningDialect` has `as_str`, `parse`, `names`, and `Display`.
+
+**The request builder speaks each shape.** `aerie_llm::Config` carries a `reasoning_dialect`, default
+`ReasoningDialect::OpenAi`. `prepare` writes the top-level key for `openai`, the `reasoning` object
+for `openrouter`, and nothing for `omitted`, and only when the level is non-empty. An empty level
+omits the key in every dialect, and `prepare_embeddings` is unchanged. The level is passed through:
+a provider clamps or refuses a level it does not support, and Aerie does not keep a model ladder.
+
+**Every route that builds a client from a row passes its dialect.** The router, the pass-through
+path, the forwarded call, the desktop's installation provider, and the provider form use the row's
+dialect. A configuration built from the environment or a test keeps `OpenAi`. `GET /providers`,
+`POST /providers`, and `aerie-hub provider add --reasoning-dialect` carry the value, and the presets
+fill it: OpenRouter selects `openrouter`, the other six select `openai`. No channel and no provider
+`Kind` is added. [ADR 0066](../decisions/0066-a-provider-reads-the-reasoning-effort-in-its-own-shape.md)
+records the decision.
+
+**Evidence.** `a_reasoning_effort_is_sent_in_each_dialect_and_omitted_when_it_is_empty` proves the
+three bodies and the empty-level rule in each. `every_preset_names_the_dialect_its_endpoint_reads`
+and `a_reasoning_dialect_is_one_of_three_spellings_and_nothing_else` prove the mapping and the closed
+parser. `a_provider_round_trips_its_reasoning_dialect_through_add_and_update` proves the store trip.
+`a_saved_provider_carries_its_reasoning_dialect_and_an_unknown_one_is_refused` proves the hub save,
+the read, the preset, and the refusal that changes nothing.
+
 #### 7.49.346 A routine carries a reasoning effort and a delivery channel
 
 `llm::client::Config` now holds an optional `reasoning_effort`, written as `reasoning_effort` in the

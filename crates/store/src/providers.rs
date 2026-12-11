@@ -68,6 +68,62 @@ impl Kind {
     }
 }
 
+/// The shape a provider reads the per-job reasoning effort in.
+///
+/// The effort's level is the same everywhere; only the key that carries it differs. The parser is
+/// closed, so a row that says something else is refused rather than sent as a guess.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReasoningDialect {
+    /// A top-level `"reasoning_effort": <level>`: OpenAI, NeuralWatt, Nous Portal, Ollama, vLLM.
+    OpenAi,
+    /// OpenRouter's `"reasoning": {"effort": <level>}`.
+    OpenRouter,
+    /// No key: a strict OpenAI-compatible endpoint that rejects a field it does not know.
+    Omitted,
+}
+
+impl ReasoningDialect {
+    /// Every dialect the schema accepts.
+    pub const ALL: [Self; 3] = [Self::OpenAi, Self::OpenRouter, Self::Omitted];
+
+    /// The dialect as the schema spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
+            Self::Omitted => "omitted",
+        }
+    }
+
+    /// Reads a dialect, or `None` when the text is not one.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "openai" => Some(Self::OpenAi),
+            "openrouter" => Some(Self::OpenRouter),
+            "omitted" => Some(Self::Omitted),
+            _ => None,
+        }
+    }
+
+    /// Every dialect as text, for a refusal that tells the caller what to use.
+    #[must_use]
+    pub fn names() -> String {
+        Self::ALL
+            .iter()
+            .map(|dialect| dialect.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl std::fmt::Display for ReasoningDialect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One provider a person can start from: a name, where it is, and whether it needs a key.
 ///
 /// A preset fills a form and nothing else: the person may change every field, and a preset never
@@ -84,6 +140,8 @@ pub struct Preset {
     pub base_url: &'static str,
     /// Whether a remote endpoint needs a credential. Loopback does not.
     pub needs_key: bool,
+    /// The shape this preset's endpoint reads the reasoning effort in.
+    pub reasoning: ReasoningDialect,
 }
 
 /// The presets the wizard and the provider form offer, in the order the design names them.
@@ -93,18 +151,21 @@ pub const PRESETS: [Preset; 7] = [
         kind: Kind::OpenAICompatible,
         base_url: "https://api.openai.com/v1",
         needs_key: true,
+        reasoning: ReasoningDialect::OpenAi,
     },
     Preset {
         name: "NeuralWatt",
         kind: Kind::Neuralwatt,
         base_url: "https://api.neuralwatt.com/v1",
         needs_key: true,
+        reasoning: ReasoningDialect::OpenAi,
     },
     Preset {
         name: "OpenRouter",
         kind: Kind::OpenAICompatible,
         base_url: "https://openrouter.ai/api/v1",
         needs_key: true,
+        reasoning: ReasoningDialect::OpenRouter,
     },
     Preset {
         // A Nous Portal key is used with OpenRouter-style model names.
@@ -112,12 +173,14 @@ pub const PRESETS: [Preset; 7] = [
         kind: Kind::OpenAICompatible,
         base_url: "https://inference-api.nousresearch.com/v1",
         needs_key: true,
+        reasoning: ReasoningDialect::OpenAi,
     },
     Preset {
         name: "Ollama",
         kind: Kind::Ollama,
         base_url: "http://127.0.0.1:11434/v1",
         needs_key: false,
+        reasoning: ReasoningDialect::OpenAi,
     },
     Preset {
         // vLLM runs on the same machine by default, so it is the loopback example.
@@ -125,12 +188,14 @@ pub const PRESETS: [Preset; 7] = [
         kind: Kind::OpenAICompatible,
         base_url: "http://127.0.0.1:8000/v1",
         needs_key: false,
+        reasoning: ReasoningDialect::OpenAi,
     },
     Preset {
         name: "Custom",
         kind: Kind::OpenAICompatible,
         base_url: "",
         needs_key: false,
+        reasoning: ReasoningDialect::OpenAi,
     },
 ];
 
@@ -156,6 +221,8 @@ pub struct Provider {
     pub kind: Kind,
     /// Where it is.
     pub base_url: String,
+    /// The shape it reads the reasoning effort in.
+    pub reasoning: ReasoningDialect,
     /// The models it may serve.
     pub models: Vec<String>,
     /// False once it is disabled. A disabled provider is kept, not deleted.
@@ -189,11 +256,13 @@ fn transport_safe(url: &str) -> bool {
 /// Returns [`AerieError::Invalid`] for a bad name, an unknown kind, an unsafe URL,
 /// no models, or a name this owner already uses, and [`AerieError::Storage`] when
 /// the insert fails.
+#[allow(clippy::too_many_arguments)]
 pub async fn add(
     pool: &AnyPool,
     owner: Option<&str>,
     name: &str,
     kind: Kind,
+    reasoning: ReasoningDialect,
     base_url: &str,
     sealed_credential: &str,
     models: &[String],
@@ -223,14 +292,15 @@ pub async fn add(
     let now = now_unix();
     sqlx::query(
         "INSERT INTO model_providers \
-         (id, owner_user_id, name, kind, base_url, sealed_credential, allowed_models_json, \
-          enabled, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $8)",
+         (id, owner_user_id, name, kind, reasoning, base_url, sealed_credential, \
+          allowed_models_json, enabled, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $9)",
     )
     .bind(&id)
     .bind(owner)
     .bind(name)
     .bind(kind.as_str())
+    .bind(reasoning.as_str())
     .bind(base_url)
     .bind(sealed_credential.trim())
     .bind(&models_json)
@@ -305,7 +375,7 @@ pub async fn active(pool: &AnyPool) -> Result<Option<Provider>> {
         return Ok(Some(provider));
     }
     let recent = sqlx::query(
-        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+        "SELECT id, owner_user_id, name, kind, reasoning, base_url, allowed_models_json, enabled \
          FROM model_providers WHERE owner_user_id IS NULL AND enabled = 1 \
          ORDER BY updated_at DESC, name LIMIT 1",
     )
@@ -349,7 +419,7 @@ pub fn clean_base_url(base_url: &str) -> String {
 /// list.
 pub async fn list(pool: &AnyPool, owner: Option<&str>) -> Result<Vec<Provider>> {
     let rows = sqlx::query(
-        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+        "SELECT id, owner_user_id, name, kind, reasoning, base_url, allowed_models_json, enabled \
          FROM model_providers WHERE owner_user_id IS NULL OR owner_user_id = $1 \
          ORDER BY name",
     )
@@ -370,7 +440,7 @@ pub async fn list(pool: &AnyPool, owner: Option<&str>) -> Result<Vec<Provider>> 
 /// Returns [`AerieError::Storage`] when a query fails or a models column is not a list.
 pub async fn all(pool: &AnyPool) -> Result<Vec<Provider>> {
     let rows = sqlx::query(
-        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+        "SELECT id, owner_user_id, name, kind, reasoning, base_url, allowed_models_json, enabled \
          FROM model_providers ORDER BY name, id",
     )
     .fetch_all(pool)
@@ -386,7 +456,7 @@ pub async fn all(pool: &AnyPool) -> Result<Vec<Provider>> {
 /// [`AerieError::Storage`] when the row cannot be read.
 pub async fn resolve(pool: &AnyPool, owner: Option<&str>, name: &str) -> Result<Provider> {
     let rows = sqlx::query(
-        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+        "SELECT id, owner_user_id, name, kind, reasoning, base_url, allowed_models_json, enabled \
          FROM model_providers WHERE name = $1 AND (owner_user_id IS NULL OR owner_user_id = $2) \
          ORDER BY owner_user_id IS NULL, id LIMIT 1",
     )
@@ -414,7 +484,7 @@ pub async fn resolve(pool: &AnyPool, owner: Option<&str>, name: &str) -> Result<
 /// Returns [`AerieError::Storage`] when a row cannot be read.
 pub async fn by_base_url(pool: &AnyPool, base_url: &str) -> Result<Option<Provider>> {
     let rows = sqlx::query(
-        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+        "SELECT id, owner_user_id, name, kind, reasoning, base_url, allowed_models_json, enabled \
          FROM model_providers WHERE base_url = $1 AND enabled = 1 ORDER BY name, id LIMIT 1",
     )
     .bind(clean_base_url(base_url))
@@ -439,7 +509,7 @@ pub async fn by_base_url(pool: &AnyPool, base_url: &str) -> Result<Option<Provid
 /// [`AerieError::NotFound`] when there is no such provider.
 pub async fn by_id(pool: &AnyPool, id: &str) -> Result<Provider> {
     let rows = sqlx::query(
-        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+        "SELECT id, owner_user_id, name, kind, reasoning, base_url, allowed_models_json, enabled \
          FROM model_providers WHERE id = $1 LIMIT 1",
     )
     .bind(id)
@@ -529,12 +599,20 @@ fn row_to_provider(row: &sqlx::any::AnyRow) -> Result<Provider> {
     let kind: String = row.try_get("kind")?;
     let kind = Kind::parse(&kind)
         .ok_or_else(|| AerieError::Storage(format!("{kind:?} is not a provider kind")))?;
+    // A row written before migration 0170 has no value here. That is the migration's default, and
+    // anything else that is not one of the three dialects is refused rather than guessed.
+    let reasoning: String = row
+        .try_get("reasoning")
+        .unwrap_or_else(|_| "openai".to_owned());
+    let reasoning = ReasoningDialect::parse(&reasoning)
+        .ok_or_else(|| AerieError::Storage(format!("{reasoning:?} is not a reasoning dialect")))?;
     let models: String = row.try_get("allowed_models_json")?;
     Ok(Provider {
         id: row.try_get("id")?,
         owner_user_id: row.try_get("owner_user_id")?,
         name: row.try_get("name")?,
         kind,
+        reasoning,
         base_url: row.try_get("base_url")?,
         models: serde_json::from_str(&models)
             .map_err(|e| AerieError::Storage(format!("the models are not a list: {e}")))?,
@@ -576,6 +654,18 @@ mod tests {
             "the preset points at the documented Nous Portal endpoint"
         );
         assert!(nous.needs_key, "a remote endpoint needs a key");
+        assert_eq!(
+            nous.reasoning,
+            ReasoningDialect::OpenAi,
+            "Nous Portal reads the top-level effort key"
+        );
+
+        let openrouter = preset("openrouter").expect("OpenRouter resolves without case");
+        assert_eq!(
+            openrouter.reasoning,
+            ReasoningDialect::OpenRouter,
+            "OpenRouter reads the documented reasoning object"
+        );
 
         let vllm = preset("vllm").expect("vLLM resolves without case");
         assert_eq!(vllm.name, "vLLM");
@@ -614,6 +704,7 @@ mod tests {
             Some(&ada),
             "my-ollama",
             Kind::Ollama,
+            ReasoningDialect::OpenAi,
             "http://127.0.0.1:11434",
             "sealed-bytes",
             &models(),
@@ -644,6 +735,7 @@ mod tests {
             None,
             "remote",
             Kind::OpenAICompatible,
+            ReasoningDialect::OpenAi,
             "http://api.example.com/v1",
             "sealed",
             &models(),
@@ -655,6 +747,7 @@ mod tests {
             None,
             "local",
             Kind::OpenAICompatible,
+            ReasoningDialect::OpenAi,
             "http://localhost:8080/v1",
             "sealed",
             &models(),
@@ -672,6 +765,7 @@ mod tests {
             None,
             "empty",
             Kind::Neuralwatt,
+            ReasoningDialect::OpenAi,
             "https://api.neuralwatt.example/v1",
             "sealed",
             &[],
@@ -691,6 +785,7 @@ mod tests {
             Some(&ada),
             "mine",
             Kind::Ollama,
+            ReasoningDialect::OpenAi,
             "https://a.example",
             "",
             &models(),
@@ -702,6 +797,7 @@ mod tests {
             Some(&bob),
             "mine",
             Kind::Ollama,
+            ReasoningDialect::OpenAi,
             "https://b.example",
             "",
             &models(),
@@ -713,6 +809,7 @@ mod tests {
             Some(&ada),
             "mine",
             Kind::Ollama,
+            ReasoningDialect::OpenAi,
             "https://c.example",
             "",
             &models(),
@@ -736,6 +833,7 @@ mod tests {
             None,
             "installation",
             Kind::Neuralwatt,
+            ReasoningDialect::OpenAi,
             "https://api.example",
             "sealed",
             &models(),
@@ -763,6 +861,7 @@ mod tests {
                 None,
                 name,
                 Kind::OpenAICompatible,
+                ReasoningDialect::OpenAi,
                 "https://api.example/v1",
                 "",
                 &models(),
@@ -801,6 +900,7 @@ mod tests {
             None,
             "pasted",
             Kind::OpenAICompatible,
+            ReasoningDialect::OpenAi,
             "https://api.example.com/v1/chat/completions",
             "",
             &models(),
@@ -814,6 +914,7 @@ mod tests {
             store.pool(),
             None,
             "pasted",
+            ReasoningDialect::OpenAi,
             "https://api.example.com/v2/completions",
             None,
             &models(),
@@ -847,6 +948,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn every_preset_names_the_dialect_its_endpoint_reads() {
+        for preset in PRESETS {
+            let expected = if preset.name == "OpenRouter" {
+                ReasoningDialect::OpenRouter
+            } else {
+                ReasoningDialect::OpenAi
+            };
+            assert_eq!(
+                preset.reasoning, expected,
+                "{} reads the wrong reasoning dialect",
+                preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn a_reasoning_dialect_is_one_of_three_spellings_and_nothing_else() {
+        for dialect in ReasoningDialect::ALL {
+            assert_eq!(
+                ReasoningDialect::parse(dialect.as_str()),
+                Some(dialect),
+                "{dialect} does not round trip"
+            );
+            assert_eq!(dialect.to_string(), dialect.as_str());
+        }
+        // A typo is refused rather than defaulted to the shape that happens to be first.
+        assert_eq!(ReasoningDialect::parse("OpenAI"), None);
+        assert_eq!(ReasoningDialect::parse("openai_effort"), None);
+        assert_eq!(ReasoningDialect::parse(""), None);
+        assert_eq!(
+            ReasoningDialect::names(),
+            "openai, openrouter, omitted",
+            "a refusal names every dialect"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_round_trips_its_reasoning_dialect_through_add_and_update() {
+        let store = Store::open_memory().await.unwrap();
+        add(
+            store.pool(),
+            None,
+            "router",
+            Kind::OpenAICompatible,
+            ReasoningDialect::OpenRouter,
+            "https://openrouter.ai/api/v1",
+            "sealed",
+            &models(),
+        )
+        .await
+        .unwrap();
+        let stored = resolve(store.pool(), None, "router").await.unwrap();
+        assert_eq!(
+            stored.reasoning,
+            ReasoningDialect::OpenRouter,
+            "add wrote the dialect the caller named"
+        );
+
+        update(
+            store.pool(),
+            None,
+            "router",
+            ReasoningDialect::Omitted,
+            "https://openrouter.ai/api/v1",
+            None,
+            &models(),
+        )
+        .await
+        .unwrap();
+        let stored = resolve(store.pool(), None, "router").await.unwrap();
+        assert_eq!(
+            stored.reasoning,
+            ReasoningDialect::Omitted,
+            "update replaced the dialect"
+        );
+        store.close().await;
+    }
+
     #[tokio::test]
     async fn a_disabled_provider_is_kept_and_says_so() {
         let store = Store::open_memory().await.unwrap();
@@ -855,6 +1035,7 @@ mod tests {
             None,
             "main",
             Kind::Ollama,
+            ReasoningDialect::OpenAi,
             "https://a.example",
             "",
             &models(),
@@ -904,6 +1085,7 @@ pub async fn update(
     pool: &AnyPool,
     owner: Option<&str>,
     name: &str,
+    reasoning: ReasoningDialect,
     base_url: &str,
     sealed_credential: Option<&str>,
     models: &[String],
@@ -916,10 +1098,11 @@ pub async fn update(
     let changed = match sealed_credential {
         Some(sealed) => {
             sqlx::query(
-                "UPDATE model_providers SET base_url = $1, sealed_credential = $2, \
-                 allowed_models_json = $3, updated_at = $4 \
-                 WHERE name = $5 AND ((owner_user_id = $6) OR (owner_user_id IS NULL AND $6 IS NULL))",
+                "UPDATE model_providers SET reasoning = $1, base_url = $2, sealed_credential = $3, \
+                 allowed_models_json = $4, updated_at = $5 \
+                 WHERE name = $6 AND ((owner_user_id = $7) OR (owner_user_id IS NULL AND $7 IS NULL))",
             )
+            .bind(reasoning.as_str())
             .bind(&base_url)
             .bind(sealed.trim())
             .bind(&models_json)
@@ -932,9 +1115,11 @@ pub async fn update(
         }
         None => {
             sqlx::query(
-                "UPDATE model_providers SET base_url = $1, allowed_models_json = $2, updated_at = $3 \
-                 WHERE name = $4 AND ((owner_user_id = $5) OR (owner_user_id IS NULL AND $5 IS NULL))",
+                "UPDATE model_providers SET reasoning = $1, base_url = $2, allowed_models_json = $3, \
+                 updated_at = $4 \
+                 WHERE name = $5 AND ((owner_user_id = $6) OR (owner_user_id IS NULL AND $6 IS NULL))",
             )
+            .bind(reasoning.as_str())
             .bind(&base_url)
             .bind(&models_json)
             .bind(now_unix())
@@ -991,6 +1176,7 @@ mod edit_tests {
             None,
             "default",
             Kind::OpenAICompatible,
+            ReasoningDialect::OpenAi,
             "https://api.example.com/v1",
             "sealed-one",
             &["first-model".to_owned()],
@@ -1007,6 +1193,7 @@ mod edit_tests {
             store.pool(),
             None,
             "default",
+            ReasoningDialect::OpenAi,
             "https://api.other.com/v1",
             None,
             &["second-model".to_owned()],
@@ -1034,6 +1221,7 @@ mod edit_tests {
             store.pool(),
             None,
             "default",
+            ReasoningDialect::OpenAi,
             "https://api.example.com/v1",
             Some("sealed-two"),
             &["first-model".to_owned()],
@@ -1058,6 +1246,7 @@ mod edit_tests {
                 store.pool(),
                 None,
                 "default",
+                ReasoningDialect::OpenAi,
                 "https://api.example.com/v1",
                 None,
                 &[]
@@ -1077,6 +1266,7 @@ mod edit_tests {
                 store.pool(),
                 None,
                 "missing",
+                ReasoningDialect::OpenAi,
                 "https://api.example.com/v1",
                 None,
                 &["a-model".to_owned()]

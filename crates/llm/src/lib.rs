@@ -14,7 +14,8 @@ pub mod client;
 use serde::{Deserialize, Serialize};
 
 pub use client::{
-    Config, PreparedRequest, SecretKey, complete, embed, http_status, prepare, prepare_embeddings,
+    Config, PreparedRequest, ReasoningDialect, SecretKey, complete, embed, http_status, prepare,
+    prepare_embeddings,
 };
 
 /// Returns true when a URL uses TLS or a loopback address.

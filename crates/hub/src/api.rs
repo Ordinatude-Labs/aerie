@@ -875,6 +875,7 @@ impl Hub {
             api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
             model: configured.model.clone(),
             reasoning_effort: None,
+            reasoning_dialect: configured.reasoning_dialect,
             tools: Vec::new(),
             headers: Vec::new(),
         };
@@ -1023,6 +1024,7 @@ impl Api for Hub {
             api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
             model: configured.model.clone(),
             reasoning_effort: None,
+            reasoning_dialect: configured.reasoning_dialect,
             tools: Vec::new(),
             headers: Vec::new(),
         };
@@ -1590,6 +1592,7 @@ async fn forwarded_target(
         api_key: aerie_llm::SecretKey::new(key),
         model: model.to_owned(),
         reasoning_effort: None,
+        reasoning_dialect: crate::provider_config::client_dialect(provider.reasoning),
         tools: Vec::new(),
         headers,
     };
@@ -4705,6 +4708,8 @@ fn parse_first_run(body: &[u8]) -> std::result::Result<crate::setup::FirstRun, S
     struct ProviderRequest {
         name: String,
         kind: String,
+        #[serde(default = "default_reasoning")]
+        reasoning: String,
         base_url: String,
         #[serde(default)]
         models: Vec<String>,
@@ -4739,6 +4744,7 @@ fn parse_first_run(body: &[u8]) -> std::result::Result<crate::setup::FirstRun, S
         provider: request.provider.map(|provider| crate::setup::Provider {
             name: provider.name,
             kind: provider.kind,
+            reasoning: provider.reasoning,
             base_url: provider.base_url,
             models: provider.models,
             api_key: provider.api_key,
@@ -4746,6 +4752,11 @@ fn parse_first_run(body: &[u8]) -> std::result::Result<crate::setup::FirstRun, S
         profile: request.profile,
         pack: request.pack,
     })
+}
+
+/// The reasoning dialect of a first-run body that names none.
+fn default_reasoning() -> String {
+    "openai".to_owned()
 }
 
 /// Answers one admin read.
@@ -4993,6 +5004,10 @@ async fn tools_turn<A: Api>(
     // ADR 0052: the catalogue is read per turn, so an installed plugin's tools are offered and a
     // quarantine takes effect without a restart.
     let tools = crate::tools::catalogue_with_plugins(pool).await;
+    let provider_row = aerie_store::providers::by_base_url(pool, &destination.base_url)
+        .await
+        .ok()
+        .flatten();
     let config = aerie_llm::Config {
         base_url: destination.base_url.clone(),
         api_key: aerie_llm::SecretKey::new(&destination.key),
@@ -5001,16 +5016,17 @@ async fn tools_turn<A: Api>(
             requested_model(body).unwrap_or_else(|| crate::route::AUTO.to_owned())
         }),
         reasoning_effort: None,
+        reasoning_dialect: provider_row
+            .as_ref()
+            .map_or(aerie_llm::ReasoningDialect::OpenAi, |row| {
+                crate::provider_config::client_dialect(row.reasoning)
+            }),
         tools: tools.clone(),
         headers: Vec::new(),
     };
     if config.validate().is_err() {
         return None;
     }
-    let provider_row = aerie_store::providers::by_base_url(pool, &destination.base_url)
-        .await
-        .ok()
-        .flatten();
     // One running row for the whole turn: the loop may ask the model several times, and the person
     // watching sees one task. Its final numbers are the aggregated report the loop returns.
     let call = UsageCall::begin(
@@ -8202,6 +8218,7 @@ mod tests {
                     api_key: aerie_llm::SecretKey::new("provider-key-secret"),
                     model: "test-model".to_owned(),
                     reasoning_effort: None,
+                    reasoning_dialect: aerie_llm::ReasoningDialect::OpenAi,
                     tools: Vec::new(),
                     headers: Vec::new(),
                 },
@@ -8349,6 +8366,7 @@ mod tests {
             Some(&user),
             "laptop",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             &format!("http://{provider_address}"),
             &sealer.seal("the-provider-key").unwrap(),
             &["llama".to_owned()],
@@ -9393,6 +9411,7 @@ mod tests {
             Some(&owner),
             "local",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             &base,
             "",
             &["small".to_owned()],
@@ -9488,6 +9507,7 @@ mod tests {
             Some(&owner),
             "local",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             &base,
             "",
             &["small".to_owned()],
@@ -9771,6 +9791,7 @@ mod tests {
             Some(&owner),
             "local",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             "http://127.0.0.1:11434",
             "",
             &["small".to_owned()],
@@ -11742,6 +11763,7 @@ mod tests {
             Some(&user),
             "laptop",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             &format!("http://{provider_address}"),
             &sealer.seal("the-routed-key").unwrap(),
             &["llama".to_owned()],
@@ -13904,6 +13926,7 @@ mod tests {
             Some(&owner),
             "local",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             "http://127.0.0.1:11434",
             "",
             &["small".to_owned()],
@@ -14089,6 +14112,7 @@ mod tests {
             None,
             "provider",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             "https://example.test/v1",
             "sealed",
             &["model".to_owned()],

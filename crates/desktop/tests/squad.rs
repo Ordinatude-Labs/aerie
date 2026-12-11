@@ -45,6 +45,7 @@ async fn set_up(scratch: &Scratch, profile: &str) -> hub::Running {
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
+            reasoning: "openai".to_owned(),
             profile: profile.to_owned(),
             pack: String::new(),
         },

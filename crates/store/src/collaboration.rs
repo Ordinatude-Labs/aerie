@@ -838,6 +838,7 @@ pub(crate) mod tests {
             Some(&owner.id),
             "local",
             crate::providers::Kind::OpenAICompatible,
+            crate::providers::ReasoningDialect::OpenAi,
             "http://127.0.0.1:11434",
             "",
             &["small".to_owned()],

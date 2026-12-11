@@ -116,6 +116,7 @@ async fn started(scratch: &Scratch, base_url: &str, api_key: &str) -> hub::Runni
             base_url: base_url.to_owned(),
             api_key: api_key.to_owned(),
             models: "test-model".to_owned(),
+            reasoning: "openai".to_owned(),
             profile: "solo".to_owned(),
             pack: String::new(),
         },
@@ -157,6 +158,7 @@ async fn the_key_typed_at_setup_can_be_replaced_from_the_window() {
     let saved = hub::save_provider(
         &running.address,
         "default",
+        "openai",
         &base_url,
         "test-model",
         new_key,
@@ -194,6 +196,7 @@ async fn a_saved_endpoint_is_the_one_the_next_message_uses() {
     hub::save_provider(
         &running.address,
         "default",
+        "openai",
         &right_url,
         "test-model",
         "",
@@ -231,6 +234,7 @@ async fn a_provider_can_be_turned_off_from_the_window() {
     let saved = hub::save_provider(
         &running.address,
         "default",
+        "openai",
         &base_url,
         "test-model",
         "",
@@ -248,6 +252,7 @@ async fn a_provider_can_be_turned_off_from_the_window() {
     let saved = hub::save_provider(
         &running.address,
         "default",
+        "openai",
         &base_url,
         "test-model",
         "",
@@ -278,6 +283,7 @@ async fn a_refusal_names_what_is_wrong_and_changes_nothing() {
     let refused = hub::save_provider(
         &running.address,
         "default",
+        "openai",
         "http://example.test/v1",
         "test-model",
         "",

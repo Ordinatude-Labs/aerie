@@ -315,6 +315,7 @@ mod tests {
             Some(&grantor),
             "cloud",
             crate::providers::Kind::OpenAICompatible,
+            crate::providers::ReasoningDialect::OpenAi,
             "https://api.example/v1",
             "sealed",
             &["big".to_owned()],

@@ -469,6 +469,7 @@ mod tests {
             Some(&owner_id),
             "mine",
             aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
             // A port nothing listens on, so a call that gets past the gate fails
             // with a transport error and not a permission error.
             "http://127.0.0.1:9/v1",
@@ -490,6 +491,7 @@ mod tests {
                 api_key: aerie_llm::SecretKey::new("test".to_owned()),
                 model: "qwen3-coder".to_owned(),
                 reasoning_effort: None,
+                reasoning_dialect: aerie_llm::ReasoningDialect::OpenAi,
                 tools: Vec::new(),
                 headers: Vec::new(),
             },

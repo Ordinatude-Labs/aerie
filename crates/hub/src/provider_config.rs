@@ -71,6 +71,7 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
         rows.push(serde_json::json!({
             "name": provider.name,
             "kind": provider.kind.as_str(),
+            "reasoning": provider.reasoning.as_str(),
             "base_url": provider.base_url,
             "models": provider.models,
             "enabled": provider.enabled,
@@ -98,6 +99,7 @@ fn presets_json() -> serde_json::Value {
                 serde_json::json!({
                     "name": preset.name,
                     "kind": preset.kind.as_str(),
+                    "reasoning": preset.reasoning.as_str(),
                     "base_url": preset.base_url,
                     "needs_key": preset.needs_key,
                 })
@@ -671,6 +673,10 @@ struct Request {
     name: String,
     #[serde(default)]
     kind: String,
+    /// The reasoning dialect the provider reads. An older body that names none keeps the shape every
+    /// earlier request sent.
+    #[serde(default = "default_reasoning")]
+    reasoning: String,
     base_url: String,
     #[serde(default)]
     models: Vec<String>,
@@ -687,6 +693,11 @@ struct Request {
 /// A provider is enabled unless the request says otherwise.
 const fn default_enabled() -> bool {
     true
+}
+
+/// The reasoning dialect of a body that names none: the top-level key every earlier request sent.
+fn default_reasoning() -> String {
+    "openai".to_owned()
 }
 
 /// Writes one provider: a new row, or the one already named.
@@ -716,6 +727,7 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
     // One stored shape: the base is what the client appends to, not the URL its documentation shows
     // for one request.
     let base_url = aerie_store::providers::clean_base_url(&request.base_url);
+    let reasoning = read_reasoning(&request.reasoning)?;
     aerie_store::providers::validate(&name, &base_url, &models)?;
 
     let stored = aerie_store::providers::list(pool, None).await?;
@@ -751,6 +763,7 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             .cloned()
             .unwrap_or_else(|| "unset".to_owned()),
         reasoning_effort: None,
+        reasoning_dialect: client_dialect(reasoning),
         tools: Vec::new(),
         headers: request
             .headers
@@ -771,8 +784,16 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
         )
     };
     if known {
-        aerie_store::providers::update(pool, None, &name, &base_url, sealed.as_deref(), &models)
-            .await?;
+        aerie_store::providers::update(
+            pool,
+            None,
+            &name,
+            reasoning,
+            &base_url,
+            sealed.as_deref(),
+            &models,
+        )
+        .await?;
     } else {
         let kind = read_kind(&request.kind)?;
         aerie_store::providers::add(
@@ -780,6 +801,7 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             None,
             &name,
             kind,
+            reasoning,
             &base_url,
             sealed.as_deref().unwrap_or_default(),
             &models,
@@ -813,6 +835,34 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
 /// # Errors
 ///
 /// Returns [`AerieError::Invalid`] for a kind the schema does not hold.
+/// Reads the reasoning dialect a request named.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a dialect the schema does not hold, rather than guessing.
+fn read_reasoning(text: &str) -> Result<aerie_store::providers::ReasoningDialect> {
+    let text = text.trim();
+    aerie_store::providers::ReasoningDialect::parse(text).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{text:?} is not a reasoning dialect; use {}",
+            aerie_store::providers::ReasoningDialect::names()
+        ))
+    })
+}
+
+/// The client's own copy of a stored dialect.
+pub fn client_dialect(
+    dialect: aerie_store::providers::ReasoningDialect,
+) -> aerie_llm::ReasoningDialect {
+    match dialect {
+        aerie_store::providers::ReasoningDialect::OpenAi => aerie_llm::ReasoningDialect::OpenAi,
+        aerie_store::providers::ReasoningDialect::OpenRouter => {
+            aerie_llm::ReasoningDialect::OpenRouter
+        }
+        aerie_store::providers::ReasoningDialect::Omitted => aerie_llm::ReasoningDialect::Omitted,
+    }
+}
+
 fn read_kind(text: &str) -> Result<aerie_store::providers::Kind> {
     let text = if text.trim().is_empty() {
         DEFAULT_KIND
@@ -866,6 +916,11 @@ mod tests {
         .unwrap();
         let providers = &answer.body["providers"];
         assert_eq!(providers[0]["name"], "default");
+        assert_eq!(
+            providers[0]["reasoning"],
+            serde_json::json!("openai"),
+            "a body that names none keeps the shape every earlier request sent"
+        );
         assert_eq!(providers[0]["has_key"], serde_json::json!(true));
         // The page gets a boolean and never the value it stands for.
         assert!(!answer.body.to_string().contains("sk-secret"));
@@ -875,6 +930,67 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!sealed.contains("sk-secret"));
+    }
+
+    #[tokio::test]
+    async fn a_saved_provider_carries_its_reasoning_dialect_and_an_unknown_one_is_refused() {
+        let (store, dir) = store().await;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": "router",
+            "reasoning": "openrouter",
+            "base_url": "https://openrouter.ai/api/v1",
+            "models": ["model-a"],
+            "api_key": "sk-secret",
+        }))
+        .unwrap();
+        let answer = update(store.pool(), dir.path(), &body).await.unwrap();
+        assert_eq!(
+            answer.body["providers"][0]["reasoning"],
+            serde_json::json!("openrouter"),
+            "the read carries the dialect that was saved"
+        );
+        assert_eq!(
+            answer.body["presets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|preset| preset["name"] == "OpenRouter")
+                .unwrap()["reasoning"],
+            serde_json::json!("openrouter"),
+            "the preset names the dialect it fills"
+        );
+        let stored = aerie_store::providers::resolve(store.pool(), None, "router")
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.reasoning,
+            aerie_store::providers::ReasoningDialect::OpenRouter
+        );
+
+        // A typo is refused with the three names, and the row keeps the value it had.
+        let typo = serde_json::to_vec(&serde_json::json!({
+            "name": "router",
+            "reasoning": "openrouter-effort",
+            "base_url": "https://openrouter.ai/api/v1",
+            "models": ["model-a"],
+        }))
+        .unwrap();
+        let refused = update(store.pool(), dir.path(), &typo)
+            .await
+            .expect_err("an unknown dialect was accepted");
+        assert!(
+            refused.message().contains("openai, openrouter, omitted"),
+            "{refused}"
+        );
+        let stored = aerie_store::providers::resolve(store.pool(), None, "router")
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.reasoning,
+            aerie_store::providers::ReasoningDialect::OpenRouter,
+            "a refused save changed the row"
+        );
+        store.close().await;
     }
 
     #[tokio::test]
