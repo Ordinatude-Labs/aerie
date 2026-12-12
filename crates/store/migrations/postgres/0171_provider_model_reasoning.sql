@@ -10,9 +10,9 @@ CREATE TABLE provider_model_reasoning (
     model            TEXT NOT NULL,
     levels_json      TEXT NOT NULL,
     default_level    TEXT NOT NULL,
-    mandatory        INTEGER NOT NULL DEFAULT 0,
+    mandatory        BIGINT NOT NULL DEFAULT 0,
     tool_levels_json TEXT,
     source           TEXT NOT NULL CHECK (source IN ('discovered', 'operator')),
-    updated_at       INTEGER NOT NULL,
+    updated_at       BIGINT NOT NULL,
     UNIQUE (provider_id, model)
 );
