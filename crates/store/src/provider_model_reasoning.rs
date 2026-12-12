@@ -292,14 +292,13 @@ pub async fn list(pool: &AnyPool, provider_id: &str) -> Result<Vec<Record>> {
 ///
 /// Returns [`AerieError::Storage`] when the delete fails.
 pub async fn remove(pool: &AnyPool, provider_id: &str, model: &str) -> Result<bool> {
-    let removed = sqlx::query(
-        "DELETE FROM provider_model_reasoning WHERE provider_id = $1 AND model = $2",
-    )
-    .bind(provider_id)
-    .bind(model.trim())
-    .execute(pool)
-    .await?
-    .rows_affected();
+    let removed =
+        sqlx::query("DELETE FROM provider_model_reasoning WHERE provider_id = $1 AND model = $2")
+            .bind(provider_id)
+            .bind(model.trim())
+            .execute(pool)
+            .await?
+            .rows_affected();
     Ok(removed > 0)
 }
 
@@ -445,11 +444,18 @@ mod tests {
             "the list is sorted cheapest first and deduplicated"
         );
         for level in Level::ALL {
-            assert_eq!(Level::parse(level.as_str()), Some(level), "{level} did not round trip");
+            assert_eq!(
+                Level::parse(level.as_str()),
+                Some(level),
+                "{level} did not round trip"
+            );
         }
         let refused = Level::parse_list("high, super").expect_err("a typo was accepted");
         assert!(refused.message().contains("super"), "{refused}");
-        assert!(Level::parse_list(" , ").is_err(), "an empty list was accepted");
+        assert!(
+            Level::parse_list(" , ").is_err(),
+            "an empty list was accepted"
+        );
         assert_eq!(
             Level::names(),
             "none, minimal, low, medium, high, xhigh, max",

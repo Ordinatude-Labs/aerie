@@ -115,9 +115,10 @@ fn parse_levels(words: &[String], prefix: &str) -> std::result::Result<Vec<Level
 
 fn catalog() -> &'static [CatalogEntry] {
     static CATALOG: OnceLock<Vec<CatalogEntry>> = OnceLock::new();
+    // A catalog that cannot be parsed is an empty catalog, which passes every request through
+    // rather than stopping the hub. The test asserts the shipped file parses and holds families.
     CATALOG.get_or_init(|| {
-        parse_catalog(include_str!("../data/model_reasoning.json"))
-            .expect("the shipped reasoning catalog is valid")
+        parse_catalog(include_str!("../data/model_reasoning.json")).unwrap_or_default()
     })
 }
 
@@ -188,7 +189,10 @@ pub async fn resolve(
     }
     if let Some(entry) = entry_for(model) {
         let Ok(ladder) = ladder_of(entry) else {
-            return Ok(requested.map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned));
+            return Ok(requested
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned));
         };
         return Ok(clamp(&ladder, requested, tools).map(level_text));
     }
@@ -306,10 +310,7 @@ mod tests {
             ],
         );
         check("gpt-5.2-pro", &[Level::Medium, Level::High, Level::XHigh]);
-        check(
-            "gpt-5.2-chat-latest",
-            &[Level::Medium],
-        );
+        check("gpt-5.2-chat-latest", &[Level::Medium]);
         assert!(
             !ladder_of(entry_for("gpt-5.2").unwrap())
                 .unwrap()

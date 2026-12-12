@@ -938,6 +938,15 @@ pub enum ProviderAction {
         #[command(subcommand)]
         action: RoleAction,
     },
+    /// The reasoning levels one model supports on one provider.
+    ///
+    /// An operator row outranks what the provider discovered and the shipped catalog. The level a
+    /// call sends is clamped to these levels before it leaves.
+    Reasoning {
+        /// The reasoning action.
+        #[command(subcommand)]
+        action: ReasoningAction,
+    },
     /// The extra headers a provider needs, such as Azure OpenAI's `api-key`.
     Header {
         /// The header action.
@@ -1501,6 +1510,42 @@ pub enum RoleAction {
     Clear {
         /// The role: planner, worker, or utility.
         role: String,
+    },
+}
+
+/// Reasoning actions for one model on one provider.
+#[derive(Clone, Debug, Subcommand)]
+pub enum ReasoningAction {
+    /// Write the levels a model supports. This row outranks discovery and the catalog.
+    Set {
+        /// The provider name.
+        provider: String,
+        /// The model identifier.
+        model: String,
+        /// The supported levels, cheapest first: a comma-separated list such as none,low,high.
+        #[arg(long)]
+        levels: String,
+        /// The level a call that names none uses. Defaults to the lowest level.
+        #[arg(long)]
+        default: Option<String>,
+        /// The model always reasons, so a request for none uses the lowest supported level.
+        #[arg(long)]
+        mandatory: bool,
+        /// The levels a call that offers function tools may use. Defaults to the full list.
+        #[arg(long = "tool-levels")]
+        tool_levels: Option<String>,
+    },
+    /// Show the reasoning rows this provider holds.
+    List {
+        /// The provider name.
+        provider: String,
+    },
+    /// Remove one model's operator row, so discovery or the catalog decides again.
+    Clear {
+        /// The provider name.
+        provider: String,
+        /// The model identifier.
+        model: String,
     },
 }
 
@@ -6592,6 +6637,7 @@ async fn run_provider_rows(
             provider_rows_anomalies(&ctx, day, record).await
         }
         ProviderAction::Role { action } => provider_rows_role(&ctx, action).await,
+        ProviderAction::Reasoning { action } => provider_rows_reasoning(&ctx, action).await,
         ProviderAction::Header { action } => provider_rows_header(&ctx, action).await,
         ProviderAction::Key { action } => provider_rows_key(&ctx, action).await,
         ProviderAction::Rightsize {
@@ -7264,6 +7310,138 @@ async fn provider_rows_role_clear(ctx: &ProviderCtx<'_>, role: String) -> Result
         println!("{} is cleared; the router decides it again", role.as_str());
     } else {
         println!("{} had no choice to clear", role.as_str());
+    }
+    Ok(())
+}
+
+async fn provider_rows_reasoning(ctx: &ProviderCtx<'_>, action: ReasoningAction) -> Result<()> {
+    match action {
+        ReasoningAction::Set {
+            provider,
+            model,
+            levels,
+            default,
+            mandatory,
+            tool_levels,
+        } => {
+            let row = aerie_store::providers::resolve(ctx.pool, Some(ctx.actor), &provider).await?;
+            let levels = aerie_store::provider_model_reasoning::Level::parse_list(&levels)?;
+            let default_level = match default {
+                Some(text) => aerie_store::provider_model_reasoning::Level::parse(&text)
+                    .ok_or_else(|| {
+                        AerieError::Invalid(format!(
+                            "{text:?} is not a reasoning level; use {}",
+                            aerie_store::provider_model_reasoning::Level::names()
+                        ))
+                    })?,
+                None => levels[0],
+            };
+            let tool_levels = match tool_levels {
+                Some(text) => Some(aerie_store::provider_model_reasoning::Level::parse_list(
+                    &text,
+                )?),
+                None => None,
+            };
+            let record = aerie_store::provider_model_reasoning::put(
+                ctx.pool,
+                &aerie_store::provider_model_reasoning::NewRecord {
+                    provider_id: row.id.clone(),
+                    model: model.clone(),
+                    levels,
+                    default_level,
+                    mandatory,
+                    tool_levels,
+                    source: aerie_store::provider_model_reasoning::Source::Operator,
+                },
+            )
+            .await?;
+            append_audit(
+                ctx.pool,
+                Some(ctx.actor),
+                None,
+                "provider.reasoning.set",
+                &json!({
+                    "provider": row.name,
+                    "provider_id": row.id,
+                    "model": model,
+                    "levels": record.levels.iter().map(|level| level.as_str()).collect::<Vec<_>>(),
+                    "default_level": record.default_level.as_str(),
+                    "mandatory": record.mandatory,
+                    "tool_levels": record.tool_levels.map(|levels| {
+                        levels.iter().map(|level| level.as_str()).collect::<Vec<_>>()
+                    }),
+                }),
+            )
+            .await?;
+            println!(
+                "{} {}: {} (default {}, {})",
+                row.name,
+                record.model,
+                record
+                    .levels
+                    .iter()
+                    .map(|level| level.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                record.default_level.as_str(),
+                if record.mandatory {
+                    "mandatory"
+                } else {
+                    "optional"
+                }
+            );
+        }
+        ReasoningAction::List { provider } => {
+            let row = aerie_store::providers::resolve(ctx.pool, Some(ctx.actor), &provider).await?;
+            let records = aerie_store::provider_model_reasoning::list(ctx.pool, &row.id).await?;
+            if records.is_empty() {
+                println!(
+                    "{} has no reasoning rows; discovery or the catalog decides",
+                    row.name
+                );
+            }
+            for record in records {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    row.name,
+                    record.model,
+                    record
+                        .levels
+                        .iter()
+                        .map(|level| level.as_str())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    record.default_level.as_str(),
+                    if record.mandatory {
+                        "mandatory"
+                    } else {
+                        "optional"
+                    },
+                    record.source.as_str()
+                );
+            }
+        }
+        ReasoningAction::Clear { provider, model } => {
+            let row = aerie_store::providers::resolve(ctx.pool, Some(ctx.actor), &provider).await?;
+            let removed =
+                aerie_store::provider_model_reasoning::remove(ctx.pool, &row.id, &model).await?;
+            append_audit(
+                ctx.pool,
+                Some(ctx.actor),
+                None,
+                "provider.reasoning.clear",
+                &json!({"provider": row.name, "provider_id": row.id, "model": model}),
+            )
+            .await?;
+            if removed {
+                println!(
+                    "{} {} is cleared; discovery or the catalog decides",
+                    row.name, model
+                );
+            } else {
+                println!("{} {} had no row to clear", row.name, model);
+            }
+        }
     }
     Ok(())
 }
@@ -8035,11 +8213,13 @@ async fn store_provider_config(
             provider.name
         )));
     };
+    let reasoning_effort =
+        crate::reasoning::resolve(store.pool(), &provider.id, &model, None, false).await?;
     let config = aerie_llm::Config {
         base_url: provider.base_url.clone(),
         api_key: aerie_llm::SecretKey::new(key),
         model,
-        reasoning_effort: None,
+        reasoning_effort,
         reasoning_dialect: crate::provider_config::client_dialect(provider.reasoning),
         tools: Vec::new(),
         headers: Vec::new(),

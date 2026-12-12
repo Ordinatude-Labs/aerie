@@ -68,6 +68,26 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
         let headers = aerie_store::provider_headers::list(pool, &provider.id)
             .await
             .unwrap_or_default();
+        let model_reasoning: Vec<serde_json::Value> = aerie_store::provider_model_reasoning::list(
+            pool,
+            &provider.id,
+        )
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|record| {
+            serde_json::json!({
+                "model": record.model,
+                "levels": record.levels.iter().map(|level| level.as_str()).collect::<Vec<_>>(),
+                "default_level": record.default_level.as_str(),
+                "mandatory": record.mandatory,
+                "tool_levels": record.tool_levels.map(|levels| {
+                    levels.iter().map(|level| level.as_str()).collect::<Vec<_>>()
+                }),
+                "source": record.source.as_str(),
+            })
+        })
+        .collect();
         rows.push(serde_json::json!({
             "name": provider.name,
             "kind": provider.kind.as_str(),
@@ -77,6 +97,7 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
             "enabled": provider.enabled,
             "has_key": !sealed.is_empty(),
             "headers": headers,
+            "model_reasoning": model_reasoning,
             // The one this installation answers with, so a window opening afresh can show what is
             // configured rather than an empty form that looks like nothing was saved.
             "active": active.as_deref() == Some(provider.name.as_str()),

@@ -340,14 +340,16 @@ async fn turn(
     let key_id = routed.key_id.clone();
     let mut config = routed.config;
     config.tools = tools.clone();
-    // The per-job setting Hermes exposes. The value is opaque and the provider clamps a level it
-    // does not support; empty leaves it unset, so the request sends no key and the provider uses
-    // its default. Every call in this run's tool loop reads this one configuration.
-    config.reasoning_effort = if routine.reasoning_effort.trim().is_empty() {
+    // The per-job setting Hermes exposes, clamped to the levels this model supports. A routine
+    // that offers tools passes `true`, so a model whose tool calls refuse a level (gpt-5.6) gets
+    // the level that works. Empty asks for nothing, and the model's record fills the default.
+    let requested = if routine.reasoning_effort.trim().is_empty() {
         None
     } else {
-        Some(routine.reasoning_effort.trim().to_owned())
+        Some(routine.reasoning_effort.trim())
     };
+    config.reasoning_effort =
+        crate::reasoning::resolve(pool, &provider_id, &model, requested, !tools.is_empty()).await?;
     let metered = Metered {
         pool,
         provider_id: &provider_id,

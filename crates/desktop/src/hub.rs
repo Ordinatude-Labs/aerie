@@ -1554,11 +1554,13 @@ pub async fn installation_provider(
         aerie_llm::SecretKey::new(opened.expose())
     };
     let headers = aerie_hub::secrets::open_headers(store.pool(), data_dir, &provider.id).await?;
+    let reasoning_effort =
+        aerie_hub::reasoning::resolve(store.pool(), &provider.id, &model, None, false).await?;
     Ok(Some(aerie_llm::Config {
         base_url: provider.base_url.clone(),
         api_key,
         model,
-        reasoning_effort: None,
+        reasoning_effort,
         reasoning_dialect: aerie_hub::provider_config::client_dialect(provider.reasoning),
         tools: Vec::new(),
         headers,
