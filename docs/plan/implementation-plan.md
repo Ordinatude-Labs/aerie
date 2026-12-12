@@ -12344,6 +12344,66 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+#### 7.49.348 A model's reasoning level is clamped from data in the provider
+
+§7.49.347 passed the level through and let the provider clamp or refuse it. OpenAI refuses an
+unsupported level with a 400, so the call fails. The level is now clamped before the request leaves,
+from data that names the levels the model supports.
+
+**A record per model per provider.** Migration `0171` adds `provider_model_reasoning` in both
+dialects: `provider_id`, `model`, an ordered `levels_json`, `default_level`, `mandatory`,
+`tool_levels_json`, `source` (`discovered` or `operator`), and `updated_at`, unique on
+`(provider_id, model)`.
+`aerie_store::provider_model_reasoning::{Level, Source, Record, NewRecord}` owns the add, get, list,
+and remove path. `Level::parse_list` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and
+`max` in ascending order and refuses an unknown word. A stored list that is not strictly ascending is
+refused as corrupt. An operator row replaces a discovery, and a discovery can replace only another
+discovery.
+
+**A shipped catalog, not a match in the builder.** `crates/hub/data/model_reasoning.json` is
+included with `include_str!` and parsed with `serde_json` by `crates/hub/src/reasoning.rs`. It
+matches the longest case-insensitive model-id prefix. Its note names the check date (2026-12-12) and
+the source, OpenAI's model documentation. It holds gpt-5-pro at high only; o1, o3, and o4 at low,
+medium, and high; gpt-5 and its mini and nano siblings from minimal to high; gpt-5-codex from low to
+high; gpt-5.1 from none to high; gpt-5.1-codex-max from none to xhigh; gpt-5.2 and later from none
+to xhigh; gpt-5.2-pro from medium to xhigh; the gpt-5.x chat-latest families at medium; and gpt-5.6
+with `tool_levels: ["none"]`, because its Chat Completions tool calls refuse every higher level.
+`max` stays out because it is Responses-only for these families.
+
+**Discovery writes only what the endpoint sent.** `provider::discover_at` reads the OpenRouter-style
+`reasoning` object on each model: `supported_efforts` or `levels`, `default_effort`, and `mandatory`
+or `optional: false`. `provider_config::models` stores a discovered row for the saved provider that
+the request names or whose address it matches. A model with no object writes nothing, so the catalog
+or a person's row still decides.
+
+**The resolver.** `reasoning::resolve(pool, provider_id, model, requested, tools)` reads the operator
+row, then the discovered row, then the catalog, and passes a model none of them names through. It
+clamps a level above the top down to the highest supported level below it, a level below the bottom
+to the lowest, a request for `none` on a mandatory model to the lowest, and a tool request within
+`tool_levels` when the record holds one. A model with no levels omits the key. A request for a level
+is never turned off by omitting the key unless the model has no reasoning control at all. An empty
+request uses the record's default level.
+
+**Every client path resolves the level.** The router, `ask_routed`, the tools turn, the pass-through
+body, the forwarded call, the routine runner, the subtask runner, the CLI chat, and the desktop's
+installation provider ask the resolver with whether that call offers tools. The pass-through body is
+rewritten in ADR 0066's dialect. ADR 0066's dialect is otherwise unchanged. The operator command is
+`aerie-hub provider reasoning set|list|clear`, audited as `provider.reasoning.set` and
+`provider.reasoning.clear`, and `GET /providers` carries each provider's rows. [ADR
+0067](../decisions/0067-a-model-s-reasoning-level-is-clamped-from-data.md) records the decision.
+
+**Evidence.** `the_level_parser_orders_cheapest_first_and_refuses_a_word_it_does_not_know`,
+`a_record_round_trips_and_a_removed_row_is_gone`,
+`an_operator_row_survives_a_discovery_but_a_discovery_replaces_a_discovery`, and
+`a_bad_record_is_refused_before_it_is_written` prove the store. `the_shipped_catalog_parses_and_names_the_openai_families`,
+`the_catalog_has_the_levels_the_documentation_names`, and
+`the_gpt_5_6_family_narrows_to_none_when_tools_are_offered` prove the catalog and its longest-prefix
+match. `the_clamp_cases_are_the_five_the_design_names` and
+`precedence_is_operator_then_discovered_then_catalog_then_pass_through` prove the clamp and the
+order. `discovery_reads_the_openrouter_reasoning_object_and_nothing_when_it_is_absent` and
+`a_discovered_reasoning_object_is_stored_and_a_model_without_one_writes_nothing` prove discovery.
+`the_chat_route_carries_the_clamped_level_the_model_record_names` proves the chat path.
+
 #### 7.49.347 A provider reads the reasoning effort in its own request shape
 
 §7.49.346 sent the per-job reasoning effort as a top-level `"reasoning_effort": <level>` to every

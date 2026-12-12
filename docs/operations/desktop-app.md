@@ -157,6 +157,14 @@ accepts any OpenAI-compatible base URL you type, so a service that is not in the
 **vLLM** is the loopback example: it points at `http://127.0.0.1:8000/v1` and needs no key because
 the server is on the same machine.
 
+The level itself is clamped to the levels the model supports before the request leaves: the
+provider's own model list when it describes them, the shipped catalog for a known OpenAI family
+when it does not, and an operator row for a model a person sets. A model that none of them names
+keeps the level the caller asked for. The window does not block on a reasoning form in this build;
+use `aerie-hub provider reasoning set` for an operator row, and **Settings** shows the rows a
+provider holds under its models. [ADR 0067](../decisions/0067-a-model-s-reasoning-level-is-clamped-from-data.md)
+records why.
+
 1. Open **Settings** with ☰. The list shows every provider this installation stores: whether it is in
    use or only enabled, its base URL, its models, and whether a key is stored. The one **in use** is
    already in the fields.

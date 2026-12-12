@@ -72,6 +72,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0064](0064-the-transport-set-is-wider-than-rest.md) | The transport set is wider than REST, and each transport keeps the same gate | accepted; amends 0047 |
 | [0065](0065-unattended-work-is-opt-in-and-never-recursive.md) | An agent manages unattended work only when a person opted it in, and never from inside a run | accepted; amends 0044 |
 | [0066](0066-a-provider-reads-the-reasoning-effort-in-its-own-shape.md) | A provider reads the reasoning effort in its own request shape | draft; built in §7.49.347 |
+| [0067](0067-a-model-s-reasoning-level-is-clamped-from-data.md) | A model's reasoning level is clamped from data in the provider | draft; built in §7.49.348 |
 
 ## Format
 
