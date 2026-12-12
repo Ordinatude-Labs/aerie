@@ -316,7 +316,92 @@ pub fn models_target(base_url: &str) -> Result<(crate::http::Target, String)> {
     Ok((target, format!("{}/models", path.trim_end_matches('/'))))
 }
 
-/// Asks an endpoint which models it serves.
+/// One model an endpoint lists, with the reasoning metadata it chose to send.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveredModel {
+    /// The model identifier.
+    pub id: String,
+    /// The reasoning ladder the endpoint described, or `None` when it described nothing.
+    pub reasoning: Option<DiscoveredReasoning>,
+}
+
+/// The reasoning ladder an endpoint describes for one model.
+///
+/// The shape is OpenRouter's: `supported_efforts` (or `levels`), `default_effort`, and `mandatory`
+/// (or `optional: false`). A tool-only list is read from `tool_levels` or `tool_efforts` when an
+/// endpoint sends one. Unknown words are dropped rather than stored.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveredReasoning {
+    /// The supported levels, cheapest first.
+    pub levels: Vec<aerie_store::provider_model_reasoning::Level>,
+    /// The level a request that names none uses.
+    pub default_level: aerie_store::provider_model_reasoning::Level,
+    /// True when the model always reasons.
+    pub mandatory: bool,
+    /// The levels a call that offers function tools may use.
+    pub tool_levels: Option<Vec<aerie_store::provider_model_reasoning::Level>>,
+}
+
+/// Reads one model's `reasoning` object, or `None` when the row has none.
+fn discovered_reasoning(row: &serde_json::Value) -> Option<DiscoveredReasoning> {
+    use aerie_store::provider_model_reasoning::Level;
+    let object = row.get("reasoning")?.as_object()?;
+    let words = object
+        .get("supported_efforts")
+        .or_else(|| object.get("levels"))?
+        .as_array()?;
+    let mut levels: Vec<Level> = words
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter_map(Level::parse)
+        .collect();
+    levels.sort_unstable();
+    levels.dedup();
+    if levels.is_empty() {
+        return None;
+    }
+    let default_level = object
+        .get("default_effort")
+        .and_then(serde_json::Value::as_str)
+        .and_then(Level::parse)
+        .filter(|level| levels.contains(level))
+        .unwrap_or(levels[0]);
+    let mandatory = object
+        .get("mandatory")
+        .and_then(serde_json::Value::as_bool)
+        .or_else(|| {
+            object
+                .get("optional")
+                .and_then(serde_json::Value::as_bool)
+                .map(|optional| !optional)
+        })
+        .unwrap_or(false);
+    let tool_levels = object
+        .get("tool_levels")
+        .or_else(|| object.get("tool_efforts"))
+        .and_then(serde_json::Value::as_array)
+        .map(|words| {
+            let allowed = levels.clone();
+            let mut tool: Vec<Level> = words
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(Level::parse)
+                .filter(|level| allowed.contains(level))
+                .collect();
+            tool.sort_unstable();
+            tool.dedup();
+            tool
+        })
+        .filter(|levels| !levels.is_empty());
+    Some(DiscoveredReasoning {
+        levels,
+        default_level,
+        mandatory,
+        tool_levels,
+    })
+}
+
+/// Asks an endpoint which models it serves, with the reasoning metadata each row carries.
 ///
 /// This is the same route an OpenAI client uses, so a key that cannot list models here is a key that
 /// will not answer a chat request either. An empty key sends no `Authorization` header at all: a
@@ -326,7 +411,7 @@ pub fn models_target(base_url: &str) -> Result<(crate::http::Target, String)> {
 ///
 /// Returns [`aerie_core::AerieError::Invalid`] when the endpoint refuses, naming the status and the
 /// path, and [`aerie_core::AerieError::Storage`] when the answer is not a model list.
-pub async fn models_at(base_url: &str, api_key: &str) -> Result<Vec<String>> {
+pub async fn discover_at(base_url: &str, api_key: &str) -> Result<Vec<DiscoveredModel>> {
     let (target, models_path) = models_target(base_url)?;
     let key = api_key.trim();
     let authorization = format!("Bearer {key}");
@@ -350,11 +435,17 @@ pub async fn models_at(base_url: &str, api_key: &str) -> Result<Vec<String>> {
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the model list: {e}")))?;
-    let models: Vec<String> = parsed["data"]
+    let models: Vec<DiscoveredModel> = parsed["data"]
         .as_array()
         .map(|rows| {
             rows.iter()
-                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .filter_map(|row| {
+                    let id = row["id"].as_str()?.to_owned();
+                    Some(DiscoveredModel {
+                        id,
+                        reasoning: discovered_reasoning(row),
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -364,6 +455,24 @@ pub async fn models_at(base_url: &str, api_key: &str) -> Result<Vec<String>> {
         ));
     }
     Ok(models)
+}
+
+/// Asks an endpoint which models it serves.
+///
+/// This is the same route an OpenAI client uses, so a key that cannot list models here is a key that
+/// will not answer a chat request either. An empty key sends no `Authorization` header at all: a
+/// local endpoint serves without one, and `Bearer ` with nothing after it is not a credential.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Invalid`] when the endpoint refuses, naming the status and the
+/// path, and [`aerie_core::AerieError::Storage`] when the answer is not a model list.
+pub async fn models_at(base_url: &str, api_key: &str) -> Result<Vec<String>> {
+    Ok(discover_at(base_url, api_key)
+        .await?
+        .into_iter()
+        .map(|model| model.id)
+        .collect())
 }
 
 /// Asks an endpoint for a one-token completion, to check a credential that cannot list models.
@@ -438,6 +547,66 @@ mod discovery_tests {
             models_target("api.example.com/v1").is_err(),
             "a scheme is required"
         );
+    }
+
+    #[test]
+    fn discovery_reads_the_openrouter_reasoning_object_and_nothing_when_it_is_absent() {
+        use aerie_store::provider_model_reasoning::Level;
+        let row = serde_json::json!({
+            "id": "openai/gpt-5.2",
+            "reasoning": {
+                "supported_efforts": ["high", "low", "medium"],
+                "default_effort": "medium",
+                "mandatory": true
+            }
+        });
+        let reasoning = discovered_reasoning(&row).expect("the object was not read");
+        assert_eq!(
+            reasoning.levels,
+            vec![Level::Low, Level::Medium, Level::High],
+            "the levels were not ordered cheapest first"
+        );
+        assert_eq!(reasoning.default_level, Level::Medium);
+        assert!(reasoning.mandatory);
+
+        // `levels` and `optional: false` are the other spelling the design names.
+        let row = serde_json::json!({
+            "id": "vendor/model",
+            "reasoning": {
+                "levels": ["none", "low", "high"],
+                "default_effort": "low",
+                "optional": false,
+                "tool_levels": ["none"]
+            }
+        });
+        let reasoning = discovered_reasoning(&row).expect("the alternate spelling was not read");
+        assert_eq!(reasoning.levels, vec![Level::None, Level::Low, Level::High]);
+        assert_eq!(reasoning.default_level, Level::Low);
+        assert!(reasoning.mandatory, "optional: false means mandatory");
+        assert_eq!(reasoning.tool_levels, Some(vec![Level::None]));
+
+        // A model with no reasoning object writes nothing.
+        assert_eq!(
+            discovered_reasoning(&serde_json::json!({"id": "plain-model"})),
+            None,
+            "an endpoint without metadata invented a ladder"
+        );
+        // An object with no known level writes nothing either.
+        assert_eq!(
+            discovered_reasoning(&serde_json::json!({
+                "id": "odd",
+                "reasoning": {"supported_efforts": ["ultra"]}
+            })),
+            None,
+            "an unknown level was stored"
+        );
+        // A default outside the ladder falls back to the lowest supported level.
+        let reasoning = discovered_reasoning(&serde_json::json!({
+            "id": "odd",
+            "reasoning": {"supported_efforts": ["low", "high"], "default_effort": "max"}
+        }))
+        .expect("the ladder was not read");
+        assert_eq!(reasoning.default_level, Level::Low);
     }
 }
 
