@@ -91,6 +91,7 @@ pub mod project_fit;
 pub mod projects;
 pub mod provider_headers;
 pub mod provider_keys;
+pub mod provider_model_reasoning;
 pub mod providers;
 pub mod recovery;
 pub mod reservation;

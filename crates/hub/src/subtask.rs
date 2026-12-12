@@ -102,6 +102,10 @@ async fn call_once(
         let provider_id = provider_row.id.clone();
         let model = routed.choice.model.clone();
         let key_id = routed.key_id.clone();
+        // A subtask offers no tools, so its level is clamped without the tool-only ladder.
+        let mut config = routed.config;
+        config.reasoning_effort =
+            crate::reasoning::resolve(pool, &provider_id, &model, None, false).await?;
         let gate = provider_row
             .owner_user_id
             .as_deref()
@@ -119,7 +123,7 @@ async fn call_once(
             key: InstanceKey::new("subtask", "worker"),
             pace: Pace::default(),
             gate: gate.as_ref(),
-            config: routed.config,
+            config,
         };
         match crate::provider::call_with_usage(&provider, messages).await {
             Ok((reply, usage)) => {

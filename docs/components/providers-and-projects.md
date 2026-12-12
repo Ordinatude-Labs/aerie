@@ -39,10 +39,18 @@ provider row carries a reasoning dialect:
   does not know.
 
 The dialect is editable on the provider form and on the first-run models step. A person may change
-it when they point a row at a different service. The level itself is passed through: the provider
-clamps or refuses a level its models do not support, and Aerie does not guess a model's ladder. An
-empty level sends no key in every dialect. [ADR 0066](../decisions/0066-a-provider-reads-the-reasoning-effort-in-its-own-shape.md)
-records the decision.
+it when they point a row at a different service. The level itself is clamped to the levels the model
+supports before the request leaves. The precedence is an operator row, then what the provider
+discovered about itself, then the shipped catalog for a known family, then pass-through for a model
+none of them names. The catalog is `crates/hub/data/model_reasoning.json`, matched by the longest
+model-id prefix without case and checked against OpenAI's 2026 documentation. A level above the top
+clamps down, a level below the bottom uses the lowest, a request for `none` on a mandatory model
+uses the lowest, and a call that offers tools clamps within the model's tool levels. A model with no
+levels omits the key. An empty level uses the record's default. `aerie-hub provider reasoning
+set|list|clear` writes and reads an operator row, and `GET /providers` carries the rows a provider
+holds. [ADR 0066](../decisions/0066-a-provider-reads-the-reasoning-effort-in-its-own-shape.md)
+records the dialect, and
+[ADR 0067](../decisions/0067-a-model-s-reasoning-level-is-clamped-from-data.md) records the clamp.
 
 **Custom** accepts any OpenAI-compatible base URL. A provider that is not in this list still works
 through Custom. **vLLM** is a loopback example: its default server runs on the same machine, so the

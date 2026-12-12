@@ -92,10 +92,14 @@ The command line takes `--missed-run skip|run_once|catch_up`. The window's add f
 
 ## Reasoning effort and delivery
 
-A routine may ask its provider for a reasoning effort with `--reasoning-effort`. The value is
-opaque; the levels are `none`, `minimal`, `low`, `medium`, `high`, and `xhigh`, and the provider
-clamps a level it does not support. Every model call in the run's tool loop carries the value in the
-chat request, in the shape the provider row's reasoning dialect names:
+A routine may ask its provider for a reasoning effort with `--reasoning-effort`. The levels are
+`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`, and the level is clamped to what the
+model supports before every call in the run's tool loop writes it. The precedence is an operator row,
+then what the provider discovered, then the shipped catalog for a known family, then pass-through
+for an unknown model. A level above the top clamps down, a level below the bottom uses the lowest, a
+request for `none` on a mandatory model uses the lowest, and a call that offers tools clamps within
+the model's tool levels. The request is written in the shape the provider row's reasoning dialect
+names:
 
 - `openai` writes the top-level `reasoning_effort` key. OpenAI, NeuralWatt, Nous Portal, Ollama,
   vLLM, and Custom start here.
@@ -103,10 +107,14 @@ chat request, in the shape the provider row's reasoning dialect names:
 - `omitted` writes no key, for a strict OpenAI-compatible endpoint that rejects a field it does not
   know.
 
-An empty value sends **no** key at all in every dialect, so the provider uses its own default. The
+An empty value uses the record's default level when one exists and sends **no** key otherwise. The
 window's form field and `POST /routines` carry the same value. The dialect is a provider setting, not
-a routine setting: `provider add --reasoning-dialect` or the provider form writes it, and
-[ADR 0066](../decisions/0066-a-provider-reads-the-reasoning-effort-in-its-own-shape.md) records why.
+a routine setting: `provider add --reasoning-dialect` or the provider form writes it. The levels are
+data in the provider: `provider reasoning set|list|clear` writes an operator row, a provider's model
+list supplies a discovery, and `crates/hub/data/model_reasoning.json` holds the catalog.
+[ADR 0066](../decisions/0066-a-provider-reads-the-reasoning-effort-in-its-own-shape.md) records the
+dialect, and
+[ADR 0067](../decisions/0067-a-model-s-reasoning-level-is-clamped-from-data.md) records the clamp.
 
 A routine may name one existing notification channel with `--deliver <channel>`. A `done` run writes
 the workspace record and the inbox message first, then sends the result through that channel with the

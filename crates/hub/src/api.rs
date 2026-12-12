@@ -741,12 +741,17 @@ impl Hub {
             let call_id = routed.call_id.clone();
             let provider_id = routed.provider.id.clone();
             let provider_name = routed.provider.name.clone();
+            // The chat path asks for no level, so the model's record supplies its default and the
+            // clamp keeps the request inside what the model supports.
+            let mut config = routed.config;
+            config.reasoning_effort =
+                crate::reasoning::resolve(&self.pool, &provider_id, &model, None, false).await?;
             let provider = crate::provider::Context {
                 broker: &self.broker,
                 key: crate::broker::InstanceKey::new("api", "routed"),
                 pace: crate::broker::Pace::default(),
                 gate: gate.as_ref(),
-                config: routed.config,
+                config,
             };
             let context = crate::ask::Context {
                 provider: &provider,
@@ -879,6 +884,7 @@ impl Hub {
             tools: Vec::new(),
             headers: Vec::new(),
         };
+        let mut config = config;
         // A grant gate applies when the configured credential belongs to another
         // account. The hub's own configured key needs none: ADR 0013 says a
         // pass-through request spends the hub's budget, and a grant governs a
@@ -887,6 +893,10 @@ impl Hub {
         let day = crate::cli::utc_day(aerie_core::now_unix());
         let provider_row =
             aerie_store::providers::by_base_url(&self.pool, &configured.base_url).await?;
+        if let Some(row) = &provider_row {
+            config.reasoning_effort =
+                crate::reasoning::resolve(&self.pool, &row.id, &config.model, None, false).await?;
+        }
         let gate = provider_row
             .as_ref()
             .filter(|row| {
@@ -1587,11 +1597,20 @@ async fn forwarded_target(
                 "the provider headers could not be read".to_owned(),
             )
         })?;
+    let reasoning_effort = crate::reasoning::resolve(pool, &provider.id, model, None, false)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "a forwarded reasoning level could not be resolved");
+            (
+                ApiErrorCode::Internal,
+                "the forwarded reasoning level could not be resolved".to_owned(),
+            )
+        })?;
     let config = aerie_llm::Config {
         base_url: provider.base_url,
         api_key: aerie_llm::SecretKey::new(key),
         model: model.to_owned(),
-        reasoning_effort: None,
+        reasoning_effort,
         reasoning_dialect: crate::provider_config::client_dialect(provider.reasoning),
         tools: Vec::new(),
         headers,
@@ -5024,6 +5043,20 @@ async fn tools_turn<A: Api>(
         tools: tools.clone(),
         headers: Vec::new(),
     };
+    let mut config = config;
+    // This call offers tools, so a model whose function calls refuse a level gets the tool ladder.
+    if let Some(row) = &provider_row {
+        config.reasoning_effort = crate::reasoning::resolve(
+            pool,
+            &row.id,
+            &config.model,
+            requested_reasoning(body).as_deref(),
+            true,
+        )
+        .await
+        .ok()
+        .flatten();
+    }
     if config.validate().is_err() {
         return None;
     }
@@ -7386,6 +7419,10 @@ struct Destination {
     /// exist, and a hub that rewrote one would answer with a different model under a name the client
     /// did not ask for.
     model: Option<String>,
+    /// The clamped level to write into the forwarded body, or `None` to leave the body as it is.
+    reasoning_effort: Option<String>,
+    /// The shape the destination reads the level in, so the rewrite keeps ADR 0066's dialect.
+    reasoning_dialect: aerie_llm::ReasoningDialect,
 }
 
 /// Returns the destination a pass-through request goes to, or the refusal.
@@ -7424,6 +7461,8 @@ async fn destination<A: Api>(
                 key_id: routed.key_id.clone(),
                 call_id: routed.call_id.clone(),
                 model: Some(routed.config.model.clone()),
+                reasoning_effort: routed.config.reasoning_effort.clone(),
+                reasoning_dialect: routed.config.reasoning_dialect,
             }),
             Err(AerieError::PolicyDenied(message)) => {
                 Err(error_response(ApiErrorCode::PolicyDenied, message))
@@ -7432,13 +7471,42 @@ async fn destination<A: Api>(
         };
     }
     match state.provider_forward() {
-        Some((base_url, key)) => Ok(Destination {
-            base_url: base_url.to_owned(),
-            key: key.to_owned(),
-            key_id: None,
-            call_id: None,
-            model: None,
-        }),
+        Some((base_url, key)) => {
+            let mut reasoning_effort = None;
+            let mut reasoning_dialect = aerie_llm::ReasoningDialect::OpenAi;
+            if let Some(pool) = state.pool()
+                && let Ok(Some(row)) = aerie_store::providers::by_base_url(pool, base_url).await
+            {
+                reasoning_dialect = crate::provider_config::client_dialect(row.reasoning);
+                let model = requested_model(body).or_else(|| row.models.first().cloned());
+                if let Some(model) = model {
+                    let tools = serde_json::from_slice::<serde_json::Value>(body)
+                        .ok()
+                        .and_then(|value| value.get("tools").cloned())
+                        .and_then(|tools| tools.as_array().map(|tools| !tools.is_empty()))
+                        .unwrap_or(false);
+                    reasoning_effort = crate::reasoning::resolve(
+                        pool,
+                        &row.id,
+                        &model,
+                        requested_reasoning(body).as_deref(),
+                        tools,
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                }
+            }
+            Ok(Destination {
+                base_url: base_url.to_owned(),
+                key: key.to_owned(),
+                key_id: None,
+                call_id: None,
+                model: None,
+                reasoning_effort,
+                reasoning_dialect,
+            })
+        }
         None => Err(error_response(
             ApiErrorCode::Internal,
             "this hub has no model provider, so it cannot pass a request through",
@@ -7462,6 +7530,26 @@ fn last_user_content(body: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Returns the reasoning level a pass-through body asks for, in either documented shape.
+///
+/// OpenAI-compatible clients send a top-level `reasoning_effort`; OpenRouter clients send
+/// `{"reasoning":{"effort":...}}`. An absent or empty value is `None`, which lets the model's record
+/// supply its default.
+fn requested_reasoning(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let text = value
+        .get("reasoning_effort")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            value
+                .get("reasoning")
+                .and_then(|reasoning| reasoning.get("effort"))
+                .and_then(serde_json::Value::as_str)
+        })?
+        .trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 /// Returns a body whose model is the one the destination serves.
 ///
 /// A body that is not a JSON object is sent as it is: the hub has nothing to correct, and the
@@ -7474,6 +7562,33 @@ fn set_model(body: &[u8], model: &str) -> Vec<u8> {
         return body.to_vec();
     }
     value["model"] = serde_json::Value::String(model.to_owned());
+    serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
+}
+
+/// Returns a body whose reasoning level is the clamped one, in the destination's own shape.
+///
+/// An `omitted` dialect sends no key, so the body stays exactly as the client wrote it. The level
+/// replaces a level the client asked for, because the provider would refuse the one it does not
+/// support and Aerie has already decided what to send.
+fn set_reasoning(body: &[u8], level: &str, dialect: aerie_llm::ReasoningDialect) -> Vec<u8> {
+    if dialect == aerie_llm::ReasoningDialect::Omitted {
+        return body.to_vec();
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.to_vec();
+    };
+    if !value.is_object() {
+        return body.to_vec();
+    }
+    match dialect {
+        aerie_llm::ReasoningDialect::OpenAi => {
+            value["reasoning_effort"] = serde_json::Value::String(level.to_owned());
+        }
+        aerie_llm::ReasoningDialect::OpenRouter => {
+            value["reasoning"] = serde_json::json!({ "effort": level });
+        }
+        aerie_llm::ReasoningDialect::Omitted => return body.to_vec(),
+    }
     serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
 }
 
@@ -7500,6 +7615,11 @@ async fn forward(destination: &Destination, body: &[u8]) -> Response {
         .as_deref()
         .map(|model| set_model(body, model));
     let body = chosen.as_deref().unwrap_or(body);
+    let clamped = destination
+        .reasoning_effort
+        .as_deref()
+        .map(|level| set_reasoning(body, level, destination.reasoning_dialect));
+    let body = clamped.as_deref().unwrap_or(body);
     // The answer's content type follows the request: a client that asked to stream
     // gets the provider's event stream back with the type that says so, even though
     // this build buffers it.

@@ -308,7 +308,8 @@ pub async fn choose_pinned(
         base_url: provider.base_url.clone(),
         api_key: aerie_llm::SecretKey::new(key),
         model: choice.model.clone(),
-        reasoning_effort: None,
+        reasoning_effort: crate::reasoning::resolve(pool, &provider.id, &choice.model, None, false)
+            .await?,
         reasoning_dialect: crate::provider_config::client_dialect(provider.reasoning),
         tools: Vec::new(),
         headers,
@@ -462,6 +463,66 @@ mod tests {
             row.quarantined_until
                 .is_some_and(|until| until > aerie_core::now_unix()),
             "the retry's key is out of the pool for later calls too"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_chat_route_omits_the_level_and_the_record_clamps_a_requested_one() {
+        let (dir, store, user) = fixture().await;
+        let laptop = aerie_store::providers::resolve(store.pool(), Some(&user), "laptop")
+            .await
+            .unwrap();
+        aerie_store::provider_model_reasoning::put(
+            store.pool(),
+            &aerie_store::provider_model_reasoning::NewRecord {
+                provider_id: laptop.id.clone(),
+                model: "llama".to_owned(),
+                levels: vec![
+                    aerie_store::provider_model_reasoning::Level::Low,
+                    aerie_store::provider_model_reasoning::Level::High,
+                ],
+                default_level: aerie_store::provider_model_reasoning::Level::Low,
+                mandatory: false,
+                tool_levels: None,
+                source: aerie_store::provider_model_reasoning::Source::Operator,
+            },
+        )
+        .await
+        .unwrap();
+        let routed = choose(
+            store.pool(),
+            dir.path(),
+            &user,
+            aerie_store::grants::Purpose::General,
+            "2026-11-11",
+            &aerie_store::routing::limits_for("which model should answer this?"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(routed.provider.name, "laptop");
+        assert_eq!(
+            routed.config.reasoning_effort.as_deref(),
+            None,
+            "the chat path sent a reasoning key when nothing asked for a level"
+        );
+        // The record is still consulted when a caller names a level: high passes and xhigh clamps
+        // to the highest level the record supports.
+        assert_eq!(
+            crate::reasoning::resolve(store.pool(), &laptop.id, "llama", Some("high"), false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("high"),
+            "the record did not pass a supported level"
+        );
+        assert_eq!(
+            crate::reasoning::resolve(store.pool(), &laptop.id, "llama", Some("xhigh"), false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("high"),
+            "the record did not clamp a level above the top"
         );
         store.close().await;
     }

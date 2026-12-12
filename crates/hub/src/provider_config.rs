@@ -68,6 +68,26 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
         let headers = aerie_store::provider_headers::list(pool, &provider.id)
             .await
             .unwrap_or_default();
+        let model_reasoning: Vec<serde_json::Value> = aerie_store::provider_model_reasoning::list(
+            pool,
+            &provider.id,
+        )
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|record| {
+            serde_json::json!({
+                "model": record.model,
+                "levels": record.levels.iter().map(|level| level.as_str()).collect::<Vec<_>>(),
+                "default_level": record.default_level.as_str(),
+                "mandatory": record.mandatory,
+                "tool_levels": record.tool_levels.map(|levels| {
+                    levels.iter().map(|level| level.as_str()).collect::<Vec<_>>()
+                }),
+                "source": record.source.as_str(),
+            })
+        })
+        .collect();
         rows.push(serde_json::json!({
             "name": provider.name,
             "kind": provider.kind.as_str(),
@@ -77,6 +97,7 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
             "enabled": provider.enabled,
             "has_key": !sealed.is_empty(),
             "headers": headers,
+            "model_reasoning": model_reasoning,
             // The one this installation answers with, so a window opening afresh can show what is
             // configured rather than an empty form that looks like nothing was saved.
             "active": active.as_deref() == Some(provider.name.as_str()),
@@ -1071,6 +1092,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_discovered_reasoning_object_is_stored_and_a_model_without_one_writes_nothing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 2048];
+            let _ = socket.read(&mut buffer).await;
+            let body = serde_json::json!({
+                "data": [
+                    {"id": "gpt-5.2", "reasoning": {
+                        "supported_efforts": ["high", "low", "medium"],
+                        "default_effort": "medium"
+                    }},
+                    {"id": "plain-model"}
+                ]
+            })
+            .to_string();
+            let answer = format!(
+                "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(answer.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+
+        let (store, dir) = store().await;
+        let base_url = format!("http://{address}/v1");
+        update(
+            store.pool(),
+            dir.path(),
+            &body("local", &base_url, "sk-local"),
+        )
+        .await
+        .unwrap();
+        let answer = models(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "local",
+                "base_url": base_url,
+                "api_key": "sk-local",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.body["models"].as_array().unwrap().len(), 2);
+        let provider = aerie_store::providers::resolve(store.pool(), None, "local")
+            .await
+            .unwrap();
+        let records = aerie_store::provider_model_reasoning::list(store.pool(), &provider.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            records.len(),
+            1,
+            "a model without a reasoning object was written"
+        );
+        let record = &records[0];
+        assert_eq!(record.model, "gpt-5.2");
+        assert_eq!(
+            record.source,
+            aerie_store::provider_model_reasoning::Source::Discovered
+        );
+        assert_eq!(
+            record.levels,
+            vec![
+                aerie_store::provider_model_reasoning::Level::Low,
+                aerie_store::provider_model_reasoning::Level::Medium,
+                aerie_store::provider_model_reasoning::Level::High,
+            ]
+        );
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn an_edit_that_names_no_key_keeps_the_one_that_is_stored() {
         let (store, dir) = store().await;
         update(
@@ -1307,7 +1409,39 @@ pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
                 .to_owned()
         }
     };
-    let models = crate::provider::models_at(&base_url, &api_key).await?;
+    let discovered = crate::provider::discover_at(&base_url, &api_key).await?;
+    // A discovery writes a row only when the endpoint sent reasoning metadata. An endpoint that
+    // sends none writes nothing, so the shipped catalog or a person's row still decides the level.
+    let provider = if !request.name.trim().is_empty() {
+        aerie_store::providers::resolve(pool, None, request.name.trim())
+            .await
+            .ok()
+    } else {
+        aerie_store::providers::by_base_url(pool, &base_url)
+            .await
+            .ok()
+            .flatten()
+    };
+    if let Some(provider) = provider {
+        for model in &discovered {
+            let Some(reasoning) = &model.reasoning else {
+                continue;
+            };
+            let new = aerie_store::provider_model_reasoning::NewRecord {
+                provider_id: provider.id.clone(),
+                model: model.id.clone(),
+                levels: reasoning.levels.clone(),
+                default_level: reasoning.default_level,
+                mandatory: reasoning.mandatory,
+                tool_levels: reasoning.tool_levels.clone(),
+                source: aerie_store::provider_model_reasoning::Source::Discovered,
+            };
+            if let Err(error) = aerie_store::provider_model_reasoning::put(pool, &new).await {
+                tracing::warn!(%error, model = %model.id, "cannot store a discovered reasoning record");
+            }
+        }
+    }
+    let models: Vec<String> = discovered.into_iter().map(|model| model.id).collect();
     Ok(Answer {
         status: 200,
         body: serde_json::json!({ "models": models }),

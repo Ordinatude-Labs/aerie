@@ -70,6 +70,7 @@ pub mod prompt;
 pub mod provider;
 pub mod provider_config;
 pub mod provider_grants;
+pub mod reasoning;
 pub mod reviews;
 pub mod route;
 pub mod routine;

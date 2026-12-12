@@ -4608,6 +4608,7 @@ notification channel, and where fuzzing runs — are decided in
 | 392 | The SQL transport's own test statements used `?` placeholders and a bare `"` char literal, so `scripts/sql-placeholders.py` failed the gate for a SQL dialect this tree converts to Postgres. | The tests use `$1`, the trim set no longer names a double quote, and the guide's example uses `$1`. `scripts/sql-placeholders.py --enforce` reports 0 literals in 0 files. §7.49.342. | 7.49.342 |
 | 393 | A bot could create a command schedule but not a routine, and it could not list, pause, resume, or remove its own work. Nothing stopped a scheduled run from scheduling itself, and no per-bot setting said whether a bot might ask at all. | `schedule_create` accepts a five-field `cron` with an IANA `timezone`, validated by the scheduler's parser; `routine_create` (R2) creates a routine with a read-only default, a declared write, a cap, and cron or interval timing; `cronjob_manage` lists (R1) and pauses, resumes, and removes (R2) only the caller's rows. Migration `0167` adds the off-by-default per-bot opt-in, set by the audited `aerie-hub bot cron on\|off`, and all three tools refuse in one sentence when it is off and when a routine started the turn. The remove writes `cronjob.removed` naming what it deleted. ADR 0065. Tests cover cron, the read-only and declared-write routine, both refusals, the card path, list/pause/resume/remove, and a bad expression. §7.49.345. | 7.49.345, ADR 0065 |
 | 394 | `cargo deny` failed the gate because `owned_ttf_parser` 0.25.1 in `Cargo.lock` is yanked, so no build of this tree could pass the advisory step. | `cargo update -p ab_glyph -p owned_ttf_parser` moved to `ab_glyph` 0.2.33 and `owned_ttf_parser` 0.25.3, the highest Rust 1.88-compatible patches; 0.25.2 and 0.25.3 made a field private that `ab_glyph` 0.2.32 read, and 0.2.33 uses the method. The manifest is unchanged; only the lock entries moved. `cargo deny check advisories` and a desktop check pass. | 7.49.2 |
+| 395 | The hand-written Postgres copy of migration `0171` said `INTEGER` where the generator writes `BIGINT`, so `scripts/sqlite-to-postgres.py --check` failed the gate and the two dialects disagreed. | `python3 scripts/sqlite-to-postgres.py` regenerated the file: `mandatory` and `updated_at` are `BIGINT`. `--check` reports 168 files in both sets and none out of date. §7.49.348. | 7.49.348 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12343,6 +12344,67 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.348 A model's reasoning level is clamped from data in the provider
+
+§7.49.347 passed the level through and let the provider clamp or refuse it. OpenAI refuses an
+unsupported level with a 400, so the call fails. The level is now clamped before the request leaves,
+from data that names the levels the model supports.
+
+**A record per model per provider.** Migration `0171` adds `provider_model_reasoning` in both
+dialects: `provider_id`, `model`, an ordered `levels_json`, `default_level`, `mandatory`,
+`tool_levels_json`, `source` (`discovered` or `operator`), and `updated_at`, unique on
+`(provider_id, model)`.
+`aerie_store::provider_model_reasoning::{Level, Source, Record, NewRecord}` owns the add, get, list,
+and remove path. `Level::parse_list` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and
+`max` in ascending order and refuses an unknown word. A stored list that is not strictly ascending is
+refused as corrupt. An operator row replaces a discovery, and a discovery can replace only another
+discovery.
+
+**A shipped catalog, not a match in the builder.** `crates/hub/data/model_reasoning.json` is
+included with `include_str!` and parsed with `serde_json` by `crates/hub/src/reasoning.rs`. It
+matches the longest case-insensitive model-id prefix. Its note names the check date (2026-12-12) and
+the source, OpenAI's model documentation. It holds gpt-5-pro at high only; o1, o3, and o4 at low,
+medium, and high; gpt-5 and its mini and nano siblings from minimal to high; gpt-5-codex from low to
+high; gpt-5.1 from none to high; gpt-5.1-codex-max from none to xhigh; gpt-5.2 and later from none
+to xhigh; gpt-5.2-pro from medium to xhigh; the gpt-5.x chat-latest families at medium; and gpt-5.6
+with `tool_levels: ["none"]`, because its Chat Completions tool calls refuse every higher level.
+`max` stays out because it is Responses-only for these families.
+
+**Discovery writes only what the endpoint sent.** `provider::discover_at` reads the OpenRouter-style
+`reasoning` object on each model: `supported_efforts` or `levels`, `default_effort`, and `mandatory`
+or `optional: false`. `provider_config::models` stores a discovered row for the saved provider that
+the request names or whose address it matches. A model with no object writes nothing, so the catalog
+or a person's row still decides.
+
+**The resolver.** `reasoning::resolve(pool, provider_id, model, requested, tools)` reads the operator
+row, then the discovered row, then the catalog, and passes a model none of them names through. It
+clamps a level above the top down to the highest supported level below it, a level below the bottom
+to the lowest, a request for `none` on a mandatory model to the lowest, and a tool request within
+`tool_levels` when the record holds one. A model with no levels omits the key. A request for a level
+is never turned off by omitting the key unless the model has no reasoning control at all. An empty
+request omits the key, so the provider's own default applies; an unknown word uses the record's
+default level.
+
+**Every client path resolves the level.** The router, `ask_routed`, the tools turn, the pass-through
+body, the forwarded call, the routine runner, the subtask runner, the CLI chat, and the desktop's
+installation provider ask the resolver with whether that call offers tools. The pass-through body is
+rewritten in ADR 0066's dialect. ADR 0066's dialect is otherwise unchanged. The operator command is
+`aerie-hub provider reasoning set|list|clear`, audited as `provider.reasoning.set` and
+`provider.reasoning.clear`, and `GET /providers` carries each provider's rows. [ADR
+0067](../decisions/0067-a-model-s-reasoning-level-is-clamped-from-data.md) records the decision.
+
+**Evidence.** `the_level_parser_orders_cheapest_first_and_refuses_a_word_it_does_not_know`,
+`a_record_round_trips_and_a_removed_row_is_gone`,
+`an_operator_row_survives_a_discovery_but_a_discovery_replaces_a_discovery`, and
+`a_bad_record_is_refused_before_it_is_written` prove the store. `the_shipped_catalog_parses_and_names_the_openai_families`,
+`the_catalog_has_the_levels_the_documentation_names`, and
+`the_gpt_5_6_family_narrows_to_none_when_tools_are_offered` prove the catalog and its longest-prefix
+match. `the_clamp_cases_are_the_five_the_design_names` and
+`precedence_is_operator_then_discovered_then_catalog_then_pass_through` prove the clamp and the
+order. `discovery_reads_the_openrouter_reasoning_object_and_nothing_when_it_is_absent` and
+`a_discovered_reasoning_object_is_stored_and_a_model_without_one_writes_nothing` prove discovery.
+`the_chat_route_carries_the_clamped_level_the_model_record_names` proves the chat path.
 
 #### 7.49.347 A provider reads the reasoning effort in its own request shape
 
