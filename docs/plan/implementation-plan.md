@@ -12383,7 +12383,8 @@ clamps a level above the top down to the highest supported level below it, a lev
 to the lowest, a request for `none` on a mandatory model to the lowest, and a tool request within
 `tool_levels` when the record holds one. A model with no levels omits the key. A request for a level
 is never turned off by omitting the key unless the model has no reasoning control at all. An empty
-request uses the record's default level.
+request omits the key, so the provider's own default applies; an unknown word uses the record's
+default level.
 
 **Every client path resolves the level.** The router, `ask_routed`, the tools turn, the pass-through
 body, the forwarded call, the routine runner, the subtask runner, the CLI chat, and the desktop's

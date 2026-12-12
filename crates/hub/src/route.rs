@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_chat_route_carries_the_clamped_level_the_model_record_names() {
+    async fn the_chat_route_omits_the_level_and_the_record_clamps_a_requested_one() {
         let (dir, store, user) = fixture().await;
         let laptop = aerie_store::providers::resolve(store.pool(), Some(&user), "laptop")
             .await
@@ -503,8 +503,26 @@ mod tests {
         assert_eq!(routed.provider.name, "laptop");
         assert_eq!(
             routed.config.reasoning_effort.as_deref(),
-            Some("low"),
-            "the chat path did not send the record's clamped default"
+            None,
+            "the chat path sent a reasoning key when nothing asked for a level"
+        );
+        // The record is still consulted when a caller names a level: high passes and xhigh clamps
+        // to the highest level the record supports.
+        assert_eq!(
+            crate::reasoning::resolve(store.pool(), &laptop.id, "llama", Some("high"), false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("high"),
+            "the record did not pass a supported level"
+        );
+        assert_eq!(
+            crate::reasoning::resolve(store.pool(), &laptop.id, "llama", Some("xhigh"), false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("high"),
+            "the record did not clamp a level above the top"
         );
         store.close().await;
     }

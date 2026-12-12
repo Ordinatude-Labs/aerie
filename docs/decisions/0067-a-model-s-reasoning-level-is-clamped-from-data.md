@@ -43,7 +43,8 @@ below it. A level below the bottom uses the lowest supported level. A model with
 key. A request for `none` on a mandatory model uses the lowest supported level. A call that offers
 function tools clamps within `tool_levels` when the record holds one. A request that names a level is
 never silently turned off by omitting the key unless the model has no reasoning control at all. An
-empty request uses the record's default level, so the data is used even when nobody asked.
+empty request omits the key, so the provider's own default applies; an unknown word uses the
+record's default level.
 
 **Every path that builds a client resolves the level with whether that call offers tools.** The
 router, the chat path, the routine runner, the subtask runner, the forwarded call, the pass-through

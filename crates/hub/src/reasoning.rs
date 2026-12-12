@@ -133,10 +133,11 @@ fn entry_for(model: &str) -> Option<&'static CatalogEntry> {
 
 /// Clamps a requested level to the levels one model supports.
 ///
-/// A supported level passes. A level above the top clamps down to the highest level below it, and a
-/// level below the bottom uses the lowest supported level. A request for `none` on a mandatory model
-/// uses the lowest supported level. An unknown word clamps to the lowest supported level rather
-/// than reaching the provider as a refusal. The default fills a request that names no level.
+/// An empty request omits the key, so the provider's own default applies. A supported level passes.
+/// A level above the top clamps down to the highest level below it, and a level below the bottom
+/// uses the lowest supported level. A request for `none` on a mandatory model uses the lowest
+/// supported level. An unknown word uses the record's default level rather than reaching the
+/// provider as a refusal.
 fn clamp(ladder: &Ladder, requested: Option<&str>, tools: bool) -> Option<Level> {
     let levels = if tools {
         ladder.tool_levels.as_deref().unwrap_or(&ladder.levels)
@@ -146,11 +147,11 @@ fn clamp(ladder: &Ladder, requested: Option<&str>, tools: bool) -> Option<Level>
     if levels.is_empty() {
         return None;
     }
-    let asked = match requested.map(str::trim).filter(|level| !level.is_empty()) {
-        // An unknown word clamps to the lowest supported level rather than reaching the provider.
-        Some(text) => Level::parse(text).unwrap_or(Level::None),
-        None => ladder.default_level,
+    let Some(text) = requested.map(str::trim).filter(|level| !level.is_empty()) else {
+        // An empty request is the provider's own default: the key is omitted.
+        return None;
     };
+    let asked = Level::parse(text).unwrap_or(ladder.default_level);
     if asked == Level::None && ladder.mandatory {
         return Some(levels[0]);
     }
@@ -397,8 +398,18 @@ mod tests {
         );
         assert_eq!(
             clamp(&value, Some("nonsense"), false),
-            Some(Level::Low),
-            "an unknown word reached the provider"
+            Some(Level::Medium),
+            "an unknown word did not use the record's default"
+        );
+        assert_eq!(
+            clamp(&value, None, false),
+            None,
+            "an empty request did not omit the key"
+        );
+        assert_eq!(
+            clamp(&value, Some(""), false),
+            None,
+            "a blank request did not omit the key"
         );
     }
 
