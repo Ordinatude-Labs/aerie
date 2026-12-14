@@ -17,6 +17,9 @@ node_modules/
 !.env.example
 *.local.toml
 data/
+# The reasoning catalog is versioned data, not local state (ADR 0067).
+!crates/hub/data/
+!crates/hub/data/model_reasoning.json
 *.db
 *.db-shm
 *.db-wal

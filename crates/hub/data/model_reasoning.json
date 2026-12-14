@@ -1,0 +1,21 @@
+{
+  "note": "Checked 2026-12-12 against OpenAI's model documentation. Levels are cheapest first. max is Responses-only for these families, so it is left out. The gpt-5.6 family accepts none only when a call offers function tools.",
+  "models": [
+    { "prefix": "gpt-5-pro", "levels": ["high"], "default": "high" },
+    { "prefix": "gpt-5.2-pro", "levels": ["medium", "high", "xhigh"], "default": "high" },
+    { "prefix": "gpt-5.6", "levels": ["none", "low", "medium", "high", "xhigh"], "default": "medium", "tool_levels": ["none"] },
+    { "prefix": "gpt-5.4", "levels": ["none", "low", "medium", "high", "xhigh"], "default": "medium" },
+    { "prefix": "gpt-5.2-chat-latest", "levels": ["medium"], "default": "medium" },
+    { "prefix": "gpt-5.1-chat-latest", "levels": ["medium"], "default": "medium" },
+    { "prefix": "gpt-5.2", "levels": ["none", "low", "medium", "high", "xhigh"], "default": "medium" },
+    { "prefix": "gpt-5.1-codex-max", "levels": ["none", "low", "medium", "high", "xhigh"], "default": "medium" },
+    { "prefix": "gpt-5.1", "levels": ["none", "low", "medium", "high"], "default": "medium" },
+    { "prefix": "gpt-5-codex", "levels": ["low", "medium", "high"], "default": "medium" },
+    { "prefix": "gpt-5-mini", "levels": ["minimal", "low", "medium", "high"], "default": "medium" },
+    { "prefix": "gpt-5-nano", "levels": ["minimal", "low", "medium", "high"], "default": "medium" },
+    { "prefix": "gpt-5", "levels": ["minimal", "low", "medium", "high"], "default": "medium" },
+    { "prefix": "o4", "levels": ["low", "medium", "high"], "default": "medium" },
+    { "prefix": "o3", "levels": ["low", "medium", "high"], "default": "medium" },
+    { "prefix": "o1", "levels": ["low", "medium", "high"], "default": "medium" }
+  ]
+}
