@@ -1221,6 +1221,46 @@ enum OwnedCronjob {
     Routine(aerie_store::routines::Routine),
 }
 
+/// The actions `cronjob_manage` accepts.
+///
+/// The action decides whether a name is needed and which class the call carries: `list` is R1 and
+/// raises no card, while the three that change a row are R2.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CronjobAction {
+    List,
+    Pause,
+    Resume,
+    Remove,
+}
+
+impl CronjobAction {
+    /// Reads the action from a call, or answers `None` for a word the tool does not know.
+    fn parse(action: &str) -> Option<Self> {
+        match action {
+            "list" => Some(Self::List),
+            "pause" => Some(Self::Pause),
+            "resume" => Some(Self::Resume),
+            "remove" => Some(Self::Remove),
+            _ => None,
+        }
+    }
+
+    /// Whether the action needs `name` to say which row it changes.
+    fn needs_name(self) -> bool {
+        !matches!(self, Self::List)
+    }
+
+    /// The word the call used, for the action the gate is asked about.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Remove => "remove",
+        }
+    }
+}
+
 /// Checks a model-supplied path lexically, before it is joined to the workspace.
 ///
 /// An absolute path, a `..` component, or a Windows drive prefix is refused by name, so `../..`
@@ -1719,17 +1759,18 @@ impl Admin {
     /// schedule and a routine is refused rather than guessed at, and a remove is gated and then
     /// recorded in an audit row that names what was removed.
     async fn cronjob_manage(&self, arguments: &serde_json::Value) -> Outcome {
-        let action_name = arguments["action"].as_str().unwrap_or_default();
-        if !matches!(action_name, "list" | "pause" | "resume" | "remove") {
+        let Some(requested) =
+            CronjobAction::parse(arguments["action"].as_str().unwrap_or_default())
+        else {
             return Outcome::refused(
                 "cronjob_manage needs `action` of list, pause, resume, or remove",
             );
-        }
+        };
         let name = arguments["name"]
             .as_str()
             .map(str::trim)
             .unwrap_or_default();
-        if action_name != "list" && name.is_empty() {
+        if requested.needs_name() && name.is_empty() {
             return Outcome::refused("cronjob_manage needs `name` for pause, resume, or remove");
         }
         let gate = match self.scheduling_gate().await {
@@ -1738,92 +1779,17 @@ impl Admin {
         };
         // `list` reads both sources. The other actions resolve exactly one row first, so the card
         // names the row it will change and can never pick one at random.
-        if action_name == "list" {
-            // A list reads the bot's own rows, so it is R1 and raises no card. The gate is not
-            // called, because it asks a person for any action no grant covers; the executor still
-            // records the R1 class on the outcome and the call is audited.
-            let risk = aerie_policy::tools::cronjob_risk("list").class.as_str();
-            let mut lines = Vec::new();
-            match aerie_store::schedules::list(&gate.pool).await {
-                Ok(schedules) => {
-                    for row in schedules.iter().filter(|row| row.bot == gate.subject) {
-                        lines.push(format!(
-                            "schedule {}: `{}` — {} — {}",
-                            row.name,
-                            row.argv.join(" "),
-                            spec_text(&row.spec),
-                            state_text(&row.state)
-                        ));
-                    }
-                }
-                Err(error) => return Outcome::refused(error.message().to_owned()),
-            }
-            match aerie_store::routines::list(&gate.pool).await {
-                Ok(routines) => {
-                    for routine in routines.iter().filter(|row| row.bot == gate.subject) {
-                        lines.push(format!(
-                            "routine {}: {} — {} — {}",
-                            routine.name,
-                            routine_spec(&gate.pool, routine).await.map_or_else(
-                                || "unknown timing".to_owned(),
-                                |spec| spec_text(&spec)
-                            ),
-                            if routine.write_scope.trim().is_empty() {
-                                "read-only"
-                            } else {
-                                "declared write"
-                            },
-                            state_text(
-                                &aerie_store::schedules::get(&gate.pool, &routine.schedule_id)
-                                    .await
-                                    .map_or_else(|_| "unknown".to_owned(), |row| row.state)
-                            )
-                        ));
-                    }
-                }
-                Err(error) => return Outcome::refused(error.message().to_owned()),
-            }
-            if lines.is_empty() {
-                return Outcome::ran("no schedules or routines").with_risk(risk);
-            }
-            return Outcome::ran(lines.join("\n")).with_risk(risk);
+        if requested == CronjobAction::List {
+            return list_cronjobs(&gate).await;
         }
         let target = match own_cronjob(&gate, name).await {
             Ok(target) => target,
             Err(refusal) => return refusal,
         };
-        let (kind, detail) = match &target {
-            OwnedCronjob::Schedule(row) => (
-                "schedule",
-                serde_json::json!({
-                    "kind": "schedule",
-                    "name": row.name,
-                    "argv": row.argv,
-                    "timing": spec_text(&row.spec),
-                    "bot": row.bot,
-                }),
-            ),
-            OwnedCronjob::Routine(row) => {
-                let timing = routine_spec(&gate.pool, row)
-                    .await
-                    .map_or_else(|| "unknown timing".to_owned(), |spec| spec_text(&spec));
-                (
-                    "routine",
-                    serde_json::json!({
-                        "kind": "routine",
-                        "name": row.name,
-                        "prompt": row.prompt,
-                        "scope": row.scope,
-                        "write_scope": row.write_scope,
-                        "timing": timing,
-                        "bot": row.bot,
-                    }),
-                )
-            }
-        };
+        let (kind, detail) = cronjob_detail(&gate, &target).await;
         let action = serde_json::json!({
             "tool": "cronjob_manage",
-            "action": action_name,
+            "action": requested.as_str(),
             "name": name,
             "target": detail,
         });
@@ -1845,100 +1811,22 @@ impl Admin {
             } => risk,
             refused => return refused,
         };
-        match action_name {
-            "pause" | "resume" => {
-                let active = action_name == "resume";
+        match requested {
+            CronjobAction::Pause | CronjobAction::Resume => {
+                let active = requested == CronjobAction::Resume;
                 let state = if active { "active" } else { "paused" };
-                let outcome = match &target {
-                    OwnedCronjob::Schedule(row) => {
-                        let next = if active {
-                            match crate::scheduler::next_window(row, aerie_core::now_unix()) {
-                                Ok(next) => next,
-                                Err(error) => {
-                                    return Outcome::refused(error.message().to_owned())
-                                        .with_risk(risk.as_str());
-                                }
-                            }
-                        } else {
-                            0
-                        };
-                        aerie_store::schedules::set_state(&gate.pool, &row.name, state, next)
-                            .await
-                            .map(|_| ())
-                    }
-                    OwnedCronjob::Routine(row) => {
-                        let next = if active {
-                            match aerie_store::schedules::get(&gate.pool, &row.schedule_id).await {
-                                Ok(schedule) => {
-                                    match crate::scheduler::next_window(
-                                        &schedule,
-                                        aerie_core::now_unix(),
-                                    ) {
-                                        Ok(next) => next,
-                                        Err(error) => {
-                                            return Outcome::refused(error.message().to_owned())
-                                                .with_risk(risk.as_str());
-                                        }
-                                    }
-                                }
-                                Err(error) => {
-                                    return Outcome::refused(error.message().to_owned())
-                                        .with_risk(risk.as_str());
-                                }
-                            }
-                        } else {
-                            0
-                        };
-                        aerie_store::routines::set_state(&gate.pool, &row.name, state, next)
-                            .await
-                            .map(|_| ())
-                    }
-                };
-                match outcome {
+                match set_cronjob_state(&gate, &target, active).await {
                     Ok(()) => {
                         Outcome::ran(format!("{kind} {name} {state}")).with_risk(risk.as_str())
                     }
-                    Err(error) => {
-                        Outcome::refused(error.message().to_owned()).with_risk(risk.as_str())
-                    }
+                    Err(message) => Outcome::refused(message).with_risk(risk.as_str()),
                 }
             }
-            "remove" => {
-                let outcome = match &target {
-                    OwnedCronjob::Schedule(row) => {
-                        aerie_store::schedules::remove(&gate.pool, &row.name).await
-                    }
-                    OwnedCronjob::Routine(row) => {
-                        aerie_store::routines::remove(&gate.pool, &row.name).await
-                    }
-                };
-                match outcome {
-                    Ok(()) => {
-                        // The removal is destructive and the row is gone, so the record of what it
-                        // was is written here, from the copy read before the delete.
-                        let actor = aerie_store::current_owner(&gate.pool)
-                            .await
-                            .ok()
-                            .map(|owner| owner.user_id.to_string());
-                        if let Err(error) = aerie_store::append_audit(
-                            &gate.pool,
-                            actor.as_deref(),
-                            None,
-                            "cronjob.removed",
-                            &detail,
-                        )
-                        .await
-                        {
-                            tracing::error!(%error, name, "the removal could not be audited");
-                        }
-                        Outcome::ran(format!("removed {kind} {name}")).with_risk(risk.as_str())
-                    }
-                    Err(error) => {
-                        Outcome::refused(error.message().to_owned()).with_risk(risk.as_str())
-                    }
-                }
-            }
-            _ => Outcome::refused("cronjob_manage does not know that action"),
+            CronjobAction::Remove => match remove_cronjob(&gate, &target, name, &detail).await {
+                Ok(()) => Outcome::ran(format!("removed {kind} {name}")).with_risk(risk.as_str()),
+                Err(message) => Outcome::refused(message).with_risk(risk.as_str()),
+            },
+            CronjobAction::List => unreachable!("a list returned before the gate"),
         }
     }
 
@@ -4969,6 +4857,177 @@ async fn own_cronjob(gate: &Gate, name: &str) -> std::result::Result<OwnedCronjo
             "this bot has no schedule or routine named {name}"
         ))),
     }
+}
+
+/// Lists the caller's schedules and routines for `cronjob_manage`.
+///
+/// A list reads only the bot's own rows, so it is R1 and raises no card. The gate is not called,
+/// because it would ask a person for an action no grant covers; the executor still records the class
+/// on the outcome and the call is audited.
+async fn list_cronjobs(gate: &Gate) -> Outcome {
+    let risk = aerie_policy::tools::cronjob_risk("list").class.as_str();
+    let mut lines = Vec::new();
+    match aerie_store::schedules::list(&gate.pool).await {
+        Ok(rows) => lines.extend(
+            rows.iter()
+                .filter(|row| row.bot == gate.subject)
+                .map(describe_schedule),
+        ),
+        Err(error) => return Outcome::refused(error.message().to_owned()),
+    }
+    match aerie_store::routines::list(&gate.pool).await {
+        Ok(rows) => {
+            for routine in rows.iter().filter(|row| row.bot == gate.subject) {
+                lines.push(describe_routine(&gate.pool, routine).await);
+            }
+        }
+        Err(error) => return Outcome::refused(error.message().to_owned()),
+    }
+    if lines.is_empty() {
+        return Outcome::ran("no schedules or routines").with_risk(risk);
+    }
+    Outcome::ran(lines.join("\n")).with_risk(risk)
+}
+
+/// Draws one command schedule as the line a person reads in the list.
+fn describe_schedule(row: &aerie_store::schedules::Schedule) -> String {
+    format!(
+        "schedule {}: `{}` — {} — {}",
+        row.name,
+        row.argv.join(" "),
+        spec_text(&row.spec),
+        state_text(&row.state)
+    )
+}
+
+/// Draws one routine as the line a person reads in the list, with its timing row's state.
+async fn describe_routine(pool: &AnyPool, routine: &aerie_store::routines::Routine) -> String {
+    let timing = routine_spec(pool, routine)
+        .await
+        .map_or_else(|| "unknown timing".to_owned(), |spec| spec_text(&spec));
+    let state = aerie_store::schedules::get(pool, &routine.schedule_id)
+        .await
+        .map_or_else(|_| "unknown".to_owned(), |row| row.state);
+    let write = if routine.write_scope.trim().is_empty() {
+        "read-only"
+    } else {
+        "declared write"
+    };
+    format!(
+        "routine {}: {} — {} — {}",
+        routine.name,
+        timing,
+        write,
+        state_text(&state)
+    )
+}
+
+/// Names the row a pause, resume, or remove will act on, for the card and the audit row.
+async fn cronjob_detail(gate: &Gate, target: &OwnedCronjob) -> (&'static str, serde_json::Value) {
+    match target {
+        OwnedCronjob::Schedule(row) => (
+            "schedule",
+            serde_json::json!({
+                "kind": "schedule",
+                "name": row.name,
+                "argv": row.argv,
+                "timing": spec_text(&row.spec),
+                "bot": row.bot,
+            }),
+        ),
+        OwnedCronjob::Routine(row) => {
+            let timing = routine_spec(&gate.pool, row)
+                .await
+                .map_or_else(|| "unknown timing".to_owned(), |spec| spec_text(&spec));
+            (
+                "routine",
+                serde_json::json!({
+                    "kind": "routine",
+                    "name": row.name,
+                    "prompt": row.prompt,
+                    "scope": row.scope,
+                    "write_scope": row.write_scope,
+                    "timing": timing,
+                    "bot": row.bot,
+                }),
+            )
+        }
+    }
+}
+
+/// Pauses or resumes a schedule or routine, computing the next window for a resume.
+async fn set_cronjob_state(
+    gate: &Gate,
+    target: &OwnedCronjob,
+    active: bool,
+) -> std::result::Result<(), String> {
+    let state = if active { "active" } else { "paused" };
+    let next = if active {
+        next_cronjob_window(gate, target).await?
+    } else {
+        0
+    };
+    match target {
+        OwnedCronjob::Schedule(row) => {
+            aerie_store::schedules::set_state(&gate.pool, &row.name, state, next)
+                .await
+                .map(|_| ())
+        }
+        OwnedCronjob::Routine(row) => {
+            aerie_store::routines::set_state(&gate.pool, &row.name, state, next)
+                .await
+                .map(|_| ())
+        }
+    }
+    .map_err(|error| error.message().to_owned())
+}
+
+/// Finds when a paused or resumed row would next run.
+async fn next_cronjob_window(
+    gate: &Gate,
+    target: &OwnedCronjob,
+) -> std::result::Result<i64, String> {
+    match target {
+        OwnedCronjob::Schedule(row) => crate::scheduler::next_window(row, aerie_core::now_unix())
+            .map_err(|error| error.message().to_owned()),
+        OwnedCronjob::Routine(row) => {
+            let schedule = aerie_store::schedules::get(&gate.pool, &row.schedule_id)
+                .await
+                .map_err(|error| error.message().to_owned())?;
+            crate::scheduler::next_window(&schedule, aerie_core::now_unix())
+                .map_err(|error| error.message().to_owned())
+        }
+    }
+}
+
+/// Removes the row, then records what it was from the copy read before the delete.
+async fn remove_cronjob(
+    gate: &Gate,
+    target: &OwnedCronjob,
+    name: &str,
+    detail: &serde_json::Value,
+) -> std::result::Result<(), String> {
+    match target {
+        OwnedCronjob::Schedule(row) => aerie_store::schedules::remove(&gate.pool, &row.name).await,
+        OwnedCronjob::Routine(row) => aerie_store::routines::remove(&gate.pool, &row.name).await,
+    }
+    .map_err(|error| error.message().to_owned())?;
+    let actor = aerie_store::current_owner(&gate.pool)
+        .await
+        .ok()
+        .map(|owner| owner.user_id.to_string());
+    if let Err(error) = aerie_store::append_audit(
+        &gate.pool,
+        actor.as_deref(),
+        None,
+        "cronjob.removed",
+        detail,
+    )
+    .await
+    {
+        tracing::error!(%error, name, "the removal could not be audited");
+    }
+    Ok(())
 }
 
 /// Reads an argv out of a call's arguments, or refuses with the sentence the model reads.
