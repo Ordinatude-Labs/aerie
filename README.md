@@ -16,9 +16,9 @@ Aerie is pre-release. The design is complete and the build is in progress.
 |---|---|
 | Design | Complete, `Status: draft` |
 | Toolchain | Pinned to Rust `1.99.1` in `rust-toolchain.toml`; bump deliberately |
-| Code | In progress: Phases 0, 1, 2, 4, 6, 8, 9, and 10 complete; Phases 3, 5, and 12 partly built; see [phases.md](docs/plan/phases.md) |
-| Release 1.0 | Phases 0 to 12; Phases 7 and 11 are optional tracks |
-| Teams | Version 2 (Phase 13): schema, roles and bindings, and invitations are built; the interface, provider grants, reviews, and federation are not |
+| Code | In progress: Phases 0, 1, 2, 4, 5, 6, 8, 9, 10, and 12 complete; Phase 3 started; Phase 11 configured but unbuilt; see [phases.md](docs/plan/phases.md) |
+| Release 1.0 | Phases 0 to 12; Phase 7 is resumed but is not a release condition, and Phase 11 is configured but unbuilt |
+| Teams | Version 2 (Phase 13): teams, roles and bindings, invitations, provider grants, reviews, and federation are built; see [phases.md](docs/plan/phases.md) |
 
 ## Run the desktop application
 
@@ -50,7 +50,7 @@ right, settings behind the menu at the top left, and status as the footer line.
 | Settings (☰) | Works. The model provider with its base URL, models, key, and switch — the one **in use** is filled in when the window opens, saving a provider chooses it for the installation, and a base URL pasted as `…/v1/chat/completions` is stored as `…/v1` (ADR 0042); the installation's name and address; which method holds the master key; **Security**; and **Teams**, where a team is created, its members added and removed, and its
 outstanding invitations counted. A provider save is a loopback write (ADR 0037), takes effect on the next message, and an empty key field keeps the stored key |
 | Status (footer) | Works. The hub's address, whether it has an owner, where the key lives, and where the data directory is. The first-run wizard is on the settings page, and a hub with no owner opens there |
-| Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a machine is waiting for a secret, and when a command is waiting for your approval |
+| Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a stored provider needs a restart, when a machine is waiting for a secret, and when a command is waiting for your approval; a rule with a `desktop` channel also reaches the window. A session with no tray host or no notification daemon is a normal session |
 | Login, remote hub, edge mode | Not built. Today every window hosts its own hub, so two machines have two installations |
 | First run | Works. A seven-screen **modal wizard**: name, owner, how you work, models (or none), network, team, summary. Every optional step can be skipped and says so afterwards; the models step can continue without a provider in one click. A hub with no owner cannot be used without it, so Escape does not dismiss it |
 | Network | Works, point to point with nothing hosted by us (ADR 0041): you bring your own Tailscale network for your own devices, each team has one of its own, and a member reaches the team because its node is shared with their Tailscale account — a device is on one tailnet at a time. Settings configures the sealed credential, records a team's node, shares it with a member, and draws a join code as text **and** as a QR for a phone camera. Tailscale has no API that creates a human tailnet, so the network itself is made in your own console |
@@ -61,11 +61,9 @@ Editing the provider from the window is the answer to the mistake people actuall
 wrong, or rotated, or a vendor that moved its base URL. Before this the only way back was a terminal,
 which is the reason the first-run page exists at all. The write is loopback-only and the credential
 is sealed before the row is written, so a page that could show a key does not exist.
-| Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a stored provider needs a restart, when a machine is waiting for a secret, and when a command is waiting for your approval; a rule with a `desktop` channel also reaches the window. A session with no tray host or no notification daemon is a normal session |
-| Bots, per-bot models, profile default | Not built. A bot is a hub row, and that table does not exist yet |
-| Login, remote hub, edge mode | Not built. Today every window hosts its own hub, so two machines have two installations |
 
-The desktop keeps its data in `~/.local/share/aerie`: `hub.db`, and the master key. The key is
+The desktop keeps its data in `~/.local/share/aerie` on Linux and macOS, and in `%APPDATA%\Aerie`
+on Windows: `hub.db`, and the master key. The key is
 created once and never replaced — a missing key beside sealed credentials is a refusal, because a new
 key cannot open them (row 245).
 
@@ -84,8 +82,8 @@ store cannot be read refuses, rather than inventing a key that opens nothing.
 ## Intended stack
 
 - Hub and agent: Rust, one Cargo workspace, shared protocol and policy crates.
-- UI: Vue 3, Vuetify, xterm.js. Web first, wrapped with Tauri 2 for desktop.
-- Storage: SQLite with a migration system and an audit hash chain.
+- UI: a native Slint desktop (ADR 0030), and a Vue 3, Vuetify, xterm.js web interface.
+- Storage: SQLite or PostgreSQL, with a migration system and an audit hash chain.
 - Transport: outbound WebSocket Secure over Tailscale or direct LAN mutual TLS.
 
 ## Security
