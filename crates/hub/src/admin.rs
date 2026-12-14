@@ -967,6 +967,7 @@ async fn terminal_stream(
 }
 
 /// Forwards one terminal event to the caller, returning true when the stream ends.
+#[cfg(unix)]
 async fn forward_pty_event(
     event: Option<crate::transport::PtyEvent>,
     write: &mut tokio::net::unix::OwnedWriteHalf,
