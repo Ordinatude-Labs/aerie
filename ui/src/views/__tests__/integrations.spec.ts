@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Mock } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
+import { VSelect } from 'vuetify/components'
 import IntegrationsView from '../IntegrationsView.vue'
 import { vuetify } from '../../plugins/vuetify'
 
@@ -224,6 +225,39 @@ describe('the integrations view', () => {
       (wrapper.find('[data-test="integrations-add-host"] input').element as HTMLInputElement)
         .value,
     ).toBe('api.github.com')
+    wrapper.unmount()
+  })
+
+  it('adds a SQL connector with a statement and login from the transport form', async () => {
+    const fetchImpl = mockFetch(
+      respond(200, page()),
+      respond(200, page({ connectors: [], denies: [], presets: [] })),
+    )
+    const wrapper = await mountView()
+    await wrapper.find('[data-test="integrations-add-open"]').trigger('click')
+    await nextTick()
+    const transport = wrapper
+      .findAllComponents(VSelect)
+      .find((select) => select.attributes('data-test') === 'integrations-add-transport')
+    expect(transport).toBeTruthy()
+    transport?.vm.$emit('update:modelValue', 'imap')
+    await nextTick()
+    await wrapper.find('[data-test="integrations-add-login"] input').setValue('tickets@example.test')
+    transport?.vm.$emit('update:modelValue', 'sql')
+    await nextTick()
+    await wrapper.find('[data-test="integrations-add-name"] input').setValue('tickets')
+    await wrapper.find('[data-test="integrations-add-scope-id"] input').setValue('reporting')
+    await wrapper.find('[data-test="integrations-add-host"] input').setValue('reporting')
+    await wrapper.find('[data-test="integrations-add-port"] input').setValue('5432')
+    await wrapper.find('[data-test="integrations-add-statement"] input').setValue('SELECT id FROM tickets')
+    await wrapper.find('[data-test="integrations-add-credential"] input').setValue('secret://ci/reporting/dsn')
+    await wrapper.find('[data-test="integrations-add-submit"]').trigger('click')
+    await flushPromises()
+    const sent = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body)) as Record<string, unknown>
+    expect(sent.transport).toBe('sql')
+    expect(sent.statement).toBe('SELECT id FROM tickets')
+    expect(sent.login).toBe('tickets@example.test')
+    expect(sent.credential).toBe('secret://ci/reporting/dsn')
     wrapper.unmount()
   })
 
