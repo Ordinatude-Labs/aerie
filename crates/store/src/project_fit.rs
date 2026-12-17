@@ -576,9 +576,7 @@ pub async fn open_pending_account(
     project: &str,
     category: &str,
     fit: &Fit,
-    kind: crate::accounts::Kind,
-    account: &str,
-    scope: crate::accounts::Scope<'_>,
+    pending: PendingAccount<'_>,
     seconds: i64,
 ) -> Result<Decision> {
     open_pending_for(
@@ -586,11 +584,22 @@ pub async fn open_pending_account(
         project,
         category,
         fit,
-        Some((kind, account.trim())),
-        scope,
+        Some((pending.kind, pending.account.trim())),
+        pending.scope,
         seconds,
     )
     .await
+}
+
+/// The account and narrowing scope one pending account question names.
+#[derive(Clone, Copy, Debug)]
+pub struct PendingAccount<'a> {
+    /// Mail or calendar.
+    pub kind: crate::accounts::Kind,
+    /// The account name.
+    pub account: &'a str,
+    /// The bot and task scopes that narrowed the project mapping.
+    pub scope: crate::accounts::Scope<'a>,
 }
 
 /// Opens one waiting question, with an account when the signal is [`Signal::Account`].
@@ -1047,9 +1056,11 @@ mod tests {
             "Work",
             "change",
             &fit,
-            crate::accounts::Kind::Mail,
-            "me@example.test",
-            crate::accounts::Scope::default(),
+            PendingAccount {
+                kind: crate::accounts::Kind::Mail,
+                account: "me@example.test",
+                scope: crate::accounts::Scope::default(),
+            },
             300,
         )
         .await

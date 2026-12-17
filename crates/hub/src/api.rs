@@ -5817,9 +5817,11 @@ async fn apply_account_fit<A: Api>(
         &current,
         category,
         &fit,
-        kind,
-        account,
-        scope,
+        aerie_store::project_fit::PendingAccount {
+            kind,
+            account,
+            scope,
+        },
         PENDING_DECISION_SECS,
     )
     .await;

@@ -3562,10 +3562,16 @@ fn paint_deferred(window: &AppWindow, board: &hub::DeferredBoard) {
     window.set_deferred_message(slint::SharedString::default());
 }
 
-/// Wires the deferred queue's one action. A promotion may call a model, so it runs off the
-/// interface thread.
+/// Wires the deferred queue's actions and the paid-work window form.
 #[allow(unused_variables)]
 fn wire_workspace_deferred(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    wire_deferred_action(window, slot);
+    wire_deferred_window_save(window, slot);
+}
+
+/// Wires one queue action. A promotion may call a model, so it runs off the interface thread.
+#[allow(unused_variables)]
+fn wire_deferred_action(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_deferred_act({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3581,9 +3587,9 @@ fn wire_workspace_deferred(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
             let action = action.to_string();
             window.set_deferred_message(
                 if action == "promote" {
-                    "Promoting and running…"
+                    "Promoting and running\u{2026}"
                 } else {
-                    "Changing…"
+                    "Changing\u{2026}"
                 }
                 .into(),
             );
@@ -3597,14 +3603,7 @@ fn wire_workspace_deferred(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                     match outcome {
                         Ok(board) => {
                             paint_deferred(&window, &board);
-                            window.set_deferred_message(
-                                match action.as_str() {
-                                    "promote" => "Promoted and run. The answer is on its row.",
-                                    "cancel" => "Cancelled. It will not run.",
-                                    _ => "Removed from the queue.",
-                                }
-                                .into(),
-                            );
+                            window.set_deferred_message(deferred_action_note(&action).into());
                         }
                         Err(error) => window.set_deferred_message(error.message().into()),
                     }
@@ -3612,6 +3611,20 @@ fn wire_workspace_deferred(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
             });
         }
     });
+}
+
+/// The note a person reads after one queue action.
+fn deferred_action_note(action: &str) -> &'static str {
+    match action {
+        "promote" => "Promoted and run. The answer is on its row.",
+        "cancel" => "Cancelled. It will not run.",
+        _ => "Removed from the queue.",
+    }
+}
+
+/// Wires the paid-work window form.
+#[allow(unused_variables)]
+fn wire_deferred_window_save(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_deferred_window_save({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3626,7 +3639,7 @@ fn wire_workspace_deferred(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
             let spec = spec.to_string();
             let timezone = timezone.to_string();
             let cleared = spec.trim().is_empty();
-            window.set_deferred_message("Saving the window…".into());
+            window.set_deferred_message("Saving the window\u{2026}".into());
             let weak = weak.clone();
             std::thread::spawn(move || {
                 let outcome = block_on(hub::deferred_window(&address, &spec, &timezone));

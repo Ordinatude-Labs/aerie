@@ -15952,46 +15952,57 @@ async fn run_deferred(
             }
             Ok(())
         }
-        DeferredAction::Window => {
-            match aerie_store::settings::deferred_window(pool).await? {
-                Some(window) => println!("{}", window.label()),
-                None => println!("none"),
-            }
-            Ok(())
-        }
+        DeferredAction::Window => deferred_window_show(pool).await,
         DeferredAction::WindowSet { window, timezone } => {
-            let parsed = aerie_store::settings::DeferredWindow::parse(&window, &timezone)?;
-            aerie_store::settings::set_deferred_window(pool, Some(&parsed)).await?;
-            append_audit(
-                pool,
-                None,
-                None,
-                "deferred.window_changed",
-                &json!({
-                    "window": parsed.label(),
-                    "start": parsed.start,
-                    "end": parsed.end,
-                    "timezone": parsed.timezone,
-                }),
-            )
-            .await?;
-            println!("{}", parsed.label());
-            Ok(())
+            deferred_window_set(pool, &window, &timezone).await
         }
-        DeferredAction::WindowClear => {
-            aerie_store::settings::set_deferred_window(pool, None).await?;
-            append_audit(
-                pool,
-                None,
-                None,
-                "deferred.window_changed",
-                &json!({"window": "none"}),
-            )
-            .await?;
-            println!("cleared");
-            Ok(())
-        }
+        DeferredAction::WindowClear => deferred_window_clear(pool).await,
     }
+}
+
+/// Prints the configured paid-work window, or `none`.
+async fn deferred_window_show(pool: &sqlx::AnyPool) -> Result<()> {
+    match aerie_store::settings::deferred_window(pool).await? {
+        Some(window) => println!("{}", window.label()),
+        None => println!("none"),
+    }
+    Ok(())
+}
+
+/// Parses, stores, and audits a paid-work window.
+async fn deferred_window_set(pool: &sqlx::AnyPool, window: &str, timezone: &str) -> Result<()> {
+    let parsed = aerie_store::settings::DeferredWindow::parse(window, timezone)?;
+    aerie_store::settings::set_deferred_window(pool, Some(&parsed)).await?;
+    append_audit(
+        pool,
+        None,
+        None,
+        "deferred.window_changed",
+        &json!({
+            "window": parsed.label(),
+            "start": parsed.start,
+            "end": parsed.end,
+            "timezone": parsed.timezone,
+        }),
+    )
+    .await?;
+    println!("{}", parsed.label());
+    Ok(())
+}
+
+/// Clears and audits the paid-work window.
+async fn deferred_window_clear(pool: &sqlx::AnyPool) -> Result<()> {
+    aerie_store::settings::set_deferred_window(pool, None).await?;
+    append_audit(
+        pool,
+        None,
+        None,
+        "deferred.window_changed",
+        &json!({"window": "none"}),
+    )
+    .await?;
+    println!("cleared");
+    Ok(())
 }
 
 async fn deferred_run(data_dir: &std::path::Path, pool: &sqlx::AnyPool) -> Result<()> {
