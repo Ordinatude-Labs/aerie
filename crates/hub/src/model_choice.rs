@@ -105,6 +105,7 @@ pub async fn snapshot(
         })),
         "suggestion": suggestion,
         "refused": admitted.refused,
+        "max_latency": limits.max_latency.map(aerie_store::model_fit::Latency::as_str),
         "estimate": {
             "input_tokens": ESTIMATE_IN,
             "output_tokens": ESTIMATE_OUT,

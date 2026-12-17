@@ -130,6 +130,10 @@ pub struct Decision {
     pub account_kind: Option<String>,
     /// The account a question names, when the signal is [`Signal::Account`].
     pub account: Option<String>,
+    /// The bot scope the question was raised under, when one narrowed it.
+    pub bot: Option<String>,
+    /// The task scope the question was raised under, when one narrowed it.
+    pub task: Option<String>,
 }
 
 fn row_to_decision(row: &sqlx::any::AnyRow) -> Decision {
@@ -160,6 +164,8 @@ fn row_to_decision(row: &sqlx::any::AnyRow) -> Decision {
         alternatives,
         account_kind: signals["account_kind"].as_str().map(str::to_owned),
         account: signals["account"].as_str().map(str::to_owned),
+        bot: signals["bot"].as_str().map(str::to_owned),
+        task: signals["task"].as_str().map(str::to_owned),
     }
 }
 
@@ -282,6 +288,7 @@ pub async fn evaluate_account(
     project: &str,
     kind: crate::accounts::Kind,
     account: &str,
+    scope: crate::accounts::Scope<'_>,
 ) -> Result<Fit> {
     let account = account.trim();
     if account.is_empty() {
@@ -290,10 +297,8 @@ pub async fn evaluate_account(
         ));
     }
     let row = crate::projects::get(pool, project).await?;
-    if crate::accounts::get(pool, &row.name, kind, account)
-        .await?
-        .is_some()
-    {
+    let permit = crate::accounts::permits(pool, &row.name, kind, account, scope).await?;
+    if permit == crate::accounts::Permit::Allowed {
         return Ok(Fit {
             clear: true,
             signal: Signal::Account,
@@ -302,24 +307,45 @@ pub async fn evaluate_account(
             preference: None,
         });
     }
-    let alternatives = crate::accounts::projects_mapping(pool, kind, account)
-        .await?
-        .into_iter()
-        .filter(|mapped| mapped != &row.name)
-        .collect::<Vec<_>>();
-    let where_it_belongs = if alternatives.is_empty() {
-        format!("no project maps the {} account {account}", kind.as_str())
-    } else {
-        format!("projects that map it: {}", alternatives.join(", "))
+    let mut alternatives = Vec::new();
+    for mapped in crate::accounts::projects_mapping(pool, kind, account).await? {
+        if mapped != row.name
+            && crate::accounts::permits(pool, &mapped, kind, account, scope).await?
+                == crate::accounts::Permit::Allowed
+        {
+            alternatives.push(mapped);
+        }
+    }
+    let reason = match permit {
+        crate::accounts::Permit::OutsideBot => format!(
+            "{} maps the {} account {account}, but bot {} is not scoped to use it",
+            row.name,
+            kind.as_str(),
+            scope.bot.unwrap_or_default()
+        ),
+        crate::accounts::Permit::OutsideTask => format!(
+            "{} maps the {} account {account}, but task {} is not scoped to use it",
+            row.name,
+            kind.as_str(),
+            scope.task.unwrap_or_default()
+        ),
+        _ => {
+            let where_it_belongs = if alternatives.is_empty() {
+                format!("no project maps the {} account {account}", kind.as_str())
+            } else {
+                format!("projects that map it: {}", alternatives.join(", "))
+            };
+            format!(
+                "{} does not map the {} account {account}; {where_it_belongs}",
+                row.name,
+                kind.as_str()
+            )
+        }
     };
     Ok(Fit {
         clear: false,
         signal: Signal::Account,
-        reason: format!(
-            "{} does not map the {} account {account}; {where_it_belongs}",
-            row.name,
-            kind.as_str()
-        ),
+        reason,
         alternatives,
         preference: None,
     })
@@ -524,7 +550,16 @@ pub async fn open_pending(
     fit: &Fit,
     seconds: i64,
 ) -> Result<Decision> {
-    open_pending_for(pool, project, category, fit, None, seconds).await
+    open_pending_for(
+        pool,
+        project,
+        category,
+        fit,
+        None,
+        crate::accounts::Scope::default(),
+        seconds,
+    )
+    .await
 }
 
 /// Opens the question a request that names an account raises, and returns the row its identifier
@@ -543,6 +578,7 @@ pub async fn open_pending_account(
     fit: &Fit,
     kind: crate::accounts::Kind,
     account: &str,
+    scope: crate::accounts::Scope<'_>,
     seconds: i64,
 ) -> Result<Decision> {
     open_pending_for(
@@ -551,6 +587,7 @@ pub async fn open_pending_account(
         category,
         fit,
         Some((kind, account.trim())),
+        scope,
         seconds,
     )
     .await
@@ -563,6 +600,7 @@ async fn open_pending_for(
     category: &str,
     fit: &Fit,
     account: Option<(crate::accounts::Kind, &str)>,
+    scope: crate::accounts::Scope<'_>,
     seconds: i64,
 ) -> Result<Decision> {
     let id = uuid::Uuid::new_v4().to_string();
@@ -574,6 +612,12 @@ async fn open_pending_for(
     if let Some((kind, account)) = account {
         signals["account_kind"] = serde_json::Value::String(kind.as_str().to_owned());
         signals["account"] = serde_json::Value::String(account.to_owned());
+        if let Some(bot) = scope.bot {
+            signals["bot"] = serde_json::Value::String(bot.to_owned());
+        }
+        if let Some(task) = scope.task {
+            signals["task"] = serde_json::Value::String(task.to_owned());
+        }
     }
     sqlx::query(
         "INSERT INTO project_fit_decisions (id, project, category, verdict, signals_json, action, \
@@ -693,14 +737,39 @@ pub async fn answer(
                     ))
                 })?;
             let account = current.account.as_deref().unwrap_or_default();
-            if crate::accounts::get(pool, &target, kind, account)
-                .await?
-                .is_none()
-            {
-                return Err(AerieError::Invalid(format!(
-                    "{target} does not map the {} account {account}",
-                    kind.as_str()
-                )));
+            let permit = crate::accounts::permits(
+                pool,
+                &target,
+                kind,
+                account,
+                crate::accounts::Scope {
+                    bot: current.bot.as_deref(),
+                    task: current.task.as_deref(),
+                },
+            )
+            .await?;
+            match permit {
+                crate::accounts::Permit::Allowed => {}
+                crate::accounts::Permit::NotMapped => {
+                    return Err(AerieError::Invalid(format!(
+                        "{target} does not map the {} account {account}",
+                        kind.as_str()
+                    )));
+                }
+                crate::accounts::Permit::OutsideBot => {
+                    return Err(AerieError::Invalid(format!(
+                        "{target} maps the {} account {account}, but bot {} is not scoped to use it",
+                        kind.as_str(),
+                        current.bot.as_deref().unwrap_or_default()
+                    )));
+                }
+                crate::accounts::Permit::OutsideTask => {
+                    return Err(AerieError::Invalid(format!(
+                        "{target} maps the {} account {account}, but task {} is not scoped to use it",
+                        kind.as_str(),
+                        current.task.as_deref().unwrap_or_default()
+                    )));
+                }
             }
         }
         Some(target)
@@ -938,6 +1007,7 @@ mod tests {
             "Work",
             crate::accounts::Kind::Mail,
             "me@example.test",
+            crate::accounts::Scope::default(),
         )
         .await
         .unwrap();
@@ -955,6 +1025,7 @@ mod tests {
             "Personal",
             crate::accounts::Kind::Mail,
             "me@example.test",
+            crate::accounts::Scope::default(),
         )
         .await
         .unwrap();
@@ -967,6 +1038,7 @@ mod tests {
             "Work",
             crate::accounts::Kind::Mail,
             "me@example.test",
+            crate::accounts::Scope::default(),
         )
         .await
         .unwrap();
@@ -977,6 +1049,7 @@ mod tests {
             &fit,
             crate::accounts::Kind::Mail,
             "me@example.test",
+            crate::accounts::Scope::default(),
             300,
         )
         .await
@@ -1001,6 +1074,174 @@ mod tests {
             .unwrap();
         assert_eq!(switched.action, "switch");
         assert_eq!(switched.switched_to.as_deref(), Some("Personal"));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_bot_or_task_account_scope_narrows_the_project_mapping() {
+        let store = store_with_projects().await;
+        for (project, account, label) in [
+            ("Work", "work@example.test", "Work mail"),
+            ("Personal", "me@example.test", "Personal mail"),
+        ] {
+            crate::accounts::add(
+                store.pool(),
+                project,
+                crate::accounts::Kind::Mail,
+                account,
+                label,
+                "",
+                Some("owner"),
+            )
+            .await
+            .unwrap();
+        }
+        // No scope rows: the project mapping alone decides, with no bot involved.
+        crate::bots::add(store.pool(), "Builder", "", "builder instructions")
+            .await
+            .unwrap();
+        crate::bot_limits::set_projects(store.pool(), "Builder", &["Work"])
+            .await
+            .unwrap();
+        crate::accounts::set_bot_accounts(
+            store.pool(),
+            "Builder",
+            &[(crate::accounts::Kind::Mail, "work@example.test")],
+        )
+        .await
+        .unwrap();
+        let scope = crate::accounts::Scope {
+            bot: Some("Builder"),
+            task: None,
+        };
+        let clear = evaluate_account(
+            store.pool(),
+            "Work",
+            crate::accounts::Kind::Mail,
+            "work@example.test",
+            scope,
+        )
+        .await
+        .unwrap();
+        assert!(clear.clear, "{}", clear.reason);
+        // A mapped account outside the bot's scope parks the same account question.
+        crate::accounts::add(
+            store.pool(),
+            "Work",
+            crate::accounts::Kind::Mail,
+            "other@example.test",
+            "Other work mail",
+            "",
+            Some("owner"),
+        )
+        .await
+        .unwrap();
+        let blocked = evaluate_account(
+            store.pool(),
+            "Work",
+            crate::accounts::Kind::Mail,
+            "other@example.test",
+            scope,
+        )
+        .await
+        .unwrap();
+        assert!(!blocked.clear);
+        assert_eq!(blocked.signal, Signal::Account);
+        assert!(blocked.reason.contains("Builder"), "{}", blocked.reason);
+        assert!(
+            crate::accounts::permits(
+                store.pool(),
+                "Work",
+                crate::accounts::Kind::Mail,
+                "other@example.test",
+                crate::accounts::Scope::default()
+            )
+            .await
+            .unwrap()
+                == crate::accounts::Permit::Allowed
+        );
+        // A task scope narrows the same way and intersects with the bot scope.
+        crate::accounts::set_task_accounts(
+            store.pool(),
+            "task-1",
+            &[(crate::accounts::Kind::Mail, "work@example.test")],
+        )
+        .await
+        .unwrap();
+        let task_scope = crate::accounts::Scope {
+            bot: Some("Builder"),
+            task: Some("task-1"),
+        };
+        let permitted = evaluate_account(
+            store.pool(),
+            "Work",
+            crate::accounts::Kind::Mail,
+            "work@example.test",
+            task_scope,
+        )
+        .await
+        .unwrap();
+        assert!(permitted.clear, "{}", permitted.reason);
+        let task_blocks = crate::accounts::permits(
+            store.pool(),
+            "Work",
+            crate::accounts::Kind::Mail,
+            "other@example.test",
+            crate::accounts::Scope {
+                bot: None,
+                task: Some("task-2"),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(task_blocks, crate::accounts::Permit::Allowed);
+        crate::accounts::set_task_accounts(
+            store.pool(),
+            "task-2",
+            &[(crate::accounts::Kind::Mail, "work@example.test")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::accounts::permits(
+                store.pool(),
+                "Work",
+                crate::accounts::Kind::Mail,
+                "other@example.test",
+                crate::accounts::Scope {
+                    bot: None,
+                    task: Some("task-2"),
+                }
+            )
+            .await
+            .unwrap(),
+            crate::accounts::Permit::OutsideTask
+        );
+        // Clearing restores the project-wide mapping.
+        crate::accounts::set_bot_accounts(store.pool(), "Builder", &[])
+            .await
+            .unwrap();
+        assert!(
+            crate::accounts::bot_accounts(store.pool(), "Builder")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            crate::accounts::permits(
+                store.pool(),
+                "Work",
+                crate::accounts::Kind::Mail,
+                "other@example.test",
+                crate::accounts::Scope {
+                    bot: Some("Builder"),
+                    task: None,
+                }
+            )
+            .await
+            .unwrap(),
+            crate::accounts::Permit::Allowed
+        );
         store.close().await;
     }
 

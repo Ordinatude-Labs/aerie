@@ -1208,6 +1208,19 @@ pub enum DeferredAction {
         /// The task identifier.
         id: String,
     },
+    /// Show the paid-work window, or `none` when it is not set.
+    Window,
+    /// Set the hours in which paid deferred work may run.
+    WindowSet {
+        /// The window, `HH:MM-HH:MM`; it wraps midnight, such as `22:00-07:00`.
+        #[arg(long)]
+        window: String,
+        /// The IANA time zone the hours are in.
+        #[arg(long, default_value = "UTC")]
+        timezone: String,
+    },
+    /// Clear the paid-work window.
+    WindowClear,
 }
 
 /// Project fit actions: whether a category belongs in a project, and what a person answered.
@@ -1397,6 +1410,9 @@ pub enum RequirementAction {
         /// The lowest quality score a routed model may have.
         #[arg(long, default_value_t = 0)]
         min_quality: i64,
+        /// The slowest latency class a routed model may have: fast, standard, or slow.
+        #[arg(long)]
+        max_latency: Option<String>,
     },
     /// Show the installation's routing requirement.
     Show,
@@ -1794,6 +1810,15 @@ pub enum BotAction {
         /// A tool name. Repeat it; omit all to offer every tool.
         #[arg(long = "tool")]
         tool: Vec<String>,
+    },
+    /// Narrow a bot to the mapped accounts it may use. Empty clears the scope.
+    AccountScope {
+        /// The bot's name or identifier.
+        name: String,
+        /// A mapped account as `kind:account`, such as `mail:work@example.test`. Repeat it; omit
+        /// all to allow every account the project maps.
+        #[arg(long = "account")]
+        account: Vec<String>,
     },
     /// Let a bot create and manage its own schedules, or take that away.
     Cron {
@@ -3735,6 +3760,15 @@ pub enum TaskAction {
     },
     /// Compare every task state with the audit chain and revert an impossible one.
     Reconcile,
+    /// Narrow one task to the mapped accounts it may use. Empty clears the scope.
+    AccountScope {
+        /// The task identifier.
+        task: String,
+        /// A mapped account as `kind:account`, such as `mail:work@example.test`. Repeat it; omit
+        /// all to allow every account the project maps.
+        #[arg(long = "account")]
+        account: Vec<String>,
+    },
 }
 
 /// Plugin actions.
@@ -5738,6 +5772,29 @@ async fn run_bot(pool: &sqlx::AnyPool, action: BotAction, actor: Option<&str>) -
                 println!("{name} may not manage its own schedule");
             }
         }
+        BotAction::AccountScope { name, account } => {
+            let parsed = parse_account_scopes(&account)?;
+            let refs: Vec<(aerie_store::accounts::Kind, &str)> = parsed
+                .iter()
+                .map(|(kind, account)| (*kind, account.as_str()))
+                .collect();
+            aerie_store::accounts::set_bot_accounts(pool, &name, &refs).await?;
+            let allowed = aerie_store::accounts::bot_accounts(pool, &name).await?;
+            let labels = account_scope_labels(&allowed);
+            append_audit(
+                pool,
+                actor,
+                None,
+                "bot.account_scope_changed",
+                &json!({ "bot": name, "accounts": labels }),
+            )
+            .await?;
+            if allowed.is_empty() {
+                println!("{name} may use every account the project maps");
+            } else {
+                println!("{name} may use {}", labels.join(", "));
+            }
+        }
     }
     Ok(())
 }
@@ -6935,8 +6992,17 @@ async fn provider_rows_requirement(ctx: &ProviderCtx<'_>, action: RequirementAct
             no_training,
             capabilities,
             min_quality,
+            max_latency,
         } => {
-            provider_rows_requirement_set(ctx, region, no_training, capabilities, min_quality).await
+            provider_rows_requirement_set(
+                ctx,
+                region,
+                no_training,
+                capabilities,
+                min_quality,
+                max_latency,
+            )
+            .await
         }
         RequirementAction::Show => provider_rows_requirement_show(ctx).await,
         RequirementAction::Clear => provider_rows_requirement_clear(ctx).await,
@@ -6949,12 +7015,24 @@ async fn provider_rows_requirement_set(
     no_training: bool,
     capabilities: Vec<String>,
     min_quality: i64,
+    max_latency: Option<String>,
 ) -> Result<()> {
+    let max_latency = match max_latency {
+        Some(text) => Some(
+            aerie_store::model_fit::Latency::parse(&text).ok_or_else(|| {
+                AerieError::Invalid(format!(
+                    "{text:?} is not a latency class; use fast, standard, or slow"
+                ))
+            })?,
+        ),
+        None => None,
+    };
     let policy = aerie_store::settings::RequirementPolicy {
         region,
         no_training,
         capabilities,
         min_quality,
+        max_latency,
     };
     aerie_store::settings::set_requirement(ctx.pool, &policy).await?;
     append_audit(
@@ -7971,7 +8049,11 @@ async fn provider_rows_route(ctx: &ProviderCtx<'_>, route: ProviderRoute) -> Res
         },
         capabilities: required,
         min_quality: min_quality.max(policy.min_quality),
-        max_latency,
+        // A latency cap narrows: the flag can tighten the stored policy and cannot widen it.
+        max_latency: match (max_latency, policy.max_latency) {
+            (Some(flag), Some(stored)) => Some(flag.min(stored)),
+            (flag, stored) => flag.or(stored),
+        },
         pin,
     };
     let choice =
@@ -9830,6 +9912,31 @@ async fn run_task(data_dir: &Path, pool: &sqlx::AnyPool, action: TaskAction) -> 
             Ok(())
         }
         TaskAction::Release { parent } => task_release(data_dir, pool, &parent).await,
+        TaskAction::AccountScope { task, account } => {
+            let parsed = parse_account_scopes(&account)?;
+            let refs: Vec<(aerie_store::accounts::Kind, &str)> = parsed
+                .iter()
+                .map(|(kind, account)| (*kind, account.as_str()))
+                .collect();
+            aerie_store::accounts::set_task_accounts(pool, &task, &refs).await?;
+            let allowed = aerie_store::accounts::task_accounts(pool, &task).await?;
+            let labels = account_scope_labels(&allowed);
+            let owner = current_owner(pool).await?;
+            append_audit(
+                pool,
+                Some(&owner.user_id.to_string()),
+                None,
+                "task.account_scope_changed",
+                &json!({ "task": task, "accounts": labels }),
+            )
+            .await?;
+            if allowed.is_empty() {
+                println!("task {task} may use every account the project maps");
+            } else {
+                println!("task {task} may use {}", labels.join(", "));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -15590,6 +15697,42 @@ fn account_kind(text: &str) -> Result<aerie_store::accounts::Kind> {
     })
 }
 
+/// Parses repeated `kind:account` scope entries.
+fn parse_account_scopes(values: &[String]) -> Result<Vec<(aerie_store::accounts::Kind, String)>> {
+    let mut parsed = Vec::new();
+    for value in values {
+        let Some((kind, account)) = value.split_once(':') else {
+            return Err(AerieError::Invalid(format!(
+                "{value:?} is not kind:account; use mail:name@example.test or \
+                 calendar:name@example.test"
+            )));
+        };
+        let kind = account_kind(kind)?;
+        let account = account.trim();
+        if account.is_empty() {
+            return Err(AerieError::Invalid(
+                "an account scope entry needs an account name after the colon".to_owned(),
+            ));
+        }
+        if !parsed.iter().any(
+            |(has_kind, has_account): &(aerie_store::accounts::Kind, String)| {
+                *has_kind == kind && has_account == account
+            },
+        ) {
+            parsed.push((kind, account.to_owned()));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Formats account scope keys as `<kind>:<account>` for printing and audit.
+fn account_scope_labels(accounts: &[(aerie_store::accounts::Kind, String)]) -> Vec<String> {
+    accounts
+        .iter()
+        .map(|(kind, account)| format!("{}:{account}", kind.as_str()))
+        .collect()
+}
+
 async fn project_show(pool: &sqlx::AnyPool, name: &str) -> Result<()> {
     let project = aerie_store::projects::get(pool, name).await?;
     let day = utc_day(aerie_core::now_unix());
@@ -15807,6 +15950,45 @@ async fn run_deferred(
             } else {
                 println!("no task {id}");
             }
+            Ok(())
+        }
+        DeferredAction::Window => {
+            match aerie_store::settings::deferred_window(pool).await? {
+                Some(window) => println!("{}", window.label()),
+                None => println!("none"),
+            }
+            Ok(())
+        }
+        DeferredAction::WindowSet { window, timezone } => {
+            let parsed = aerie_store::settings::DeferredWindow::parse(&window, &timezone)?;
+            aerie_store::settings::set_deferred_window(pool, Some(&parsed)).await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "deferred.window_changed",
+                &json!({
+                    "window": parsed.label(),
+                    "start": parsed.start,
+                    "end": parsed.end,
+                    "timezone": parsed.timezone,
+                }),
+            )
+            .await?;
+            println!("{}", parsed.label());
+            Ok(())
+        }
+        DeferredAction::WindowClear => {
+            aerie_store::settings::set_deferred_window(pool, None).await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "deferred.window_changed",
+                &json!({"window": "none"}),
+            )
+            .await?;
+            println!("cleared");
             Ok(())
         }
     }

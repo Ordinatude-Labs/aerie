@@ -20,9 +20,23 @@ once that call finishes.
 
 The queue is bounded at 200 tasks, a prompt at 16 KiB, and the automatic runner at $5 of provider
 spend per hour. A task whose own cost ceiling is below the cheapest route's estimate fails with a
-sentence instead of being charged. `aerie-hub deferred add|list|run|cancel|promote|remove` and the
-window's queue panel are the surfaces; `run` claims one task under the same rules, and `promote`
-marks one for a person to run themselves.
+sentence instead of being charged.
+
+A configured **paid-work window** is a fourth trigger: while it is open, a paid route runs even if
+another provider call is in flight. The window is `HH:MM-HH:MM` in an IANA time zone, wraps midnight,
+and is stored under the `deferred_window` setting. Free, local, discounted, due, and promoted work
+runs outside it as before. Save or clear it with:
+
+```bash
+aerie-hub deferred window-set --window 22:00-07:00 --timezone Europe/London
+aerie-hub deferred window
+aerie-hub deferred window-clear
+```
+
+Settings -> Work -> Deferred queue has the same window form. `aerie-hub deferred
+add|list|run|cancel|promote|remove` and that queue panel are the task surfaces; `run` claims one
+task under the same rules, and `promote` marks one for a person to run themselves (or runs it from
+the window, with the promotion rule skipping the cheap-route condition).
 
 ## Adding one
 

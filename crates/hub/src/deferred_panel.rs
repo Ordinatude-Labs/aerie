@@ -43,8 +43,12 @@ pub async fn answer(
     }
 }
 
-/// Reads every task, newest first.
+/// Reads every task, newest first, with the configured paid-work window.
 async fn list(pool: &AnyPool) -> HttpAnswer {
+    let window = match aerie_store::settings::deferred_window(pool).await {
+        Ok(window) => window,
+        Err(error) => return crate::collaboration::store_refusal(&error),
+    };
     match aerie_store::deferred::list(pool, None).await {
         Ok(tasks) => HttpAnswer {
             status: 200,
@@ -67,6 +71,7 @@ async fn list(pool: &AnyPool) -> HttpAnswer {
                     "started_at": task.started_at,
                     "finished_at": task.finished_at,
                 })).collect::<Vec<_>>(),
+                "window": window.as_ref().map(aerie_store::settings::DeferredWindow::to_json),
                 "states": aerie_store::deferred::STATES,
                 "deadline_classes": ["none", "soon", "by_time"],
             }),
@@ -91,6 +96,10 @@ struct Change {
     by_time: Option<i64>,
     #[serde(default)]
     cost_ceiling_micros: i64,
+    #[serde(default)]
+    window: String,
+    #[serde(default)]
+    timezone: String,
 }
 
 /// Applies one enqueue, promote, cancel, or remove, then reads the queue back.
@@ -157,26 +166,54 @@ async fn change(pool: &AnyPool, data_dir: Option<&std::path::Path>, body: &[u8])
                 return crate::collaboration::store_refusal(&error);
             }
         }
+        "window" => {
+            let parsed = if change.window.trim().is_empty() {
+                None
+            } else {
+                match aerie_store::settings::DeferredWindow::parse(&change.window, &change.timezone)
+                {
+                    Ok(window) => Some(window),
+                    Err(error) => {
+                        return crate::collaboration::refusal(
+                            ApiErrorCode::InvalidRequest,
+                            error.message(),
+                        );
+                    }
+                }
+            };
+            if let Err(error) =
+                aerie_store::settings::set_deferred_window(pool, parsed.as_ref()).await
+            {
+                return crate::collaboration::store_refusal(&error);
+            }
+        }
         other => {
             return crate::collaboration::refusal(
                 ApiErrorCode::InvalidRequest,
-                format!("{other:?} is not enqueue, promote, cancel, or remove"),
+                format!("{other:?} is not enqueue, promote, cancel, remove, or window"),
             );
         }
     }
-    if let Err(error) = aerie_store::append_audit(
-        pool,
-        None,
-        None,
-        "deferred.changed",
-        &serde_json::json!({
-            "action": change.action.trim(),
-            "task": change.id.trim(),
-            "kind": change.kind.trim(),
-            "at": now_unix(),
-        }),
-    )
-    .await
+    let mut detail = serde_json::json!({
+        "action": change.action.trim(),
+        "task": change.id.trim(),
+        "kind": change.kind.trim(),
+        "at": now_unix(),
+    });
+    if change.action.trim() == "window"
+        && let Some(object) = detail.as_object_mut()
+    {
+        object.insert(
+            "window".to_owned(),
+            serde_json::Value::String(change.window.trim().to_owned()),
+        );
+        object.insert(
+            "timezone".to_owned(),
+            serde_json::Value::String(change.timezone.trim().to_owned()),
+        );
+    }
+    if let Err(error) =
+        aerie_store::append_audit(pool, None, None, "deferred.changed", &detail).await
     {
         tracing::warn!(%error, "a deferred change could not be audited");
     }
@@ -231,6 +268,59 @@ mod tests {
         )
         .await;
         assert_eq!(removed.body["tasks"].as_array().unwrap().len(), 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_paid_work_window_is_set_cleared_and_refused_when_invalid() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let initial = answer(store.pool(), None, "GET", b"", loopback()).await;
+        assert_eq!(initial.status, 200);
+        assert_eq!(initial.body["window"], serde_json::Value::Null);
+
+        let saved = answer(
+            store.pool(),
+            None,
+            "POST",
+            br#"{"action":"window","window":"22:00-07:00","timezone":"Europe/London"}"#,
+            loopback(),
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{:?}", saved.body);
+        assert_eq!(saved.body["window"]["start"], 22 * 60);
+        assert_eq!(saved.body["window"]["end"], 7 * 60);
+        assert_eq!(saved.body["window"]["timezone"], "Europe/London");
+
+        let refused = answer(
+            store.pool(),
+            None,
+            "POST",
+            br#"{"action":"window","window":"22:00-22:00","timezone":"UTC"}"#,
+            loopback(),
+        )
+        .await;
+        assert_eq!(refused.status, 400);
+        assert!(
+            refused.body.to_string().contains("covers nothing"),
+            "{:?}",
+            refused.body
+        );
+        let still = answer(store.pool(), None, "GET", b"", loopback()).await;
+        assert_eq!(still.body["window"]["timezone"], "Europe/London");
+
+        let cleared = answer(
+            store.pool(),
+            None,
+            "POST",
+            br#"{"action":"window","window":"","timezone":""}"#,
+            loopback(),
+        )
+        .await;
+        assert_eq!(cleared.status, 200, "{:?}", cleared.body);
+        assert_eq!(cleared.body["window"], serde_json::Value::Null);
         store.close().await;
     }
 

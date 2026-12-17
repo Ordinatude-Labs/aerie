@@ -128,6 +128,23 @@ The mapping is **data, not authority**. It does not bind an API key, widen a key
 scope, change a budget, or move a request. ADR
 [0062](../decisions/0062-account-to-project-mapping.md) records the decision.
 
+### Narrow a bot or task to accounts
+
+A bot or task can be narrowed further to named accounts the project already maps:
+
+```bash
+aerie-hub bot account-scope Builder --account mail:work@example.test
+aerie-hub task account-scope task-1 --account mail:work@example.test
+```
+
+An empty `--account` list clears the scope, which restores the project-wide mapping. A scope can
+only narrow the project mapping: setting an account no project maps is refused, and a scope row
+never admits an account the active project does not map. The chat route reads the bot from
+`x-aerie-bot` and the task from the loopback-only `x-aerie-task`; a mapped account outside either
+scope raises the same parking question, with the scope named in the reason. The question records the
+bot and task, so a switch must land on a project that both maps and permits the account. Every change
+is audited as `bot.account_scope_changed` or `task.account_scope_changed`.
+
 ## The account a request names
 
 A request that would use an account names it in `x-aerie-account`, and names the kind in
