@@ -35,18 +35,17 @@ no second way to write a bot row.
 A toggle that is off hides a surface. It deletes nothing: the rows behind the surface stay, and
 turning the toggle back on draws them again.
 
-| Toggle | Governs today | Will govern |
-|---|---|---|
-| Squads | The bots column, and the phone layout's bot picker. Off draws the selected planner alone and hides **New bot**. | The squad list, squad roles, and squad membership. |
-| Routines | The schedule list in the right column (`GET /schedules` and the on/off switch). Off hides the list; the schedules keep their rows and keep firing. | The routine object, its budget cap, and its per-run record. |
-| Board | Nothing. No task board exists. | The task board, task ownership, and reassignment. |
-| Shared workspace | Nothing. No shared workspace exists. | The versioned workspace, its diff view, and its history. |
-| Lab | Nothing. No lab inventory or lock surface exists. | Lab topology, exclusive resource locks, snapshots. |
-| Integrations | Nothing. No connector surface exists. | Connectors, the integrator's outbound queue, and approvals. |
+| Toggle | Governs today |
+|---|---|
+| Squads | The bots column, and the phone layout's bot picker. Off draws the selected planner alone and hides **New bot**. The SQUAD panel manages squads, roles, membership, and the supervisor. |
+| Routines | The schedule list in the right column and the routines panel (`GET /routines` and the switch). Off hides them; the rows stay and keep firing. |
+| Board | The task board section and `GET /board`; while off a read answers `hidden: true`, a write is refused, and the board rows stay. |
+| Shared workspace | The shared workspace panel and `GET /shared-workspace`; while off a read answers `hidden: true` and the rows and files stay. |
+| Lab | The lab panel and `GET`/`POST /lab`; while off a read answers `hidden: true`, a write is refused, and the rows stay. |
+| Integrations | The connectors panel and `GET`/`POST /connectors`; while off a read answers `hidden: true`, a write is refused with the same sentence, and the rows stay. |
 
-This build draws only the first two, because hiding a page nobody built would claim a page exists.
-The other four toggles are stored and shown so the slice that builds the surface reads the answer the
-person already gave.
+Every toggle now governs its surface. Changing a toggle reloads the panels so the window reflects
+the new profile at once, and turning one back on draws the rows again.
 
 ## A profile is a template
 
@@ -73,18 +72,17 @@ both become the fourth. The refusal is a sentence:
 > you already have 3 squads, which is the cap; an administrator sets it in the `squad_cap` setting in
 > the hub's settings table
 
-An administrator raises it by writing `squad_cap` in the `settings` table. There is no window control
-for the cap yet. Squads themselves are the next slice; the table and the cap exist now because a cap
-enforced anywhere else would be a cap a second caller could skip.
+An administrator raises it with the **Squad cap** field in Settings -> How you work or in the
+`settings` table. Squads themselves are the SQUAD panel and the squad route.
 
 ## Promote and collapse
 
-§7.15 gives two rules about changing a profile's shape:
+§7.15 gives two rules about changing a profile's shape, and Settings -> How you work has controls for
+both:
 
 - **Promote.** A solo conversation can be promoted to a squad; the planner becomes the supervisor and
-  keeps the transcript. In this build `aerie_store::profiles::promote` turns squads and the board on,
-  marks the answer **Custom** because a person changed it, and creates or renames nothing. The
-  supervisor role arrives with the squad slice.
+  keeps the transcript. `aerie_store::profiles::promote` turns squads and the board on, marks the
+  answer **Custom** because a person changed it, and creates or renames nothing.
 - **Collapse.** A squad collapses back to one bot only after its open tasks are reassigned.
   `profiles::collapse` checks the squad's board and **refuses** while any task that is neither `done`
   nor `cancelled` is not owned by the planner, naming the tasks and changing nothing. Once they are
@@ -109,10 +107,11 @@ it sends, so a client that knows five surfaces cannot turn the sixth off by omis
 
 ## What is not built
 
-- Squads as objects a person can see: no squad page, no membership, no assignment.
-- The task board, routines objects, the shared workspace, lab locks, and connectors.
-- An administrator hiding a profile from the wizard (§7.15's last rule). All four answers are offered.
-- A window control for the squad cap and for promote/collapse.
+- Custom role names beyond the seven roles the store names (`planner`, `worker`, `reviewer`,
+  `coordinator`, `support`, `security`, `integrator`). A role is still a label and grants nothing.
+- Nothing else this page names is absent: all six toggles govern a surface, the squad cap and the two
+  squad moves have window controls, and an administrator can hide a profile from the wizard through
+  `profiles::hide` and `show`.
 
 Nothing here needs the internet. A profile is rows in the hub's own store, and applying one makes no
 network request.

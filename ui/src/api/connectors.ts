@@ -22,8 +22,12 @@ export interface ConnectorOperation {
 /** One connector, as the route answers it. There is no credential value in it. */
 export interface Connector {
   name: string
-  /** The adapter kind. This build writes `rest`. */
+  /** The adapter kind: `rest`, `sql`, `smtp`, `imap`, or `syslog`. */
   kind: string
+  /** A SQL transport's one read statement. */
+  statement?: string
+  /** An SMTP or IMAP transport's login name. */
+  login?: string
   /** `environment`, `project`, `board`, `queue`, or `system`. */
   scope_kind: string
   scope_id: string
@@ -69,6 +73,12 @@ export interface ConnectorDeny {
 
 /** The connectors, the deny list, the presets, and the scopes and operations the route names. */
 export interface Connectors {
+  /** Whether the usage profile draws this surface. */
+  on?: boolean
+  /** True when the profile hides integrations; the hub sends no rows and refuses writes. */
+  hidden?: boolean
+  /** The hub's sentence about the hidden state, or empty. */
+  message?: string
   connectors: Connector[]
   denies: ConnectorDeny[]
   /** The built-in presets an addition may name instead of filling every field. */
@@ -87,6 +97,12 @@ export interface ConnectorAddition {
   scope_id: string
   host: string
   port: number
+  /** `rest` (default), `sql`, `smtp`, `imap`, or `syslog`. */
+  transport?: string
+  /** A SQL transport's one read statement. */
+  statement?: string
+  /** An SMTP or IMAP transport's login name. */
+  login?: string
   path_prefixes: string[]
   template: string
   schema?: string

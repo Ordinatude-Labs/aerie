@@ -730,7 +730,14 @@ pub async fn write(
     let diff = line_diff(old, content);
     let lock = acquire(pool, &squad_id, path, &bot.id).await?;
     let written = insert_version(
-        pool, &squad_id, path, number, content, &hash, &diff, &bot.id,
+        pool,
+        &squad_id,
+        path,
+        number,
+        content,
+        &hash,
+        &diff,
+        Some(&bot.id),
     )
     .await;
     // The lock is released on the way out whether the write landed or not: a failed write must not
@@ -750,7 +757,7 @@ async fn insert_version(
     content: &str,
     hash: &str,
     diff: &str,
-    author: &str,
+    author: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO workspace_versions \
@@ -932,6 +939,142 @@ pub async fn sync_squad(
 ) -> Result<()> {
     let (id, name) = squad_row(pool, squad).await?;
     sync(root, &name, &id, path, content)
+}
+
+/// Records files a person changed on disk as versions, and returns how many went in.
+///
+/// The table is the history and the directory is the current state, and a hand edit to the
+/// directory used to be invisible: the next bot write took the previous *stored* text as the base
+/// and overwrote the hand edit. This compares every regular file in each squad's directory with
+/// the newest version, and inserts a version whose `author` is `NULL` — the same absence a hub
+/// template uses — with an audit row `workspace.disk_edit`. A file with a live lock is skipped so
+/// the reconciler never races a write in progress. Deletions are not versions; a deleted file
+/// stays in the history and is not recreated.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a squad or its newest version cannot be read or a version
+/// cannot be written.
+pub async fn reconcile_disk(pool: &AnyPool, root: &Path) -> Result<u64> {
+    let mut changed = 0u64;
+    for squad in crate::squads::every(pool).await? {
+        changed += reconcile_squad(pool, root, &squad.name, &squad.id).await?;
+    }
+    Ok(changed)
+}
+
+/// Records changed files for one squad and returns how many versions were inserted.
+async fn reconcile_squad(pool: &AnyPool, root: &Path, name: &str, squad_id: &str) -> Result<u64> {
+    let base = directory(root, name, squad_id);
+    if !base.is_dir() {
+        return Ok(0);
+    }
+    let mut files = Vec::new();
+    collect_disk_files(&base, &base, &mut files);
+    files.sort();
+    let mut changed = 0u64;
+    for rel in files {
+        if is_ignored_disk_path(&rel) {
+            continue;
+        }
+        if reconcile_disk_file(pool, squad_id, &base, &rel).await? {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// True for temp files left by an atomic write and dotfiles an editor keeps beside the workspace.
+fn is_ignored_disk_path(rel: &str) -> bool {
+    rel.split('/')
+        .any(|part| part.contains(".tmp-") || part.starts_with('.'))
+}
+
+/// Records one changed file as a version, or leaves it alone when it is unchanged or locked.
+async fn reconcile_disk_file(
+    pool: &AnyPool,
+    squad_id: &str,
+    base: &Path,
+    rel: &str,
+) -> Result<bool> {
+    let Some(content) = read_disk_file(base, rel) else {
+        return Ok(false);
+    };
+    let Some((old, number)) = next_disk_version(pool, squad_id, rel, &content).await? else {
+        return Ok(false);
+    };
+    if has_live_lock(pool, squad_id, rel).await? {
+        return Ok(false);
+    }
+    let hash = sha256_hex(content.as_bytes());
+    let diff = line_diff(&old, &content);
+    insert_version(pool, squad_id, rel, number, &content, &hash, &diff, None).await?;
+    let _ = crate::append_audit(
+        pool,
+        None,
+        None,
+        "workspace.disk_edit",
+        &serde_json::json!({
+            "squad": squad_id,
+            "path": rel,
+            "version": number,
+            "hash": hash,
+        }),
+    )
+    .await;
+    Ok(true)
+}
+
+/// Reads a disk file when it is text within the workspace size cap.
+fn read_disk_file(base: &Path, rel: &str) -> Option<String> {
+    let content = std::fs::read_to_string(base.join(rel)).ok()?;
+    (content.len() <= MAX_BYTES).then_some(content)
+}
+
+/// Reads what the new disk text should build on, or `None` when it adds nothing.
+async fn next_disk_version(
+    pool: &AnyPool,
+    squad_id: &str,
+    rel: &str,
+    content: &str,
+) -> Result<Option<(String, i64)>> {
+    let newest_row = newest(pool, squad_id, rel).await?;
+    let (old, number) = match &newest_row {
+        Some((version, old)) => (old.clone(), version + 1),
+        None => (String::new(), 1),
+    };
+    if old == content || (newest_row.is_none() && content.is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some((old, number)))
+}
+
+/// True while a bot holds an unexpired lock on a file.
+async fn has_live_lock(pool: &AnyPool, squad_id: &str, rel: &str) -> Result<bool> {
+    Ok(holder_of(pool, squad_id, rel)
+        .await?
+        .is_some_and(|lock| lock.expires_at > now_unix()))
+}
+
+/// Collects regular files under a squad's workspace as validated forward-slash relative paths.
+fn collect_disk_files(base: &Path, directory: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_disk_files(base, &path, out);
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(base) else {
+            continue;
+        };
+        let rel = relative.to_string_lossy().replace('\\', "/");
+        if validate_path(&rel).is_ok() {
+            out.push(rel);
+        }
+    }
 }
 
 /// One line of a diff, or a hunk header.
@@ -1454,6 +1597,96 @@ mod tests {
             read(store.pool(), &squad, "status.md").await.unwrap(),
             format!("version {}\n", KEEP_VERSIONS + 2)
         );
+    }
+
+    #[tokio::test]
+    async fn a_disk_hand_edit_is_recorded_as_a_version_and_kept() {
+        let (store, squad) = setup().await;
+        bot(&store, &squad, "worker-a").await;
+        let root = tempfile::tempdir().unwrap();
+        write(store.pool(), &squad, "status.md", "one\n", "worker-a", None)
+            .await
+            .unwrap();
+        sync_squad(store.pool(), root.path(), &squad, "status.md", "one\n")
+            .await
+            .unwrap();
+        let dir = directory(root.path(), "alpha", &squad);
+        std::fs::write(dir.join("status.md"), "one\nedited by hand\n").unwrap();
+        let first = reconcile_disk(store.pool(), root.path()).await.unwrap();
+        assert_eq!(first, 1, "the hand edit became one version");
+        assert_eq!(
+            read(store.pool(), &squad, "status.md").await.unwrap(),
+            "one\nedited by hand\n"
+        );
+        let versions = history(store.pool(), &squad, "status.md", 10)
+            .await
+            .unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, 2);
+        assert_eq!(versions[0].author, None, "a disk edit has no bot author");
+        assert!(versions[0].diff.contains("+edited by hand"));
+        assert_eq!(reconcile_disk(store.pool(), root.path()).await.unwrap(), 0);
+        // A new file on disk is also recorded, and a stale tool write cannot erase it because the
+        // newest hash now includes the hand edit.
+        std::fs::create_dir_all(dir.join("runbooks")).unwrap();
+        std::fs::write(dir.join("runbooks/deploy.md"), "deploy notes\n").unwrap();
+        assert_eq!(reconcile_disk(store.pool(), root.path()).await.unwrap(), 1);
+        assert_eq!(
+            read(store.pool(), &squad, "runbooks/deploy.md")
+                .await
+                .unwrap(),
+            "deploy notes\n"
+        );
+        let refused = write(
+            store.pool(),
+            &squad,
+            "status.md",
+            "stale overwrite\n",
+            "worker-a",
+            Some(&sha256_hex(b"one\n")),
+        )
+        .await;
+        assert!(refused.is_err(), "the old hash is no longer current");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_disk_skips_hidden_temp_empty_oversized_and_locked_files() {
+        let (store, squad) = setup().await;
+        bot(&store, &squad, "worker-a").await;
+        let root = tempfile::tempdir().unwrap();
+        let dir = directory(root.path(), "alpha", &squad);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("status.md"), "locked\n").unwrap();
+        std::fs::write(dir.join("runbooks.tmp-123"), "temp\n").unwrap();
+        std::fs::write(dir.join(".hidden"), "hidden\n").unwrap();
+        std::fs::write(dir.join("empty.md"), "").unwrap();
+        std::fs::write(dir.join("huge.md"), vec![b'a'; MAX_BYTES + 1]).unwrap();
+        let lock = acquire(store.pool(), &squad, "status.md", "worker-a")
+            .await
+            .unwrap();
+        assert_eq!(reconcile_disk(store.pool(), root.path()).await.unwrap(), 0);
+        release(store.pool(), &squad, "status.md", &lock.token)
+            .await
+            .unwrap();
+        assert_eq!(reconcile_disk(store.pool(), root.path()).await.unwrap(), 1);
+        assert_eq!(
+            read(store.pool(), &squad, "status.md").await.unwrap(),
+            "locked\n"
+        );
+        assert!(
+            history(store.pool(), &squad, "huge.md", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            history(store.pool(), &squad, "empty.md", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.close().await;
     }
 
     #[tokio::test]

@@ -2140,6 +2140,7 @@ impl Admin {
             Ok(pair) => pair,
             Err(said) => return Outcome::refused(said),
         };
+        let _ = aerie_store::squad_workspace::reconcile_disk(&gate.pool, &self.data_dir).await;
         let Some(path) = arguments["path"]
             .as_str()
             .map(str::trim)
@@ -2181,6 +2182,7 @@ impl Admin {
             Ok(pair) => pair,
             Err(said) => return Outcome::refused(said),
         };
+        let _ = aerie_store::squad_workspace::reconcile_disk(&gate.pool, &self.data_dir).await;
         let Some(path) = arguments["path"]
             .as_str()
             .map(str::trim)

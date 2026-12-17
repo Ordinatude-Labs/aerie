@@ -1932,7 +1932,7 @@ mod tests {
         let made = answer(
             store.pool(),
             Some(
-                br#"{"action":"add","name":"digest","bot":"planner","prompt":"Summarise the branch","scope":"the release branch","budget_micros":1000,"interval_secs":3600}"#,
+                br#"{"action":"add","name":"digest","bot":"planner","prompt":"Summarise the branch","scope":"the release branch","write_scope":"workspace_write","budget_micros":1000,"interval_secs":3600}"#,
             ),
         )
         .await
@@ -1944,6 +1944,8 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].name, "digest");
         assert_eq!(stored[0].bot, "planner");
+        assert_eq!(stored[0].scope, "the release branch");
+        assert_eq!(stored[0].write_scope, "workspace_write");
 
         let refused = answer(
             store.pool(),
