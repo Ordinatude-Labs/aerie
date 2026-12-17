@@ -119,6 +119,124 @@ pub fn parse_role(name: &str) -> Result<&'static str> {
     Ok(role)
 }
 
+/// Checks and canonicalises a custom role name (?7.15).
+///
+/// A custom role is a label, never a grant: this only fixes its spelling and keeps it clear of the
+/// built-in roles and their aliases. Custom names are lower-case words of letters, digits, `-` and
+/// `_`, at most 64 characters.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty, too long, or malformed name, and for a name that
+/// is a built-in role or alias.
+pub fn validate_custom_role(name: &str) -> Result<String> {
+    let lower = name.trim().to_lowercase();
+    if lower.is_empty() {
+        return Err(AerieError::Invalid("a custom role needs a name".to_owned()));
+    }
+    if lower.chars().count() > 64 {
+        return Err(AerieError::Invalid(
+            "a custom role name is at most 64 characters".to_owned(),
+        ));
+    }
+    if !lower
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(AerieError::Invalid(format!(
+            "{:?} is not a custom role name; use letters, digits, - and _",
+            name.trim()
+        )));
+    }
+    if parse_role(&lower).is_ok() {
+        return Err(AerieError::Invalid(format!(
+            "{:?} is already a built-in role or alias; choose another name",
+            name.trim()
+        )));
+    }
+    Ok(lower)
+}
+
+/// Adds a custom role name, or refuses one that is already there.
+///
+/// The role carries no capability: nothing about the gate, the risk classes, or the container reads
+/// it. ADR 0028's sentence ? a role never grants a capability ? is unchanged.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a name [`validate_custom_role`] refuses or one that is
+/// already defined.
+pub async fn add_custom_role(pool: &AnyPool, name: &str) -> Result<String> {
+    let role = validate_custom_role(name)?;
+    let inserted = sqlx::query(
+        "INSERT INTO custom_roles (name, created_at) VALUES ($1, $2) \
+         ON CONFLICT (name) DO NOTHING",
+    )
+    .bind(&role)
+    .bind(now_unix())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Err(AerieError::Invalid(format!(
+            "{role:?} is already a role; choose another name"
+        )));
+    }
+    Ok(role)
+}
+
+/// Every custom role name, ordered by name.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn custom_roles(pool: &AnyPool) -> Result<Vec<String>> {
+    let roles = sqlx::query_scalar("SELECT name FROM custom_roles ORDER BY name")
+        .fetch_all(pool)
+        .await?;
+    Ok(roles)
+}
+
+/// Every role a bot may carry: the built-ins in fixed order, then the custom names.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the custom roles cannot be read.
+pub async fn all_roles(pool: &AnyPool) -> Result<Vec<String>> {
+    let mut roles: Vec<String> = ROLES.iter().map(|role| (*role).to_owned()).collect();
+    roles.extend(custom_roles(pool).await?);
+    Ok(roles)
+}
+
+/// Resolves a role name or alias to its stored spelling, built-in or custom.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] naming the role when the name is neither a built-in role nor an
+/// alias nor a defined custom role.
+pub async fn resolve_role(pool: &AnyPool, name: &str) -> Result<String> {
+    if let Ok(role) = parse_role(name) {
+        return Ok(role.to_owned());
+    }
+    if let Ok(role) = validate_custom_role(name) {
+        let found: Option<String> =
+            sqlx::query_scalar("SELECT name FROM custom_roles WHERE name = $1")
+                .bind(&role)
+                .fetch_optional(pool)
+                .await?;
+        if let Some(found) = found {
+            return Ok(found);
+        }
+    }
+    let mut roles: Vec<String> = ROLES.iter().map(|role| (*role).to_owned()).collect();
+    roles.extend(custom_roles(pool).await?);
+    Err(AerieError::Invalid(format!(
+        "{:?} is not a bot role; the roles are {}",
+        name.trim(),
+        roles.join(", ")
+    )))
+}
+
 /// Checks the parts of a bot that do not need the database.
 ///
 /// # Errors
@@ -343,9 +461,9 @@ impl Bot {
 /// no such bot exists.
 pub async fn set_role(pool: &AnyPool, name: &str, role: &str) -> Result<()> {
     let role = if role.trim().is_empty() {
-        ""
+        String::new()
     } else {
-        parse_role(role)?
+        resolve_role(pool, role).await?
     };
     let changed =
         sqlx::query("UPDATE bots SET role = $2, updated_at = $3 WHERE name = $1 OR id = $1")
@@ -1255,6 +1373,49 @@ mod tests {
             refused.message().contains("needs a name"),
             "{}",
             refused.message()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_custom_role_is_defined_listed_and_assigned_as_a_label() {
+        let store = store().await;
+        add(store.pool(), "Auditor", "", "").await.unwrap();
+        assert!(set_role(store.pool(), "Auditor", "auditor").await.is_err());
+        assert!(
+            validate_custom_role("wizard").is_ok(),
+            "a custom role can be any name the seven roles do not hold"
+        );
+        let created = add_custom_role(store.pool(), " Auditor ").await.unwrap();
+        assert_eq!(created, "auditor");
+        assert!(
+            add_custom_role(store.pool(), "AUDITOR").await.is_err(),
+            "a duplicate in another case is refused"
+        );
+        assert!(add_custom_role(store.pool(), "reviewer").await.is_err());
+        assert!(add_custom_role(store.pool(), "supervisor").await.is_err());
+        assert!(add_custom_role(store.pool(), "two words").await.is_err());
+        set_role(store.pool(), "Auditor", "auditor").await.unwrap();
+        let bot = resolve(store.pool(), "Auditor").await.unwrap();
+        assert_eq!(bot.role, "auditor");
+        add_custom_role(store.pool(), "wizard").await.unwrap();
+        let roles = all_roles(store.pool()).await.unwrap();
+        assert_eq!(roles.len(), 9);
+        assert_eq!(roles[7], "auditor");
+        assert_eq!(roles[8], "wizard");
+        assert_eq!(
+            resolve_role(store.pool(), "verifier").await.unwrap(),
+            "reviewer",
+            "built-in aliases still resolve to the built-in role"
+        );
+        assert_eq!(
+            resolve_role(store.pool(), "Auditor").await.unwrap(),
+            "auditor"
+        );
+        set_role(store.pool(), "Auditor", "wizard").await.unwrap();
+        assert_eq!(
+            resolve(store.pool(), "Auditor").await.unwrap().role,
+            "wizard"
         );
         store.close().await;
     }

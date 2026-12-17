@@ -108,6 +108,35 @@ pub struct NewRoutine<'a> {
     pub next_run_at: i64,
 }
 
+/// The values needed to edit an existing routine.
+///
+/// The name and owner are fixed: a routine's name is its handle and its schedule's derived name,
+/// and its runs spend its owner's tokens. Editing replaces every other field.
+pub struct UpdateRoutine<'a> {
+    /// The bot whose assistant runs.
+    pub bot: &'a str,
+    /// What the assistant is told to do.
+    pub prompt: &'a str,
+    /// What the run is about.
+    pub scope: &'a str,
+    /// The write the routine declares, or empty for read-only.
+    pub write_scope: &'a str,
+    /// The reasoning effort each model call asks for, or empty for the provider's default.
+    pub reasoning_effort: &'a str,
+    /// The notification channel a done run delivers to, or empty for the inbox only.
+    pub deliver: &'a str,
+    /// The most one run may spend, in micro-units.
+    pub budget_micros: i64,
+    /// When it fires.
+    pub spec: Spec,
+    /// The hours and days it may fire in, and the jitter.
+    pub window: Window,
+    /// What to do with a window that passed: `run_once`, `skip`, or `catch_up`.
+    pub missed_run: &'a str,
+    /// The next time it is due, in Unix seconds, computed by the caller.
+    pub next_run_at: i64,
+}
+
 /// One run of one routine.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Run {
@@ -287,26 +316,8 @@ pub fn validate(new: &NewRoutine<'_>) -> Result<()> {
 /// already used, and [`AerieError::Storage`] when a row cannot be written.
 pub async fn add(pool: &AnyPool, new: &NewRoutine<'_>) -> Result<Routine> {
     validate(new)?;
-    // The delivery target is checked now, not when a run has already spent its budget: a routine
-    // that names a channel nobody has, or one that is disabled, is refused with the channel's name.
+    check_deliver(pool, new.deliver).await?;
     let deliver = new.deliver.trim();
-    if !deliver.is_empty() {
-        match crate::notification_channels::get(pool, deliver).await {
-            Ok(channel) if channel.enabled => {}
-            Ok(_) => {
-                return Err(AerieError::Invalid(format!(
-                    "the notification channel {deliver:?} is disabled; enable it or name another"
-                )));
-            }
-            Err(AerieError::NotFound(_)) => {
-                return Err(AerieError::Invalid(format!(
-                    "the routine names the notification channel {deliver:?}, and no channel has \
-                     that name"
-                )));
-            }
-            Err(error) => return Err(error),
-        }
-    }
     let name = new.name.trim();
     // The two rows are written with a compensating delete rather than a transaction: the store's
     // pool is an `Any` pool, and the helper the schedule engine exposes takes the pool rather than a
@@ -401,6 +412,109 @@ pub async fn add(pool: &AnyPool, new: &NewRoutine<'_>) -> Result<Routine> {
         };
     }
     get(pool, name).await
+}
+
+/// Checks the delivery target now, not when a run has already spent its budget.
+async fn check_deliver(pool: &AnyPool, deliver: &str) -> Result<()> {
+    let deliver = deliver.trim();
+    if deliver.is_empty() {
+        return Ok(());
+    }
+    match crate::notification_channels::get(pool, deliver).await {
+        Ok(channel) if channel.enabled => Ok(()),
+        Ok(_) => Err(AerieError::Invalid(format!(
+            "the notification channel {deliver:?} is disabled; enable it or name another"
+        ))),
+        Err(AerieError::NotFound(_)) => Err(AerieError::Invalid(format!(
+            "the routine names the notification channel {deliver:?}, and no channel has that name"
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+/// Edits an existing routine and the schedule row that times it.
+///
+/// The routine's identifier, name, owner, schedule linkage, state, and failure count are kept;
+/// every editable field and the timing are replaced together in one transaction so a switch between
+/// an interval and a cron expression never leaves a row the schedule CHECK refuses. The caller
+/// computes `next_run_at` from the new timing with the hub's zone rules.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no routine has that name or identifier,
+/// [`AerieError::Invalid`] for a field, delivery channel, or timing the store will not take, and
+/// [`AerieError::Storage`] when the rows cannot be written.
+pub async fn update(pool: &AnyPool, name: &str, edit: &UpdateRoutine<'_>) -> Result<Routine> {
+    let existing = get(pool, name).await?;
+    // Reuse the add-time rules for every field; the name and owner are the existing ones.
+    let checked = NewRoutine {
+        name: &existing.name,
+        owner: &existing.owner,
+        bot: edit.bot,
+        prompt: edit.prompt,
+        scope: edit.scope,
+        write_scope: edit.write_scope,
+        reasoning_effort: edit.reasoning_effort,
+        deliver: edit.deliver,
+        budget_micros: edit.budget_micros,
+        spec: edit.spec.clone(),
+        window: edit.window.clone(),
+        missed_run: edit.missed_run,
+        next_run_at: edit.next_run_at,
+    };
+    validate(&checked)?;
+    check_deliver(pool, checked.deliver).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE schedules SET spec_kind = $2, interval_secs = $3, cron = $4, timezone = $5, \
+         next_run_at = $6, window_start = $7, window_end = $8, days = $9, jitter_secs = $10, \
+         missed_run = $11, bot = $12 WHERE id = $1",
+    )
+    .bind(&existing.schedule_id)
+    .bind(match &checked.spec {
+        Spec::Every { .. } => "every",
+        Spec::Cron { .. } => "cron",
+    })
+    .bind(match &checked.spec {
+        Spec::Every { interval_secs } => Some(*interval_secs),
+        Spec::Cron { .. } => None,
+    })
+    .bind(match &checked.spec {
+        Spec::Cron { text, .. } => Some(text.as_str()),
+        Spec::Every { .. } => None,
+    })
+    .bind(match &checked.spec {
+        Spec::Cron { timezone, .. } => Some(timezone.as_str()),
+        Spec::Every { .. } => None,
+    })
+    .bind(checked.next_run_at)
+    .bind(checked.window.start_minute.map(i64::from))
+    .bind(checked.window.end_minute.map(i64::from))
+    .bind(days_to_text(&checked.window.days))
+    .bind(i64::from(checked.window.jitter_secs))
+    .bind(checked.missed_run)
+    .bind(checked.bot.trim())
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| AerieError::Storage(format!("routine schedule update: {error}")))?;
+    sqlx::query(
+        "UPDATE routines SET bot = $2, prompt = $3, scope = $4, write_scope = $5, \
+         reasoning_effort = $6, deliver = $7, budget_micros = $8, updated_at = $9 WHERE id = $1",
+    )
+    .bind(&existing.id)
+    .bind(checked.bot.trim())
+    .bind(checked.prompt.trim())
+    .bind(checked.scope.trim())
+    .bind(checked.write_scope.trim())
+    .bind(checked.reasoning_effort.trim())
+    .bind(checked.deliver.trim())
+    .bind(checked.budget_micros)
+    .bind(now_unix())
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| AerieError::Storage(format!("routine update: {error}")))?;
+    tx.commit().await?;
+    get(pool, &existing.id).await
 }
 
 /// Writes the weekday list as a comma-separated string.
@@ -938,6 +1052,146 @@ mod tests {
         let due = schedules::due(store.pool(), now_unix() + 5).await.unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].routine_id.as_deref(), Some(routine.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn editing_a_routine_replaces_fields_and_timing_and_keeps_its_identity() {
+        let store = store().await;
+        let routine = add(store.pool(), &new("digest", "One")).await.unwrap();
+        start_run(store.pool(), &routine.id, 10, 11).await.unwrap();
+        record_outcome(store.pool(), &routine.id, false)
+            .await
+            .unwrap();
+        set_state(store.pool(), "digest", "paused", 0)
+            .await
+            .unwrap();
+        let edited = update(
+            store.pool(),
+            "digest",
+            &UpdateRoutine {
+                bot: "worker",
+                prompt: "Two",
+                scope: "the main branch",
+                write_scope: "workspace_write",
+                reasoning_effort: "high",
+                deliver: "",
+                budget_micros: 9_000_000,
+                spec: Spec::Every {
+                    interval_secs: 3600,
+                },
+                window: Window {
+                    start_minute: Some(540),
+                    end_minute: Some(1020),
+                    days: vec![1, 2, 3, 4, 5],
+                    jitter_secs: 30,
+                },
+                missed_run: "catch_up",
+                next_run_at: 1_800_000_000,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(edited.id, routine.id);
+        assert_eq!(edited.name, "digest");
+        assert_eq!(edited.owner, routine.owner);
+        assert_eq!(edited.schedule_id, routine.schedule_id);
+        assert_eq!(edited.failures, 1, "editing keeps the failure count");
+        assert_eq!(edited.bot, "worker");
+        assert_eq!(edited.prompt, "Two");
+        assert_eq!(edited.scope, "the main branch");
+        assert_eq!(edited.write_scope, "workspace_write");
+        assert_eq!(edited.reasoning_effort, "high");
+        assert_eq!(edited.budget_micros, 9_000_000);
+        let schedule = schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert_eq!(schedule.name, "routine:digest");
+        assert_eq!(schedule.state, "paused", "editing does not resume it");
+        assert_eq!(schedule.missed_run, "catch_up");
+        assert_eq!(schedule.next_run_at, 1_800_000_000);
+        assert_eq!(
+            schedule.spec,
+            Spec::Every {
+                interval_secs: 3600
+            }
+        );
+        assert_eq!(schedule.window.start_minute, Some(540));
+        assert_eq!(schedule.window.days, vec![1, 2, 3, 4, 5]);
+        assert_eq!(runs(store.pool(), &routine.id, 10).await.unwrap().len(), 1);
+        assert_eq!(
+            schedules::list(store.pool()).await.unwrap().len(),
+            0,
+            "the routine's timing row stays hidden from ordinary schedules"
+        );
+
+        // Switching back to cron updates the spec columns together under the schedule CHECK.
+        let back = update(
+            store.pool(),
+            "digest",
+            &UpdateRoutine {
+                bot: "worker",
+                prompt: "Three",
+                scope: "",
+                write_scope: "",
+                reasoning_effort: "",
+                deliver: "",
+                budget_micros: 1_000,
+                spec: spec(),
+                window: Window::default(),
+                missed_run: "skip",
+                next_run_at: 1_900_000_000,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(back.prompt, "Three");
+        let schedule = schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert_eq!(schedule.spec, spec());
+
+        let refused = update(
+            store.pool(),
+            "digest",
+            &UpdateRoutine {
+                bot: "worker",
+                prompt: "Four",
+                scope: "",
+                write_scope: "",
+                reasoning_effort: "",
+                deliver: "",
+                budget_micros: 1_000,
+                spec: spec(),
+                window: Window::default(),
+                missed_run: "never",
+                next_run_at: 1_900_000_000,
+            },
+        )
+        .await;
+        assert!(refused.is_err());
+        let unchanged = get(store.pool(), "digest").await.unwrap();
+        assert_eq!(unchanged.prompt, "Three", "a refused edit writes nothing");
+        assert!(
+            update(
+                store.pool(),
+                "missing",
+                &UpdateRoutine {
+                    bot: "worker",
+                    prompt: "x",
+                    scope: "",
+                    write_scope: "",
+                    reasoning_effort: "",
+                    deliver: "",
+                    budget_micros: 1_000,
+                    spec: spec(),
+                    window: Window::default(),
+                    missed_run: "skip",
+                    next_run_at: 1_900_000_000,
+                },
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

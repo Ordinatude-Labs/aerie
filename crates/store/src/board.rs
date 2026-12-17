@@ -388,13 +388,14 @@ pub async fn add_task_typed(
 
 /// Puts one task on a board, declaring the task type and the role it needs.
 ///
-/// The role is stored in its canonical spelling ([`crate::bots::parse_role`]), and an empty role is
-/// a task any squad member may take. A role grants nothing: it is read only to choose an assignee
-/// (ADR 0053).
+/// The role is stored in its canonical spelling ([`crate::bots::resolve_role`]), built-in or custom,
+/// and an empty role is a task any squad member may take. A role grants nothing: it is read only to
+/// choose an assignee (ADR 0053).
 ///
 /// # Errors
 ///
-/// The same as [`add_task_typed`], plus a role that is not one of [`crate::bots::ROLES`].
+/// The same as [`add_task_typed`], plus a role that is neither a built-in role nor a defined custom
+/// role.
 pub async fn add_task_with_role(
     pool: &AnyPool,
     board: &str,
@@ -426,7 +427,7 @@ pub async fn add_task_with_role(
     let required_role = if required_role.trim().is_empty() {
         String::new()
     } else {
-        crate::bots::parse_role(required_role)?.to_owned()
+        crate::bots::resolve_role(pool, required_role).await?
     };
     let priority = parse_priority(priority)?;
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM boards WHERE id = $1")

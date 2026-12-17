@@ -42,16 +42,22 @@ migrations):
   one `mailbox.cross_squad` audit row naming the grant and both squads, and revoking the grant stops
   the next message. The reverse direction needs its own grant, and a grant for one pair reaches no
   other pair.
-- **Broadcast to a role in your squad.** `send_message` with `to_role` writes one copy for every
-  other enabled member of that role in the sender's squad, in name order. A role nobody else holds,
-  a sender in no squad, and a body naming both `to` and `to_role` are refused before anything is
-  written. A retry with the same `message_id` re-addresses the same copies.
-- **Broadcast to a group in your squad.** A person creates a named group with `POST /groups` and
-  adds bots from one squad to it. `send_message` with `to_group` writes one copy for every other
-  enabled member of that group in the sender's squad, in name order. The sender is excluded, a
-  member that left the squad or was disabled is skipped, and an empty group (or one belonging to
-  another squad) is refused before the gate. The copies use the same identifiers and retry rule as a
-  role broadcast.
+- **Broadcast to a role.** `send_message` with `to_role` writes one copy for every other enabled
+  member of that role in the sender's squad, in name order. A role nobody else holds, a sender in no
+  squad, and a body naming both `to` and `to_role` are refused before anything is written. A retry
+  with the same `message_id` re-addresses the same copies. The role may be one of the seven built-ins
+  or a custom role name.
+- **Broadcast to a group.** A person creates a named group with `POST /groups` and adds bots from one
+  squad to it. `send_message` with `to_group` writes one copy for every other enabled member of that
+  group in the sender's squad, in name order. The sender is excluded, a member that left the squad
+  or was disabled is skipped, and an empty group is refused before the gate. The copies use the same
+  identifiers and retry rule as a role broadcast.
+- **Cross-squad role or group broadcast under a grant.** `send_message` with `to_role` or `to_group`
+  and `to_squad` names another squad by name or identifier. A live directional grant from the
+  sender's squad to that target squad is required; the tool refuses before the gate without one, and
+  the store checks each copy's `grant_id` again. Recipients are only enabled bots in the target
+  squad; each copy records that grant and writes its own `mailbox.cross_squad` audit row. `to_squad`
+  is refused with a direct `to` and omitted means the sender's own squad.
 - **Supervisor-mediated relay.** `send_message` with `via_supervisor: true` and `to` queues a relay
   request in the squad supervisor's mailbox. The sender names the target it proposes, but nothing
   reaches that target yet. The supervisor chooses with `route_message`, which writes the forwarded
@@ -72,13 +78,12 @@ migrations):
 
 **Cannot, on purpose:**
 
-- **No cross-squad broadcast or automatic supervisor turn.** `to_role` and `to_group` reach only the
-  sender's own squad, and a relay stays inside the sender's squad even when a cross-squad grant
-  exists: only a direct `to` crosses, and only under a grant. The supervisor routes a queued request
-  during its own ordinary model turn; there is no separate background loop that reads relays and
-  calls the model, and no path from routing to approving, changing a role or budget, or speaking as
-  the person. `visibility=squad` is recorded because the envelope is §7.26's, and it routes to
-  nobody.
+- **No automatic supervisor turn or cross-process agent frame.** A relay stays inside the sender's
+  squad even when a cross-squad grant exists: only direct messages and role/group broadcasts with
+  `to_squad` cross, and only under a grant. The supervisor routes a queued request during its own
+  ordinary model turn; there is no separate background loop that reads relays and calls the model,
+  and no path from routing to approving, changing a role or budget, or speaking as the person.
+  `visibility=squad` is recorded because the envelope is §7.26's, and it routes to nobody.
 - **No delivery receipt or read marker.** A message is waiting until it is read; nothing records that
   it was.
 

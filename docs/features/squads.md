@@ -37,7 +37,9 @@ way to write a bot row.
 
 **Roles are labels.** A role never grants a capability. The gate, the risk classes, and the
 container/host boundary are unchanged, and no code path reads a role when it decides what a tool may
-do. A squad is more bots, not more permission.
+do. A squad is more bots, not more permission. Beyond the seven built-in roles and their aliases, a
+person can define custom role names through `POST /squad` `role-create` or the SQUAD panel: they
+start with no capabilities and are stored in `custom_roles` (migration `0173`).
 
 **A profile is a template, not a lock.** Re-applying it duplicates no bot and rewrites neither a role
 nor instructions a person changed. A bot the new profile does not name stays, with its history, and
@@ -65,7 +67,7 @@ card, and the window draws the board. See [the board](../operations/board.md).
 (§7.15), so membership is `bots.squad_id` (migration `0120`) and the role is `bots.role`. A bot in
 no squad is the solo planner and keeps working. `GET`/`POST /squad` on the loopback prefix reads the
 squads, the selected one, and its members, and reports one action — `join` (moving a bot when it was
-in another squad), `role`, `supervisor`, or `remove`. The profile's `squads` toggle hides the surface
+in another squad), `role`, `role-create`, `supervisor`, or `remove`. The profile's `squads` toggle hides the surface
 and refuses a write, deleting nothing.
 
 **One supervisor.** `squads.supervisor_bot_id` holds one identifier, and the store refuses a second

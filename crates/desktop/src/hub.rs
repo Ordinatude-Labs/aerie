@@ -2438,6 +2438,39 @@ pub async fn create_squad(address: &str, name: &str) -> Result<SquadInfo> {
     Ok(squad_in(&parsed))
 }
 
+/// Defines a custom role name and returns the squad as it now stands.
+///
+/// The hub's validation, reserved-name, and duplicate sentences are its own.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the body cannot be built, the hub refuses, or it cannot
+/// be reached.
+pub async fn create_squad_role(address: &str, id: &str, name: &str) -> Result<SquadInfo> {
+    let mut body = serde_json::json!({"action": "role-create", "name": name});
+    if !id.is_empty() {
+        body["squad"] = serde_json::Value::String(id.to_owned());
+    }
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the squad action: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::squad::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the squad answer: {e}")))?;
+    Ok(squad_in(&parsed))
+}
+
 /// One squad out of the hub's answer.
 fn squad_in(value: &serde_json::Value) -> SquadInfo {
     SquadInfo {
@@ -3367,6 +3400,26 @@ pub struct RoutineInfo {
     pub last_tokens: i64,
     /// The last run's cost, in micro-units.
     pub last_cost_micros: i64,
+    /// What the assistant is told to do.
+    pub prompt: String,
+    /// What the run is about.
+    pub scope: String,
+    /// The write the routine declares, or empty for read-only.
+    pub write_scope: String,
+    /// The reasoning effort, or empty for the provider's default.
+    pub reasoning_effort: String,
+    /// The notification channel a done run delivers to, or empty for the inbox only.
+    pub deliver: String,
+    /// What a missed window does: `skip`, `run_once`, or `catch_up`.
+    pub missed_run: String,
+    /// `every` or `cron`.
+    pub spec_kind: String,
+    /// Seconds between runs for an interval routine, or zero for cron.
+    pub interval_secs: i64,
+    /// The cron expression for a cron routine, or empty.
+    pub cron: String,
+    /// The IANA time zone for a cron routine, or empty.
+    pub timezone: String,
 }
 
 impl RoutineInfo {
@@ -3412,6 +3465,19 @@ pub async fn routines(address: &str) -> Result<(Vec<RoutineInfo>, String)> {
                         .to_owned(),
                     last_tokens: row["last_run"]["tokens"].as_i64().unwrap_or(0),
                     last_cost_micros: row["last_run"]["cost_micros"].as_i64().unwrap_or(0),
+                    prompt: row["prompt"].as_str().unwrap_or_default().to_owned(),
+                    scope: row["scope"].as_str().unwrap_or_default().to_owned(),
+                    write_scope: row["write_scope"].as_str().unwrap_or_default().to_owned(),
+                    reasoning_effort: row["reasoning_effort"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    deliver: row["deliver"].as_str().unwrap_or_default().to_owned(),
+                    missed_run: row["missed_run"].as_str().unwrap_or_default().to_owned(),
+                    spec_kind: row["spec_kind"].as_str().unwrap_or_default().to_owned(),
+                    interval_secs: row["interval_secs"].as_i64().unwrap_or(0),
+                    cron: row["cron"].as_str().unwrap_or_default().to_owned(),
+                    timezone: row["timezone"].as_str().unwrap_or_default().to_owned(),
                 })
                 .collect()
         })
@@ -3451,6 +3517,10 @@ pub struct NewRoutineForm<'a> {
     pub write_scope: &'a str,
     /// Minutes between runs.
     pub every_minutes: &'a str,
+    /// A cron expression instead of an interval, or empty.
+    pub cron: &'a str,
+    /// The IANA time zone for a cron expression, or empty for UTC.
+    pub timezone: &'a str,
     /// The cap, in dollars as a person types it.
     pub budget_dollars: &'a str,
     /// The reasoning effort, or empty for the provider's default.
@@ -3473,27 +3543,66 @@ pub async fn add_routine(
     address: &str,
     form: &NewRoutineForm<'_>,
 ) -> Result<(Vec<RoutineInfo>, String)> {
+    let body = routine_body("add", form.name, form)?;
+    post_json(address, aerie_hub::routine::PATH, &body).await?;
+    routines(address).await
+}
+
+/// Edits one routine from the window's form, and returns the list as it now stands.
+///
+/// The name identifies the routine and stays fixed; the form replaces the other fields and timing
+/// exactly as adding did, including an interval in minutes or a cron expression with its zone.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when a field is not a number, the timing mixes an interval
+/// and cron, or the hub refuses.
+pub async fn edit_routine(
+    address: &str,
+    name: &str,
+    form: &NewRoutineForm<'_>,
+) -> Result<(Vec<RoutineInfo>, String)> {
+    let body = routine_body("edit", name, form)?;
+    post_json(address, aerie_hub::routine::PATH, &body).await?;
+    routines(address).await
+}
+
+/// Builds the add or edit body the hub's `/routines` route takes.
+fn routine_body(action: &str, name: &str, form: &NewRoutineForm<'_>) -> Result<serde_json::Value> {
     let NewRoutineForm {
-        name,
         bot,
         prompt,
         scope,
         write_scope,
         every_minutes,
+        cron,
+        timezone,
         budget_dollars,
         reasoning_effort,
         deliver,
         catch_up,
+        ..
     } = *form;
-    let minutes = every_minutes.trim().parse::<i64>().map_err(|_| {
-        aerie_core::AerieError::Invalid(format!(
-            "{:?} is not a number of minutes",
-            every_minutes.trim()
-        ))
-    })?;
+    let cron = cron.trim();
+    let minutes = if every_minutes.trim().is_empty() && !cron.is_empty() {
+        0
+    } else {
+        every_minutes.trim().parse::<i64>().map_err(|_| {
+            aerie_core::AerieError::Invalid(format!(
+                "{:?} is not a number of minutes",
+                every_minutes.trim()
+            ))
+        })?
+    };
+    let interval_secs = minutes.saturating_mul(60);
+    let (cron_text, zone) = if cron.is_empty() {
+        ("", timezone.trim())
+    } else {
+        (cron, timezone.trim())
+    };
     let budget = cost_cap(budget_dollars)?.unwrap_or(0);
-    let body = serde_json::json!({
-        "action": "add",
+    Ok(serde_json::json!({
+        "action": action,
         "name": name.trim(),
         "bot": bot.trim(),
         "prompt": prompt.trim(),
@@ -3502,11 +3611,11 @@ pub async fn add_routine(
         "reasoning_effort": reasoning_effort.trim(),
         "deliver": deliver.trim(),
         "budget_micros": budget,
-        "interval_secs": minutes.saturating_mul(60),
+        "interval_secs": interval_secs,
+        "cron": cron_text,
+        "timezone": zone,
         "missed_run": if catch_up { "catch_up" } else { "skip" },
-    });
-    post_json(address, aerie_hub::routine::PATH, &body).await?;
-    routines(address).await
+    }))
 }
 
 /// One recent audit row, as the run trace reads it.

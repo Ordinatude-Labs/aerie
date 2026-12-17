@@ -246,6 +246,8 @@ struct Workspace {
     hub_usage: Option<hub::UsageOverview>,
     /// The installation's usage profile, which says which surfaces the window draws (§7.15).
     profile: hub::ProfileInfo,
+    /// The routines the panel last listed, so Edit can prefill the form from the same row.
+    routines: Vec<hub::RoutineInfo>,
     /// The selected squad's bots, and the squads a person can pick. With squads off this is the
     /// hidden answer and the column draws every bot, which is the solo product.
     squad: hub::SquadInfo,
@@ -5562,6 +5564,8 @@ fn wire_workspace_routine_add(
               scope,
               write_scope,
               every,
+              cron,
+              timezone,
               budget,
               reasoning_effort,
               deliver,
@@ -5582,6 +5586,8 @@ fn wire_workspace_routine_add(
                     scope: scope.as_str(),
                     write_scope: write_scope.as_str(),
                     every_minutes: every.as_str(),
+                    cron: cron.as_str(),
+                    timezone: timezone.as_str(),
                     budget_dollars: budget.as_str(),
                     reasoning_effort: reasoning_effort.as_str(),
                     deliver: deliver.as_str(),
@@ -5605,6 +5611,142 @@ fn wire_workspace_routine_add(
             }
         }
     });
+
+    window.on_routine_edit({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |name| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let found = {
+                let state = workspace.lock().expect("the workspace lock");
+                state
+                    .routines
+                    .iter()
+                    .find(|routine| routine.name == name.as_str())
+                    .cloned()
+            };
+            let Some(routine) = found else {
+                window.set_routines_message(
+                    "That routine is no longer listed; reload the panel.".into(),
+                );
+                return;
+            };
+            window.set_routine_editing(routine.name.clone().into());
+            window.set_routine_name(routine.name.clone().into());
+            window.set_routine_bot(routine.bot.clone().into());
+            window.set_routine_prompt(routine.prompt.clone().into());
+            window.set_routine_scope(routine.scope.clone().into());
+            window.set_routine_write_scope(routine.write_scope.clone().into());
+            if routine.spec_kind == "cron" {
+                window.set_routine_every(slint::SharedString::default());
+                window.set_routine_cron(routine.cron.clone().into());
+                window.set_routine_timezone(routine.timezone.clone().into());
+            } else {
+                let minutes = (routine.interval_secs / 60).max(1);
+                window.set_routine_every(minutes.to_string().into());
+                window.set_routine_cron(slint::SharedString::default());
+                window.set_routine_timezone(slint::SharedString::default());
+            }
+            window.set_routine_budget(dollars_from_micros(routine.budget_micros).into());
+            window.set_routine_reasoning_effort(routine.reasoning_effort.clone().into());
+            window.set_routine_deliver(routine.deliver.clone().into());
+            window.set_routine_catch_up(routine.missed_run == "catch_up");
+            window.set_routines_message(format!("Editing {}.", routine.name).into());
+        }
+    });
+
+    window.on_routine_update({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name,
+              bot,
+              prompt,
+              scope,
+              write_scope,
+              every,
+              cron,
+              timezone,
+              budget,
+              reasoning_effort,
+              deliver,
+              catch_up| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match block_on(hub::edit_routine(
+                &address,
+                name.as_str(),
+                &hub::NewRoutineForm {
+                    name: name.as_str(),
+                    bot: bot.as_str(),
+                    prompt: prompt.as_str(),
+                    scope: scope.as_str(),
+                    write_scope: write_scope.as_str(),
+                    every_minutes: every.as_str(),
+                    cron: cron.as_str(),
+                    timezone: timezone.as_str(),
+                    budget_dollars: budget.as_str(),
+                    reasoning_effort: reasoning_effort.as_str(),
+                    deliver: deliver.as_str(),
+                    catch_up,
+                },
+            )) {
+                Ok((rows, message)) => {
+                    paint_routines(&window, &rows, &message, &workspace);
+                    window.set_routine_editing(slint::SharedString::default());
+                    window.set_routine_name(slint::SharedString::default());
+                    window.set_routine_prompt(slint::SharedString::default());
+                    window.set_routine_every(slint::SharedString::default());
+                    window.set_routine_cron(slint::SharedString::default());
+                    window.set_routine_timezone(slint::SharedString::default());
+                    window.set_routine_budget(slint::SharedString::default());
+                    window
+                        .set_routines_message("Updated. The fields and timing are stored.".into());
+                }
+                Err(error) => window.set_routines_message(error.message().into()),
+            }
+        }
+    });
+
+    window.on_routine_cancel({
+        let weak = window.as_weak();
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            window.set_routine_editing(slint::SharedString::default());
+            window.set_routine_name(slint::SharedString::default());
+            window.set_routine_prompt(slint::SharedString::default());
+            window.set_routine_scope(slint::SharedString::default());
+            window.set_routine_write_scope(slint::SharedString::default());
+            window.set_routine_every(slint::SharedString::default());
+            window.set_routine_cron(slint::SharedString::default());
+            window.set_routine_timezone(slint::SharedString::default());
+            window.set_routine_budget(slint::SharedString::default());
+            window.set_routine_reasoning_effort(slint::SharedString::default());
+            window.set_routine_deliver(slint::SharedString::default());
+            window.set_routine_catch_up(false);
+            window.set_routines_message("Editing cancelled.".into());
+        }
+    });
+}
+
+/// Formats a micro-unit cap as dollars for the routine form.
+fn dollars_from_micros(micros: i64) -> String {
+    let whole = micros / 1_000_000;
+    let fraction = micros % 1_000_000;
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let digits = format!("{fraction:06}");
+    format!("{whole}.{}", digits.trim_end_matches('0'))
 }
 
 #[allow(unused_variables)]
@@ -7255,6 +7397,48 @@ fn wire_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<M
         }
     });
 
+    window.on_squad_create_role({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name| {
+            let name = name.trim().to_owned();
+            if name.is_empty() {
+                return;
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let squad = {
+                let state = workspace.lock().expect("the workspace lock");
+                state.squad.id.clone()
+            };
+            let weak = weak.clone();
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::create_squad_role(&address, &squad, &name));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(squad) => {
+                            window.set_squad_message(squad.message.clone().into());
+                            window.set_squad_role_name("".into());
+                            {
+                                let mut state = workspace.lock().expect("the workspace lock");
+                                state.squad = squad.clone();
+                            }
+                            paint_squad(&window, &squad);
+                        }
+                        Err(error) => window.set_squad_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+
     window.on_squad_add({
         let report = report.clone();
         move |name| report("join", name.to_string(), String::new())
@@ -8855,7 +9039,8 @@ fn paint_routines(
             name: routine.name.clone().into(),
             when: routine.when.clone().into(),
             detail: format!(
-                "{} · {} µ per run{}",
+                "{} · {} · per run{}{}",
+                routine.when,
                 if routine.read_only {
                     "read-only"
                 } else {
@@ -8866,7 +9051,7 @@ fn paint_routines(
                     String::new()
                 } else if routine.last_state == "done" {
                     format!(
-                        " · last run {} tokens, {} µ",
+                        " · last run {} tokens, {} ·",
                         routine.last_tokens, routine.last_cost_micros
                     )
                 } else {
@@ -8879,6 +9064,10 @@ fn paint_routines(
         .collect();
     window.set_routine_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_routines_message(message.into());
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.routines = routines.to_vec();
+    }
 }
 
 /// Reads the routines and paints them.

@@ -31,15 +31,21 @@ use sqlx::AnyPool;
 enum Destination<'a> {
     /// One bot's name, or [`aerie_store::mailbox::HUMAN`].
     One(&'a str),
-    /// A role the sender's squad holds, and the names that hold it, sorted.
+    /// A role in a squad, the names that hold it sorted, the target squad when named, and the
+    /// crossing grant when the target is another squad.
     Role {
-        role: &'static str,
+        role: String,
         recipients: Vec<String>,
+        to_squad: String,
+        grant_id: String,
     },
-    /// A group in the sender's squad, and the enabled members it reaches, sorted.
+    /// A group in a squad, the enabled members it reaches sorted, the target squad when named,
+    /// and the crossing grant when the target is another squad.
     Group {
         group: &'a str,
         recipients: Vec<String>,
+        to_squad: String,
+        grant_id: String,
     },
 }
 
@@ -70,17 +76,31 @@ fn message_action(
             "kind": kind,
             "body": body,
         }),
-        Destination::Role { role, recipients } => serde_json::json!({
+        Destination::Role {
+            role,
+            recipients,
+            to_squad,
+            grant_id,
+        } => serde_json::json!({
             "tool": "send_message",
             "to_role": role,
+            "to_squad": to_squad,
             "recipients": recipients,
+            "grant": grant_id,
             "kind": kind,
             "body": body,
         }),
-        Destination::Group { group, recipients } => serde_json::json!({
+        Destination::Group {
+            group,
+            recipients,
+            to_squad,
+            grant_id,
+        } => serde_json::json!({
             "tool": "send_message",
             "to_group": group,
+            "to_squad": to_squad,
             "recipients": recipients,
+            "grant": grant_id,
             "kind": kind,
             "body": body,
         }),
@@ -691,12 +711,14 @@ pub fn catalogue() -> Vec<ToolSpec> {
         ToolSpec {
             name: "send_message".to_owned(),
             description: "Send a message to another bot in this installation, to every member of a \
-                          role or group in your squad, or to the person by addressing it to \
+                          role or group in a squad, or to the person by addressing it to \
                           \"human\". Give exactly one of `to`, `to_role`, or `to_group`; the last \
-                          two need you to be in a squad and reach its other members. A direct message \
-                          to a bot in another squad needs a live grant between the two squads, made \
-                          by a person; role and group broadcasts stay in your squad. The recipient \
-                          acts on it, so it is offered as a permission \
+                          two need you to be in a squad and reach its other members. A `to_squad` \
+                          with `to_role` or `to_group` names another squad's role or group, which \
+                          needs a live grant from your squad to that squad, made by a person; \
+                          without `to_squad` a broadcast reaches your own squad. A direct message to \
+                          a bot in another squad also needs a live grant between the two squads. The \
+                          recipient acts on it, so it is offered as a permission \
                           request. A body is at most 8 KiB and never carries a secret; attach paths \
                           instead. Keep the same `message_id` when you retry, so one request stays \
                           one message."
@@ -714,7 +736,11 @@ pub fn catalogue() -> Vec<ToolSpec> {
                     },
                     "to_group": {
                         "type": "string",
-                        "description": "A group in your squad: every other enabled member receives a copy. A person makes groups on this hub; the group must belong to your squad."
+                        "description": "A group in your squad: every other enabled member receives a copy. A person makes groups on this hub; the group must belong to your squad, or to `to_squad` under a live grant."
+                    },
+                    "to_squad": {
+                        "type": "string",
+                        "description": "The squad a `to_role` or `to_group` broadcast reaches, by name or identifier. Omitted means your own squad. Another squad requires a live directional grant from your squad to it."
                     },
                     "via_supervisor": {
                         "type": "boolean",
@@ -3322,9 +3348,16 @@ impl Admin {
             Ok(relay) => relay,
             Err(refusal) => return refusal,
         };
-        let grant_id = match Self::direct_grant(gate, &destination, relay_to.is_some()).await {
-            Ok(grant_id) => grant_id,
-            Err(refusal) => return refusal,
+        let grant_id = match &destination {
+            Destination::Role { grant_id, .. } | Destination::Group { grant_id, .. } => {
+                grant_id.clone()
+            }
+            Destination::One(_) => {
+                match Self::direct_grant(gate, &destination, relay_to.is_some()).await {
+                    Ok(grant_id) => grant_id,
+                    Err(refusal) => return refusal,
+                }
+            }
         };
         let (body, attachments) = match Self::message_body(arguments) {
             Ok(body) => body,
@@ -3419,11 +3452,26 @@ impl Admin {
             .as_str()
             .map(str::trim)
             .filter(|group| !group.is_empty());
+        let to_squad = arguments["to_squad"]
+            .as_str()
+            .map(str::trim)
+            .filter(|squad| !squad.is_empty());
+        if to_squad.is_some() && to.is_some() {
+            return Err(Outcome::refused(
+                "`to_squad` names the squad a `to_role` or `to_group` broadcast reaches; a \
+                 direct `to` already names one bot",
+            ));
+        }
+        if to_squad.is_some() && to_role.is_none() && to_group.is_none() {
+            return Err(Outcome::refused(
+                "`to_squad` needs `to_role` or `to_group`; one message has one destination",
+            ));
+        }
         // Exactly one destination. A body with two would leave which one wins to argument order.
         match (to, to_role, to_group) {
             (Some(to), None, None) => Self::one_destination(gate, to).await,
-            (None, Some(role), None) => Self::role_destination(gate, role).await,
-            (None, None, Some(group)) => Self::group_destination(gate, group).await,
+            (None, Some(role), None) => Self::role_destination(gate, role, to_squad).await,
+            (None, None, Some(group)) => Self::group_destination(gate, group, to_squad).await,
             (None, None, None) => Err(Outcome::refused(
                 "send_message needs `to` (one bot's name or \"human\"), `to_role` (a role in your \
                  squad), or `to_group` (a group in your squad)",
@@ -3455,25 +3503,68 @@ impl Admin {
         }
     }
 
-    /// Resolves every other member of the sender's squad that holds a role.
-    async fn role_destination(
+    /// Resolves the target squad of a broadcast and the grant a crossing needs.
+    ///
+    /// Returns the sender's squad, the target squad's identifier and name, and the live grant when
+    /// the target is another squad (or empty when it is the sender's own).
+    async fn broadcast_target(
         gate: &Gate,
-        role: &str,
-    ) -> std::result::Result<Destination<'static>, Outcome> {
-        let role = match aerie_store::bots::parse_role(role) {
-            Ok(role) => role,
-            Err(error) => return Err(Outcome::refused(error.message().to_owned())),
-        };
-        let squad = match aerie_store::membership::squad_of(&gate.pool, &gate.subject).await {
+        to_squad: Option<&str>,
+        purpose: &str,
+    ) -> std::result::Result<(String, String, String, String), Outcome> {
+        let sender = match aerie_store::membership::squad_of(&gate.pool, &gate.subject).await {
             Ok(Some(squad)) => squad,
             Ok(None) => {
-                return Err(Outcome::refused(
-                    "a role broadcast needs you to be in a squad; this bot is not, so there \
-                     is no role list to send to",
-                ));
+                return Err(Outcome::refused(format!(
+                    "{purpose} needs you to be in a squad; this bot is not, so there is no squad \
+                     to address"
+                )));
             }
             Err(error) => return Err(Outcome::refused(error.message().to_owned())),
         };
+        let sender_name = aerie_store::squads::find(&gate.pool, &sender)
+            .await
+            .ok()
+            .flatten()
+            .map(|squad| squad.name)
+            .unwrap_or_default();
+        let Some(named) = to_squad else {
+            return Ok((sender.clone(), sender, sender_name, String::new()));
+        };
+        let Some(target) = aerie_store::squads::find(&gate.pool, named)
+            .await
+            .map_err(|error| Outcome::refused(error.message().to_owned()))?
+        else {
+            return Err(Outcome::refused(format!(
+                "there is no squad named {named:?} to address"
+            )));
+        };
+        if target.id == sender {
+            return Ok((sender, target.id, target.name, String::new()));
+        }
+        match aerie_store::mailbox_grants::live(&gate.pool, &sender, &target.id).await {
+            Ok(Some(grant)) => Ok((sender, target.id, target.name, grant.id)),
+            Ok(None) => Err(Outcome::refused(format!(
+                "squad {:?} is another squad; a broadcast between squads needs a live grant \
+                 from your squad to theirs. A person makes one with `aerie-hub message grant`.",
+                target.name
+            ))),
+            Err(error) => Err(Outcome::refused(error.message().to_owned())),
+        }
+    }
+
+    /// Resolves every other member of a squad that holds a role.
+    async fn role_destination(
+        gate: &Gate,
+        role: &str,
+        to_squad: Option<&str>,
+    ) -> std::result::Result<Destination<'static>, Outcome> {
+        let role = match aerie_store::bots::resolve_role(&gate.pool, role).await {
+            Ok(role) => role,
+            Err(error) => return Err(Outcome::refused(error.message().to_owned())),
+        };
+        let (_sender, target_id, target_name, grant_id) =
+            Self::broadcast_target(gate, to_squad, "a role broadcast").await?;
         let bots = match aerie_store::bots::list(&gate.pool).await {
             Ok(bots) => bots,
             Err(error) => return Err(Outcome::refused(error.message().to_owned())),
@@ -3481,55 +3572,87 @@ impl Admin {
         let mut recipients: Vec<String> = bots
             .into_iter()
             .filter(|bot| {
-                bot.enabled && bot.squad == squad && bot.role == role && bot.name != gate.subject
+                bot.enabled
+                    && bot.squad == target_id
+                    && bot.role == role
+                    && bot.name != gate.subject
             })
             .map(|bot| bot.name)
             .collect();
         recipients.sort();
         if recipients.is_empty() {
+            let place = if to_squad.is_some() {
+                format!("squad {target_name:?}")
+            } else {
+                "your squad".to_owned()
+            };
             return Err(Outcome::refused(format!(
-                "no other member of your squad holds the role {role:?}, so the broadcast \
-                 would reach nobody"
+                "no other member of {place} holds the role {role:?}, so the broadcast would \
+                 reach nobody"
             )));
         }
-        Ok(Destination::Role { role, recipients })
+        let to_squad_label = if to_squad.is_some() {
+            target_name
+        } else {
+            String::new()
+        };
+        Ok(Destination::Role {
+            role,
+            recipients,
+            to_squad: to_squad_label,
+            grant_id,
+        })
     }
 
-    /// Resolves every other enabled member of a group in the sender's squad.
+    /// Resolves every other enabled member of a group in a squad.
     async fn group_destination<'a>(
         gate: &Gate,
         group: &'a str,
+        to_squad: Option<&str>,
     ) -> std::result::Result<Destination<'a>, Outcome> {
-        let squad = match aerie_store::membership::squad_of(&gate.pool, &gate.subject).await {
-            Ok(Some(squad)) => squad,
-            Ok(None) => {
-                return Err(Outcome::refused(
-                    "a group message needs you to be in a squad; this bot is not, so there is \
-                     no group to address",
-                ));
-            }
-            Err(error) => return Err(Outcome::refused(error.message().to_owned())),
+        let (sender, target_id, target_name, grant_id) =
+            Self::broadcast_target(gate, to_squad, "a group message").await?;
+        // The group must belong to the target squad, the sender must be in its own squad, and every
+        // member is resolved now so an empty group is refused before the gate and before a write.
+        let recipients = if target_id == sender {
+            aerie_store::mailbox_groups::members_for(&gate.pool, &target_id, group, &gate.subject)
+                .await
+        } else {
+            aerie_store::mailbox_groups::members_for_cross(
+                &gate.pool,
+                &sender,
+                &target_id,
+                group,
+                &gate.subject,
+            )
+            .await
         };
-        // The group must belong to this squad, the sender must be in it, and every member is
-        // resolved now so an empty group is refused before the gate and before any write.
-        let recipients = match aerie_store::mailbox_groups::members_for(
-            &gate.pool,
-            &squad,
-            group,
-            &gate.subject,
-        )
-        .await
-        {
+        let recipients = match recipients {
             Ok(recipients) => recipients,
             Err(error) => return Err(Outcome::refused(error.message().to_owned())),
         };
         if recipients.is_empty() {
+            let place = if to_squad.is_some() {
+                format!("squad {target_name:?}")
+            } else {
+                "your squad".to_owned()
+            };
             return Err(Outcome::refused(format!(
-                "group {group:?} has no other enabled member in your squad, so the broadcast \
-                 would reach nobody"
+                "group {group:?} has no other enabled member in {place}, so the broadcast would \
+                 reach nobody"
             )));
         }
-        Ok(Destination::Group { group, recipients })
+        let to_squad_label = if to_squad.is_some() {
+            target_name
+        } else {
+            String::new()
+        };
+        Ok(Destination::Group {
+            group,
+            recipients,
+            to_squad: to_squad_label,
+            grant_id,
+        })
     }
 
     /// Resolves the supervisor a relay goes through, and the target it proposes.
@@ -3685,8 +3808,24 @@ impl Admin {
             Destination::One(_) => aerie_store::mailbox::send(&gate.pool, new)
                 .await
                 .map(|row| vec![row]),
-            Destination::Role { recipients, .. } | Destination::Group { recipients, .. } => {
-                aerie_store::mailbox::broadcast(&gate.pool, new, recipients).await
+            Destination::Role {
+                recipients,
+                grant_id,
+                ..
+            }
+            | Destination::Group {
+                recipients,
+                grant_id,
+                ..
+            } => {
+                let recipients: Vec<aerie_store::mailbox::BroadcastRecipient> = recipients
+                    .iter()
+                    .map(|name| aerie_store::mailbox::BroadcastRecipient {
+                        name: name.clone(),
+                        grant_id: grant_id.clone(),
+                    })
+                    .collect();
+                aerie_store::mailbox::broadcast_with(&gate.pool, new, &recipients).await
             }
         };
         match result {

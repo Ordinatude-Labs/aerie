@@ -105,10 +105,18 @@ both:
 true, …}`. A named profile's toggles come from its template; a Custom request changes only the toggles
 it sends, so a client that knows five surfaces cannot turn the sixth off by omission.
 
+## Custom roles
+
+A person defines a custom role name with `POST /squad` `action: role-create` or the SQUAD panel's
+**Create role** control. Custom names live in `custom_roles` (migration `0173`), are stored
+lower-case, and must not be a built-in role or alias. `bots::resolve_role` accepts them wherever a
+role is set or required (a member's role, a board task's `required_role`, `send_message`'s
+`to_role`), and `GET /squad` lists the seven built-ins followed by the custom names. A custom role
+starts with no capabilities and remains a label: nothing in the gate, the risk classes, or the
+container reads a role.
+
 ## What is not built
 
-- Custom role names beyond the seven roles the store names (`planner`, `worker`, `reviewer`,
-  `coordinator`, `support`, `security`, `integrator`). A role is still a label and grants nothing.
 - Nothing else this page names is absent: all six toggles govern a surface, the squad cap and the two
   squad moves have window controls, and an administrator can hide a profile from the wizard through
   `profiles::hide` and `show`.

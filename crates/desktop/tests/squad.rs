@@ -129,6 +129,24 @@ async fn the_squad_route_reads_and_changes_the_members_the_window_draws() {
     let said = refused.expect_err("a squad has one supervisor").to_string();
     assert!(said.contains("Rover"), "{said}");
     assert!(said.contains("exactly one"), "{said}");
+    // A custom role is defined and then assigned like a built-in label.
+    let created = hub::create_squad_role(&running.address, &squad.id, "Auditor")
+        .await
+        .expect("the custom role is defined");
+    assert!(created.roles.iter().any(|role| role == "auditor"));
+    let custom = hub::save_squad(&running.address, &squad.id, "role", "Rover", "auditor")
+        .await
+        .expect("the custom role is assigned");
+    let rover = custom
+        .members
+        .iter()
+        .find(|member| member.name == "Rover")
+        .expect("Rover is a member");
+    assert_eq!(rover.role, "auditor");
+    assert!(
+        rover.supervisor,
+        "a role label does not change who supervises"
+    );
     store.close().await;
 }
 
