@@ -167,24 +167,8 @@ async fn change(pool: &AnyPool, data_dir: Option<&std::path::Path>, body: &[u8])
             }
         }
         "window" => {
-            let parsed = if change.window.trim().is_empty() {
-                None
-            } else {
-                match aerie_store::settings::DeferredWindow::parse(&change.window, &change.timezone)
-                {
-                    Ok(window) => Some(window),
-                    Err(error) => {
-                        return crate::collaboration::refusal(
-                            ApiErrorCode::InvalidRequest,
-                            error.message(),
-                        );
-                    }
-                }
-            };
-            if let Err(error) =
-                aerie_store::settings::set_deferred_window(pool, parsed.as_ref()).await
-            {
-                return crate::collaboration::store_refusal(&error);
+            if let Err(answer) = set_window(pool, &change.window, &change.timezone).await {
+                return answer;
             }
         }
         other => {
@@ -194,6 +178,37 @@ async fn change(pool: &AnyPool, data_dir: Option<&std::path::Path>, body: &[u8])
             );
         }
     }
+    let detail = change_detail(&change);
+    if let Err(error) =
+        aerie_store::append_audit(pool, None, None, "deferred.changed", &detail).await
+    {
+        tracing::warn!(%error, "a deferred change could not be audited");
+    }
+    list(pool).await
+}
+
+/// Saves or clears the configured paid-work window, refusing an invalid one in the hub's words.
+async fn set_window(pool: &AnyPool, window: &str, timezone: &str) -> Result<(), HttpAnswer> {
+    let parsed = if window.trim().is_empty() {
+        None
+    } else {
+        match aerie_store::settings::DeferredWindow::parse(window, timezone) {
+            Ok(window) => Some(window),
+            Err(error) => {
+                return Err(crate::collaboration::refusal(
+                    ApiErrorCode::InvalidRequest,
+                    error.message(),
+                ));
+            }
+        }
+    };
+    aerie_store::settings::set_deferred_window(pool, parsed.as_ref())
+        .await
+        .map_err(|error| crate::collaboration::store_refusal(&error))
+}
+
+/// The audit detail of one deferred change; the window action names its hours and zone.
+fn change_detail(change: &Change) -> serde_json::Value {
     let mut detail = serde_json::json!({
         "action": change.action.trim(),
         "task": change.id.trim(),
@@ -212,12 +227,7 @@ async fn change(pool: &AnyPool, data_dir: Option<&std::path::Path>, body: &[u8])
             serde_json::Value::String(change.timezone.trim().to_owned()),
         );
     }
-    if let Err(error) =
-        aerie_store::append_audit(pool, None, None, "deferred.changed", &detail).await
-    {
-        tracing::warn!(%error, "a deferred change could not be audited");
-    }
-    list(pool).await
+    detail
 }
 
 #[cfg(test)]

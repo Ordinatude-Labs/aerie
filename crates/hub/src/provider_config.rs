@@ -1025,6 +1025,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_latency_requirement_is_read_changed_cleared_and_refused() {
+        let (store, _dir) = store().await;
+        let initial = requirement(store.pool()).await.unwrap();
+        assert_eq!(
+            initial.body["requirement"]["max_latency"],
+            serde_json::Value::Null
+        );
+        let changed = update_requirement(store.pool(), br#"{"max_latency":"fast"}"#)
+            .await
+            .unwrap();
+        assert_eq!(changed.body["max_latency"], "fast");
+        assert_eq!(changed.body["requirement"]["max_latency"], "fast");
+        let listed = list(store.pool()).await.unwrap();
+        assert_eq!(listed.body["requirement"]["max_latency"], "fast");
+        let refused = update_requirement(store.pool(), br#"{"max_latency":"sloth"}"#)
+            .await
+            .expect_err("an unknown class was accepted");
+        assert!(
+            refused.message().contains("not a latency class"),
+            "{refused}"
+        );
+        assert!(
+            update_requirement(store.pool(), b"not json").await.is_err(),
+            "a malformed body was accepted"
+        );
+        let cleared = update_requirement(store.pool(), br#"{"max_latency":""}"#)
+            .await
+            .unwrap();
+        assert_eq!(cleared.body["max_latency"], serde_json::Value::Null);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn a_saved_provider_carries_its_reasoning_dialect_and_an_unknown_one_is_refused() {
         let (store, dir) = store().await;
         let body = serde_json::to_vec(&serde_json::json!({

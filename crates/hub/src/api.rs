@@ -11900,6 +11900,58 @@ mod tests {
         .await;
         assert_eq!(after["providers"].as_array().unwrap().len(), 1);
 
+        // The latency ceiling lives on the provider page's requirement route and is read back
+        // through both that route and the provider list.
+        let ceiling = serde_json::to_vec(&serde_json::json!({ "max_latency": "fast" })).unwrap();
+        let (status, changed) = send(
+            address,
+            &head(
+                "POST",
+                crate::provider_config::REQUIREMENT_PATH,
+                None,
+                ceiling.len(),
+            ),
+            &ceiling,
+        )
+        .await;
+        assert_eq!(status, 200, "{changed}");
+        assert_eq!(changed["max_latency"], "fast");
+        let (status, read) = send(
+            address,
+            &head("GET", crate::provider_config::REQUIREMENT_PATH, None, 0),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{read}");
+        assert_eq!(read["requirement"]["max_latency"], "fast");
+        let (_, listed) = send(
+            address,
+            &head("GET", crate::provider_config::PATH, None, 0),
+            &[],
+        )
+        .await;
+        assert_eq!(listed["requirement"]["max_latency"], "fast");
+        let bad = serde_json::to_vec(&serde_json::json!({ "max_latency": "sloth" })).unwrap();
+        let (status, refused) = send(
+            address,
+            &head(
+                "POST",
+                crate::provider_config::REQUIREMENT_PATH,
+                None,
+                bad.len(),
+            ),
+            &bad,
+        )
+        .await;
+        assert_eq!(status, 400, "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not a latency class"),
+            "{refused}"
+        );
+
         // The route is a write on this machine only: rename has the same rule. The peer is what
         // the listener would have seen, so the rule is checked here and not over the network.
         let request = format!(
