@@ -325,6 +325,58 @@ pub async fn members_for(
         .collect())
 }
 
+/// Returns the enabled members of another squad's group for a sender under a live grant.
+///
+/// The sender must be a member of `from_squad`, and a live directional grant must exist from
+/// `from_squad` to `to_squad`. The group is looked up in `to_squad`; members who left that squad or
+/// are disabled are skipped, and the sender is never returned.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the target squad has no such group, [`AerieError::Invalid`]
+/// when the sender is not in `from_squad` or no live grant permits the crossing, and
+/// [`AerieError::Storage`] when the rows cannot be read.
+pub async fn members_for_cross(
+    pool: &AnyPool,
+    from_squad: &str,
+    to_squad: &str,
+    group: &str,
+    sender: &str,
+) -> Result<Vec<String>> {
+    let from_squad = from_squad.trim();
+    let to_squad = to_squad.trim();
+    if !crate::membership::is_member(pool, from_squad, sender).await? {
+        return Err(AerieError::Invalid(format!(
+            "{sender:?} is not in the sending squad; a cross-squad group message must come from \
+             its own squad"
+        )));
+    }
+    if crate::mailbox_grants::live(pool, from_squad, to_squad)
+        .await?
+        .is_none()
+    {
+        return Err(AerieError::Invalid(format!(
+            "there is no live grant from the sender's squad to squad {to_squad:?}; a person makes \
+             one with `aerie-hub message grant`"
+        )));
+    }
+    let group = get(pool, to_squad, group).await?;
+    let rows = sqlx::query(
+        "SELECT b.name FROM mailbox_group_members m JOIN bots b ON b.id = m.bot_id \
+         WHERE m.group_id = $1 AND b.squad_id = $2 AND b.enabled = 1 AND b.name <> $3 \
+         ORDER BY b.name, b.id",
+    )
+    .bind(&group.id)
+    .bind(to_squad)
+    .bind(sender.trim())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.get::<String, _>("name"))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,5 +531,53 @@ mod tests {
         // Deleting it again is a not-found answer, not a silent success.
         assert!(delete(store.pool(), &alpha, &group.id).await.is_err());
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_granted_group_crossing_reaches_only_the_target_squads_members() {
+        let store = store().await;
+        let bootstrap = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let owner = bootstrap.user_id.to_string();
+        let alpha = squad(&store, "alpha").await;
+        let beta = squad(&store, "beta").await;
+        let group = create(store.pool(), &beta, "reviewers").await.unwrap();
+        bot(&store, "Sender", &alpha).await;
+        bot(&store, "Beta One", &beta).await;
+        bot(&store, "Beta Two", &beta).await;
+        add_member(store.pool(), &beta, &group.id, "Beta One")
+            .await
+            .unwrap();
+        add_member(store.pool(), &beta, &group.id, "Beta Two")
+            .await
+            .unwrap();
+        crate::bots::set_enabled(store.pool(), "Beta Two", false)
+            .await
+            .unwrap();
+        // Without a grant the foreign group is refused.
+        let refused = members_for_cross(store.pool(), &alpha, &beta, "reviewers", "Sender")
+            .await
+            .unwrap_err();
+        assert!(refused.message().contains("grant"), "{}", refused.message());
+        // A grant from alpha to beta permits the crossing; the reverse does not.
+        crate::mailbox_grants::create(store.pool(), &alpha, &beta, &owner)
+            .await
+            .unwrap();
+        let reached = members_for_cross(store.pool(), &alpha, &beta, "reviewers", "Sender")
+            .await
+            .unwrap();
+        assert_eq!(reached, vec!["Beta One".to_owned()]);
+        assert!(
+            members_for_cross(store.pool(), &beta, &alpha, "reviewers", "Sender")
+                .await
+                .is_err()
+        );
+        // A sender outside the sending squad is refused even with a grant.
+        assert!(
+            members_for_cross(store.pool(), &alpha, &beta, "reviewers", "Beta One")
+                .await
+                .is_err()
+        );
     }
 }

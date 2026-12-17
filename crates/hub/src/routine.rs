@@ -733,9 +733,7 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
             // line does, so two surfaces cannot disagree about when it starts.
             "add" => {
                 let owner = aerie_store::bootstrap::current_owner(pool).await?;
-                let spec = aerie_store::schedules::Spec::Every {
-                    interval_secs: request.interval_secs,
-                };
+                let spec = routine_spec(&request)?;
                 let window = aerie_store::schedules::Window {
                     start_minute: None,
                     end_minute: None,
@@ -745,7 +743,7 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
                 let next_run_at =
                     crate::scheduler::next_due(&spec, &window, now_unix()).map_err(|error| {
                         AerieError::Invalid(format!(
-                            "the routine needs a positive interval in seconds: {}",
+                            "the routine needs a positive interval in seconds or a valid cron                              expression: {}",
                             error.message()
                         ))
                     })?;
@@ -785,9 +783,59 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
                 )
                 .await?;
             }
+            // Editing replaces the fields and timing a form sends, keeping the routine's name,
+            // owner, state, failure count, and any window the command line gave the schedule.
+            "edit" => {
+                let routine = aerie_store::routines::get(pool, name).await?;
+                let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
+                let spec = routine_spec(&request)?;
+                let next_run_at = crate::scheduler::next_due(&spec, &schedule.window, now_unix())
+                    .map_err(|error| {
+                        AerieError::Invalid(format!(
+                            "the routine needs a positive interval in seconds or a valid cron                              expression: {}",
+                            error.message()
+                        ))
+                    })?;
+                let missed_run = if request.missed_run.trim().is_empty() {
+                    schedule.missed_run.as_str()
+                } else {
+                    request.missed_run.trim()
+                };
+                let updated = aerie_store::routines::update(
+                    pool,
+                    name,
+                    &aerie_store::routines::UpdateRoutine {
+                        bot: request.bot.trim(),
+                        prompt: request.prompt.trim(),
+                        scope: request.scope.trim(),
+                        write_scope: request.write_scope.trim(),
+                        reasoning_effort: request.reasoning_effort.trim(),
+                        deliver: request.deliver.trim(),
+                        budget_micros: request.budget_micros,
+                        spec: spec.clone(),
+                        window: schedule.window.clone(),
+                        missed_run,
+                        next_run_at,
+                    },
+                )
+                .await?;
+                aerie_store::append_audit(
+                    pool,
+                    Some(&routine.owner),
+                    None,
+                    "routine.updated",
+                    &serde_json::json!({
+                        "routine": updated.name,
+                        "routine_id": updated.id,
+                        "bot": updated.bot,
+                        "spec": spec_text(&spec),
+                    }),
+                )
+                .await?;
+            }
             other => {
                 return Err(AerieError::Invalid(format!(
-                    "{other} is not a routine action; use pause, resume, run-now, or add"
+                    "{other} is not a routine action; use pause, resume, run-now, add, or edit"
                 )));
             }
         }
@@ -797,6 +845,14 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
         for routine in aerie_store::routines::list(pool).await? {
             let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
             let last = aerie_store::routines::runs(pool, &routine.id, 1).await?;
+            let (spec_kind, interval_secs, cron_text, cron_timezone) = match &schedule.spec {
+                aerie_store::schedules::Spec::Every { interval_secs } => {
+                    ("every", *interval_secs, String::new(), String::new())
+                }
+                aerie_store::schedules::Spec::Cron { text, timezone } => {
+                    ("cron", 0, text.clone(), timezone.clone())
+                }
+            };
             rows.push(serde_json::json!({
                 "id": routine.id,
                 "name": routine.name,
@@ -811,14 +867,11 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
                 "failures": routine.failures,
                 "state": schedule.state,
                 "next_run_at": schedule.next_run_at,
-                "spec": match &schedule.spec {
-                    aerie_store::schedules::Spec::Every { interval_secs } => {
-                        format!("every {interval_secs}s")
-                    }
-                    aerie_store::schedules::Spec::Cron { text, timezone } => {
-                        format!("cron {text} ({timezone})")
-                    }
-                },
+                "spec": spec_text(&schedule.spec),
+                "spec_kind": spec_kind,
+                "interval_secs": interval_secs,
+                "cron": cron_text,
+                "timezone": cron_timezone,
                 "missed_run": schedule.missed_run,
                 "last_run": last.first().map(|run| serde_json::json!({
                     "id": run.id,
@@ -875,12 +928,62 @@ struct Request {
     /// The most one run of an `add` may spend, in micro-units.
     #[serde(default)]
     budget_micros: i64,
-    /// How often an `add` fires, in seconds.
+    /// How often an `add` or `edit` fires, in seconds.
     #[serde(default)]
     interval_secs: i64,
-    /// What an `add` does with a window the hub missed: `skip` (default), `run_once`, or `catch_up`.
+    /// A cron expression for an `add` or `edit` instead of an interval.
+    #[serde(default)]
+    cron: String,
+    /// The IANA time zone for a cron `add` or `edit`; empty means UTC.
+    #[serde(default)]
+    timezone: String,
+    /// What an `add` or `edit` does with a window the hub missed: `skip`, `run_once`, or `catch_up`.
     #[serde(default)]
     missed_run: String,
+}
+
+/// Builds the timing an `add` or `edit` sends: a cron expression with its zone, or an interval.
+fn routine_spec(request: &Request) -> Result<aerie_store::schedules::Spec> {
+    let cron = request.cron.trim();
+    if !cron.is_empty() {
+        if request.interval_secs > 0 {
+            return Err(AerieError::Invalid(
+                "a routine fires on an interval or a cron expression, not both".to_owned(),
+            ));
+        }
+        let timezone = if request.timezone.trim().is_empty() {
+            "UTC"
+        } else {
+            request.timezone.trim()
+        };
+        let zone = crate::cron::time_zone(timezone)?;
+        let expression = crate::cron::parse(cron)?;
+        expression.next_after(now_unix(), zone)?;
+        return Ok(aerie_store::schedules::Spec::Cron {
+            text: cron.to_owned(),
+            timezone: timezone.to_owned(),
+        });
+    }
+    if request.interval_secs <= 0 {
+        return Err(AerieError::Invalid(
+            "the routine needs a positive interval in seconds or a cron expression".to_owned(),
+        ));
+    }
+    Ok(aerie_store::schedules::Spec::Every {
+        interval_secs: request.interval_secs,
+    })
+}
+
+/// Describes when a schedule fires, for a read row or an audit entry.
+fn spec_text(spec: &aerie_store::schedules::Spec) -> String {
+    match spec {
+        aerie_store::schedules::Spec::Every { interval_secs } => {
+            format!("every {interval_secs}s")
+        }
+        aerie_store::schedules::Spec::Cron { text, timezone } => {
+            format!("cron {text} ({timezone})")
+        }
+    }
 }
 
 /// Alerts the person that a routine paused itself, through the existing notification path.
@@ -1920,6 +2023,105 @@ mod tests {
         assert!(cut.starts_with("éé"), "{cut}");
         assert!(cut.contains("truncated"), "{cut}");
     }
+    #[tokio::test]
+    async fn the_window_adds_a_cron_routine_and_edits_fields_and_timing() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "planner", "", "")
+            .await
+            .unwrap();
+        let made = answer(
+            store.pool(),
+            Some(
+                br#"{"action":"add","name":"morning","bot":"planner","prompt":"Summarise","scope":"the release branch","budget_micros":1000,"cron":"0 9 * * *","timezone":"Europe/London","missed_run":"catch_up"}"#,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(made.status, 200, "{:?}", made.body);
+        let stored = aerie_store::routines::get(store.pool(), "morning")
+            .await
+            .unwrap();
+        let schedule = aerie_store::schedules::get(store.pool(), &stored.schedule_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            schedule.spec,
+            aerie_store::schedules::Spec::Cron {
+                text: "0 9 * * *".to_owned(),
+                timezone: "Europe/London".to_owned()
+            }
+        );
+        assert_eq!(schedule.missed_run, "catch_up");
+
+        let both = answer(
+            store.pool(),
+            Some(
+                br#"{"action":"add","name":"both","bot":"planner","prompt":"x","budget_micros":1000,"interval_secs":60,"cron":"0 9 * * *"}"#,
+            ),
+        )
+        .await;
+        assert!(both.is_err(), "an interval and cron together were accepted");
+        let bad_zone = answer(
+            store.pool(),
+            Some(
+                br#"{"action":"add","name":"zone","bot":"planner","prompt":"x","budget_micros":1000,"cron":"0 9 * * *","timezone":"Mars/Olympus"}"#,
+            ),
+        )
+        .await;
+        assert!(bad_zone.is_err());
+
+        let edited = answer(
+            store.pool(),
+            Some(
+                br#"{"action":"edit","name":"morning","bot":"planner","prompt":"Summarise the main branch","scope":"main","write_scope":"workspace_write","reasoning_effort":"high","budget_micros":2000,"interval_secs":1800,"missed_run":"skip"}"#,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(edited.status, 200, "{:?}", edited.body);
+        let stored = aerie_store::routines::get(store.pool(), "morning")
+            .await
+            .unwrap();
+        assert_eq!(stored.prompt, "Summarise the main branch");
+        assert_eq!(stored.write_scope, "workspace_write");
+        assert_eq!(stored.reasoning_effort, "high");
+        assert_eq!(stored.budget_micros, 2000);
+        let schedule = aerie_store::schedules::get(store.pool(), &stored.schedule_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            schedule.spec,
+            aerie_store::schedules::Spec::Every {
+                interval_secs: 1800
+            }
+        );
+        assert_eq!(schedule.missed_run, "skip");
+
+        // Turning Routines on shows structured timing fields for the edit form.
+        let mut profile = aerie_store::profiles::current(store.pool()).await.unwrap();
+        profile.routines = true;
+        aerie_store::profiles::set_toggles(store.pool(), &profile)
+            .await
+            .unwrap();
+        let read = answer(store.pool(), None).await.unwrap();
+        let row = &read.body["routines"][0];
+        assert_eq!(row["spec_kind"], "every");
+        assert_eq!(row["interval_secs"], 1800);
+        assert_eq!(row["cron"], "");
+        assert_eq!(row["timezone"], "");
+        assert_eq!(row["prompt"], "Summarise the main branch");
+        let unknown = answer(
+            store.pool(),
+            Some(br#"{"action":"edit","name":"missing","bot":"planner","prompt":"x","budget_micros":1000,"interval_secs":60}"#),
+        )
+        .await;
+        assert!(unknown.is_err());
+        store.close().await;
+    }
+
     #[tokio::test]
     async fn the_window_adds_a_routine_and_a_bad_interval_is_refused() {
         let store = Store::open_memory().await.unwrap();

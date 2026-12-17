@@ -138,6 +138,37 @@ pub async fn every(pool: &AnyPool) -> Result<Vec<Squad>> {
         .collect())
 }
 
+/// Resolves one squad by identifier or name, or `None` when none matches.
+///
+/// Names are unique per owner, so a name used by more than one owner is refused as ambiguous rather
+/// than picked arbitrarily.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when a name matches more than one squad, and
+/// [`AerieError::Storage`] when the rows cannot be read.
+pub async fn find(pool: &AnyPool, key: &str) -> Result<Option<Squad>> {
+    let key = key.trim();
+    let rows = sqlx::query(
+        "SELECT id, owner_user_id, name, created_at FROM squads \
+         WHERE id = $1 OR name = $1 ORDER BY created_at, id LIMIT 2",
+    )
+    .bind(key)
+    .fetch_all(pool)
+    .await?;
+    if rows.len() > 1 {
+        return Err(AerieError::Invalid(format!(
+            "more than one squad is named {key:?}; use its identifier"
+        )));
+    }
+    Ok(rows.first().map(|row| Squad {
+        id: row.get::<String, _>("id"),
+        owner: row.get::<String, _>("owner_user_id"),
+        name: row.get::<String, _>("name"),
+        created_at: row.get::<i64, _>("created_at"),
+    }))
+}
+
 /// Returns the installation's first squad, or `None` before a squad exists.
 ///
 /// "First" is creation order, and it is the squad the board route and the window draw when no squad

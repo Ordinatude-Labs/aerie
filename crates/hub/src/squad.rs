@@ -8,8 +8,9 @@
 //!   one carries and which one is the supervisor, and the roles §7.15 names. `?squad=<id>` names the
 //!   squad; absent, the installation's first squad is used — the same one the board route draws.
 //! - `POST /squad` reports one membership action: `join` (put a bot in the squad, moving it when it
-//!   was in another), `role` (change a member's role), `supervisor` (make a member the squad's one
-//!   supervisor), or `remove` (take a bot out, and say what happened to the squad).
+//!   was in another), `role` (change a member's role), `role-create` (define a custom role name),
+//!   `supervisor` (make a member the squad's one supervisor), or `remove` (take a bot out, and say
+//!   what happened to the squad).
 //!
 //! **The profile's `squads` toggle bounds the surface.** With it off a read answers the toggle, no
 //! squads, and a sentence saying the profile hides squads; a write is refused in the same words.
@@ -53,7 +54,7 @@ pub async fn answer(pool: &AnyPool, target: &str, body: Option<&[u8]>) -> Result
                 "squads": Vec::<serde_json::Value>::new(),
                 "squad": serde_json::Value::Null,
                 "members": Vec::<serde_json::Value>::new(),
-                "roles": aerie_store::bots::ROLES,
+                "roles": aerie_store::bots::all_roles(pool).await?,
                 "message": HIDDEN,
             }),
         });
@@ -93,6 +94,31 @@ pub async fn answer(pool: &AnyPool, target: &str, body: Option<&[u8]>) -> Result
         // the board it already has, and no second writer is introduced.
         aerie_store::board::create_board(pool, &created, "Board").await?;
         return read(pool, Some(&created), &format!("{name:?} is a squad."), on).await;
+    }
+    // A role is installation-wide and needs no squad to exist first.
+    if action == "role-create" {
+        let name = request
+            .name
+            .as_deref()
+            .or(request.role.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| AerieError::Invalid("role-create needs `name`".to_owned()))?;
+        let role = aerie_store::bots::add_custom_role(pool, name).await?;
+        let selected = match request.squad.as_deref().map(str::trim) {
+            Some(named) if !named.is_empty() => Some(exists(pool, named).await?),
+            _ => match named.as_deref() {
+                Some(named) if !named.is_empty() => Some(exists(pool, named).await?),
+                _ => aerie_store::squads::first(pool).await?,
+            },
+        };
+        return read(
+            pool,
+            selected.as_deref(),
+            &format!("{role:?} is a role."),
+            on,
+        )
+        .await;
     }
     let squad = match request.squad.as_deref().map(str::trim) {
         Some(named) if !named.is_empty() => exists(pool, named).await?,
@@ -140,8 +166,8 @@ pub async fn answer(pool: &AnyPool, target: &str, body: Option<&[u8]>) -> Result
         }
         other => {
             return Err(AerieError::Invalid(format!(
-                "{other:?} is not a squad action; the actions are create, join, role, supervisor, \
-                 and remove"
+                "{other:?} is not a squad action; the actions are create, join, role, role-create, \
+                 supervisor, and remove"
             )));
         }
     };
@@ -173,7 +199,7 @@ async fn read(pool: &AnyPool, squad: Option<&str>, said: &str, on: bool) -> Resu
                 "squads": Vec::<serde_json::Value>::new(),
                 "squad": serde_json::Value::Null,
                 "members": Vec::<serde_json::Value>::new(),
-                "roles": aerie_store::bots::ROLES,
+                "roles": aerie_store::bots::all_roles(pool).await?,
                 "message": if said.is_empty() {
                     "There is no squad yet; a profile with squads on makes one.".to_owned()
                 } else {
@@ -202,7 +228,7 @@ async fn read(pool: &AnyPool, squad: Option<&str>, said: &str, on: bool) -> Resu
                     "supervisor": member.supervisor,
                 }))
                 .collect::<Vec<_>>(),
-            "roles": aerie_store::bots::ROLES,
+            "roles": aerie_store::bots::all_roles(pool).await?,
             "message": if said.is_empty() {
                 if members.is_empty() {
                     "This squad has no bots; add one.".to_owned()
@@ -504,5 +530,55 @@ mod tests {
             .await
             .unwrap_err();
         assert!(squad_refused.message().contains("no squad with identifier"));
+    }
+
+    #[tokio::test]
+    async fn a_custom_role_is_created_and_assigned_from_the_window() {
+        let (store, squad) = setup().await;
+        let target = format!("?squad={squad}");
+        // A custom role does not exist until it is defined.
+        let before = answer(
+            store.pool(),
+            &target,
+            Some(br#"{"action":"role","bot":"Implementer","role":"auditor"}"#),
+        )
+        .await;
+        assert!(before.is_err());
+        let created = json(
+            store.pool(),
+            &target,
+            Some(br#"{"action":"role-create","name":"Auditor"}"#),
+        )
+        .await;
+        let roles = created["roles"].as_array().unwrap();
+        assert!(roles.iter().any(|role| role == "auditor"), "{created}");
+        assert!(
+            created["message"]
+                .as_str()
+                .unwrap()
+                .contains("\"auditor\" is a role"),
+            "{created}"
+        );
+        let assigned = json(
+            store.pool(),
+            &target,
+            Some(br#"{"action":"role","bot":"Implementer","role":"auditor"}"#),
+        )
+        .await;
+        let member = assigned["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["name"] == "Implementer")
+            .unwrap();
+        assert_eq!(member["role"], "auditor");
+        let reserved = answer(
+            store.pool(),
+            &target,
+            Some(br#"{"action":"role-create","name":"reviewer"}"#),
+        )
+        .await;
+        assert!(reserved.is_err());
+        store.close().await;
     }
 }

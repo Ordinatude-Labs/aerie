@@ -36,9 +36,11 @@ simultaneous write, and the hash stops a stale one.
 ## Merge, retention, and disk edits
 
 - **Per-line merge is built** (`workspace_write` with `merge: true` and `expect`). A stale write
-  whose changes do not touch the same lines is merged with the current text; a line both sides
-  changed is refused with its number and nothing is written. The merge is line-based: it does not
-  merge two edits inside one line (ADR 0055).
+  whose changes do not touch the same lines is merged with the current text. When both sides replace
+  the same base line range by the same number of lines, each line is merged by character; disjoint
+  edits inside one line both land, while overlapping character edits and different insertions at the
+  same position are refused with the base line number and nothing is written. Line splits, joins,
+  and multi-line overlaps are refused at line level (ADR 0055, amended by ADR 0068).
 - **The newest 100 versions are kept.** `squad_workspace::retain` deletes versions beyond
   `KEEP_VERSIONS` per file, never the newest, and the serving hub runs it on its minute. The history
   is a record of recent writes, not an unbounded archive.
@@ -48,4 +50,6 @@ simultaneous write, and the hash stops a stale one.
   workspace route runs it before a read, and the workspace tools run it before a read or write. A
   file with a live lock is skipped, a deletion is not a version, and the next tool write therefore
   bases itself on the hand-edited text instead of overwriting it.
-- **Merging two edits inside one line is not built**, by the decision recorded in ADR 0055.
+- **Overlapping character edits inside one line are refused**, by ADR 0068. Disjoint edits inside one
+  line merge; a change to the same character on both sides, or two different insertions at one
+  position, is a conflict.
