@@ -19,9 +19,10 @@ fn the_provider_page_names_the_presets_and_remembers_a_role() {
 
     block_on(bootstrap(data_dir));
 
-    let (presets, roles) =
+    let (presets, roles, max_latency) =
         block_on(aerie_desktop::hub::provider_meta(&address)).expect("the provider page answered");
     assert_eq!(presets.len(), 7, "{presets:?}");
+    assert_eq!(max_latency, None, "no latency ceiling yet");
     assert!(presets.iter().any(|preset| preset.name == "NeuralWatt"));
     assert!(
         presets
@@ -36,7 +37,7 @@ fn the_provider_page_names_the_presets_and_remembers_a_role() {
         &address, "planner", "local", "small",
     ))
     .expect("the role was saved");
-    let (_, roles) = block_on(aerie_desktop::hub::provider_meta(&address)).unwrap();
+    let (_, roles, _) = block_on(aerie_desktop::hub::provider_meta(&address)).unwrap();
     let planner = roles.iter().find(|role| role.role == "planner").unwrap();
     assert_eq!(planner.provider.as_deref(), Some("local"));
     assert_eq!(planner.model.as_deref(), Some("small"));
@@ -52,7 +53,7 @@ fn the_provider_page_names_the_presets_and_remembers_a_role() {
 
     // Empty provider and model clear the role, which is the router deciding again.
     block_on(aerie_desktop::hub::set_role(&address, "planner", "", "")).expect("the role cleared");
-    let (_, roles) = block_on(aerie_desktop::hub::provider_meta(&address)).unwrap();
+    let (_, roles, _) = block_on(aerie_desktop::hub::provider_meta(&address)).unwrap();
     let planner = roles.iter().find(|role| role.role == "planner").unwrap();
     assert!(planner.provider.is_none(), "{planner:?}");
     let _ = running;

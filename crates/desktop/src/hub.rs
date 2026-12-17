@@ -940,6 +940,8 @@ pub struct ModelFit {
     pub suggestion: Option<Suggestion>,
     /// Models that were listed and refused, each as `provider/model: why`.
     pub refused: Vec<String>,
+    /// The installation's latency ceiling, or `None` when every class is admitted.
+    pub max_latency: Option<String>,
 }
 
 /// Reads what the model picker shows: prices, the chosen model, and a right-sizing suggestion.
@@ -1800,7 +1802,9 @@ pub struct RoleInfo {
 /// # Errors
 ///
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
-pub async fn provider_meta(address: &str) -> Result<(Vec<ProviderPreset>, Vec<RoleInfo>)> {
+pub async fn provider_meta(
+    address: &str,
+) -> Result<(Vec<ProviderPreset>, Vec<RoleInfo>, Option<String>)> {
     let target = aerie_hub::http::Target::parse(address)?;
     let request = aerie_hub::http::get_request(&target, aerie_hub::provider_config::PATH, &[])?;
     let answer =
@@ -1812,7 +1816,35 @@ pub async fn provider_meta(address: &str) -> Result<(Vec<ProviderPreset>, Vec<Ro
         .map_err(|e| aerie_core::AerieError::Storage(format!("the provider answer: {e}")))?;
     let presets = serde_json::from_value(parsed["presets"].clone()).unwrap_or_default();
     let roles = serde_json::from_value(parsed["roles"].clone()).unwrap_or_default();
-    Ok((presets, roles))
+    let max_latency = parsed["requirement"]["max_latency"]
+        .as_str()
+        .map(str::to_owned);
+    Ok((presets, roles, max_latency))
+}
+
+/// Changes the installation's latency ceiling; empty means any latency is allowed.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn set_latency(address: &str, max_latency: &str) -> Result<()> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = serde_json::json!({ "max_latency": max_latency });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the latency limit: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::provider_config::REQUIREMENT_PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    Ok(())
 }
 
 /// Sets or clears one model role. Empty provider and model clear it.
@@ -6245,11 +6277,24 @@ pub struct DeferredInfo {
     pub cost_micros: i64,
 }
 
+/// The hours in which paid deferred work may run.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DeferredWindowInfo {
+    /// Minutes from midnight the window opens.
+    pub start: i64,
+    /// Minutes from midnight it closes.
+    pub end: i64,
+    /// The IANA zone the minutes are in.
+    pub timezone: String,
+}
+
 /// The deferred queue.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DeferredBoard {
     /// Every task, newest first.
     pub tasks: Vec<DeferredInfo>,
+    /// The configured paid-work window, or `None` when every hour is closed.
+    pub window: Option<DeferredWindowInfo>,
 }
 
 /// Reads the deferred queue.
@@ -6284,6 +6329,21 @@ pub async fn deferred_action(address: &str, action: &str, id: &str) -> Result<De
     Ok(deferred_board_in(&parsed))
 }
 
+/// Sets or clears the hours paid deferred work may run.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn deferred_window(address: &str, window: &str, timezone: &str) -> Result<DeferredBoard> {
+    let body = serde_json::json!({
+        "action": "window",
+        "window": window,
+        "timezone": timezone,
+    });
+    let parsed = post_json(address, aerie_hub::deferred_panel::PATH, &body).await?;
+    Ok(deferred_board_in(&parsed))
+}
+
 /// The tasks one deferred answer holds.
 fn deferred_board_in(body: &serde_json::Value) -> DeferredBoard {
     let tasks = body["tasks"]
@@ -6307,7 +6367,14 @@ fn deferred_board_in(body: &serde_json::Value) -> DeferredBoard {
                 .collect()
         })
         .unwrap_or_default();
-    DeferredBoard { tasks }
+    let window = body["window"].as_object().and_then(|row| {
+        Some(DeferredWindowInfo {
+            start: row.get("start")?.as_i64()?,
+            end: row.get("end")?.as_i64()?,
+            timezone: row.get("timezone")?.as_str()?.to_owned(),
+        })
+    });
+    DeferredBoard { tasks, window }
 }
 
 /// One memory entry as the window draws it.
@@ -7342,14 +7409,21 @@ mod provider_grant_tests {
                 "model": "small",
                 "tokens": 12,
                 "cost_micros": 0
-            }]
+            }],
+            "window": {"start": 1320, "end": 420, "timezone": "Europe/London"}
         });
         let board = deferred_board_in(&body);
         assert_eq!(board.tasks.len(), 1);
         assert_eq!(board.tasks[0].state, "done");
         assert_eq!(board.tasks[0].output, "three fixes");
         assert_eq!(board.tasks[0].cost_ceiling_micros, 1000);
-        assert!(deferred_board_in(&serde_json::json!({})).tasks.is_empty());
+        let window = board.window.expect("the paid-work window");
+        assert_eq!(window.start, 1320);
+        assert_eq!(window.end, 420);
+        assert_eq!(window.timezone, "Europe/London");
+        let empty = deferred_board_in(&serde_json::json!({}));
+        assert!(empty.tasks.is_empty());
+        assert!(empty.window.is_none());
     }
 
     #[test]

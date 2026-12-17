@@ -1936,6 +1936,10 @@ export component AppWindow inherits Window {
     in-out property <string> chat-file-message: "";
     in-out property <[string]> chat-models: ["Auto"];
     in-out property <int> chat-model: 0;
+    // The installation's latency ceiling, set beside the model picker. The hub applies it to every
+    // routed call; index 0 is no limit, then fast, standard, and slow.
+    in-out property <[string]> chat-latencies: ["Any speed", "Fast only", "Fast or standard", "Up to slow"];
+    in-out property <int> chat-latency: 0;
     // Why the router picked the model it did, and what it would cost. Empty until the hub answers.
     in-out property <string> chat-model-reason: "";
     // A cheaper model that could do the same work, or empty. "Not now" and "Never" are different
@@ -1952,6 +1956,7 @@ export component AppWindow inherits Window {
     callback chat-attach();
     callback chat-detach(index: int);
     callback chat-model-chosen(index: int);
+    callback chat-latency-chosen(index: int);
     callback chat-suggestion-use();
     callback chat-suggestion-dismiss();
     callback chat-suggestion-never();
@@ -2295,7 +2300,10 @@ export component AppWindow inherits Window {
     // answer is wanted now; the task's own cost ceiling still applies.
     in-out property <[DeferredRow]> deferred-rows: [];
     in-out property <string> deferred-message: "";
+    in-out property <string> deferred-window: "";
+    in-out property <string> deferred-window-timezone: "UTC";
     callback deferred-act(id: string, action: string);
+    callback deferred-window-save(window: string, timezone: string);
 
     // Memory: what this installation remembers. A person pins a claim to show it first, corrects a
     // sentence, or forgets one; the scope is sent back with the id, because it is part of the name.
@@ -3366,6 +3374,41 @@ export component AppWindow inherits Window {
                                 SettingsCard {
                                     title: "Deferred queue";
                                     detail: "Light, non-urgent work waits here for a free or discounted route. Promote asks for the answer now: the queue's cheap-route rule is skipped for that task, and its own cost ceiling still refuses an expensive route.";
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "Paid work window";
+                                            color: #eef3fb;
+                                            font-size: 13px;
+                                        }
+                                        Text {
+                                            text: "Paid deferred work may also run during these local hours, even while a provider call is in flight. The window wraps midnight; leave it empty to close it. Free, local, discounted, due, and promoted work is unaffected.";
+                                            color: #7d8a9c;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            LineEdit {
+                                                text <=> root.deferred-window;
+                                                horizontal-stretch: 1;
+                                                placeholder-text: "22:00-07:00";
+                                            }
+                                            LineEdit {
+                                                text <=> root.deferred-window-timezone;
+                                                width: 150px;
+                                                placeholder-text: "Europe/London";
+                                            }
+                                            Button {
+                                                text: "Save window";
+                                                clicked => { root.deferred-window-save(root.deferred-window, root.deferred-window-timezone); }
+                                            }
+                                            Button {
+                                                text: "Clear";
+                                                clicked => { root.deferred-window-save("", ""); }
+                                            }
+                                        }
+                                    }
                                     for task in root.deferred-rows : Rectangle {
                                         border-radius: 8px;
                                         background: #111722;
@@ -5926,6 +5969,15 @@ export component AppWindow inherits Window {
                                 height: root.touch-target;
                                 enabled: root.chat-models.length > 1;
                                 selected(value) => { root.chat-model-chosen(root.chat-model); }
+                            }
+
+                            ComboBox {
+                                model: root.chat-latencies;
+                                current-index <=> root.chat-latency;
+                                width: 150px;
+                                height: root.touch-target;
+                                selected(value) => { root.chat-latency-chosen(root.chat-latency); }
+                                accessible-label: "Latency limit";
                             }
 
                             // The permissions control: a link that says what it is doing, in the

@@ -2885,9 +2885,70 @@ fn paint_fit(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .suggestion
         .as_ref()
         .map_or_else(String::new, suggestion_line);
+    let max_latency = fit.max_latency.clone();
     drop(state);
     window.set_chat_model_reason(reason.into());
     window.set_chat_suggestion(suggestion.into());
+    paint_latency(window, max_latency.as_deref());
+}
+
+/// The picker index for a stored latency ceiling, so the composer shows what the hub stores.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_latency(window: &AppWindow, max_latency: Option<&str>) {
+    let index = match max_latency {
+        Some("fast") => 1,
+        Some("standard") => 2,
+        Some("slow") => 3,
+        _ => 0,
+    };
+    window.set_chat_latency(index);
+}
+
+/// Saves the latency ceiling picked beside the model and refreshes the router's answer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_workspace_chat_latency_chosen(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_chat_latency_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |index| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let (value, label) = match index {
+                1 => ("fast", "Fast only"),
+                2 => ("standard", "Fast or standard"),
+                3 => ("slow", "Up to slow"),
+                _ => ("", "Any speed"),
+            };
+            let slot = Arc::clone(&slot);
+            let workspace = Arc::clone(&workspace);
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::set_latency(&address, value));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            refresh_fit(&window, &slot, &workspace);
+                            window.set_chat_message(format!("Latency limit: {label}").into());
+                        }
+                        Err(error) => {
+                            window.set_chat_message(error.message().into());
+                            refresh_fit(&window, &slot, &workspace);
+                        }
+                    }
+                });
+            });
+        }
+    });
 }
 
 /// Asks the hub again for the selected model's facts, after a picker change.
@@ -3002,6 +3063,7 @@ fn wire_workspace(
     wire_workspace_chat_attach_path(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_chat_detach(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_chat_model_chosen(window, data_dir, slot, workspace, providers, &teams_cache);
+    wire_workspace_chat_latency_chosen(window, slot, workspace);
     wire_workspace_chat_suggestion_use(window, data_dir, slot, workspace, providers, &teams_cache);
     wire_workspace_chat_suggestion_dismiss(
         window,
@@ -3528,13 +3590,35 @@ fn paint_deferred(window: &AppWindow, board: &hub::DeferredBoard) {
         })
         .collect();
     window.set_deferred_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    if let Some(open) = &board.window {
+        window.set_deferred_window(
+            format!(
+                "{:02}:{:02}-{:02}:{:02}",
+                open.start / 60,
+                open.start % 60,
+                open.end / 60,
+                open.end % 60
+            )
+            .into(),
+        );
+        window.set_deferred_window_timezone(open.timezone.clone().into());
+    } else {
+        window.set_deferred_window(slint::SharedString::default());
+        window.set_deferred_window_timezone("UTC".into());
+    }
     window.set_deferred_message(slint::SharedString::default());
 }
 
-/// Wires the deferred queue's one action. A promotion may call a model, so it runs off the
-/// interface thread.
+/// Wires the deferred queue's actions and the paid-work window form.
 #[allow(unused_variables)]
 fn wire_workspace_deferred(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    wire_deferred_action(window, slot);
+    wire_deferred_window_save(window, slot);
+}
+
+/// Wires one queue action. A promotion may call a model, so it runs off the interface thread.
+#[allow(unused_variables)]
+fn wire_deferred_action(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_deferred_act({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3550,9 +3634,9 @@ fn wire_workspace_deferred(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
             let action = action.to_string();
             window.set_deferred_message(
                 if action == "promote" {
-                    "Promoting and running…"
+                    "Promoting and running\u{2026}"
                 } else {
-                    "Changing…"
+                    "Changing\u{2026}"
                 }
                 .into(),
             );
@@ -3566,11 +3650,58 @@ fn wire_workspace_deferred(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                     match outcome {
                         Ok(board) => {
                             paint_deferred(&window, &board);
+                            window.set_deferred_message(deferred_action_note(&action).into());
+                        }
+                        Err(error) => window.set_deferred_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// The note a person reads after one queue action.
+fn deferred_action_note(action: &str) -> &'static str {
+    match action {
+        "promote" => "Promoted and run. The answer is on its row.",
+        "cancel" => "Cancelled. It will not run.",
+        _ => "Removed from the queue.",
+    }
+}
+
+/// Wires the paid-work window form.
+#[allow(unused_variables)]
+fn wire_deferred_window_save(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_deferred_window_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |spec, timezone| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let spec = spec.to_string();
+            let timezone = timezone.to_string();
+            let cleared = spec.trim().is_empty();
+            window.set_deferred_message("Saving the window\u{2026}".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::deferred_window(&address, &spec, &timezone));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(board) => {
+                            paint_deferred(&window, &board);
                             window.set_deferred_message(
-                                match action.as_str() {
-                                    "promote" => "Promoted and run. The answer is on its row.",
-                                    "cancel" => "Cancelled. It will not run.",
-                                    _ => "Removed from the queue.",
+                                if cleared {
+                                    "Paid work window cleared."
+                                } else {
+                                    "Paid work window saved."
                                 }
                                 .into(),
                             );
@@ -4226,8 +4357,10 @@ struct SettingsReads {
     deferred: std::result::Result<hub::DeferredBoard, aerie_core::AerieError>,
     connectors: std::result::Result<hub::ConnectorBoard, aerie_core::AerieError>,
     grants: std::result::Result<Vec<hub::GrantInfo>, aerie_core::AerieError>,
-    meta:
-        std::result::Result<(Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>), aerie_core::AerieError>,
+    meta: std::result::Result<
+        (Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>, Option<String>),
+        aerie_core::AerieError,
+    >,
     packs: std::result::Result<hub::Packs, aerie_core::AerieError>,
     management: std::result::Result<hub::ManagementState, aerie_core::AerieError>,
     limits: std::result::Result<hub::LimitsBoard, aerie_core::AerieError>,
@@ -4353,8 +4486,9 @@ fn apply_settings_reads(
         Ok(list) => paint_providers(window, providers_cache, list),
         Err(error) => window.set_settings_message(error.message().into()),
     }
-    if let Ok((_, roles)) = &reads.meta {
+    if let Ok((_, roles, max_latency)) = &reads.meta {
         paint_roles(window, roles);
+        paint_latency(window, max_latency.as_deref());
     }
     match reads.packs {
         Ok(packs) => {

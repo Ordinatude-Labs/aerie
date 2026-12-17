@@ -114,11 +114,30 @@ pub async fn run_promoted(
     run_task(pool, data_dir, task, true, &activity).await
 }
 
+/// Whether the configured paid-work window is open at `now`.
+///
+/// The window is minutes of the day in its own IANA zone, so a window written in `Europe/London`
+/// keeps its local hours across a daylight-saving change. A hand-edited zone that does not parse
+/// closes the window rather than guessing.
+fn window_open(window: &aerie_store::settings::DeferredWindow, now: i64) -> bool {
+    let Ok(zone) = window.zone() else {
+        return false;
+    };
+    let Some(local) =
+        chrono::DateTime::from_timestamp(now, 0).map(|stamp| stamp.with_timezone(&zone))
+    else {
+        return false;
+    };
+    use chrono::Timelike as _;
+    let minutes = i64::from(local.hour()) * 60 + i64::from(local.minute());
+    window.contains(minutes)
+}
+
 /// Whether this route is one the task may run on now.
 ///
 /// A free, local, or discounted route is always worth it; a paid one when the task is due, a person
-/// promoted it, or no provider call is in flight. The price read is the store's, so a discount that
-/// has expired is not one.
+/// promoted it, no provider call is in flight, or the configured quiet window is open. The price
+/// read is the store's, so a discount that has expired is not one.
 async fn worth_running(
     pool: &AnyPool,
     routed: &crate::route::Routed,
@@ -134,7 +153,11 @@ async fn worth_running(
         price.free || (price.discount_percent > 0 && !price.discount_expired(now))
     });
     let due = forced || task.by_time.is_some_and(|by| by <= now);
-    Ok(local || discounted || due || activity.is_idle())
+    let in_window = match aerie_store::settings::deferred_window(pool).await? {
+        Some(window) => window_open(&window, now),
+        None => false,
+    };
+    Ok(local || discounted || due || in_window || activity.is_idle())
 }
 
 /// Whether the cheapest route's estimate exceeds the task's own ceiling.
@@ -373,8 +396,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_task_runs_on_a_paid_route_when_the_provider_is_idle() {
+        let (dir, store, _owner) = fixture().await;
+        aerie_store::providers::set_enabled(store.pool(), None, "laptop", false)
+            .await
+            .unwrap();
+        let master = aerie_store::secret_store::MasterKey::from_bytes([55u8; 32]);
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            None,
+            "cloud",
+            aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
+            "https://api.example.test/v1",
+            &sealer.seal("cloud-key").unwrap(),
+            &["big".to_owned()],
+        )
+        .await
+        .unwrap();
+        let cloud = aerie_store::providers::resolve(store.pool(), None, "cloud")
+            .await
+            .unwrap();
+        aerie_store::prices::set(
+            store.pool(),
+            &cloud.id,
+            "big",
+            aerie_store::prices::Price::per_million(1, 1),
+        )
+        .await
+        .unwrap();
+        let task = aerie_store::deferred::enqueue(
+            store.pool(),
+            &aerie_store::deferred::New {
+                kind: "summary",
+                prompt: "summarise this",
+                deadline_class: "none",
+                by_time: None,
+                cost_ceiling_micros: 0,
+            },
+        )
+        .await
+        .unwrap();
+        // Nothing is in flight, so the paid route is taken even though no deadline made it run.
+        let settled = run_once_with_activity(store.pool(), dir.path(), &Activity::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.id, task.id);
+        assert!(
+            settled.state == "failed" || settled.state == "done",
+            "an idle provider lets a paid task run: {}",
+            settled.state
+        );
+        store.close().await;
+    }
+
+    #[test]
+    fn the_configured_window_opens_in_its_own_zone_and_wraps_midnight() {
+        let window =
+            aerie_store::settings::DeferredWindow::parse("22:00-07:00", "Europe/London").unwrap();
+        // 2026-12-17 23:30 UTC is 23:30 GMT in London, inside the overnight window.
+        assert!(window_open(&window, 1_797_550_200));
+        // 2026-12-17 12:00 UTC is noon in London, outside the window.
+        assert!(!window_open(&window, 1_797_508_800));
+        // 2026-07-01 22:30 UTC is 23:30 BST in London, still inside local hours.
+        assert!(window_open(&window, 1_782_945_000));
+        let broken = aerie_store::settings::DeferredWindow {
+            start: 0,
+            end: 60,
+            timezone: "Not/AZone".to_owned(),
+        };
+        assert!(!window_open(&broken, 1_797_550_200));
+    }
+
+    #[tokio::test]
     async fn a_task_waits_when_the_only_route_is_paid_and_the_provider_is_busy() {
         let (dir, store, _owner) = fixture().await;
+        aerie_store::providers::set_enabled(store.pool(), None, "laptop", false)
+            .await
+            .unwrap();
         let master = aerie_store::secret_store::MasterKey::from_bytes([55u8; 32]);
         let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
         aerie_store::providers::add(
@@ -432,61 +533,26 @@ mod tests {
             after.state, "queued",
             "a paid route is not used while the provider is busy"
         );
-        store.close().await;
-    }
-
-    #[tokio::test]
-    async fn a_task_runs_on_a_paid_route_when_the_provider_is_idle() {
-        let (dir, store, _owner) = fixture().await;
-        aerie_store::providers::set_enabled(store.pool(), None, "laptop", false)
+        // A configured window that covers this minute is the third paid-route trigger, even while a
+        // call is in flight. The provider has no server, so the task is attempted and settles failed.
+        let now = now_unix();
+        let local_minutes = (now.rem_euclid(86_400) / 60) as i64;
+        let window = aerie_store::settings::DeferredWindow {
+            start: (local_minutes - 2).rem_euclid(1440),
+            end: (local_minutes + 2).rem_euclid(1440),
+            timezone: "UTC".to_owned(),
+        };
+        aerie_store::settings::set_deferred_window(store.pool(), Some(&window))
             .await
             .unwrap();
-        let master = aerie_store::secret_store::MasterKey::from_bytes([55u8; 32]);
-        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
-        aerie_store::providers::add(
-            store.pool(),
-            None,
-            "cloud",
-            aerie_store::providers::Kind::OpenAICompatible,
-            aerie_store::providers::ReasoningDialect::OpenAi,
-            "https://api.example.test/v1",
-            &sealer.seal("cloud-key").unwrap(),
-            &["big".to_owned()],
-        )
-        .await
-        .unwrap();
-        let cloud = aerie_store::providers::resolve(store.pool(), None, "cloud")
-            .await
-            .unwrap();
-        aerie_store::prices::set(
-            store.pool(),
-            &cloud.id,
-            "big",
-            aerie_store::prices::Price::per_million(1, 1),
-        )
-        .await
-        .unwrap();
-        let task = aerie_store::deferred::enqueue(
-            store.pool(),
-            &aerie_store::deferred::New {
-                kind: "summary",
-                prompt: "summarise this",
-                deadline_class: "none",
-                by_time: None,
-                cost_ceiling_micros: 0,
-            },
-        )
-        .await
-        .unwrap();
-        // Nothing is in flight, so the paid route is taken even though no deadline made it run.
-        let settled = run_once_with_activity(store.pool(), dir.path(), &Activity::new())
+        let settled = run_once_with_activity(store.pool(), dir.path(), &activity)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(settled.id, task.id);
         assert!(
             settled.state == "failed" || settled.state == "done",
-            "an idle provider lets a paid task run: {}",
+            "an open window runs a paid task while the provider is busy: {}",
             settled.state
         );
         store.close().await;

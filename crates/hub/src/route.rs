@@ -859,6 +859,51 @@ mod tests {
             "{}",
             refused.message()
         );
+
+        // A stored latency ceiling excludes a model with no recorded class (which is standard),
+        // and a caller's looser ceiling cannot widen the stored policy.
+        aerie_store::settings::set_requirement(store.pool(), &aeriestore_policy())
+            .await
+            .unwrap();
+        let limited = aerie_store::settings::RequirementPolicy {
+            max_latency: Some(aerie_store::model_fit::Latency::Fast),
+            ..aeriestore_policy()
+        };
+        aerie_store::settings::set_requirement(store.pool(), &limited)
+            .await
+            .unwrap();
+        let denied = choose(
+            store.pool(),
+            dir.path(),
+            &user,
+            general,
+            "2026-11-07",
+            &limits,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            denied.message().contains("slower than fast"),
+            "{}",
+            denied.message()
+        );
+        let mut looser = limits.clone();
+        looser.max_latency = Some(aerie_store::model_fit::Latency::Standard);
+        let still_denied = choose(
+            store.pool(),
+            dir.path(),
+            &user,
+            general,
+            "2026-11-07",
+            &looser,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            still_denied.message().contains("slower than fast"),
+            "{}",
+            still_denied.message()
+        );
         store.close().await;
     }
 

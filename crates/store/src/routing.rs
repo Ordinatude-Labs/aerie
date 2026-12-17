@@ -476,6 +476,12 @@ pub async fn apply_policy(
     };
     limits.capabilities = policy.capabilities;
     limits.min_quality = policy.min_quality;
+    // A latency cap only narrows: an explicit tighter cap from the caller stays, and the stored
+    // policy cannot widen it.
+    limits.max_latency = match (limits.max_latency, policy.max_latency) {
+        (Some(caller), Some(stored)) => Some(caller.min(stored)),
+        (caller, stored) => caller.or(stored),
+    };
     limits.pin = crate::model_fit::pin_for(pool, user, project).await?;
     Ok(())
 }

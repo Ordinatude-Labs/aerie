@@ -41,6 +41,30 @@ impl Kind {
     }
 }
 
+/// The bot or task whose narrower account scope is being checked.
+///
+/// An absent scope, or a scope with no rows, imposes no narrowing over the project mapping.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Scope<'a> {
+    /// The bot's name or identifier, when the work is attributed to one.
+    pub bot: Option<&'a str>,
+    /// The task identifier the turn carries, when it is attributed to one.
+    pub task: Option<&'a str>,
+}
+
+/// Whether a project mapping permits an account under the bot and task scopes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Permit {
+    /// The project maps the account and every named scope allows it.
+    Allowed,
+    /// The project does not map the account at all.
+    NotMapped,
+    /// The project maps it, but the bot's scope does not include it.
+    OutsideBot,
+    /// The project maps it, but the task's scope does not include it.
+    OutsideTask,
+}
+
 /// One account a project maps.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Account {
@@ -221,6 +245,201 @@ pub async fn remove(pool: &AnyPool, project: &str, kind: Kind, account: &str) ->
     .execute(pool)
     .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Validates the accounts a scope names, refuses one no project maps, and removes duplicates.
+async fn clean_scope_accounts(
+    pool: &AnyPool,
+    accounts: &[(Kind, &str)],
+) -> Result<Vec<(Kind, String)>> {
+    let mut cleaned: Vec<(Kind, String)> = Vec::new();
+    for (kind, account) in accounts {
+        let account = clean_name(account)?;
+        if projects_mapping(pool, *kind, &account).await?.is_empty() {
+            return Err(AerieError::Invalid(format!(
+                "no project maps the {} account {account}; add the mapping first with \
+                 `aerie-hub project account add`",
+                kind.as_str()
+            )));
+        }
+        if !cleaned
+            .iter()
+            .any(|(has_kind, has_account)| has_kind == kind && has_account == &account)
+        {
+            cleaned.push((*kind, account));
+        }
+    }
+    Ok(cleaned)
+}
+
+/// Returns the accounts one bot's scope narrows it to; empty means every mapped account.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no bot has that name or id, and [`AerieError::Storage`]
+/// when the rows cannot be read.
+pub async fn bot_accounts(pool: &AnyPool, bot: &str) -> Result<Vec<(Kind, String)>> {
+    let bot = crate::bots::resolve(pool, bot).await?;
+    let rows = sqlx::query(
+        "SELECT kind, account FROM bot_accounts WHERE bot_id = $1 ORDER BY kind, account",
+    )
+    .bind(&bot.id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let kind: String = row.try_get("kind")?;
+            let kind = Kind::parse(&kind)
+                .ok_or_else(|| AerieError::Storage(format!("stored account kind {kind:?}")))?;
+            Ok((kind, row.get("account")))
+        })
+        .collect()
+}
+
+/// Narrows one bot to the named accounts, or clears the scope when empty.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an account no project maps or a bad account name, and
+/// [`AerieError::NotFound`] when the bot does not exist, and [`AerieError::Storage`] when the rows
+/// cannot be written.
+pub async fn set_bot_accounts(pool: &AnyPool, bot: &str, accounts: &[(Kind, &str)]) -> Result<()> {
+    let bot = crate::bots::resolve(pool, bot).await?;
+    let cleaned = clean_scope_accounts(pool, accounts).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM bot_accounts WHERE bot_id = $1")
+        .bind(&bot.id)
+        .execute(&mut *tx)
+        .await?;
+    for (kind, account) in cleaned {
+        sqlx::query("INSERT INTO bot_accounts (bot_id, kind, account) VALUES ($1, $2, $3)")
+            .bind(&bot.id)
+            .bind(kind.as_str())
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Returns the accounts one task's scope narrows it to; empty means every mapped account.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn task_accounts(pool: &AnyPool, task: &str) -> Result<Vec<(Kind, String)>> {
+    let rows = sqlx::query(
+        "SELECT kind, account FROM task_accounts WHERE task_id = $1 ORDER BY kind, account",
+    )
+    .bind(task.trim())
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let kind: String = row.try_get("kind")?;
+            let kind = Kind::parse(&kind)
+                .ok_or_else(|| AerieError::Storage(format!("stored account kind {kind:?}")))?;
+            Ok((kind, row.get("account")))
+        })
+        .collect()
+}
+
+/// Narrows one task to the named accounts, or clears the scope when empty.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty task identifier, an account no project maps, or a
+/// bad account name, and [`AerieError::Storage`] when the rows cannot be written.
+pub async fn set_task_accounts(
+    pool: &AnyPool,
+    task: &str,
+    accounts: &[(Kind, &str)],
+) -> Result<()> {
+    let task = task.trim();
+    if task.is_empty() || task.chars().any(char::is_control) {
+        return Err(AerieError::Invalid(
+            "a task account scope needs a task identifier".to_owned(),
+        ));
+    }
+    let cleaned = clean_scope_accounts(pool, accounts).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM task_accounts WHERE task_id = $1")
+        .bind(task)
+        .execute(&mut *tx)
+        .await?;
+    for (kind, account) in cleaned {
+        sqlx::query("INSERT INTO task_accounts (task_id, kind, account) VALUES ($1, $2, $3)")
+            .bind(task)
+            .bind(kind.as_str())
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Decides whether one project mapping permits an account under the bot and task scopes.
+///
+/// The project mapping is checked first, so a scope can only narrow it and never widen it. A bot
+/// or task with no scope rows imposes no narrowing.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when a named bot does not exist, and [`AerieError::Storage`]
+/// when a row cannot be read.
+pub async fn permits(
+    pool: &AnyPool,
+    project: &str,
+    kind: Kind,
+    account: &str,
+    scope: Scope<'_>,
+) -> Result<Permit> {
+    if get(pool, project, kind, account).await?.is_none() {
+        return Ok(Permit::NotMapped);
+    }
+    if let Some(bot) = scope.bot.map(str::trim).filter(|name| !name.is_empty()) {
+        let bot = crate::bots::resolve(pool, bot).await?;
+        let scoped: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bot_accounts WHERE bot_id = $1")
+            .bind(&bot.id)
+            .fetch_one(pool)
+            .await?;
+        if scoped > 0 {
+            let allowed: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM bot_accounts WHERE bot_id = $1 AND kind = $2 AND account = $3",
+            )
+            .bind(&bot.id)
+            .bind(kind.as_str())
+            .bind(account.trim())
+            .fetch_one(pool)
+            .await?;
+            if allowed == 0 {
+                return Ok(Permit::OutsideBot);
+            }
+        }
+    }
+    if let Some(task) = scope.task.map(str::trim).filter(|id| !id.is_empty()) {
+        let scoped: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM task_accounts WHERE task_id = $1")
+                .bind(task)
+                .fetch_one(pool)
+                .await?;
+        if scoped > 0 {
+            let allowed: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM task_accounts WHERE task_id = $1 AND kind = $2 AND account = $3",
+            )
+            .bind(task)
+            .bind(kind.as_str())
+            .bind(account.trim())
+            .fetch_one(pool)
+            .await?;
+            if allowed == 0 {
+                return Ok(Permit::OutsideTask);
+            }
+        }
+    }
+    Ok(Permit::Allowed)
 }
 
 #[cfg(test)]

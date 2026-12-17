@@ -65,6 +65,10 @@ One box, because a message is often more than one line and often has a document 
 - **The picker chooses the model.** Index 0 is *Auto*, which asks the router for the cheapest capable
   model. A name asks for that model on this message only; the grants, the residency requirement, and
   the budget still decide, so a name is a request and not a way around a rule.
+- **The latency control sits beside the model picker.** *Any speed* clears the ceiling; *Fast only*,
+  *Fast or standard*, and *Up to slow* save the installation's `max_latency` requirement through
+  `POST /providers/requirement`. A model with no recorded class counts as `standard`, so *Fast only*
+  excludes an unrecorded model; every routed call applies the ceiling before price.
 - **The permission control says “Ask before tools” or “Allow all tools”**, and it stays in the
   composer so a mode that removes the question never removes the evidence. Attach, permission, and
   send are at least 44 logical pixels on touch and carry accessible labels.

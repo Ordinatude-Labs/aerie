@@ -43,8 +43,12 @@ pub async fn answer(
     }
 }
 
-/// Reads every task, newest first.
+/// Reads every task, newest first, with the configured paid-work window.
 async fn list(pool: &AnyPool) -> HttpAnswer {
+    let window = match aerie_store::settings::deferred_window(pool).await {
+        Ok(window) => window,
+        Err(error) => return crate::collaboration::store_refusal(&error),
+    };
     match aerie_store::deferred::list(pool, None).await {
         Ok(tasks) => HttpAnswer {
             status: 200,
@@ -67,6 +71,7 @@ async fn list(pool: &AnyPool) -> HttpAnswer {
                     "started_at": task.started_at,
                     "finished_at": task.finished_at,
                 })).collect::<Vec<_>>(),
+                "window": window.as_ref().map(aerie_store::settings::DeferredWindow::to_json),
                 "states": aerie_store::deferred::STATES,
                 "deadline_classes": ["none", "soon", "by_time"],
             }),
@@ -91,9 +96,13 @@ struct Change {
     by_time: Option<i64>,
     #[serde(default)]
     cost_ceiling_micros: i64,
+    #[serde(default)]
+    window: String,
+    #[serde(default)]
+    timezone: String,
 }
 
-/// Applies one enqueue, promote, cancel, or remove, then reads the queue back.
+/// Applies one enqueue, promote, cancel, remove, or window change, then reads the queue back.
 async fn change(pool: &AnyPool, data_dir: Option<&std::path::Path>, body: &[u8]) -> HttpAnswer {
     let Ok(change) = serde_json::from_slice::<Change>(body) else {
         return crate::collaboration::refusal(
@@ -101,86 +110,140 @@ async fn change(pool: &AnyPool, data_dir: Option<&std::path::Path>, body: &[u8])
             "the body is not a deferred change: it needs an action",
         );
     };
-    match change.action.trim() {
-        "enqueue" => {
-            let deadline = if change.deadline_class.trim().is_empty() {
-                "none"
-            } else {
-                change.deadline_class.trim()
-            };
-            let queued = aerie_store::deferred::enqueue(
-                pool,
-                &aerie_store::deferred::New {
-                    kind: change.kind.trim(),
-                    prompt: change.prompt.trim(),
-                    deadline_class: deadline,
-                    by_time: change.by_time,
-                    cost_ceiling_micros: change.cost_ceiling_micros,
-                },
-            )
-            .await;
-            if let Err(error) = queued {
-                return crate::collaboration::store_refusal(&error);
-            }
-        }
-        "promote" => {
-            match aerie_store::deferred::promote(pool, change.id.trim()).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return crate::collaboration::refusal(
-                        ApiErrorCode::InvalidRequest,
-                        "that task is not waiting in the queue",
-                    );
-                }
-                Err(error) => return crate::collaboration::store_refusal(&error),
-            }
-            let Some(data_dir) = data_dir else {
-                // The row stays promoted; the minute loop will not run it, so say what is missing.
-                return crate::collaboration::refusal(
-                    ApiErrorCode::NotFound,
-                    "this hub has no data directory, so a promoted task cannot be run now",
-                );
-            };
-            if let Err(error) =
-                crate::deferred::run_promoted(pool, data_dir, change.id.trim()).await
-            {
-                return crate::collaboration::store_refusal(&error);
-            }
-        }
-        "cancel" => {
-            if let Err(error) = aerie_store::deferred::cancel(pool, change.id.trim()).await {
-                return crate::collaboration::store_refusal(&error);
-            }
-        }
-        "remove" => {
-            if let Err(error) = aerie_store::deferred::remove(pool, change.id.trim()).await {
-                return crate::collaboration::store_refusal(&error);
-            }
-        }
-        other => {
-            return crate::collaboration::refusal(
-                ApiErrorCode::InvalidRequest,
-                format!("{other:?} is not enqueue, promote, cancel, or remove"),
-            );
-        }
+    if let Err(answer) = apply_change(pool, data_dir, &change).await {
+        return answer;
     }
-    if let Err(error) = aerie_store::append_audit(
-        pool,
-        None,
-        None,
-        "deferred.changed",
-        &serde_json::json!({
-            "action": change.action.trim(),
-            "task": change.id.trim(),
-            "kind": change.kind.trim(),
-            "at": now_unix(),
-        }),
-    )
-    .await
+    let detail = change_detail(&change);
+    if let Err(error) =
+        aerie_store::append_audit(pool, None, None, "deferred.changed", &detail).await
     {
         tracing::warn!(%error, "a deferred change could not be audited");
     }
     list(pool).await
+}
+
+/// Runs the one change the body names.
+async fn apply_change(
+    pool: &AnyPool,
+    data_dir: Option<&std::path::Path>,
+    change: &Change,
+) -> Result<(), HttpAnswer> {
+    match change.action.trim() {
+        "enqueue" => enqueue_task(pool, change).await,
+        "promote" => promote_task(pool, data_dir, change).await,
+        "cancel" => cancel_or_remove(pool, change, false).await,
+        "remove" => cancel_or_remove(pool, change, true).await,
+        "window" => set_window(pool, &change.window, &change.timezone).await,
+        other => Err(crate::collaboration::refusal(
+            ApiErrorCode::InvalidRequest,
+            format!("{other:?} is not enqueue, promote, cancel, remove, or window"),
+        )),
+    }
+}
+
+/// Queues one task, refusing with the store's sentence.
+async fn enqueue_task(pool: &AnyPool, change: &Change) -> Result<(), HttpAnswer> {
+    let deadline = if change.deadline_class.trim().is_empty() {
+        "none"
+    } else {
+        change.deadline_class.trim()
+    };
+    aerie_store::deferred::enqueue(
+        pool,
+        &aerie_store::deferred::New {
+            kind: change.kind.trim(),
+            prompt: change.prompt.trim(),
+            deadline_class: deadline,
+            by_time: change.by_time,
+            cost_ceiling_micros: change.cost_ceiling_micros,
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| crate::collaboration::store_refusal(&error))
+}
+
+/// Promotes one task and runs it when the hub has a data directory.
+async fn promote_task(
+    pool: &AnyPool,
+    data_dir: Option<&std::path::Path>,
+    change: &Change,
+) -> Result<(), HttpAnswer> {
+    match aerie_store::deferred::promote(pool, change.id.trim()).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(crate::collaboration::refusal(
+                ApiErrorCode::InvalidRequest,
+                "that task is not waiting in the queue",
+            ));
+        }
+        Err(error) => return Err(crate::collaboration::store_refusal(&error)),
+    }
+    let Some(data_dir) = data_dir else {
+        return Err(crate::collaboration::refusal(
+            ApiErrorCode::NotFound,
+            "this hub has no data directory, so a promoted task cannot be run now",
+        ));
+    };
+    crate::deferred::run_promoted(pool, data_dir, change.id.trim())
+        .await
+        .map(|_| ())
+        .map_err(|error| crate::collaboration::store_refusal(&error))
+}
+
+/// Cancels or removes one task.
+async fn cancel_or_remove(pool: &AnyPool, change: &Change, remove: bool) -> Result<(), HttpAnswer> {
+    let result = if remove {
+        aerie_store::deferred::remove(pool, change.id.trim()).await
+    } else {
+        aerie_store::deferred::cancel(pool, change.id.trim()).await
+    };
+    result
+        .map(|_| ())
+        .map_err(|error| crate::collaboration::store_refusal(&error))
+}
+
+/// Saves or clears the configured paid-work window, refusing an invalid one in the hub's words.
+async fn set_window(pool: &AnyPool, window: &str, timezone: &str) -> Result<(), HttpAnswer> {
+    let parsed = if window.trim().is_empty() {
+        None
+    } else {
+        match aerie_store::settings::DeferredWindow::parse(window, timezone) {
+            Ok(window) => Some(window),
+            Err(error) => {
+                return Err(crate::collaboration::refusal(
+                    ApiErrorCode::InvalidRequest,
+                    error.message(),
+                ));
+            }
+        }
+    };
+    aerie_store::settings::set_deferred_window(pool, parsed.as_ref())
+        .await
+        .map_err(|error| crate::collaboration::store_refusal(&error))
+}
+
+/// The audit detail of one deferred change; the window action names its hours and zone.
+fn change_detail(change: &Change) -> serde_json::Value {
+    let mut detail = serde_json::json!({
+        "action": change.action.trim(),
+        "task": change.id.trim(),
+        "kind": change.kind.trim(),
+        "at": now_unix(),
+    });
+    if change.action.trim() == "window"
+        && let Some(object) = detail.as_object_mut()
+    {
+        object.insert(
+            "window".to_owned(),
+            serde_json::Value::String(change.window.trim().to_owned()),
+        );
+        object.insert(
+            "timezone".to_owned(),
+            serde_json::Value::String(change.timezone.trim().to_owned()),
+        );
+    }
+    detail
 }
 
 #[cfg(test)]
@@ -231,6 +294,59 @@ mod tests {
         )
         .await;
         assert_eq!(removed.body["tasks"].as_array().unwrap().len(), 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_paid_work_window_is_set_cleared_and_refused_when_invalid() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let initial = answer(store.pool(), None, "GET", b"", loopback()).await;
+        assert_eq!(initial.status, 200);
+        assert_eq!(initial.body["window"], serde_json::Value::Null);
+
+        let saved = answer(
+            store.pool(),
+            None,
+            "POST",
+            br#"{"action":"window","window":"22:00-07:00","timezone":"Europe/London"}"#,
+            loopback(),
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{:?}", saved.body);
+        assert_eq!(saved.body["window"]["start"], 22 * 60);
+        assert_eq!(saved.body["window"]["end"], 7 * 60);
+        assert_eq!(saved.body["window"]["timezone"], "Europe/London");
+
+        let refused = answer(
+            store.pool(),
+            None,
+            "POST",
+            br#"{"action":"window","window":"22:00-22:00","timezone":"UTC"}"#,
+            loopback(),
+        )
+        .await;
+        assert_eq!(refused.status, 400);
+        assert!(
+            refused.body.to_string().contains("covers nothing"),
+            "{:?}",
+            refused.body
+        );
+        let still = answer(store.pool(), None, "GET", b"", loopback()).await;
+        assert_eq!(still.body["window"]["timezone"], "Europe/London");
+
+        let cleared = answer(
+            store.pool(),
+            None,
+            "POST",
+            br#"{"action":"window","window":"","timezone":""}"#,
+            loopback(),
+        )
+        .await;
+        assert_eq!(cleared.status, 200, "{:?}", cleared.body);
+        assert_eq!(cleared.body["window"], serde_json::Value::Null);
         store.close().await;
     }
 

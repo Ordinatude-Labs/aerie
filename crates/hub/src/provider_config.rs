@@ -38,6 +38,9 @@ pub const ROLES_PATH: &str = "/providers/roles";
 /// The path that reads and writes one provider's key pool.
 pub const KEYS_PATH: &str = "/providers/keys";
 
+/// The path that reads and changes the installation's routing requirement.
+pub const REQUIREMENT_PATH: &str = "/providers/requirement";
+
 /// The kind a provider is given when the request does not name one.
 ///
 /// It is what the first-run form writes, and it is the only kind a window can honestly claim: an
@@ -108,6 +111,7 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
         "active": active,
         "presets": presets_json(),
         "roles": roles_json(pool).await?,
+        "requirement": aerie_store::settings::requirement(pool).await?.to_json(),
     }))
 }
 
@@ -672,6 +676,73 @@ pub async fn update_role(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
     })
 }
 
+/// The routing requirement in the shape the window reads.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the policy cannot be read.
+pub async fn requirement(pool: &AnyPool) -> Result<Answer> {
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "requirement": aerie_store::settings::requirement(pool).await?.to_json(),
+        }),
+    })
+}
+
+/// One routing-requirement change from the window: the latency ceiling, empty for no limit.
+#[derive(serde::Deserialize)]
+struct RequirementRequest {
+    #[serde(default)]
+    max_latency: String,
+}
+
+/// Changes the installation's latency ceiling and audits it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a latency word outside `fast`, `standard`, `slow`, or empty,
+/// and [`AerieError::Storage`] when the policy or its audit row cannot be written.
+pub async fn update_requirement(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
+    let Ok(request) = serde_json::from_slice::<RequirementRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body needs a max_latency word: fast, standard, slow, or empty".to_owned(),
+        ));
+    };
+    let word = request.max_latency.trim();
+    let max_latency = if word.is_empty() {
+        None
+    } else {
+        Some(aerie_store::model_fit::Latency::parse(word).ok_or_else(|| {
+            AerieError::Invalid(format!(
+                "{word:?} is not a latency class; use fast, standard, or slow"
+            ))
+        })?)
+    };
+    let mut policy = aerie_store::settings::requirement(pool).await?;
+    policy.max_latency = max_latency;
+    aerie_store::settings::set_requirement(pool, &policy).await?;
+    let owner = aerie_store::bootstrap::current_owner(pool).await.ok();
+    if let Some(owner) = owner {
+        let owner_id = owner.user_id.to_string();
+        aerie_store::append_audit(
+            pool,
+            Some(&owner_id),
+            None,
+            "provider.requirement",
+            &policy.to_json(),
+        )
+        .await?;
+    }
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "max_latency": policy.max_latency.map(aerie_store::model_fit::Latency::as_str),
+            "requirement": policy.to_json(),
+        }),
+    })
+}
+
 /// Answers the read: every model provider this installation holds.
 ///
 /// # Errors
@@ -951,6 +1022,39 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!sealed.contains("sk-secret"));
+    }
+
+    #[tokio::test]
+    async fn the_latency_requirement_is_read_changed_cleared_and_refused() {
+        let (store, _dir) = store().await;
+        let initial = requirement(store.pool()).await.unwrap();
+        assert_eq!(
+            initial.body["requirement"]["max_latency"],
+            serde_json::Value::Null
+        );
+        let changed = update_requirement(store.pool(), br#"{"max_latency":"fast"}"#)
+            .await
+            .unwrap();
+        assert_eq!(changed.body["max_latency"], "fast");
+        assert_eq!(changed.body["requirement"]["max_latency"], "fast");
+        let listed = list(store.pool()).await.unwrap();
+        assert_eq!(listed.body["requirement"]["max_latency"], "fast");
+        let refused = update_requirement(store.pool(), br#"{"max_latency":"sloth"}"#)
+            .await
+            .expect_err("an unknown class was accepted");
+        assert!(
+            refused.message().contains("not a latency class"),
+            "{refused}"
+        );
+        assert!(
+            update_requirement(store.pool(), b"not json").await.is_err(),
+            "a malformed body was accepted"
+        );
+        let cleared = update_requirement(store.pool(), br#"{"max_latency":""}"#)
+            .await
+            .unwrap();
+        assert_eq!(cleared.body["max_latency"], serde_json::Value::Null);
+        store.close().await;
     }
 
     #[tokio::test]

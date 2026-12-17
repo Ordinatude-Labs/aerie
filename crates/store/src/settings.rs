@@ -153,6 +153,8 @@ pub struct RequirementPolicy {
     pub capabilities: Vec<String>,
     /// The lowest quality score a routed model may have. Zero is no bar.
     pub min_quality: i64,
+    /// The slowest latency class a routed model may have. `None` admits every class.
+    pub max_latency: Option<crate::model_fit::Latency>,
 }
 
 impl RequirementPolicy {
@@ -163,6 +165,7 @@ impl RequirementPolicy {
             && !self.no_training
             && self.capabilities.is_empty()
             && self.min_quality == 0
+            && self.max_latency.is_none()
     }
 
     /// The policy as the stored JSON.
@@ -173,6 +176,7 @@ impl RequirementPolicy {
             "no_training": self.no_training,
             "capabilities": self.capabilities,
             "min_quality": self.min_quality,
+            "max_latency": self.max_latency.map(crate::model_fit::Latency::as_str),
         })
     }
 
@@ -211,6 +215,10 @@ impl RequirementPolicy {
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or(0)
                 .max(0),
+            max_latency: value
+                .get("max_latency")
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::model_fit::Latency::parse),
         }
     }
 }
@@ -260,6 +268,194 @@ pub async fn set_requirement(pool: &AnyPool, policy: &RequirementPolicy) -> Resu
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// The key the deferred queue's paid-work window is stored under.
+pub const DEFERRED_WINDOW_KEY: &str = "deferred_window";
+
+/// The hours in which the deferred queue may run paid work, and the zone those hours are in.
+///
+/// The window is minutes of the day and wraps midnight, like notification quiet hours. A window
+/// that starts and ends together covers nothing and is refused.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeferredWindow {
+    /// First minute of the day it is open, from 0 to 1439.
+    pub start: i64,
+    /// First minute of the day it is closed again, from 0 to 1439.
+    pub end: i64,
+    /// The IANA name of the zone the hours are in.
+    pub timezone: String,
+}
+
+impl DeferredWindow {
+    /// Parses `HH:MM-HH:MM` and an IANA zone into a window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError::Invalid`] when either clock is not `HH:MM`, the two agree,
+    /// or the zone name is not one the time-zone database knows.
+    pub fn parse(window: &str, timezone: &str) -> Result<Self> {
+        let Some((start, end)) = window.trim().split_once('-') else {
+            return Err(aerie_core::AerieError::Invalid(
+                "a window is HH:MM-HH:MM, such as 22:00-07:00".to_owned(),
+            ));
+        };
+        let start = clock_minutes(start).ok_or_else(|| {
+            aerie_core::AerieError::Invalid(format!("{start:?} is not a time of day; use HH:MM"))
+        })?;
+        let end = clock_minutes(end).ok_or_else(|| {
+            aerie_core::AerieError::Invalid(format!("{end:?} is not a time of day; use HH:MM"))
+        })?;
+        let window = Self {
+            start,
+            end,
+            timezone: if timezone.trim().is_empty() {
+                "UTC".to_owned()
+            } else {
+                timezone.trim().to_owned()
+            },
+        };
+        window.validate()?;
+        Ok(window)
+    }
+
+    /// Refuses a window whose minutes are out of range, empty, or in a zone that does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError::Invalid`] naming the field that is wrong.
+    pub fn validate(&self) -> Result<()> {
+        if !(0..1440).contains(&self.start) || !(0..1440).contains(&self.end) {
+            return Err(aerie_core::AerieError::Invalid(
+                "window hours are minutes of the day, from 0 to 1439".to_owned(),
+            ));
+        }
+        if self.start == self.end {
+            return Err(aerie_core::AerieError::Invalid(
+                "a window that starts and ends together covers nothing".to_owned(),
+            ));
+        }
+        self.timezone.parse::<chrono_tz::Tz>().map_err(|_| {
+            aerie_core::AerieError::Invalid(format!("{:?} is not a time zone", self.timezone))
+        })?;
+        Ok(())
+    }
+
+    /// Returns true when local minutes fall inside the window.
+    ///
+    /// A start after the end wraps midnight, so `22:00-07:00` is open at 23:00 and at 06:00 and
+    /// closed at noon.
+    #[must_use]
+    pub fn contains(&self, minutes: i64) -> bool {
+        if self.start < self.end {
+            minutes >= self.start && minutes < self.end
+        } else {
+            minutes >= self.start || minutes < self.end
+        }
+    }
+
+    /// The IANA zone the window is in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError::Invalid`] when the stored name is not a zone. A written
+    /// window was checked, so this is a guard against a hand-edited row.
+    pub fn zone(&self) -> Result<chrono_tz::Tz> {
+        self.timezone.parse::<chrono_tz::Tz>().map_err(|_| {
+            aerie_core::AerieError::Invalid(format!("{:?} is not a time zone", self.timezone))
+        })
+    }
+
+    /// The window as stored JSON.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "start": self.start,
+            "end": self.end,
+            "timezone": self.timezone,
+        })
+    }
+
+    /// Reads a stored window, or `None` when it is not one the store accepts.
+    #[must_use]
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let start = value.get("start").and_then(serde_json::Value::as_i64)?;
+        let end = value.get("end").and_then(serde_json::Value::as_i64)?;
+        let timezone = value.get("timezone").and_then(serde_json::Value::as_str)?;
+        let window = Self {
+            start,
+            end,
+            timezone: timezone.to_owned(),
+        };
+        window.validate().ok()?;
+        Some(window)
+    }
+
+    /// The window in `HH:MM-HH:MM ZONE` form for a person reading it.
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!(
+            "{:02}:{:02}-{:02}:{:02} {}",
+            self.start / 60,
+            self.start % 60,
+            self.end / 60,
+            self.end % 60,
+            self.timezone
+        )
+    }
+}
+
+/// Reads `HH:MM` as minutes of the day, refusing anything outside a clock.
+fn clock_minutes(text: &str) -> Option<i64> {
+    let (hours, minutes) = text.trim().split_once(':')?;
+    if hours.is_empty() || hours.len() > 2 || minutes.len() != 2 {
+        return None;
+    }
+    let hours: i64 = hours.parse().ok()?;
+    let minutes: i64 = minutes.parse().ok()?;
+    if !(0..24).contains(&hours) || !(0..60).contains(&minutes) {
+        return None;
+    }
+    Some(hours * 60 + minutes)
+}
+
+/// Reads the deferred queue's paid-work window, or `None` when none is set.
+///
+/// A stored value that is not JSON, or names an invalid window, reads as unset rather than
+/// stopping the runner or the window.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the query fails.
+pub async fn deferred_window(pool: &AnyPool) -> Result<Option<DeferredWindow>> {
+    let Some(text) = stored(pool, DEFERRED_WINDOW_KEY).await? else {
+        return Ok(None);
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(None);
+    };
+    Ok(DeferredWindow::from_json(&value))
+}
+
+/// Stores the deferred queue's paid-work window, or clears it with `None`.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Invalid`] for an invalid window, and
+/// [`aerie_core::AerieError::Storage`] when the write fails.
+pub async fn set_deferred_window(pool: &AnyPool, window: Option<&DeferredWindow>) -> Result<()> {
+    match window {
+        Some(window) => {
+            window.validate()?;
+            let text = serde_json::to_string(&window.to_json())
+                .map_err(|e| aerie_core::AerieError::Internal(format!("the window: {e}")))?;
+            set_value(pool, DEFERRED_WINDOW_KEY, &text).await
+        }
+        None => set_value(pool, DEFERRED_WINDOW_KEY, "").await,
+    }
 }
 
 /// The name's longest allowed length, in characters.
@@ -353,6 +549,7 @@ mod tests {
             no_training: true,
             capabilities: vec!["tools".to_owned()],
             min_quality: 6,
+            max_latency: Some(crate::model_fit::Latency::Fast),
         };
         set_requirement(store.pool(), &policy).await.unwrap();
         assert_eq!(requirement(store.pool()).await.unwrap(), policy);
@@ -372,11 +569,13 @@ mod tests {
             "no_training": "yes",
             "capabilities": ["tools", 7],
             "min_quality": -4,
+            "max_latency": "sloth",
         }));
         assert_eq!(policy.region, None, "a blank region is no requirement");
         assert!(!policy.no_training, "a string is not a boolean");
         assert_eq!(policy.capabilities, ["tools"]);
         assert_eq!(policy.min_quality, 0);
+        assert_eq!(policy.max_latency, None, "an unknown class is no limit");
         assert!(RequirementPolicy::from_json(&serde_json::json!("nonsense")).is_empty());
     }
 
@@ -386,5 +585,57 @@ mod tests {
         set_app_name(store.pool(), "Sentinel").await.unwrap();
         assert!(set_app_name(store.pool(), "   ").await.is_err());
         assert_eq!(app_name(store.pool()).await.unwrap(), "Sentinel");
+    }
+
+    #[tokio::test]
+    async fn a_deferred_window_round_trips_wraps_midnight_and_clears() {
+        let store = crate::Store::open_memory().await.unwrap();
+        assert_eq!(deferred_window(store.pool()).await.unwrap(), None);
+        let window = DeferredWindow::parse("22:00-07:00", "Europe/London").unwrap();
+        assert_eq!(window.start, 22 * 60);
+        assert_eq!(window.end, 7 * 60);
+        assert!(!window.contains(7 * 60), "the end minute is closed");
+        assert!(window.contains(6 * 60 + 59));
+        assert!(window.contains(23 * 60));
+        assert!(!window.contains(12 * 60));
+        assert_eq!(window.label(), "22:00-07:00 Europe/London");
+        set_deferred_window(store.pool(), Some(&window))
+            .await
+            .unwrap();
+        assert_eq!(deferred_window(store.pool()).await.unwrap(), Some(window));
+        set_deferred_window(store.pool(), None).await.unwrap();
+        assert_eq!(deferred_window(store.pool()).await.unwrap(), None);
+    }
+
+    #[test]
+    fn an_invalid_deferred_window_is_refused_or_read_as_unset() {
+        assert!(DeferredWindow::parse("22:00-22:00", "UTC").is_err());
+        assert!(DeferredWindow::parse("25:00-07:00", "UTC").is_err());
+        assert!(DeferredWindow::parse("22:00-07:00", "Mars/Olympus").is_err());
+        assert!(DeferredWindow::parse("not a window", "UTC").is_err());
+        assert_eq!(
+            DeferredWindow::from_json(&serde_json::json!({
+                "start": 0,
+                "end": 0,
+                "timezone": "UTC"
+            })),
+            None
+        );
+        assert_eq!(
+            DeferredWindow::from_json(&serde_json::json!({
+                "start": 60,
+                "end": 120,
+                "timezone": "not a zone"
+            })),
+            None
+        );
+        let parsed = DeferredWindow::from_json(&serde_json::json!({
+            "start": 60,
+            "end": 120,
+            "timezone": "UTC"
+        }))
+        .unwrap();
+        assert!(parsed.contains(90));
+        assert!(!parsed.contains(120));
     }
 }

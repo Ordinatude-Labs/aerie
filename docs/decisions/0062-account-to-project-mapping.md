@@ -45,7 +45,10 @@ project-fit section and §7.49.341 record the gap.
   command on the command line; the window has no control for it yet.
 - The question row carries the account and its kind, so the answer can check a switch and the
   record says which account raised it.
-- The mapping is project-wide. Per-bot or per-task account scopes are not built.
+- The mapping is project-wide, and a bot or task scope can narrow it further. Migration
+  `0172_account_scopes.sql` adds `bot_accounts` and `task_accounts`: no rows means the whole project
+  mapping, and rows allow only the listed `(kind, account)` pairs. A scope never widens the project
+  mapping, and the question records the bot and task so a switch must still be permitted by both.
 
 ## Alternatives considered
 

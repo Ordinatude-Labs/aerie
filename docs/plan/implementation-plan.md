@@ -12951,9 +12951,18 @@ signal, because an operator maps the account and a card does not. A switch must 
 maps the account, so the question cannot be answered into a second misfit, and a bound key still
 cannot be switched. The card draws the account sentence and hides "Allow here".
 
+**Per-bot and per-task scopes.** Migration `0172_account_scopes.sql` adds `bot_accounts` and
+`task_accounts`: each row names a mapped `(kind, account)` and narrows a bot or task to those pairs.
+No rows means the whole project mapping is open, and a scope row can never admit an account the
+project does not map. `aerie-hub bot account-scope` and `aerie-hub task account-scope` set or clear
+them with audited `bot.account_scope_changed` and `task.account_scope_changed` rows. The chat route
+reads `x-aerie-bot` and the loopback-only `x-aerie-task`, passes an `accounts::Scope` to
+`evaluate_account`, and `open_pending_account` records the bot and task on the question so a switch
+must land on a project that maps the account and whose scope still permits it.
+
 **What this does not do.** It does not change how an API key binds to a project, and it does not
 switch a project or a key on the signal's own word. The window has no control that writes the map;
-an operator adds a mapping on the command line. Per-bot or per-task account scopes are not built.
+an operator adds a mapping on the command line.
 
 **Evidence.** `a_mapping_is_stored_listed_and_removed` proves the map, the duplicate refusal, the
 empty `secret_ref`, and removal. `a_mapped_account_fits_and_an_unmapped_one_names_where_it_belongs`
@@ -12962,8 +12971,10 @@ refused `allow`, and a switch that must map the account. On the route,
 `a_mapped_account_passes_and_an_unmapped_one_parks_with_the_account_signal` sends a real chat
 request: the mapped account reaches the model with no question, the unmapped one parks with signal
 `account` and the account's name, the card lists it, `continue` lets that request run, and the
-decision row keeps the signal and the account. `an_absent_account_header_changes_nothing` proves no
-question and no decision.
+decision row keeps the signal and the account. `a_bot_scope_can_block_a_mapped_account_and_the_task_header_narrows_too`
+proves a mapped account outside the bot or task scope parks with the scope named, and
+`a_bot_or_task_account_scope_narrows_the_project_mapping` proves the store permits, excludes, and
+clears both scopes. `an_absent_account_header_changes_nothing` proves no question and no decision.
 
 #### 7.49.321 A squad a person can create and name
 
@@ -13402,15 +13413,24 @@ the deadline is the reason it was queued. A route that is merely the cheapest pa
 the task is released and the next tick looks again. A task whose estimate exceeds its own ceiling is
 failed with a sentence rather than charged. The answer is stored on the row for a person to read.
 
-**Surfaces and what is missing.** `aerie-hub deferred add|list|run|cancel|promote|remove` is the
-surface, and the runner is the automatic one. Not built: a window view of the queue; an interactive
-run after `promote` (the row is marked `promoted` and the person runs it themselves); and the
-"provider is idle" trigger, which needs a measure of idle this build does not keep.
+**Surfaces.** `aerie-hub deferred add|list|run|cancel|promote|remove` is the command line, and
+`aerie-hub deferred window|window-set|window-clear` manages the configured paid-work window. Settings
+-> Work -> Deferred queue lists every task with its state, ceiling, spend, answer or failure, and
+promotes, cancels, or removes one; the same card saves or clears the window through
+`GET`/`POST /window/deferred`. A promotion runs the task through `deferred::run_promoted`, leaving
+the task's own ceiling in force.
+
+**The configured window.** `settings::DeferredWindow` stores `HH:MM-HH:MM` in an IANA zone under the
+`deferred_window` setting, wrapping midnight and refusing a zone that does not parse. The runner
+treats an open window as an additional reason to run paid work beside a due task, a promoted task,
+and an idle provider; free, local, and discounted routes and the hourly cap are unchanged. A window
+written in `Europe/London` keeps its local hours across a daylight-saving change.
 
 **Evidence.** Store tests prove a task is claimed once, a `by_time` task waits for its time, a released
 task returns to the queue, cancel and promote only take queued rows, the depth and prompt bounds
 refuse, and spend sums. Hub tests prove an empty queue does nothing, a paid-only route leaves a task
-queued, and a due task is attempted on a paid route instead of released.
+queued, a due task is attempted on a paid route instead of released, and an open window runs a paid
+task while the provider is busy.
 
 #### 7.49.305 A latency class is a claim
 
@@ -13427,9 +13447,11 @@ not assumed: nobody recording a class is not a claim that the model is fast.
 **A limit, not a preference.** `routing::Limits.max_latency` excludes a candidate slower than the
 caller will accept, in the same place residency and the quality bar are applied and before price. It
 is a filter rather than a tie-break because a preference would let a cheaper slow model win while the
-caller is waiting. `provider route --latency fast` sets it; no product path sets it yet, because the
-window has no control for "answer now" and defaulting one would silently change every route. The
-deferred queue for `batch` work, which the same design section names, is not built.
+caller is waiting. The installation's `RequirementPolicy` stores `max_latency`, written by
+`aerie-hub provider requirement set --latency fast|standard|slow` and by the composer's latency
+control through `POST /providers/requirement`. `routing::apply_policy` narrows every routed call with
+it, and a caller's explicit limit can only narrow the stored policy. `provider route --latency`
+exercises the same filter on the command line. The deferred queue's `batch` work is §7.49.306.
 
 **Evidence.** `traits_are_stored_and_a_requirement_is_answered_by_what_is_recorded` reads a recorded
 `fast` class back. `a_latency_limit_excludes_the_slower_model_and_an_unrecorded_one_is_standard`

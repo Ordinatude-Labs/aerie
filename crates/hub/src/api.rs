@@ -2012,6 +2012,18 @@ async fn provider_setup_route<A: Api>(state: &A, request: &Incoming<'_>) -> Opti
             .await,
         );
     }
+    if request.path == crate::provider_config::REQUIREMENT_PATH {
+        return Some(
+            provider_requirement_route(
+                state,
+                request.method,
+                request.raw,
+                request.end,
+                request.peer,
+            )
+            .await,
+        );
+    }
     if request.path == crate::provider_grants::PATH {
         return Some(
             provider_grants_route(
@@ -4298,6 +4310,40 @@ async fn providers_route<A: Api>(
     }
 }
 
+/// Answers the installation's routing requirement, including the latency ceiling set in the window.
+///
+/// Loopback only, like the provider page it belongs to: a policy that excludes a provider is the
+/// owner's choice at this machine.
+async fn provider_requirement_route<A: Api>(
+    state: &A,
+    method: &str,
+    raw: &[u8],
+    end: usize,
+    peer: SocketAddr,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "the routing requirement is read and changed from the machine the hub runs on",
+        );
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no providers");
+    };
+    let answer = match method {
+        "GET" => crate::provider_config::requirement(pool).await,
+        "POST" => {
+            crate::provider_config::update_requirement(pool, raw.get(end..).unwrap_or_default())
+                .await
+        }
+        _ => return method_not_allowed("use GET or POST for the routing requirement"),
+    };
+    match answer {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
 /// Answers the provider-grant route: what an owner has shared, and the changes to it.
 ///
 /// Loopback only, like the provider page it extends: a grant is the owner allowing somebody to
@@ -4589,6 +4635,10 @@ async fn project_fit_route<A: Api>(
                             "reason": row.reason,
                             "alternatives": row.alternatives,
                             "expires_at": row.expires_at,
+                            "account_kind": row.account_kind,
+                            "account": row.account,
+                            "bot": row.bot,
+                            "task": row.task,
                         })
                     }).collect::<Vec<_>>(),
                 }),
@@ -5540,10 +5590,24 @@ async fn chat<A: Api>(
     {
         return response;
     }
-    // Does the request name an account the project does not map? A mapped account passes without a
-    // word. An unmapped one parks the same question with the `account` signal, and an absent header
-    // changes nothing.
-    if let Err(response) = apply_account_fit(state, &caller, headers, &mut project, &mut row).await
+    // Does the request name an account the project does not map, or that the named bot or task
+    // scope excludes? A permitted account passes without a word. A refusal parks the same question
+    // with the `account` signal, and an absent header changes nothing.
+    let scoped_bot = named_bot(headers, peer.ip().is_loopback());
+    let scoped_task = named_task(headers, peer.ip().is_loopback());
+    let account_scope = aerie_store::accounts::Scope {
+        bot: scoped_bot.as_deref(),
+        task: scoped_task.as_deref(),
+    };
+    if let Err(response) = apply_account_fit(
+        state,
+        &caller,
+        headers,
+        &mut project,
+        &mut row,
+        account_scope,
+    )
+    .await
     {
         return response;
     }
@@ -5712,6 +5776,7 @@ async fn apply_account_fit<A: Api>(
     headers: &[&str],
     project: &mut Option<String>,
     row: &mut Option<aerie_store::projects::Project>,
+    scope: aerie_store::accounts::Scope<'_>,
 ) -> std::result::Result<(), Response> {
     let Some(account) = header_value(headers, ACCOUNT_HEADER).map(str::trim) else {
         return Ok(());
@@ -5735,7 +5800,8 @@ async fn apply_account_fit<A: Api>(
             format!("{kind_text:?} is not an account kind; use mail or calendar"),
         ));
     };
-    let fit = match aerie_store::project_fit::evaluate_account(pool, &current, kind, account).await
+    let fit = match aerie_store::project_fit::evaluate_account(pool, &current, kind, account, scope)
+        .await
     {
         Ok(fit) => fit,
         Err(error) => {
@@ -5754,8 +5820,11 @@ async fn apply_account_fit<A: Api>(
         &current,
         category,
         &fit,
-        kind,
-        account,
+        aerie_store::project_fit::PendingAccount {
+            kind,
+            account,
+            scope,
+        },
         PENDING_DECISION_SECS,
     )
     .await;
@@ -6342,6 +6411,9 @@ const ACCOUNT_HEADER: &str = "x-aerie-account";
 
 /// The header that names the account's kind: `mail` or `calendar`. It defaults to `mail`.
 const ACCOUNT_KIND_HEADER: &str = "x-aerie-account-kind";
+
+/// The header that names the task a turn belongs to, for its narrower account scope.
+const TASK_HEADER: &str = "x-aerie-task";
 
 /// The path a window reads waiting project-fit questions from and answers them on.
 const PROJECT_FIT_PATH: &str = "/project-fit";
@@ -7215,6 +7287,18 @@ fn named_conversation(headers: &[&str], local: bool) -> Option<String> {
     }
     header_value(headers, CONVERSATION_HEADER)
         .filter(|conversation| !conversation.is_empty())
+        .map(str::to_owned)
+}
+
+/// Returns the task a turn belongs to, when this peer may name one.
+///
+/// The same loopback rule as [`named_bot`]: a task scope narrows the accounts that work may use.
+fn named_task(headers: &[&str], local: bool) -> Option<String> {
+    if !local {
+        return None;
+    }
+    header_value(headers, TASK_HEADER)
+        .filter(|task| !task.is_empty())
         .map(str::to_owned)
 }
 
@@ -11821,6 +11905,58 @@ mod tests {
         .await;
         assert_eq!(after["providers"].as_array().unwrap().len(), 1);
 
+        // The latency ceiling lives on the provider page's requirement route and is read back
+        // through both that route and the provider list.
+        let ceiling = serde_json::to_vec(&serde_json::json!({ "max_latency": "fast" })).unwrap();
+        let (status, changed) = send(
+            address,
+            &head(
+                "POST",
+                crate::provider_config::REQUIREMENT_PATH,
+                None,
+                ceiling.len(),
+            ),
+            &ceiling,
+        )
+        .await;
+        assert_eq!(status, 200, "{changed}");
+        assert_eq!(changed["max_latency"], "fast");
+        let (status, read) = send(
+            address,
+            &head("GET", crate::provider_config::REQUIREMENT_PATH, None, 0),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{read}");
+        assert_eq!(read["requirement"]["max_latency"], "fast");
+        let (_, listed) = send(
+            address,
+            &head("GET", crate::provider_config::PATH, None, 0),
+            &[],
+        )
+        .await;
+        assert_eq!(listed["requirement"]["max_latency"], "fast");
+        let bad = serde_json::to_vec(&serde_json::json!({ "max_latency": "sloth" })).unwrap();
+        let (status, refused) = send(
+            address,
+            &head(
+                "POST",
+                crate::provider_config::REQUIREMENT_PATH,
+                None,
+                bad.len(),
+            ),
+            &bad,
+        )
+        .await;
+        assert_eq!(status, 400, "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not a latency class"),
+            "{refused}"
+        );
+
         // The route is a write on this machine only: rename has the same rule. The peer is what
         // the listener would have seen, so the rule is checked here and not over the network.
         let request = format!(
@@ -12577,6 +12713,135 @@ mod tests {
         assert_eq!(decided.signal, aerie_store::project_fit::Signal::Account);
         assert_eq!(decided.account.as_deref(), Some("me@example.test"));
         assert_eq!(decided.action, "continue");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_bot_scope_can_block_a_mapped_account_and_the_task_header_narrows_too() {
+        use aerie_store::accounts::{Kind, Scope};
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        let (address, state) =
+            project_listener(&store, "Work", aerie_llm::TokenUsage::default()).await;
+        for account in ["work@example.test", "other@example.test"] {
+            aerie_store::accounts::add(
+                store.pool(),
+                "Work",
+                Kind::Mail,
+                account,
+                "",
+                "",
+                Some("owner"),
+            )
+            .await
+            .unwrap();
+        }
+        aerie_store::bots::add(store.pool(), "Builder", "", "builder instructions")
+            .await
+            .unwrap();
+        aerie_store::accounts::set_bot_accounts(
+            store.pool(),
+            "Builder",
+            &[(Kind::Mail, "work@example.test")],
+        )
+        .await
+        .unwrap();
+        aerie_store::accounts::set_task_accounts(
+            store.pool(),
+            "task-1",
+            &[(Kind::Mail, "work@example.test")],
+        )
+        .await
+        .unwrap();
+        let request = |account: &str, extra: &str| {
+            head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len())
+                .replace(
+                    "Content-Type:",
+                    &format!("x-aerie-account: {account}\r\nContent-Type:"),
+                )
+                .replace("Content-Type:", &format!("{extra}Content-Type:"))
+        };
+        let bot_head = request("other@example.test", "x-aerie-bot: Builder\r\n");
+        let waiting = tokio::spawn(async move { send(address, &bot_head, AUDIT_BODY).await });
+        let started = std::time::Instant::now();
+        let question = loop {
+            let pending = aerie_store::project_fit::pending(store.pool(), aerie_core::now_unix())
+                .await
+                .unwrap();
+            if let Some(question) = pending.into_iter().next() {
+                break question;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "no bot-scope account question was raised"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(question.bot.as_deref(), Some("Builder"));
+        assert!(
+            question.reason.contains("Builder"),
+            "the reason names the scope: {}",
+            question.reason
+        );
+        let answer =
+            serde_json::to_vec(&serde_json::json!({"id": question.id, "action": "continue"}))
+                .unwrap();
+        let answer_head = format!(
+            "POST {PROJECT_FIT_PATH} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            answer.len()
+        );
+        let (status, _) = send(address, &answer_head, &answer).await;
+        assert_eq!(status, 200);
+        let (status, _) = waiting.await.unwrap();
+        assert_eq!(status, 200);
+        // The task scope blocks the same mapped account when no bot narrows it.
+        let task_head = request("other@example.test", "x-aerie-task: task-1\r\n");
+        let waiting = tokio::spawn(async move { send(address, &task_head, AUDIT_BODY).await });
+        let started = std::time::Instant::now();
+        let question = loop {
+            let pending = aerie_store::project_fit::pending(store.pool(), aerie_core::now_unix())
+                .await
+                .unwrap();
+            if let Some(question) = pending.into_iter().next() {
+                break question;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "no task-scope account question was raised"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(question.task.as_deref(), Some("task-1"));
+        let answer =
+            serde_json::to_vec(&serde_json::json!({"id": question.id, "action": "continue"}))
+                .unwrap();
+        let answer_head = format!(
+            "POST {PROJECT_FIT_PATH} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            answer.len()
+        );
+        let (status, _) = send(address, &answer_head, &answer).await;
+        assert_eq!(status, 200);
+        let (status, _) = waiting.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(state.prompts.lock().unwrap().len(), 2);
+        let scope = Scope {
+            bot: Some("Builder"),
+            task: Some("task-1"),
+        };
+        assert_eq!(
+            aerie_store::accounts::permits(
+                store.pool(),
+                "Work",
+                Kind::Mail,
+                "other@example.test",
+                scope
+            )
+            .await
+            .unwrap(),
+            aerie_store::accounts::Permit::OutsideBot
+        );
         store.close().await;
     }
 
