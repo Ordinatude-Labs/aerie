@@ -143,6 +143,29 @@ describe('the integrations view', () => {
     wrapper.unmount()
   })
 
+  it('says the profile hides integrations and draws no connector rows', async () => {
+    mockFetch(
+      respond(
+        200,
+        page({
+          on: false,
+          hidden: true,
+          message: 'The usage profile hides integrations. Nothing was deleted.',
+          connectors: [],
+          denies: [],
+          presets: [],
+        }),
+      ),
+    )
+    const wrapper = await mountView()
+    expect(wrapper.find('[data-test="integrations-hidden"]').text()).toContain(
+      'profile hides integrations',
+    )
+    expect(wrapper.find('[data-test="integrations-empty"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="integrations-connector"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('says no connector and no deny entry when both are empty', async () => {
     mockFetch(respond(200, page({ connectors: [], denies: [] })))
     const wrapper = await mountView()

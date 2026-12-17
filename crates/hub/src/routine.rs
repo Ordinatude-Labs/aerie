@@ -1932,7 +1932,7 @@ mod tests {
         let made = answer(
             store.pool(),
             Some(
-                br#"{"action":"add","name":"digest","bot":"planner","prompt":"Summarise the branch","scope":"the release branch","budget_micros":1000,"interval_secs":3600}"#,
+                br#"{"action":"add","name":"digest","bot":"planner","prompt":"Summarise the branch","scope":"the release branch","write_scope":"workspace_write","budget_micros":1000,"interval_secs":3600}"#,
             ),
         )
         .await
@@ -1944,6 +1944,8 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].name, "digest");
         assert_eq!(stored[0].bot, "planner");
+        assert_eq!(stored[0].scope, "the release branch");
+        assert_eq!(stored[0].write_scope, "workspace_write");
 
         let refused = answer(
             store.pool(),
@@ -1953,6 +1955,81 @@ mod tests {
         )
         .await;
         assert!(refused.is_err(), "a zero interval was accepted");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live OpenAI-compatible provider: set AERIE_LIVE_BASE_URL, AERIE_LIVE_MODEL, AERIE_LIVE_API_KEY"]
+    async fn a_routine_against_a_live_provider_stays_under_its_cap() {
+        let base_url = std::env::var("AERIE_LIVE_BASE_URL")
+            .expect("AERIE_LIVE_BASE_URL names the provider base URL");
+        let model = std::env::var("AERIE_LIVE_MODEL").expect("AERIE_LIVE_MODEL names the model");
+        let key = std::env::var("AERIE_LIVE_API_KEY").expect("AERIE_LIVE_API_KEY holds the key");
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "planner", "", "")
+            .await
+            .unwrap();
+        aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+        let master = aerie_store::secret_store::MasterKey::from_bytes([77u8; 32]);
+        master.write_new(&dir.path().join("master.key")).unwrap();
+        let sealer = aerie_store::secret_store::SecretStore::new(&master).unwrap();
+        let provider = aerie_store::providers::add(
+            store.pool(),
+            None,
+            "live",
+            aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
+            &base_url,
+            &sealer.seal(&key).unwrap(),
+            std::slice::from_ref(&model),
+        )
+        .await
+        .unwrap();
+        aerie_store::prices::set(
+            store.pool(),
+            &provider,
+            &model,
+            aerie_store::prices::Price::per_million(1_000_000, 2_000_000),
+        )
+        .await
+        .unwrap();
+        let registry = crate::session::SessionRegistry::new();
+        let _handle = registry
+            .attach_with_close(&aerie_core::MachineId::parse(MACHINE).unwrap())
+            .unwrap()
+            .0;
+        let context = Arc::new(HubContext {
+            store: store.clone(),
+            registry,
+            approval_public_key: String::new(),
+            approval_key_id: String::new(),
+            heartbeat_interval_secs: 5,
+            spill_root: std::path::PathBuf::new(),
+            data_dir: dir.path().to_path_buf(),
+            allowed_subnets: Vec::new(),
+            draining: std::sync::atomic::AtomicBool::new(false),
+        });
+        let routine = named_routine(&store, "live-digest", "").await;
+        let schedule = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        let id = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            fire(&context, &schedule, &routine),
+        )
+        .await
+        .expect("the live provider answered in time")
+        .unwrap()
+        .unwrap();
+        let run = aerie_store::routines::run(store.pool(), &id).await.unwrap();
+        assert_eq!(run.state, "done", "{}", run.error);
+        assert!(run.tokens > 0, "the provider reported its usage");
+        assert!(run.cost_micros > 0, "the call was priced from that usage");
+        assert!(run.cost_micros <= routine.budget_micros);
         store.close().await;
     }
 }

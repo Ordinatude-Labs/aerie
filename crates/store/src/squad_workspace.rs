@@ -730,7 +730,14 @@ pub async fn write(
     let diff = line_diff(old, content);
     let lock = acquire(pool, &squad_id, path, &bot.id).await?;
     let written = insert_version(
-        pool, &squad_id, path, number, content, &hash, &diff, &bot.id,
+        pool,
+        &squad_id,
+        path,
+        number,
+        content,
+        &hash,
+        &diff,
+        Some(&bot.id),
     )
     .await;
     // The lock is released on the way out whether the write landed or not: a failed write must not
@@ -750,7 +757,7 @@ async fn insert_version(
     content: &str,
     hash: &str,
     diff: &str,
-    author: &str,
+    author: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO workspace_versions \
@@ -932,6 +939,100 @@ pub async fn sync_squad(
 ) -> Result<()> {
     let (id, name) = squad_row(pool, squad).await?;
     sync(root, &name, &id, path, content)
+}
+
+/// Records files a person changed on disk as versions, and returns how many went in.
+///
+/// The table is the history and the directory is the current state, and a hand edit to the
+/// directory used to be invisible: the next bot write took the previous *stored* text as the base
+/// and overwrote the hand edit. This compares every regular file in each squad's directory with
+/// the newest version, and inserts a version whose `author` is `NULL` — the same absence a hub
+/// template uses — with an audit row `workspace.disk_edit`. A file with a live lock is skipped so
+/// the reconciler never races a write in progress. Deletions are not versions; a deleted file
+/// stays in the history and is not recreated.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a squad or its newest version cannot be read or a version
+/// cannot be written.
+pub async fn reconcile_disk(pool: &AnyPool, root: &Path) -> Result<u64> {
+    let mut changed = 0u64;
+    for squad in crate::squads::every(pool).await? {
+        let base = directory(root, &squad.name, &squad.id);
+        if !base.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_disk_files(&base, &base, &mut files);
+        files.sort();
+        for rel in files {
+            if rel
+                .split('/')
+                .any(|part| part.contains(".tmp-") || part.starts_with('.'))
+            {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(base.join(&rel)) else {
+                continue;
+            };
+            if content.len() > MAX_BYTES {
+                continue;
+            }
+            let newest_row = newest(pool, &squad.id, &rel).await?;
+            let (old, number) = match &newest_row {
+                Some((version, old)) => (old.clone(), version + 1),
+                None => (String::new(), 1),
+            };
+            if old == content || (newest_row.is_none() && content.is_empty()) {
+                continue;
+            }
+            let now = now_unix();
+            if let Some(lock) = holder_of(pool, &squad.id, &rel).await?
+                && lock.expires_at > now
+            {
+                continue;
+            }
+            let hash = sha256_hex(content.as_bytes());
+            let diff = line_diff(&old, &content);
+            insert_version(pool, &squad.id, &rel, number, &content, &hash, &diff, None).await?;
+            let _ = crate::append_audit(
+                pool,
+                None,
+                None,
+                "workspace.disk_edit",
+                &serde_json::json!({
+                    "squad": squad.id,
+                    "path": rel,
+                    "version": number,
+                    "hash": hash,
+                }),
+            )
+            .await;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Collects regular files under a squad's workspace as validated forward-slash relative paths.
+fn collect_disk_files(base: &Path, directory: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_disk_files(base, &path, out);
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(base) else {
+            continue;
+        };
+        let rel = relative.to_string_lossy().replace('\\', "/");
+        if validate_path(&rel).is_ok() {
+            out.push(rel);
+        }
+    }
 }
 
 /// One line of a diff, or a hunk header.
@@ -1454,6 +1555,57 @@ mod tests {
             read(store.pool(), &squad, "status.md").await.unwrap(),
             format!("version {}\n", KEEP_VERSIONS + 2)
         );
+    }
+
+    #[tokio::test]
+    async fn a_disk_hand_edit_is_recorded_as_a_version_and_kept() {
+        let (store, squad) = setup().await;
+        bot(&store, &squad, "worker-a").await;
+        let root = tempfile::tempdir().unwrap();
+        write(store.pool(), &squad, "status.md", "one\n", "worker-a", None)
+            .await
+            .unwrap();
+        sync_squad(store.pool(), root.path(), &squad, "status.md", "one\n")
+            .await
+            .unwrap();
+        let dir = directory(root.path(), "alpha", &squad);
+        std::fs::write(dir.join("status.md"), "one\nedited by hand\n").unwrap();
+        let first = reconcile_disk(store.pool(), root.path()).await.unwrap();
+        assert_eq!(first, 1, "the hand edit became one version");
+        assert_eq!(
+            read(store.pool(), &squad, "status.md").await.unwrap(),
+            "one\nedited by hand\n"
+        );
+        let versions = history(store.pool(), &squad, "status.md", 10)
+            .await
+            .unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, 2);
+        assert_eq!(versions[0].author, None, "a disk edit has no bot author");
+        assert!(versions[0].diff.contains("+edited by hand"));
+        assert_eq!(reconcile_disk(store.pool(), root.path()).await.unwrap(), 0);
+        // A new file on disk is also recorded, and a stale tool write cannot erase it because the
+        // newest hash now includes the hand edit.
+        std::fs::create_dir_all(dir.join("runbooks")).unwrap();
+        std::fs::write(dir.join("runbooks/deploy.md"), "deploy notes\n").unwrap();
+        assert_eq!(reconcile_disk(store.pool(), root.path()).await.unwrap(), 1);
+        assert_eq!(
+            read(store.pool(), &squad, "runbooks/deploy.md")
+                .await
+                .unwrap(),
+            "deploy notes\n"
+        );
+        let refused = write(
+            store.pool(),
+            &squad,
+            "status.md",
+            "stale overwrite\n",
+            "worker-a",
+            Some(&sha256_hex(b"one\n")),
+        )
+        .await;
+        assert!(refused.is_err(), "the old hash is no longer current");
+        store.close().await;
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ Parent: [docs/README.md](../README.md).
 | Inventory lab resources: build servers, test VMs, appliances, network units, shared directories | **built** | `lab_resources` (migration `0121`); `aerie-hub lab add`, `lab list`; `GET /lab` |
 | Each resource has labels, an owner, an access path, a snapshot baseline, a config hash, and a status | **built** | the same row; labels are normalised and sorted, the baseline is **recorded** and not restorable, the config hash is a value a person typed |
 | Exclusive resources use a lock with a TTL and an owner. No bot runs on a locked resource | **built, with one limit named below** | the lock is a lease row (`leases`, migration `0037`) named `lab:<id>`; the dispatcher and the job queue refuse work for a locked resource that is a machine |
-| Snapshot and restore are `R3`. Deleting a VM, a snapshot, or another user's files is denied by default | **the records are built; the hypervisor half is not** | `lab_snapshots` (migration `0154`) stores a label, a hash, an operator, and a time; `lab restore --label` marks one record as the current baseline. No tool takes, restores, or deletes a VM, a snapshot, or another user's files, because there is no such tool to call |
+| Snapshot and restore are `R3`. Deleting a VM, a snapshot, or another user's files is denied by default | **the records are built; the hypervisor half is not** | `lab_snapshots` (migration `0156`) stores a label, a hash, an operator, and a time; `lab restore --label` marks one record as the current baseline. No tool takes, restores, or deletes a VM, a snapshot, or another user's files, because there is no such tool to call |
 | Access to lab networks goes through the agent on a gateway machine, with the same policy and approvals. Do not store lab credentials in chat or workspace files | **the credential half and the status are built; no adapter executes** | a resource holds the **name** of a vault entry (`secret_ref`) and the store refuses anything that looks like a value; lab work runs through the ordinary agent, gate, and approvals. `GET /lab` and `lab status` report `gateway.configured: false` with `no gateway adapter configured`, and a snapshot/restore/delete through a gateway is refused (see below) |
 | Test evidence is stored as an artifact with provenance: machine, time, command, and operator | **built** | `lab_evidence` references a `verified_artefacts` row; `aerie-hub` has no separate artefact store for it |
 
@@ -36,13 +36,13 @@ looked as if it refused would not be.
 
 ## The data
 
-Migration `0121` adds two tables, and migration `0154` adds the snapshot records.
+Migration `0121` adds two tables, and migration `0156` adds the snapshot records.
 
 | Table | What it holds |
 |---|---|
 | `lab_resources` | one row per resource: kind, name, labels, owner, access path, recorded snapshot baseline, config hash, status, the machine it is, and the name of a vault entry |
 | `lab_evidence` | one row per piece of test evidence: the resource, machine, command, operator, time, and the **path of the verified artefact** that holds the output |
-| `lab_snapshots` (migration `0154`) | one row per snapshot **record**: the resource, a label unique within it, the hash the operator wrote down, who recorded it, when, and when it was marked the current baseline (`0` for a record that is not) |
+| `lab_snapshots` (migration `0156`) | one row per snapshot **record**: the resource, a label unique within it, the hash the operator wrote down, who recorded it, when, and when it was marked the current baseline (`0` for a record that is not) |
 
 **The lock is not a table here.** "A lock with a TTL and an owner" is the row `leases` already holds:
 `name`, `holder`, `expires_at`, with one statement that takes a lease that has expired or is the

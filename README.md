@@ -16,7 +16,7 @@ Aerie is pre-release. The design is complete and the build is in progress.
 |---|---|
 | Design | Complete, `Status: draft` |
 | Toolchain | Pinned to Rust `1.99.1` in `rust-toolchain.toml`; bump deliberately |
-| Code | In progress: Phases 0, 1, 2, 4, 5, 6, 8, 9, 10, and 12 complete; Phase 3 started; Phase 11 configured but unbuilt; see [phases.md](docs/plan/phases.md) |
+| Code | Phases 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, and 12 complete; Phase 7 built with decision-gated gaps named in [phases.md](docs/plan/phases.md); Phase 11 configured but unbuilt |
 | Release 1.0 | Phases 0 to 12; Phase 7 is resumed but is not a release condition, and Phase 11 is configured but unbuilt |
 | Teams | Version 2 (Phase 13): teams, roles and bindings, invitations, provider grants, reviews, and federation are built; see [phases.md](docs/plan/phases.md) |
 

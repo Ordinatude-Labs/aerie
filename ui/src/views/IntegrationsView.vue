@@ -62,10 +62,13 @@ const denying = ref<boolean>(false)
 const addForm = reactive({
   preset: '',
   name: '',
+  transport: 'rest',
   scope_kind: 'project',
   scope_id: '',
   host: '',
   port: 443,
+  statement: '',
+  login: '',
   path_prefixes: '',
   template: '',
   schema: '',
@@ -120,15 +123,16 @@ const denyKinds = [
   { title: 'Mailbox', value: 'mailbox' },
 ]
 
-/** An addition needs a name, a scope, a host, a prefix, and a template. */
+/** An addition needs a name, a scope, a host, and for REST a prefix and a template. */
 const addSendable = computed<boolean>(
   () =>
     addForm.name.trim() !== '' &&
     addForm.scope_id.trim() !== '' &&
     addForm.host.trim() !== '' &&
-    addForm.path_prefixes.trim() !== '' &&
-    addForm.template.trim() !== '' &&
     addForm.port > 0 &&
+    (addForm.transport !== 'rest' ||
+      (addForm.path_prefixes.trim() !== '' && addForm.template.trim() !== '')) &&
+    (addForm.transport !== 'sql' || addForm.statement.trim() !== '') &&
     !busy.value,
 )
 
@@ -179,10 +183,13 @@ async function submitAdd(): Promise<void> {
     action: 'add',
     preset: addForm.preset.trim(),
     name: addForm.name.trim(),
+    transport: addForm.transport,
     scope_kind: addForm.scope_kind,
     scope_id: addForm.scope_id.trim(),
     host: addForm.host.trim(),
     port: addForm.port,
+    statement: addForm.statement.trim(),
+    login: addForm.login.trim(),
     path_prefixes: addForm.path_prefixes
       .split(/[\n,]/)
       .map((part) => part.trim())
@@ -315,7 +322,17 @@ onMounted(load)
           data-test="integrations-busy"
         />
 
-        <template v-if="loaded">
+        <VAlert
+          v-if="loaded && page.hidden === true"
+          type="info"
+          variant="tonal"
+          class="mb-3"
+          data-test="integrations-hidden"
+        >
+          {{ page.message || 'The usage profile hides integrations; Settings -> How you work turns it back on. Nothing was deleted.' }}
+        </VAlert>
+
+        <template v-if="loaded && page.hidden !== true">
           <VAlert
             v-if="page.connectors.length === 0"
             type="info"
@@ -404,7 +421,7 @@ onMounted(load)
                 <td>
                   {{ connector.name }}
                   <div class="text-caption">
-                    {{ connector.kind }} · {{ connector.template }}
+                    {{ connector.kind }} · {{ connector.statement || connector.login || connector.template }}
                   </div>
                 </td>
                 <td>{{ scopeText(connector) }}</td>
@@ -501,12 +518,23 @@ onMounted(load)
               Using the {{ addForm.preset }} preset. Any field you fill replaces the
               preset's value; a field you leave empty keeps it.
             </VAlert>
-            <VTextField
-              v-model="addForm.name"
-              data-test="integrations-add-name"
-              density="compact"
-              label="Name (lowercase letters, digits, - and _)"
-            />
+            <div class="d-flex ga-2 flex-wrap">
+              <VTextField
+                v-model="addForm.name"
+                data-test="integrations-add-name"
+                density="compact"
+                label="Name (lowercase letters, digits, - and _)"
+                class="flex-grow-1"
+              />
+              <VSelect
+                v-model="addForm.transport"
+                data-test="integrations-add-transport"
+                density="compact"
+                :items="['rest', 'sql', 'smtp', 'imap', 'syslog']"
+                label="Transport"
+                class="flex-grow-0"
+              />
+            </div>
             <div class="d-flex ga-2 flex-wrap">
               <VSelect
                 v-model="addForm.scope_kind"
@@ -541,7 +569,22 @@ onMounted(load)
                 class="flex-grow-0"
               />
             </div>
+            <VTextField
+              v-if="addForm.transport === 'sql'"
+              v-model="addForm.statement"
+              data-test="integrations-add-statement"
+              density="compact"
+              label="One read-only SQL statement"
+            />
+            <VTextField
+              v-if="addForm.transport === 'smtp' || addForm.transport === 'imap'"
+              v-model="addForm.login"
+              data-test="integrations-add-login"
+              density="compact"
+              label="Login name"
+            />
             <VTextarea
+              v-if="addForm.transport === 'rest'"
               v-model="addForm.path_prefixes"
               data-test="integrations-add-prefixes"
               density="compact"
@@ -549,6 +592,7 @@ onMounted(load)
               rows="2"
             />
             <VTextField
+              v-if="addForm.transport === 'rest'"
               v-model="addForm.template"
               data-test="integrations-add-template"
               density="compact"

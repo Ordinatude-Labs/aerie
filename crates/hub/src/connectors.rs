@@ -18,6 +18,10 @@ use crate::admin_api::Answer as HttpAnswer;
 /// The path that reads and changes connectors.
 pub const PATH: &str = "/connectors";
 
+/// The sentence a hidden connector surface answers with, so a read and a write say the same thing.
+pub const HIDDEN: &str = "The usage profile hides integrations; Settings -> How you work turns it back \
+                          on. Nothing was deleted.";
+
 /// Answers a connector read or one change.
 pub async fn answer(pool: &AnyPool, method: &str, body: &[u8], peer: SocketAddr) -> HttpAnswer {
     if !peer.ip().is_loopback() {
@@ -26,12 +30,21 @@ pub async fn answer(pool: &AnyPool, method: &str, body: &[u8], peer: SocketAddr)
             "the window writes connectors from the machine the hub runs on",
         );
     }
+    let on = match aerie_store::profiles::current(pool).await {
+        Ok(profile) => profile.integrations,
+        Err(error) => return crate::collaboration::store_refusal(&error),
+    };
     match method {
-        "GET" => read(pool).await,
-        "POST" => match change(pool, body).await {
-            Ok(()) => read(pool).await,
-            Err(error) => crate::collaboration::store_refusal(&error),
-        },
+        "GET" => read(pool, on).await,
+        "POST" => {
+            if !on {
+                return crate::collaboration::refusal(ApiErrorCode::PolicyDenied, HIDDEN);
+            }
+            match change(pool, body).await {
+                Ok(()) => read(pool, true).await,
+                Err(error) => crate::collaboration::store_refusal(&error),
+            }
+        }
         other => crate::collaboration::refusal(
             ApiErrorCode::MethodNotAllowed,
             format!("use GET or POST for connectors, not {other}"),
@@ -381,6 +394,8 @@ pub(crate) fn connector_json(connector: &aerie_store::connectors::Connector) -> 
     serde_json::json!({
         "name": connector.name,
         "kind": connector.kind,
+        "statement": connector.statement,
+        "login": connector.login,
         "scope_kind": connector.scope_kind,
         "scope_id": connector.scope_id,
         "host": connector.host,
@@ -439,7 +454,22 @@ pub(crate) fn deny_json(denied: &aerie_store::connectors::Deny) -> serde_json::V
 }
 
 /// The connectors and the deny list.
-async fn read(pool: &AnyPool) -> HttpAnswer {
+async fn read(pool: &AnyPool, on: bool) -> HttpAnswer {
+    if !on {
+        return HttpAnswer {
+            status: 200,
+            body: serde_json::json!({
+                "on": false,
+                "hidden": true,
+                "connectors": Vec::<serde_json::Value>::new(),
+                "denies": Vec::<serde_json::Value>::new(),
+                "presets": Vec::<serde_json::Value>::new(),
+                "scopes": ["environment", "project", "board", "queue", "system"],
+                "ops": ["read", "query", "create", "update", "delete", "webhook"],
+                "message": HIDDEN,
+            }),
+        };
+    }
     let connectors = match aerie_store::connectors::list(pool).await {
         Ok(connectors) => connectors,
         Err(error) => return crate::collaboration::store_refusal(&error),
@@ -451,11 +481,14 @@ async fn read(pool: &AnyPool) -> HttpAnswer {
     HttpAnswer {
         status: 200,
         body: serde_json::json!({
+            "on": true,
+            "hidden": false,
             "connectors": connectors.iter().map(connector_json).collect::<Vec<_>>(),
             "denies": denies.iter().map(deny_json).collect::<Vec<_>>(),
             "presets": aerie_store::connectors::PRESETS.iter().map(preset_json).collect::<Vec<_>>(),
             "scopes": ["environment", "project", "board", "queue", "system"],
             "ops": ["read", "query", "create", "update", "delete", "webhook"],
+            "message": "",
         }),
     }
 }
@@ -472,6 +505,11 @@ mod tests {
     async fn store() -> Store {
         let store = Store::open_memory().await.unwrap();
         aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let mut profile = aerie_store::profiles::current(store.pool()).await.unwrap();
+        profile.integrations = true;
+        aerie_store::profiles::set_toggles(store.pool(), &profile)
             .await
             .unwrap();
         store
@@ -510,6 +548,59 @@ mod tests {
         let after = answer(store.pool(), "POST", denied.as_bytes(), loopback()).await;
         assert_eq!(after.body["denies"].as_array().unwrap().len(), 1);
         assert_eq!(after.body["denies"][0]["value"], "evil.example");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_profile_toggle_hides_connectors_and_refuses_a_write() {
+        let store = store().await;
+        let body = serde_json::json!({
+            "action": "add",
+            "name": "github",
+            "scope_kind": "project",
+            "scope_id": "aerie",
+            "host": "api.github.com",
+            "port": 443,
+            "path_prefixes": ["/repos"],
+            "template": "/repos/{owner}/{repo}/issues",
+            "credential": "github-read",
+        })
+        .to_string();
+        let made = answer(store.pool(), "POST", body.as_bytes(), loopback()).await;
+        assert_eq!(made.status, 200, "{:?}", made.body);
+        let mut profile = aerie_store::profiles::current(store.pool()).await.unwrap();
+        profile.integrations = false;
+        aerie_store::profiles::set_toggles(store.pool(), &profile)
+            .await
+            .unwrap();
+        let hidden = answer(store.pool(), "GET", b"", loopback()).await;
+        assert_eq!(hidden.status, 200);
+        assert_eq!(hidden.body["on"], false);
+        assert_eq!(hidden.body["hidden"], true);
+        assert!(hidden.body["connectors"].as_array().unwrap().is_empty());
+        assert!(
+            hidden.body["message"]
+                .as_str()
+                .unwrap()
+                .contains("Nothing was deleted"),
+            "{}",
+            hidden.body["message"]
+        );
+        let refused = answer(store.pool(), "POST", body.as_bytes(), loopback()).await;
+        assert_eq!(refused.status, 403);
+        assert!(
+            refused.body.to_string().contains("usage profile"),
+            "{:?}",
+            refused.body
+        );
+        // The rows are still there; turning the toggle back on returns them.
+        profile.integrations = true;
+        aerie_store::profiles::set_toggles(store.pool(), &profile)
+            .await
+            .unwrap();
+        let shown = answer(store.pool(), "GET", b"", loopback()).await;
+        assert_eq!(shown.body["on"], true);
+        assert_eq!(shown.body["connectors"].as_array().unwrap().len(), 1);
         store.close().await;
     }
 

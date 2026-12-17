@@ -3264,6 +3264,7 @@ fn paint_connectors(window: &AppWindow, board: &hub::ConnectorBoard) {
             note: denied.note.clone().into(),
         })
         .collect();
+    window.set_integrations_on(board.on);
     window.set_connector_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_connector_deny_rows(slint::ModelRc::new(slint::VecModel::from(denies)));
     let mut presets = vec![slint::SharedString::from("none")];
@@ -3284,7 +3285,11 @@ fn paint_connectors(window: &AppWindow, board: &hub::ConnectorBoard) {
     if window.get_connector_scope_index() as usize >= board.scopes.len() {
         window.set_connector_scope_index(0);
     }
-    window.set_connectors_message(slint::SharedString::default());
+    window.set_connectors_message(if board.hidden {
+        board.message.clone().into()
+    } else {
+        slint::SharedString::default()
+    });
 }
 
 /// "yes" or "no", for a sentence about a flag.
@@ -3305,6 +3310,13 @@ enum ConnectorChange {
         path: String,
         template: String,
         preset: String,
+        transport: String,
+        statement: String,
+        login: String,
+        credential: String,
+        write_credential: String,
+        allow_private: bool,
+        allow_delete: bool,
     },
     Assign {
         connector: String,
@@ -3325,7 +3337,21 @@ fn wire_workspace_connectors(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         #[allow(clippy::too_many_arguments)]
-        move |name, scope_kind, scope_id, host, port, path, template, preset| {
+        move |name,
+              scope_kind,
+              scope_id,
+              host,
+              port,
+              path,
+              template,
+              preset,
+              transport,
+              statement,
+              login,
+              credential,
+              write_credential,
+              allow_private,
+              allow_delete| {
             run_connector_change(
                 &weak,
                 &slot,
@@ -3338,6 +3364,13 @@ fn wire_workspace_connectors(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                     path: path.to_string(),
                     template: template.to_string(),
                     preset: preset.to_string(),
+                    transport: transport.to_string(),
+                    statement: statement.to_string(),
+                    login: login.to_string(),
+                    credential: credential.to_string(),
+                    write_credential: write_credential.to_string(),
+                    allow_private,
+                    allow_delete,
                 },
             );
         }
@@ -3402,6 +3435,13 @@ fn run_connector_change(
                     path,
                     template,
                     preset,
+                    transport,
+                    statement,
+                    login,
+                    credential,
+                    write_credential,
+                    allow_private,
+                    allow_delete,
                 } => {
                     hub::add_connector(
                         &address,
@@ -3413,6 +3453,13 @@ fn run_connector_change(
                         &path,
                         &template,
                         &preset,
+                        &transport,
+                        &statement,
+                        &login,
+                        &credential,
+                        &write_credential,
+                        allow_private,
+                        allow_delete,
                     )
                     .await
                 }
@@ -5375,7 +5422,16 @@ fn wire_workspace_routine_add(
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |name, bot, prompt, every, budget, reasoning_effort, deliver, catch_up| {
+        move |name,
+              bot,
+              prompt,
+              scope,
+              write_scope,
+              every,
+              budget,
+              reasoning_effort,
+              deliver,
+              catch_up| {
             let address = slot.lock().expect("the address lock").address.clone();
             if address.is_empty() {
                 return;
@@ -5389,6 +5445,8 @@ fn wire_workspace_routine_add(
                     name: name.as_str(),
                     bot: bot.as_str(),
                     prompt: prompt.as_str(),
+                    scope: scope.as_str(),
+                    write_scope: write_scope.as_str(),
                     every_minutes: every.as_str(),
                     budget_dollars: budget.as_str(),
                     reasoning_effort: reasoning_effort.as_str(),
@@ -5401,7 +5459,12 @@ fn wire_workspace_routine_add(
                     window.set_routine_name(slint::SharedString::default());
                     window.set_routine_prompt(slint::SharedString::default());
                     window.set_routines_message(
-                        "Added. It runs read-only, and the switch pauses it.".into(),
+                        if write_scope.trim().is_empty() {
+                            "Added. It runs read-only, and the switch pauses it."
+                        } else {
+                            "Added with its declared write. A write still goes through the gate; the switch pauses it."
+                        }
+                        .into(),
                     );
                 }
                 Err(error) => window.set_routines_message(error.message().into()),
@@ -6502,10 +6565,8 @@ fn load_profile(
 }
 
 /// Draws what the profile allows: the bot list (squads), the schedule list (routines), and the six
-/// switches in Settings.
-///
-/// The shared workspace and integration toggles are stored and shown but govern no surface yet,
-/// because no such surface exists to hide.
+/// switches in Settings. Every toggle hides a surface without deleting its rows; the panel reloads
+/// each surface after a switch moves.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_profile(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let profile = {
@@ -6666,6 +6727,7 @@ fn profile_toggle(
         return;
     }
     let workspace = Arc::clone(workspace);
+    let slot = Arc::clone(slot);
     std::thread::spawn(move || {
         let outcome = block_on(hub::save_profile(
             &address,
@@ -6676,7 +6738,7 @@ fn profile_toggle(
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            apply_profile_toggle(&window, &workspace, outcome);
+            apply_profile_toggle(&window, &slot, &workspace, outcome);
         });
     });
 }
@@ -6701,6 +6763,7 @@ fn toggle_surface(toggles: &mut hub::ProfileInfo, surface: &str, on: bool) -> bo
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_profile_toggle(
     window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
     outcome: aerie_core::Result<hub::ProfileChange>,
 ) {
@@ -6713,8 +6776,26 @@ fn apply_profile_toggle(
             window.set_profile_message(change.message.into());
             paint_profile(window, workspace);
             paint_bots(window, workspace);
+            load_squad(window, slot, workspace);
+            load_board(window, slot, workspace);
+            load_lab(window, slot, workspace);
+            load_shared_workspace(window, slot, workspace);
+            load_connectors(window, slot);
         }
         Err(error) => window.set_profile_message(error.message().into()),
+    }
+}
+
+/// Reads the connector board and paints it, including the profile's hidden state.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_connectors(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    match block_on(hub::connectors(&address)) {
+        Ok(board) => paint_connectors(window, &board),
+        Err(error) => window.set_connectors_message(error.message().into()),
     }
 }
 
@@ -6821,6 +6902,7 @@ fn apply_profile_change(
             load_board(window, slot, workspace);
             load_lab(window, slot, workspace);
             load_shared_workspace(window, slot, workspace);
+            load_connectors(window, slot);
             load_bots(window, slot, workspace);
         }
         Err(error) => window.set_profile_message(error.message().into()),
