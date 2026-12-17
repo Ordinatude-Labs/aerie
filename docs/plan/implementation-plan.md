@@ -13451,7 +13451,7 @@ caller is waiting. The installation's `RequirementPolicy` stores `max_latency`, 
 `aerie-hub provider requirement set --latency fast|standard|slow` and by the composer's latency
 control through `POST /providers/requirement`. `routing::apply_policy` narrows every routed call with
 it, and a caller's explicit limit can only narrow the stored policy. `provider route --latency`
-exercises the same filter on the command line. The deferred queue's `batch` work is ?7.49.306.
+exercises the same filter on the command line. The deferred queue's `batch` work is §7.49.306.
 
 **Evidence.** `traits_are_stored_and_a_requirement_is_answered_by_what_is_recorded` reads a recorded
 `fast` class back. `a_latency_limit_excludes_the_slower_model_and_an_unrecorded_one_is_standard`
@@ -13525,8 +13525,7 @@ work and attributes the approval to the owner at the machine.
 with the page still open, and the chosen pack is `approved` and enabled while the other six are shipped
 and uninstalled. `a_pack_is_installed_approved_enabled_and_removed_through_the_panel_calls` runs the
 window's own list and the four actions against an embedded hub. The Slint fields have no automated
-test, and this build does not claim one. **Not built:** a task that resolves its type to a pack's
-template.
+test, and this build does not claim one. A task that declares a pack type is resolved across the enabled packs (§7.49.308).
 
 #### 7.49.302 An advisory published between two gates
 
@@ -13987,7 +13986,7 @@ network — while a write is R2 and goes through `Gate` with an action of connec
 the body's hash, so a grant for one publish does not authorise the next. A delete needs `allow_delete`
 on the connector as well as the card. Only a read is retried.
 
-**What is not built, and said.** The optional adapters are built: the seven HTTP presets (GitHub, Azure DevOps, Jira, Linear, ServiceNow, Zendesk, and FreeScout) in §7.49.334 and the non-HTTP transports (email through SMTP/IMAP, a SIEM through syslog, and read-only SQL) in §7.49.342. A third-party adapter is a loaded signed REST-only manifest. A webhook is inbound and this build receives them through `crates/hub/src/hooks.rs`; nothing sends one. `response_schema` is JSON Schema draft 2020-12 and the whole draft is validated by `crates/hub/src/schema.rs` (§7.49.339, [ADR 0061](../decisions/0061-a-response-uses-a-real-json-schema-validator.md)). There is a hub route but no window panel for a connector.
+**What is not built, and said.** The optional adapters are built: the seven HTTP presets (GitHub, Azure DevOps, Jira, Linear, ServiceNow, Zendesk, and FreeScout) in §7.49.334 and the non-HTTP transports (email through SMTP/IMAP, a SIEM through syslog, and read-only SQL) in §7.49.342. A third-party adapter is a loaded signed REST-only manifest. A webhook is inbound and this build receives them through `crates/hub/src/hooks.rs`; nothing sends one. `response_schema` is JSON Schema draft 2020-12 and the whole draft is validated by `crates/hub/src/schema.rs` (§7.49.339, [ADR 0061](../decisions/0061-a-response-uses-a-real-json-schema-validator.md)). The hub route and the window panel exist (Settings -> Work -> Connectors, and the Vue integrations page); both forms expose transport, statement, login, credential references, and the allow flags. The integrations profile toggle hides the panel and refuses a write without deleting a row.
 
 **The evidence.** Store tests prove the deny list beating the allow list, the segment-boundary and
 case-insensitive prefix match, the scope and private-address refusals, the credential grammar, the
@@ -14180,10 +14179,11 @@ the history — through one loopback route, and does not write, because a versio
 wrote it and a window has no bot to name. The profile's `workspace` toggle bounds the panel: off means
 no files and a sentence, and nothing is deleted.
 
-**What is not built, and said so.** No per-line merge: two bots editing different parts of one file
-conflict and the second is refused. No retention: `workspace_versions` grows without a bound. And a
-person who edits a file on the hub's disk changes the disk and not the history — the next tool write
-records what it sees, so nothing is lost, but the edit has no row.
+**Later additions.** Per-line merge is built (§7.49.327), retention keeps the newest hundred
+versions per file (§7.49.326), and a disk hand-edit is now a version: `reconcile_disk` records it
+with a `workspace.disk_edit` audit row on the hub's minute, before a workspace read, and before a
+workspace read or write tool, so a stale tool write cannot erase it. A merge inside one line stays
+absent by ADR 0055.
 
 #### 7.49.286 Who is in a squad
 
@@ -14590,10 +14590,9 @@ the hub's settings table. The default is three, it is per user, and an administr
 integrations off; small team has squads and the board on; release squad has all six on; custom keeps
 what was chosen. Only the surfaces that exist are governed: the **squads** toggle is the bots column
 (and the phone layout's picker), and the **routines** toggle is the schedule list the right column
-draws. The **board** toggle joined them when the board was built (§7.49.283). The remaining three are
-stored and shown in Settings and govern nothing, because no shared workspace, lab, or integration
-surface exists yet — hiding a page nobody built would claim a page exists. When those surfaces are
-built they read the answer a person already gave.
+draws. The **board** toggle joined them when the board was built (§7.49.283); the shared workspace, lab,
+and integrations toggles now hide their panels, refuse their writes while off, and redraw when turned
+back on.
 
 **Promote, and collapse that refuses.** `profiles::promote` turns squads and the board on, marks the
 answer Custom because a person changed it, and creates or renames nothing: the planner keeps its row

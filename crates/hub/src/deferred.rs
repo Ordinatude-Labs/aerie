@@ -47,6 +47,7 @@ pub async fn run(pool: AnyPool, data_dir: PathBuf) {
         let _ = aerie_store::mailbox::retain(&pool, now).await;
         // A workspace version is a record of a write; the newest hundred per file are the history
         // a person reads, and older ones are the disk filling with what nobody opens.
+        let _ = aerie_store::squad_workspace::reconcile_disk(&pool, &data_dir).await;
         let _ = aerie_store::squad_workspace::retain(&pool).await;
         match run_once(&pool, &data_dir).await {
             Ok(Some(task)) => {

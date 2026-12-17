@@ -1669,6 +1669,8 @@ export component AppWindow inherits Window {
     in-out property <string> routine-name: "";
     in-out property <string> routine-bot: "";
     in-out property <string> routine-prompt: "";
+    in-out property <string> routine-scope: "";
+    in-out property <string> routine-write-scope: "";
     in-out property <string> routine-every: "";
     in-out property <string> routine-budget: "";
     // The reasoning effort each model call asks for, or empty for the provider's default.
@@ -1709,6 +1711,8 @@ export component AppWindow inherits Window {
         name: string,
         bot: string,
         prompt: string,
+        scope: string,
+        write-scope: string,
         every: string,
         budget: string,
         reasoning-effort: string,
@@ -2244,6 +2248,7 @@ export component AppWindow inherits Window {
 
     // Connectors: the external systems a bot may reach, the deny list, and the one assignment that
     // is the authority. A role never grants a connector; this page sets the row.
+    in-out property <bool> integrations-on: false;
     in-out property <[ConnectorRow]> connector-rows: [];
     in-out property <[DenyRow]> connector-deny-rows: [];
     in-out property <[string]> connector-scopes: [];
@@ -2255,7 +2260,15 @@ export component AppWindow inherits Window {
     in-out property <string> connector-port: "443";
     in-out property <string> connector-path: "/";
     in-out property <string> connector-template: "/";
+    in-out property <[string]> connector-transports: ["rest", "sql", "smtp", "imap", "syslog"];
+    in-out property <int> connector-transport-index: 0;
+    in-out property <string> connector-statement: "";
+    in-out property <string> connector-login: "";
     in-out property <string> connector-scope-id: "";
+    in-out property <string> connector-credential: "";
+    in-out property <string> connector-write-credential: "";
+    in-out property <bool> connector-allow-private: false;
+    in-out property <bool> connector-allow-delete: false;
     in-out property <string> connector-assign-name: "";
     in-out property <string> connector-assign-bot: "";
     in-out property <bool> connector-assign-write: false;
@@ -2272,6 +2285,13 @@ export component AppWindow inherits Window {
         path: string,
         template: string,
         preset: string,
+        transport: string,
+        statement: string,
+        login: string,
+        credential: string,
+        write-credential: string,
+        allow-private: bool,
+        allow-delete: bool,
     );
     callback connector-assign(connector: string, bot: string, write: bool);
     callback connector-deny(kind: string, value: string, note: string);
@@ -3450,6 +3470,23 @@ export component AppWindow inherits Window {
                                 SettingsCard {
                                     title: "Connectors";
                                     detail: "One host, one port, a path template, and a scope. The deny list is checked before the allowlist, and a write is carded besides. A role is a label; the assignment below is the authority.";
+                                    if !root.integrations-on : HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: root.connectors-message != "" ? root.connectors-message : "The usage profile hides integrations; Settings -> How you work turns it back on. Nothing was deleted.";
+                                            color: #a3adbb;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Button {
+                                            text: "Turn on";
+                                            clicked => { root.profile-toggle("integrations", true); }
+                                        }
+                                    }
+                                    if root.integrations-on : VerticalLayout {
+                                    spacing: 6px;
                                     for connector in root.connector-rows : Rectangle {
                                         border-radius: 8px;
                                         background: #111722;
@@ -3492,12 +3529,55 @@ export component AppWindow inherits Window {
                                             current-index <=> root.connector-preset-index;
                                             width: 160px;
                                         }
+                                        ComboBox {
+                                            model: root.connector-transports;
+                                            current-index <=> root.connector-transport-index;
+                                            width: 100px;
+                                        }
                                         Text {
                                             text: "preset fills the host, paths, and operations";
                                             color: #7d8a9c;
                                             font-size: 11px;
                                             vertical-alignment: center;
                                             horizontal-stretch: 1;
+                                        }
+                                    }
+                                    if root.connector-transport-index == 1 : LineEdit {
+                                        text <=> root.connector-statement;
+                                        min-height: root.field-height;
+                                        placeholder-text: "one read-only SQL statement";
+                                    }
+                                    if root.connector-transport-index == 2 || root.connector-transport-index == 3 : LineEdit {
+                                        text <=> root.connector-login;
+                                        min-height: root.field-height;
+                                        placeholder-text: "login name";
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.connector-credential;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "read credential reference";
+                                        }
+                                        LineEdit {
+                                            text <=> root.connector-write-credential;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "write credential reference";
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        private-box := CheckBox {
+                                            text: "allow private addresses";
+                                            checked: root.connector-allow-private;
+                                            toggled => { root.connector-allow-private = private-box.checked; }
+                                        }
+                                        delete-box := CheckBox {
+                                            text: "allow delete";
+                                            checked: root.connector-allow-delete;
+                                            toggled => { root.connector-allow-delete = delete-box.checked; }
                                         }
                                     }
                                     HorizontalLayout {
@@ -3568,6 +3648,13 @@ export component AppWindow inherits Window {
                                                 root.connector-preset-index > 0
                                                     ? root.connector-presets[root.connector-preset-index]
                                                     : "",
+                                                root.connector-transports[root.connector-transport-index],
+                                                root.connector-statement,
+                                                root.connector-login,
+                                                root.connector-credential,
+                                                root.connector-write-credential,
+                                                root.connector-allow-private,
+                                                root.connector-allow-delete,
                                             );
                                         }
                                     }
@@ -3639,6 +3726,7 @@ export component AppWindow inherits Window {
                                         color: #a3adbb;
                                         font-size: 12px;
                                         wrap: word-wrap;
+                                    }
                                     }
                                 }
 
@@ -7160,6 +7248,21 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 6px;
                                         LineEdit {
+                                            text <=> root.routine-scope;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "scope (optional)";
+                                        }
+                                        LineEdit {
+                                            text <=> root.routine-write-scope;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "declared write scope (empty is read-only)";
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
                                             text <=> root.routine-budget;
                                             min-height: root.field-height;
                                             width: 120px;
@@ -7197,6 +7300,8 @@ export component AppWindow inherits Window {
                                                     root.routine-name,
                                                     root.routine-bot,
                                                     root.routine-prompt,
+                                                    root.routine-scope,
+                                                    root.routine-write-scope,
                                                     root.routine-every,
                                                     root.routine-budget,
                                                     root.routine-reasoning-effort,

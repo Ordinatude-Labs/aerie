@@ -102,3 +102,6 @@ slint-build = "1.18"
 # A test that writes the agent's config needs a directory it may leave behind. Same crate the other
 # crates use, for the same reason.
 tempfile = "3"
+# The headless Slint testing backend, so one integration test can prove the generated window
+# properties and callbacks the routine panel binds without opening a real display.
+i-slint-backend-testing = "=1.18.1"

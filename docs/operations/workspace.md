@@ -33,15 +33,19 @@ bot that read version *n*, came back, and found the file had moved on is told so
 than silently overwriting somebody else's text. That is what the lock cannot do — a lock stops a
 simultaneous write, and the hash stops a stale one.
 
-## What is not built
+## Merge, retention, and disk edits
 
 - **Per-line merge is built** (`workspace_write` with `merge: true` and `expect`). A stale write
   whose changes do not touch the same lines is merged with the current text; a line both sides
   changed is refused with its number and nothing is written. The merge is line-based: it does not
-  merge two edits inside one line.
+  merge two edits inside one line (ADR 0055).
 - **The newest 100 versions are kept.** `squad_workspace::retain` deletes versions beyond
   `KEEP_VERSIONS` per file, never the newest, and the serving hub runs it on its minute. The history
   is a record of recent writes, not an unbounded archive.
-- **A directory hand-edit is not a version.** A person who edits a file with an editor on the hub
-  changes the disk and not the history. The next tool write records the change it sees, so nothing is
-  lost, but the edit itself has no row.
+- **A directory hand-edit is a version.** `squad_workspace::reconcile_disk` compares each regular
+  file in a squad's directory with the newest stored version and inserts a new version with an
+  empty author and a `workspace.disk_edit` audit row. The serving hub runs it on its minute, the
+  workspace route runs it before a read, and the workspace tools run it before a read or write. A
+  file with a live lock is skipped, a deletion is not a version, and the next tool write therefore
+  bases itself on the hand-edited text instead of overwriting it.
+- **Merging two edits inside one line is not built**, by the decision recorded in ADR 0055.

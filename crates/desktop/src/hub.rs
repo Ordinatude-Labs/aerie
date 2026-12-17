@@ -3445,6 +3445,10 @@ pub struct NewRoutineForm<'a> {
     pub bot: &'a str,
     /// What the assistant is told to do.
     pub prompt: &'a str,
+    /// What the routine is about.
+    pub scope: &'a str,
+    /// The write it declares, or empty for read-only.
+    pub write_scope: &'a str,
     /// Minutes between runs.
     pub every_minutes: &'a str,
     /// The cap, in dollars as a person types it.
@@ -3473,6 +3477,8 @@ pub async fn add_routine(
         name,
         bot,
         prompt,
+        scope,
+        write_scope,
         every_minutes,
         budget_dollars,
         reasoning_effort,
@@ -3491,8 +3497,8 @@ pub async fn add_routine(
         "name": name.trim(),
         "bot": bot.trim(),
         "prompt": prompt.trim(),
-        "scope": "",
-        "write_scope": "",
+        "scope": scope.trim(),
+        "write_scope": write_scope.trim(),
         "reasoning_effort": reasoning_effort.trim(),
         "deliver": deliver.trim(),
         "budget_micros": budget,
@@ -5856,6 +5862,10 @@ pub struct ConnectorInfo {
     pub name: String,
     /// The adapter kind.
     pub kind: String,
+    /// A SQL transport's one read statement.
+    pub statement: String,
+    /// An SMTP or IMAP transport's login name.
+    pub login: String,
     /// What it is scoped to.
     pub scope_kind: String,
     /// The name of that scope.
@@ -5900,6 +5910,12 @@ pub struct DenyInfo {
 /// The connectors, the deny list, and the scopes a form offers.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ConnectorBoard {
+    /// Whether the usage profile draws this surface.
+    pub on: bool,
+    /// True when the profile hides connectors; the hub returns no rows and refuses writes.
+    pub hidden: bool,
+    /// The hub's sentence about the hidden state, or empty.
+    pub message: String,
     /// Every connector.
     pub connectors: Vec<ConnectorInfo>,
     /// Every denied value.
@@ -5944,6 +5960,13 @@ pub async fn add_connector(
     path: &str,
     template: &str,
     preset: &str,
+    transport: &str,
+    statement: &str,
+    login: &str,
+    credential: &str,
+    write_credential: &str,
+    allow_private: bool,
+    allow_delete: bool,
 ) -> Result<ConnectorBoard> {
     let port = if port.trim().is_empty() {
         0
@@ -5956,12 +5979,19 @@ pub async fn add_connector(
         "action": "add",
         "preset": preset.trim(),
         "name": name.trim(),
+        "transport": transport.trim(),
         "scope_kind": scope_kind.trim(),
         "scope_id": scope_id.trim(),
         "host": host.trim(),
         "port": port,
+        "statement": statement.trim(),
+        "login": login.trim(),
         "path_prefixes": [path.trim()],
         "template": template.trim(),
+        "credential": credential.trim(),
+        "write_credential": write_credential.trim(),
+        "allow_private": allow_private,
+        "allow_delete": allow_delete,
         "rate_limit": 30,
         "rate_window": 60,
     });
@@ -6020,6 +6050,8 @@ fn connector_board_in(body: &serde_json::Value) -> ConnectorBoard {
                 .map(|row| ConnectorInfo {
                     name: row["name"].as_str().unwrap_or_default().to_owned(),
                     kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+                    statement: row["statement"].as_str().unwrap_or_default().to_owned(),
+                    login: row["login"].as_str().unwrap_or_default().to_owned(),
                     scope_kind: row["scope_kind"].as_str().unwrap_or_default().to_owned(),
                     scope_id: row["scope_id"].as_str().unwrap_or_default().to_owned(),
                     host: row["host"].as_str().unwrap_or_default().to_owned(),
@@ -6071,6 +6103,9 @@ fn connector_board_in(body: &serde_json::Value) -> ConnectorBoard {
         })
         .unwrap_or_default();
     ConnectorBoard {
+        on: body["on"].as_bool().unwrap_or(true),
+        hidden: body["hidden"].as_bool().unwrap_or(false),
+        message: body["message"].as_str().unwrap_or_default().to_owned(),
         connectors,
         denies,
         presets,

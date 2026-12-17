@@ -4194,6 +4194,9 @@ async fn workspace_other_route(
                 "the shared workspace is read only in the window; a bot writes it with a tool",
             );
         }
+        if let Some(data_dir) = options.data_dir.as_deref() {
+            let _ = aerie_store::squad_workspace::reconcile_disk(pool, data_dir).await;
+        }
         crate::shared_workspace::answer(pool, target).await
     } else if path == crate::routine::PATH {
         crate::routine::answer(pool, body).await
