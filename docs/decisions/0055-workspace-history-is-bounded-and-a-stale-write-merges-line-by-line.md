@@ -1,6 +1,7 @@
 # 0055: Workspace history is bounded, and a stale write merges line by line
 
-Status: accepted. Built in §7.49.326 and §7.49.327.
+Status: accepted. Built in §7.49.326 and §7.49.327. The refusal of an intra-line merge below is
+superseded by [ADR 0068](0068-a-conflicting-line-merges-by-character.md).
 
 Parent: [docs/README.md](../README.md).
 

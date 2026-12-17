@@ -93,6 +93,12 @@ pub const LOCK_TTL: i64 = 30;
 /// worth the smaller diff. A block replacement is correct, just not minimal.
 pub const DIFF_LINES: usize = 2000;
 
+/// The largest combined character count for one intra-line merge.
+///
+/// The character diff uses the same Myers trace as the line diff, so a line far beyond this is
+/// refused as a conflict rather than allocating a large trace inside a line.
+pub const INTRA_LINE_CHARS: usize = 4000;
+
 /// One file in the workspace: its newest version, as the window lists it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Entry {
@@ -390,12 +396,15 @@ struct Hunk {
     lines: Vec<String>,
 }
 
-/// Merges a stale write with the current text, line by line, or names the lines that conflict.
+/// Merges a stale write with the current text, line by line, then inside a shared line, or names
+/// the lines that conflict.
 ///
 /// `base` is the version the caller read, `ours` is the text it wants to write, and `theirs` is what
 /// another bot wrote after it. A hunk changes one side only applies. A hunk both sides changed is one
-/// change when the resulting lines are identical, and a conflict when they are not. An insertion
-/// inside another side's replaced range is a conflict; an insertion at its boundary is not.
+/// change when the resulting lines are identical, and a conflict when they are not. When both sides
+/// replace the same base line range by the same number of lines, each line is merged at character
+/// level with [`merge_line`]. An insertion inside another side's replaced range is a conflict; an
+/// insertion at its boundary is not.
 ///
 /// The return is the merged text, or one-based line numbers in `base` where the two versions
 /// disagree. A caller that gets a conflict writes nothing: a guessed merge is a silent loss.
@@ -427,8 +436,18 @@ fn merged_hunks(
     let mut accepted: Vec<Hunk> = hunks(base_lines, ours_lines);
     for hunk in hunks(base_lines, theirs_lines) {
         let (duplicate, clash) = clashes(&accepted, &hunk);
-        if !duplicate && clash.is_empty() {
+        if duplicate {
+            continue;
+        }
+        if clash.is_empty() {
             accepted.push(hunk);
+            continue;
+        }
+        if let Some(index) = inline_candidate(&accepted, &hunk)
+            && let Some(merged) = merge_inline_hunk(&accepted[index], &hunk, base_lines)
+        {
+            accepted[index] = merged;
+            continue;
         }
         for line in clash {
             if !conflicts.contains(&line) {
@@ -442,6 +461,137 @@ fn merged_hunks(
     }
     accepted.sort_by_key(|hunk| (hunk.start, hunk.end));
     Ok(accepted)
+}
+
+/// The one accepted hunk a hunk clashes with, when both replace the same non-empty range by the
+/// same number of lines and are candidates for a character-level merge.
+fn inline_candidate(accepted: &[Hunk], hunk: &Hunk) -> Option<usize> {
+    let overlapping: Vec<usize> = accepted
+        .iter()
+        .enumerate()
+        .filter(|(_, other)| overlaps(other, hunk))
+        .map(|(index, _)| index)
+        .collect();
+    (overlapping.len() == 1).then_some(overlapping[0])
+}
+
+/// Merges two hunks that replace the same base lines line by line at character level.
+fn merge_inline_hunk(accepted: &Hunk, hunk: &Hunk, base_lines: &[&str]) -> Option<Hunk> {
+    if accepted.start != hunk.start || accepted.end != hunk.end || accepted.start == accepted.end {
+        return None;
+    }
+    let count = accepted.end - accepted.start;
+    if accepted.lines.len() != count || hunk.lines.len() != count {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(count);
+    for index in 0..count {
+        lines.push(merge_line(
+            base_lines[accepted.start + index],
+            &accepted.lines[index],
+            &hunk.lines[index],
+        )?);
+    }
+    Some(Hunk {
+        start: accepted.start,
+        end: accepted.end,
+        lines,
+    })
+}
+
+/// Merges disjoint edits inside one line, or returns `None` when the edits overlap.
+///
+/// The same three-way rule the line merge applies, applied to Unicode scalar values. A side that
+/// did not change the line adopts the other side; two edits that overlap, including two different
+/// insertions at one position, are a conflict and write nothing.
+#[must_use]
+pub fn merge_line(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    if ours == theirs || theirs == base {
+        return Some(ours.to_owned());
+    }
+    if ours == base {
+        return Some(theirs.to_owned());
+    }
+    let base_chars: Vec<char> = base.chars().collect();
+    let ours_chars: Vec<char> = ours.chars().collect();
+    let theirs_chars: Vec<char> = theirs.chars().collect();
+    if base_chars.len() + ours_chars.len() > INTRA_LINE_CHARS
+        || base_chars.len() + theirs_chars.len() > INTRA_LINE_CHARS
+    {
+        return None;
+    }
+    let mut accepted = char_hunks(&base_chars, &ours_chars);
+    for hunk in char_hunks(&base_chars, &theirs_chars) {
+        let duplicate = accepted.iter().any(|other| {
+            other.start == hunk.start && other.end == hunk.end && other.chars == hunk.chars
+        });
+        if duplicate {
+            continue;
+        }
+        if accepted
+            .iter()
+            .any(|other| ranges_overlap(other.start, other.end, hunk.start, hunk.end))
+        {
+            return None;
+        }
+        accepted.push(hunk);
+    }
+    accepted.sort_by_key(|hunk| (hunk.start, hunk.end));
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for hunk in accepted {
+        out.extend(&base_chars[cursor..hunk.start]);
+        out.extend(&hunk.chars);
+        cursor = hunk.end;
+    }
+    out.extend(&base_chars[cursor..]);
+    Some(out)
+}
+
+/// One changed character range over the base line.
+struct CharHunk {
+    start: usize,
+    end: usize,
+    chars: Vec<char>,
+}
+
+/// Groups the non-equal operations of a character diff into hunks over the base's char indices.
+fn char_hunks(base: &[char], variant: &[char]) -> Vec<CharHunk> {
+    let base_tokens: Vec<String> = base.iter().map(char::to_string).collect();
+    let variant_tokens: Vec<String> = variant.iter().map(char::to_string).collect();
+    let base_refs: Vec<&str> = base_tokens.iter().map(String::as_str).collect();
+    let variant_refs: Vec<&str> = variant_tokens.iter().map(String::as_str).collect();
+    let ops = myers(&base_refs, &variant_refs, 0);
+    let mut hunks = Vec::new();
+    let mut base_pos = 0usize;
+    let mut index = 0usize;
+    while index < ops.len() {
+        if matches!(ops[index], Op::Equal(_)) {
+            base_pos += 1;
+            index += 1;
+            continue;
+        }
+        let start = base_pos;
+        let mut deleted = 0usize;
+        let mut chars = Vec::new();
+        while index < ops.len() && !matches!(ops[index], Op::Equal(_)) {
+            match ops[index] {
+                Op::Delete(_) => {
+                    deleted += 1;
+                    base_pos += 1;
+                }
+                Op::Insert(new) => chars.push(variant[new]),
+                Op::Equal(_) => unreachable!("the loop stops at an equal character"),
+            }
+            index += 1;
+        }
+        hunks.push(CharHunk {
+            start,
+            end: start + deleted,
+            chars,
+        });
+    }
+    hunks
 }
 
 /// Whether one hunk repeats an accepted change, and the one-based lines it conflicts on.
@@ -525,11 +675,16 @@ fn hunks(base: &[&str], variant: &[&str]) -> Vec<Hunk> {
 
 /// Whether two hunks change the same part of the base.
 fn overlaps(a: &Hunk, b: &Hunk) -> bool {
-    match (a.start == a.end, b.start == b.end) {
-        (true, true) => a.start == b.start,
-        (true, false) => b.start < a.start && a.start < b.end,
-        (false, true) => a.start < b.start && b.start < a.end,
-        (false, false) => a.start < b.end && b.start < a.end,
+    ranges_overlap(a.start, a.end, b.start, b.end)
+}
+
+/// Whether two half-open base ranges touch the same changed region.
+fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    match (a_start == a_end, b_start == b_end) {
+        (true, true) => a_start == b_start,
+        (true, false) => b_start < a_start && a_start < b_end,
+        (false, true) => a_start < b_start && b_start < a_end,
+        (false, false) => a_start < b_end && b_start < a_end,
     }
 }
 
@@ -1770,6 +1925,38 @@ mod tests {
                 .len(),
             before.len(),
             "a conflict writes no version"
+        );
+    }
+
+    #[test]
+    fn disjoint_edits_inside_one_line_merge_and_overlapping_ones_conflict() {
+        assert_eq!(
+            merge_line("hello world\n", "HELLO world\n", "hello THERE\n"),
+            Some("HELLO THERE\n".to_owned())
+        );
+        assert_eq!(
+            merge_text(
+                "alpha beta gamma\n",
+                "ALPHA beta gamma\n",
+                "alpha beta GAMMA\n"
+            )
+            .unwrap(),
+            "ALPHA beta GAMMA\n"
+        );
+        assert_eq!(
+            merge_line("café world\n", "CAFÉ world\n", "café WORLD\n"),
+            Some("CAFÉ WORLD\n".to_owned())
+        );
+        assert_eq!(
+            merge_text("one\r\ntwo\r\n", "ONE\r\ntwo\r\n", "one\r\nTWO!\r\n").unwrap(),
+            "ONE\r\nTWO!\r\n"
+        );
+        // Overlapping character changes and two insertions at the same point are conflicts.
+        assert_eq!(merge_line("hello\n", "HELLO\n", "HELLo\n"), None);
+        assert_eq!(merge_line("ab\n", "aXb\n", "aYb\n"), None);
+        assert_eq!(
+            merge_text("one\ntwo\n", "one\nTWO\n", "one\nTWO\nmore\n").unwrap_err(),
+            vec![2]
         );
     }
 

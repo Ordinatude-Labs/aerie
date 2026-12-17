@@ -74,6 +74,8 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0066](0066-a-provider-reads-the-reasoning-effort-in-its-own-shape.md) | A provider reads the reasoning effort in its own request shape | draft; built in §7.49.347 |
 | [0067](0067-a-model-s-reasoning-level-is-clamped-from-data.md) | A model's reasoning level is clamped from data in the provider | draft; built in §7.49.348 |
 
+| [0068](0068-a-conflicting-line-merges-by-character.md) | A conflicting line merges by character when the edits do not overlap | accepted |
+
 ## Format
 
 Each record has these sections: title, status, parent, context, decision, consequences, alternatives considered, and references.

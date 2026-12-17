@@ -942,8 +942,8 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           append-only: a write may add lines after the old text and may not change \
                           one. Pass `expect` with the hash you read to have a write refused if \
                           another bot got there first, or `merge: true` to merge a stale write line \
-                          by line instead of being refused; a line both sides changed is refused \
-                          and named."
+                          by line and, inside a line both sides changed, by character when \
+                          the edits do not overlap; an overlapping change is refused and named."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -962,7 +962,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                     },
                     "merge": {
                         "type": "boolean",
-                        "description": "With `expect`, merge a stale write line by line. Disjoint changes both land; a line changed on both sides is refused with its number."
+                        "description": "With `expect`, merge a stale write line by line, and inside a shared line by character when the edits do not overlap. Disjoint changes both land; an overlapping change is refused with its line number."
                     }
                 },
                 "required": ["path", "content"],
