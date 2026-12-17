@@ -882,7 +882,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(denied.message().contains("latency"), "{}", denied.message());
+        assert!(
+            denied.message().contains("slower than fast"),
+            "{}",
+            denied.message()
+        );
         let mut looser = limits.clone();
         looser.max_latency = Some(aerie_store::model_fit::Latency::Standard);
         let still_denied = choose(
@@ -896,7 +900,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            still_denied.message().contains("latency"),
+            still_denied.message().contains("slower than fast"),
             "{}",
             still_denied.message()
         );
