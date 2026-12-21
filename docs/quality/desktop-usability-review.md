@@ -203,8 +203,11 @@ Landed:
 - The wizard head says “Step N of 7” and the active progress segment is the accent colour.
 - The Models step names the missing field and offers **Continue without a model**; skipping is no
   longer the only way forward.
-- The shell behind the wizard is hidden and the top-bar controls are disabled, so focus and typing
-  cannot land in the bot column (UX-19).
+- The shell behind the wizard is hidden, the top-bar menu and picker are gone while it is open, a
+  full-window modal blocker swallows clicks outside the card, the card's focus scope stays out of the
+  Tab chain, and every `SetupOption` is a keyboard-focusable radio control with a visible focus ring.
+  Tab cycles only through visible controls inside the card, Space chooses the focused option, and
+  typing cannot land in the bot column (UX-19; `crates/desktop/tests/wizard_focus.rs`).
 - The summary maps profile, network, team, and model values to the words the wizard used.
 - `transcript::rows_named` lets the transcript use the selected bot's name; `rows` keeps the old
   “Aerie” default for existing callers. The conversation is still one bot's, so this is a bridge,
