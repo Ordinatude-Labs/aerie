@@ -2481,6 +2481,15 @@ mod tests {
         store.close().await;
     }
 
+    /// A job that daemonises leaves a process the group kill cannot reach.
+    ///
+    /// This is the whole path: the runner starts a job, the job calls `setsid`,
+    /// the job ends, and the survivor is killed and recorded. The daemon is
+    /// found afterwards by its command line rather than by a file it writes,
+    /// because a process that is killed may never get to write one — the marker
+    /// is a unique path in its argument vector, and a scan of `/proc` can tell
+    /// whether anything still runs it.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_daemon_a_job_left_is_killed_and_recorded() {
         if !crate::daemon::become_subreaper() {
