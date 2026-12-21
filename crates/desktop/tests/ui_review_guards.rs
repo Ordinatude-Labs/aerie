@@ -1,0 +1,524 @@
+//! Static guards for the desktop usability review's visual and accessibility invariants.
+//!
+//! These read the Slint sources as text, so they run without a window or display and fail at the
+//! exact file and line an edit drifted from the review (UX-09, UX-11, UX-14, UX-15, UX-17, UX-18).
+
+use std::collections::HashMap;
+
+const APP: &str = include_str!("../ui/app.slint");
+const HUB: &str = include_str!("../ui/hub.slint");
+const MANAGE: &str = include_str!("../ui/manage.slint");
+const THEME: &str = include_str!("../ui/theme.slint");
+
+const UI_FILES: [(&str, &str); 4] = [
+    ("crates/desktop/ui/app.slint", APP),
+    ("crates/desktop/ui/hub.slint", HUB),
+    ("crates/desktop/ui/manage.slint", MANAGE),
+    ("crates/desktop/ui/theme.slint", THEME),
+];
+
+#[test]
+fn no_font_size_is_below_twelve_pixels() {
+    let mut failures = Vec::new();
+    for (file, source) in UI_FILES {
+        let code = without_comments(source);
+        for (line_no, line) in code.lines().enumerate() {
+            for px in literal_font_sizes(line) {
+                if px < 12 {
+                    failures.push(format!(
+                        "{file}:{}: font-size is {px}px (minimum 12px): {}",
+                        line_no + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "font-size below 12px in the Slint UI sources:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn no_low_contrast_hint_colour_literal() {
+    let mut failures = Vec::new();
+    for (file, source) in UI_FILES {
+        let code = without_comments(source);
+        for (line_no, line) in code.lines().enumerate() {
+            if line.to_ascii_lowercase().contains("#6f7885") {
+                failures.push(format!(
+                    "{file}:{}: #6f7885 is below AA contrast; use #a3adbb or a theme token: {}",
+                    line_no + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "low-contrast #6f7885 literal in the Slint UI sources:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn compact_breakpoint_is_at_least_1024_pixels() {
+    let code = without_comments(APP);
+    let marker = "property <bool> compact:";
+    let Some(pos) = code.find(marker) else {
+        panic!("app.slint has no `property <bool> compact:` declaration");
+    };
+    let line = code[..pos].matches('\n').count() + 1;
+    let rest = &code[pos + marker.len()..];
+    let Some(semi) = rest.find(';') else {
+        panic!("app.slint:{line}: compact declaration has no terminating semicolon");
+    };
+    let value: String = rest[..semi]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let Some(number) = value
+        .strip_prefix("self.width<")
+        .and_then(|value| value.strip_suffix("px"))
+    else {
+        panic!("app.slint:{line}: compact declaration is not `self.width < <n>px`: {value}");
+    };
+    let breakpoint: u32 = number.parse().unwrap_or_else(|_| {
+        panic!("app.slint:{line}: compact breakpoint is not a number: {value}")
+    });
+    assert!(
+        breakpoint >= 1024,
+        "app.slint:{line}: compact breakpoint is {breakpoint}px; UX-11 requires at least 1024px"
+    );
+}
+
+#[test]
+fn wizard_next_uses_primary_button() {
+    let code = without_comments(APP);
+    let mut offset = None;
+    let mut label_line = 0;
+    let mut cursor = 0;
+    for (line_no, line) in code.split_inclusive('\n').enumerate() {
+        if line.contains("text") && line.contains("root.next-label") {
+            let pos = line
+                .find("root.next-label")
+                .expect("the matching line contains the label");
+            offset = Some(cursor + pos);
+            label_line = line_no + 1;
+            break;
+        }
+        cursor += line.len();
+    }
+    let Some(offset) = offset else {
+        panic!("app.slint has no wizard control labelled root.next-label");
+    };
+    let pairs = brace_pairs(&code);
+    let Some((open, _)) = enclosing_block(offset, &pairs) else {
+        panic!("app.slint:{label_line}: root.next-label is not inside a control");
+    };
+    let kind = control_kind_before(&code, open);
+    let control_line = code[..open].matches('\n').count() + 1;
+    assert_eq!(
+        kind, "PrimaryButton",
+        "app.slint:{control_line}: the wizard Next/Finish control labelled root.next-label \
+         must be a PrimaryButton, found {kind}"
+    );
+}
+
+#[test]
+fn permissions_default_label_asks_before_tools() {
+    let code = without_comments(APP);
+    let marker = "property <string> permissions-label:";
+    let Some(pos) = code.find(marker) else {
+        panic!("app.slint has no permissions-label property");
+    };
+    let line = code[..pos].matches('\n').count() + 1;
+    let rest = &code[pos + marker.len()..];
+    let Some(semi) = rest.find(';') else {
+        panic!("app.slint:{line}: permissions-label has no terminating semicolon");
+    };
+    let value = rest[..semi].trim();
+    let label = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value);
+    assert_eq!(
+        label, "Ask before tools",
+        "app.slint:{line}: UX-09 requires permissions-label to default to \"Ask before tools\""
+    );
+}
+
+#[test]
+fn footer_exposes_labelled_status_details_control() {
+    let code = without_comments(APP);
+    if !code.contains("status-detail") {
+        return;
+    }
+
+    let pairs = brace_pairs(&code);
+    let pair_map: HashMap<usize, usize> = pairs.iter().copied().collect();
+    let mut found = None;
+    for kind in ["TouchArea", "Button", "PrimaryButton", "FocusScope"] {
+        for block in blocks_of_kind(&code, kind, &pair_map) {
+            let body = &code[block.open + 1..block.close];
+            if !body.contains("status-detail") {
+                continue;
+            }
+            let labelled = body.lines().any(|line| {
+                let lower = line.to_ascii_lowercase();
+                let has_label =
+                    lower.contains("accessible-label") || lower.trim_start().starts_with("text:");
+                let mentions_details = lower.contains("details")
+                    || lower.contains("status detail")
+                    || lower.contains("status-detail");
+                has_label && mentions_details
+            });
+            if labelled {
+                found = Some(block.line);
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    assert!(
+        found.is_some(),
+        "app.slint defines status-detail, but no footer control is labelled to show status details"
+    );
+}
+
+#[test]
+fn custom_touch_areas_have_accessible_role_or_label() {
+    let code = without_comments(APP);
+    let pairs = brace_pairs(&code);
+    let pair_map: HashMap<usize, usize> = pairs.iter().copied().collect();
+    let mut failures = Vec::new();
+    for block in blocks_of_kind(&code, "TouchArea", &pair_map) {
+        let body = &code[block.open + 1..block.close];
+        if body.trim().is_empty() {
+            continue;
+        }
+        if !has_clicked_handler(body) {
+            continue;
+        }
+        let roles = property_values(body, "accessible-role");
+        if roles.iter().any(|role| role == "none") {
+            continue;
+        }
+        let has_role = !roles.is_empty();
+        let has_label = !property_values(body, "accessible-label").is_empty();
+        if !has_role && !has_label {
+            let source_line = APP.lines().nth(block.line - 1).unwrap_or("").trim();
+            failures.push(format!(
+                "crates/desktop/ui/app.slint:{}: TouchArea with a clicked handler needs \
+                 accessible-role or accessible-label: {source_line}",
+                block.line
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "custom TouchAreas without an accessible role or label:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Parses literal `font-size: <n>px` values on one line.
+fn literal_font_sizes(line: &str) -> Vec<u32> {
+    let mut sizes = Vec::new();
+    let mut rest = line;
+    while let Some(pos) = rest.find("font-size") {
+        let after_name = &rest[pos + "font-size".len()..];
+        let after_name = after_name.trim_start();
+        if after_name.is_empty() {
+            break;
+        }
+        if let Some(after_colon) = after_name.strip_prefix(':') {
+            let after_colon = after_colon.trim_start();
+            let digits = after_colon
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
+            if digits > 0 {
+                let after_digits = &after_colon[digits..];
+                if let Some(after_px) = after_digits.strip_prefix("px") {
+                    let boundary = after_px
+                        .chars()
+                        .next()
+                        .map_or(true, |c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+                    if boundary {
+                        if let Ok(px) = after_colon[..digits].parse::<u32>() {
+                            sizes.push(px);
+                        }
+                    }
+                }
+            }
+        }
+        rest = &after_name[1..];
+    }
+    sizes
+}
+
+/// A block's source positions and keyword line, for static Slint parsing.
+#[derive(Clone, Copy)]
+struct Block {
+    open: usize,
+    close: usize,
+    line: usize,
+}
+
+/// Removes // and /* */ comments while preserving newlines and string literals.
+fn without_comments(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut in_string = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while let Some(ch) = chars.next() {
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+                output.push(ch);
+            }
+        } else if in_block_comment {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                in_block_comment = false;
+            } else if ch == '\n' {
+                output.push(ch);
+            }
+        } else if in_string {
+            output.push(ch);
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    output.push(escaped);
+                }
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+            output.push(ch);
+        } else if ch == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            in_line_comment = true;
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            in_block_comment = true;
+        } else {
+            output.push(ch);
+        }
+    }
+    output
+}
+
+/// Finds matching brace offsets, ignoring braces inside string literals.
+fn brace_pairs(source: &str) -> Vec<(usize, usize)> {
+    let mut stack = Vec::new();
+    let mut pairs = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in source.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => stack.push(idx),
+            '}' => {
+                if let Some(open) = stack.pop() {
+                    pairs.push((open, idx));
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
+}
+
+/// Finds every `kind { ... }` control block in comment-stripped source.
+fn blocks_of_kind(source: &str, kind: &str, pairs: &HashMap<usize, usize>) -> Vec<Block> {
+    let chars: Vec<(usize, char)> = source.char_indices().collect();
+    let mut blocks = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let (idx, ch) = chars[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if source[idx..].starts_with(kind) {
+            let before_ok = source[..idx]
+                .chars()
+                .next_back()
+                .map_or(true, |c| !is_ident_char(c));
+            let after_kind = idx + kind.len();
+            let after_ok = source[after_kind..]
+                .chars()
+                .next()
+                .map_or(true, |c| !is_ident_char(c));
+            if before_ok && after_ok {
+                let mut brace = after_kind;
+                for (offset, c) in source[after_kind..].char_indices() {
+                    if !c.is_whitespace() {
+                        brace = after_kind + offset;
+                        break;
+                    }
+                }
+                if source[brace..].starts_with('{') {
+                    if let Some(&close) = pairs.get(&brace) {
+                        blocks.push(Block {
+                            open: brace,
+                            close,
+                            line: source[..idx].matches('\n').count() + 1,
+                        });
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    blocks
+}
+
+/// Returns the innermost brace block that contains `offset`.
+fn enclosing_block(offset: usize, pairs: &[(usize, usize)]) -> Option<(usize, usize)> {
+    pairs
+        .iter()
+        .filter(|&&(open, close)| open < offset && offset < close)
+        .max_by_key(|&&(open, _)| open)
+        .copied()
+}
+
+/// Reads the control name immediately before a block's opening brace.
+fn control_kind_before(source: &str, open: usize) -> String {
+    let prefix = &source[..open];
+    let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+    let header = prefix[line_start..].trim_end();
+    let start = header
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_ident_char(*c))
+        .map_or(0, |(idx, c)| idx + c.len_utf8());
+    header[start..].trim().to_owned()
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// True when the block has a `clicked => ...` handler outside string literals.
+fn has_clicked_handler(source: &str) -> bool {
+    token_followed_by(source, "clicked", "=>")
+}
+
+/// True when a property token appears outside string literals and is followed by `expected`.
+fn token_followed_by(source: &str, token: &str, expected: &str) -> bool {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in source.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            continue;
+        }
+        if !source[idx..].starts_with(token) {
+            continue;
+        }
+        let before_ok = source[..idx]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !is_ident_char(c));
+        let after_token = idx + token.len();
+        let after_ok = source[after_token..]
+            .chars()
+            .next()
+            .map_or(true, |c| !is_ident_char(c));
+        if before_ok && after_ok && source[after_token..].trim_start().starts_with(expected) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collects the text after `name:` for each property occurrence on a line in the block body.
+fn property_values(source: &str, name: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in source.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            continue;
+        }
+        if !source[idx..].starts_with(name) {
+            continue;
+        }
+        let before_ok = source[..idx]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !is_ident_char(c));
+        let after_name = idx + name.len();
+        let after_ok = source[after_name..]
+            .chars()
+            .next()
+            .map_or(true, |c| !is_ident_char(c));
+        if !before_ok || !after_ok {
+            continue;
+        }
+        let after_name = source[after_name..].trim_start();
+        let Some(after_colon) = after_name.strip_prefix(':') else {
+            continue;
+        };
+        let value: String = after_colon
+            .trim_start()
+            .chars()
+            .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
+            .collect();
+        values.push(value.trim().to_owned());
+    }
+    values
+}
