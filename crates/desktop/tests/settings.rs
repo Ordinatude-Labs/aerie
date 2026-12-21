@@ -112,7 +112,7 @@ async fn started(scratch: &Scratch, base_url: &str, api_key: &str) -> hub::Runni
         &SetupForm {
             name: "Aerie".to_owned(),
             owner: "owner".to_owned(),
-            password: "a long enough password".to_owned(),
+            password: String::new(),
             base_url: base_url.to_owned(),
             api_key: api_key.to_owned(),
             models: "test-model".to_owned(),

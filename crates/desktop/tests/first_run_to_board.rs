@@ -223,7 +223,7 @@ async fn the_first_run_reaches_a_supervised_board_and_the_gates_hold() {
         &SetupForm {
             name: "Sentinel".to_owned(),
             owner: "owner".to_owned(),
-            password: "a long enough password".to_owned(),
+            password: String::new(),
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
