@@ -37,18 +37,7 @@ pub const MAX_MICROS_PER_HOUR: i64 = 5_000_000;
 /// next tick is the retry that costs nothing.
 pub async fn run(pool: AnyPool, data_dir: PathBuf) {
     loop {
-        // Memory hygiene rides the same minute: an entry whose expiry passed is marked forgotten,
-        // which is a write every read already behaves as if it had happened.
-        let _ = aerie_store::memory::expire(&pool, now_unix()).await;
-        // Mailbox hygiene too: a message past its ttl is pruned, and §7.26's retention keeps
-        // ordinary traffic 90 days and an escalated decision a year.
-        let now = now_unix();
-        let _ = aerie_store::mailbox::expire(&pool, now).await;
-        let _ = aerie_store::mailbox::retain(&pool, now).await;
-        // A workspace version is a record of a write; the newest hundred per file are the history
-        // a person reads, and older ones are the disk filling with what nobody opens.
-        let _ = aerie_store::squad_workspace::reconcile_disk(&pool, &data_dir).await;
-        let _ = aerie_store::squad_workspace::retain(&pool).await;
+        sweep(&pool, &data_dir).await;
         match run_once(&pool, &data_dir).await {
             Ok(Some(task)) => {
                 tracing::info!(task = %task.id, state = %task.state, "deferred task settled");
@@ -58,6 +47,26 @@ pub async fn run(pool: AnyPool, data_dir: PathBuf) {
         }
         tokio::time::sleep(PERIOD).await;
     }
+}
+
+/// Runs the minute hygiene beside the deferred queue: expired memory and mailbox rows, bounded
+/// workspace history, and bounded run-event retention.
+async fn sweep(pool: &AnyPool, data_dir: &std::path::Path) {
+    let now = now_unix();
+    // Memory hygiene: an entry whose expiry passed is marked forgotten, which is a write every read
+    // already behaves as if it had happened.
+    let _ = aerie_store::memory::expire(pool, now).await;
+    // Mailbox hygiene too: a message past its ttl is pruned, and §7.26's retention keeps ordinary
+    // traffic 90 days and an escalated decision a year.
+    let _ = aerie_store::mailbox::expire(pool, now).await;
+    let _ = aerie_store::mailbox::retain(pool, now).await;
+    // A workspace version is a record of a write; the newest hundred per file are the history a
+    // person reads, and older ones are the disk filling with what nobody opens.
+    let _ = aerie_store::squad_workspace::reconcile_disk(pool, data_dir).await;
+    let _ = aerie_store::squad_workspace::retain(pool).await;
+    // Run events are the replay copy of a turn. Old finished runs go first, the oldest remaining
+    // runs are capped, and an active or recently finished run is kept for the window's replay.
+    let _ = aerie_store::run_events::retain(pool, now).await;
 }
 
 /// Claims and runs one task, or returns `None` when there is nothing worth running now.
@@ -392,6 +401,79 @@ mod tests {
     async fn an_empty_queue_does_nothing() {
         let (dir, store, _owner) = fixture().await;
         assert!(run_once(store.pool(), dir.path()).await.unwrap().is_none());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_minute_sweep_prunes_old_run_events_and_keeps_recent_ones() {
+        let (dir, store, _owner) = fixture().await;
+        let now = now_unix();
+        let old = now - aerie_store::run_events::RETENTION_SECS - 10;
+        let old_record = aerie_store::run_events::Record {
+            event_id: 1,
+            run_id: "old-run".to_owned(),
+            kind: "run.finished".to_owned(),
+            ts: old,
+            actor: "bot-1".to_owned(),
+            tool: String::new(),
+            action: String::new(),
+            decision: String::new(),
+            risk: String::new(),
+            state: "done".to_owned(),
+            text: String::new(),
+        };
+        aerie_store::run_events::append(store.pool(), &old_record)
+            .await
+            .unwrap();
+        let recent_start = aerie_store::run_events::Record {
+            event_id: 1,
+            run_id: "recent-run".to_owned(),
+            kind: "run.started".to_owned(),
+            ts: now - 5,
+            actor: "bot-1".to_owned(),
+            tool: String::new(),
+            action: String::new(),
+            decision: String::new(),
+            risk: String::new(),
+            state: "running".to_owned(),
+            text: String::new(),
+        };
+        aerie_store::run_events::append(store.pool(), &recent_start)
+            .await
+            .unwrap();
+        let recent_end = aerie_store::run_events::Record {
+            event_id: 2,
+            run_id: "recent-run".to_owned(),
+            kind: "run.finished".to_owned(),
+            ts: now - 4,
+            actor: "bot-1".to_owned(),
+            tool: String::new(),
+            action: String::new(),
+            decision: String::new(),
+            risk: String::new(),
+            state: "done".to_owned(),
+            text: String::new(),
+        };
+        aerie_store::run_events::append(store.pool(), &recent_end)
+            .await
+            .unwrap();
+
+        sweep(store.pool(), dir.path()).await;
+        assert!(
+            aerie_store::run_events::for_run(store.pool(), "old-run")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the minute sweep did not prune an old run"
+        );
+        assert_eq!(
+            aerie_store::run_events::for_run(store.pool(), "recent-run")
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "the minute sweep pruned a recent run needed for replay"
+        );
         store.close().await;
     }
 

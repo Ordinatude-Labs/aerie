@@ -1038,8 +1038,9 @@ pub async fn window_view(address: &str, surface: &str) -> Result<serde_json::Val
     setup_state(address).await?;
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("{}{surface}", aerie_hub::api::WINDOW_PATH_PREFIX);
-    // A surface name is one segment; anything else is not a surface the hub serves.
-    if surface.is_empty() || surface.contains('/') {
+    // A surface name is one segment, except the run-history read `/window/trace/runs`.
+    let trace_runs = surface == "trace/runs" || surface.starts_with("trace/runs?");
+    if surface.is_empty() || (surface.contains('/') && !trace_runs) {
         return Err(aerie_core::AerieError::Invalid(format!(
             "{surface} is not a hub surface"
         )));
@@ -4095,6 +4096,24 @@ pub struct TracePage {
     pub truncated: bool,
 }
 
+/// One stored run in the window's run-history picker.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct TraceRun {
+    /// The run identifier.
+    pub run_id: String,
+    /// The bot or actor that ran it.
+    pub actor: String,
+    /// Unix seconds of the first stored event.
+    pub first_ts: i64,
+    /// Unix seconds of the last stored event.
+    pub last_ts: i64,
+    /// The state word of the last stored event.
+    pub state: String,
+    /// How many stored events the run holds.
+    pub event_count: i64,
+}
+
 fn trace_event(row: &serde_json::Value) -> TraceEvent {
     TraceEvent {
         id: row["id"].as_u64().unwrap_or_else(|| {
@@ -4154,6 +4173,26 @@ pub async fn trace(address: &str, since: u64) -> Result<TracePage> {
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the run trace: {e}")))?;
     Ok(trace_page(&parsed))
+}
+
+/// Lists the hub's recent stored runs, newest first, for the run-history picker.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn trace_runs(address: &str, limit: usize) -> Result<Vec<TraceRun>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/trace/runs?limit={}", limit.clamp(1, 100));
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the run history: {e}")))?;
+    serde_json::from_value(parsed["runs"].clone())
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the run history rows: {e}")))
 }
 
 /// Reads one finished run's stored events, oldest first, without changing anything.

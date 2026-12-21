@@ -110,6 +110,13 @@ export struct ConversationRow {
     detail: string,
 }
 
+// One stored run in the Context RUN history picker.
+export struct TraceRunRow {
+    id: string,
+    title: string,
+    detail: string,
+}
+
 // One file the composer is carrying: the name a person knows it by, and what it is. The path is not
 // here, because the transcript never shows one.
 export struct AttachedFile {
@@ -2220,6 +2227,13 @@ export component AppWindow inherits Window {
     callback trace-replay-prev();
     callback trace-replay-next();
     callback trace-replay-close();
+    // The run-history picker: recent stored runs, newest first. Choosing one reads its stored
+    // events and replays them through the read-only Prev/Next/Close controls above.
+    in-out property <bool> trace-history-open: false;
+    in-out property <[TraceRunRow]> trace-history-rows: [];
+    in-out property <string> trace-history-message: "";
+    callback trace-history-toggle();
+    callback trace-history-chosen(id: string);
     // How many messages are waiting behind the reply that is on its way.
     in-out property <int> chat-queued: 0;
     // What the conversation is estimated to cost in context tokens, and the model's window when the
@@ -7542,8 +7556,8 @@ export component AppWindow inherits Window {
 
                                 // The last run: what the hub recorded while the answer was being
                                 // made. It is drawn from run events, so it cannot show a step that
-                                // did not happen.
-                                if root.trace-rows.length > 0 || root.trace-live || root.trace-replay-available : VerticalLayout {
+                                // did not happen. The stored-run picker reads persisted runs only.
+                                VerticalLayout {
                                     spacing: 6px;
                                     HorizontalLayout {
                                         spacing: 6px;
@@ -7575,6 +7589,87 @@ export component AppWindow inherits Window {
                                                 vertical-alignment: center;
                                             }
                                         }
+                                        Rectangle {
+                                            width: 108px;
+                                            height: 28px;
+                                            border-radius: 5px;
+                                            background: trace-history-toggle-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-3;
+                                            Text {
+                                                text: root.trace-history-open ? "Hide history" : "Run history";
+                                                color: AerieTheme.text-primary;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                horizontal-alignment: center;
+                                            }
+                                            trace-history-toggle-area := TouchArea {
+                                                clicked => { root.trace-history-toggle(); }
+                                                accessible-role: button;
+                                                accessible-label: "Run history";
+                                            }
+                                        }
+                                    }
+                                    if root.trace-history-open : Rectangle {
+                                        height: 190px;
+                                        border-radius: 10px;
+                                        background: AerieTheme.surface-1;
+                                        border-width: 1px;
+                                        border-color: AerieTheme.border;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Recent stored runs";
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                            }
+                                            ScrollView {
+                                                VerticalLayout {
+                                                    spacing: 2px;
+                                                    for run[i] in root.trace-history-rows : Rectangle {
+                                                        height: 44px;
+                                                        border-radius: 6px;
+                                                        background: trace-run-row.has-hover ? AerieTheme.surface-2 : transparent;
+                                                        VerticalLayout {
+                                                            padding-left: 8px;
+                                                            padding-right: 8px;
+                                                            padding-top: 4px;
+                                                            padding-bottom: 4px;
+                                                            spacing: 1px;
+                                                            Text {
+                                                                text: run.title;
+                                                                color: AerieTheme.text-primary;
+                                                                font-size: 13px;
+                                                                overflow: elide;
+                                                            }
+                                                            Text {
+                                                                text: run.detail;
+                                                                color: AerieTheme.text-secondary;
+                                                                font-size: 12px;
+                                                                overflow: elide;
+                                                            }
+                                                        }
+                                                        trace-run-row := TouchArea {
+                                                            clicked => { root.trace-history-chosen(run.id); }
+                                                            accessible-role: button;
+                                                            accessible-label: "Replay stored run: " + run.title + ", " + run.detail;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if root.trace-history-message != "" : Text {
+                                                text: root.trace-history-message;
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    if root.trace-rows.length == 0 && !root.trace-live && !root.trace-replay-active : Text {
+                                        text: "No run in this session yet. Open Run history to replay a stored run.";
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
                                     }
                                     for row[i] in root.trace-rows : HorizontalLayout {
                                         spacing: 7px;

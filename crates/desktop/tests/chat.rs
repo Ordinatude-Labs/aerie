@@ -74,6 +74,67 @@ async fn start_provider_with(reply: &'static str, aerie: serde_json::Value) -> S
     format!("http://{address}/v1")
 }
 
+/// A provider on loopback that answers a streaming request with two delayed content deltas.
+async fn start_streaming_provider() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a provider port");
+    let address = listener.local_addr().expect("the provider address");
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let count = stream.read(&mut chunk).await.unwrap_or(0);
+            if count == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..count]);
+            if let Some(head_end) = buffer
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|at| at + 4)
+            {
+                let head = String::from_utf8_lossy(&buffer[..head_end]);
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buffer.len() >= head_end + length {
+                    break;
+                }
+            }
+        }
+        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n";
+        let rest = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let body = format!("{first}{rest}");
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(first.as_bytes()).await;
+        let _ = stream.flush().await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let _ = stream.write_all(rest.as_bytes()).await;
+        let _ = stream.flush().await;
+    });
+    format!("http://{address}/v1")
+}
+
 /// A hub with an owner and one provider, started the way the window starts it.
 async fn started(scratch: &Scratch, base_url: &str) -> hub::Running {
     let store = aerie_store::Store::open(&scratch.0.join("hub.db"))
@@ -152,6 +213,86 @@ async fn the_window_sends_a_prompt_with_no_key_and_gets_the_reply() {
         page.events.iter().all(|event| event.kind != "model.delta"),
         "a plain JSON reply invented a model delta"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streaming_provider_reaches_the_window_trace_while_the_reply_is_still_open() {
+    let scratch = Scratch::new("stream");
+    let base_url = start_streaming_provider().await;
+    let running = started(&scratch, &base_url).await;
+    let address = running.address.clone();
+    let chat = tokio::spawn(async move {
+        hub::chat_in(
+            &address,
+            &[ChatMessage {
+                role: "user",
+                content: "Say hello.".to_owned(),
+                sender: String::new(),
+                thread_id: String::new(),
+                created_at: 0,
+            }],
+            &[],
+            None,
+            "Aerie",
+            "",
+        )
+        .await
+    });
+
+    let mut saw_first_delta = false;
+    for _ in 0..40 {
+        let page = hub::trace(&running.address, 0)
+            .await
+            .expect("the live trace is readable");
+        if page
+            .events
+            .iter()
+            .any(|event| event.kind == "model.delta" && event.text == "Hel")
+        {
+            saw_first_delta = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_first_delta,
+        "the window did not see the first delta while the provider stream was still open"
+    );
+
+    let reply = chat.await.expect("the chat task").expect("the reply");
+    assert_eq!(reply.content, "Hello");
+    let page = hub::trace(&running.address, 0)
+        .await
+        .expect("the live trace is readable");
+    let kinds: Vec<&str> = page
+        .events
+        .iter()
+        .map(|event| event.kind.as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "run.started",
+            "model.asked",
+            "model.delta",
+            "model.delta",
+            "run.finished"
+        ]
+    );
+    let runs = hub::trace_runs(&running.address, 10)
+        .await
+        .expect("the stored run history is readable");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].run_id, page.events[0].run_id);
+    assert_eq!(runs[0].actor, "Aerie");
+    assert_eq!(runs[0].state, "done");
+    assert_eq!(runs[0].event_count, 5);
+    let stored = hub::trace_run(&running.address, &runs[0].run_id)
+        .await
+        .expect("the stored run replays");
+    assert_eq!(stored.len(), 5);
+    assert_eq!(stored[2].text, "Hel");
+    assert_eq!(stored[3].text, "lo");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -238,8 +238,9 @@ filtered **Open bot thread** flow. Persisted conversation history and New conver
 history list draws the selected bot's stored conversations and restores the newest on open.
 Stop/cancel landed as cooperative cancellation at loop boundaries and an aborted in-flight provider
 call. The usage ledger starts at its migration date; a tool call already running cannot be killed,
-only the next one prevented. The remaining follow-ups are a run-history picker and event retention
-for stored run events, team CSV export, and streaming on the non-tool provider path.
+only the next one prevented. A run-history picker replays older stored runs, bounded run-event
+retention runs in the minute sweep, and the simple non-tool desktop path streams provider deltas
+into the trace. The remaining follow-up is team CSV export.
 
 ## Wave 2
 
@@ -259,7 +260,7 @@ for stored run events, team CSV export, and streaming on the non-tool provider p
 | Broadcast token UX | Landed: one-time token, rotation, scope selector, and optional external ffmpeg verification; no process starts at launch |
 | Settings drawer and Context tabs | Landed: section navigation, 680-pixel content column, Close and sticky unsaved-changes bar, Context tabs with counts, computer state chip in the top bar, Management switches wired to the hub |
 | Usability review remainder | Landed: summary Edit actions, Copy and Quote transcript actions, mailbox thread-to-bot link and needs-decision markers, friendly footer with status-details popover, visual tokens and 12px minimum contrast, 1024px compact breakpoint, and accessible labels on custom controls. Guarded by `crates/desktop/tests/ui_review_guards.rs`. |
-| Mailbox state, transcript metadata, streaming, replay, passwordless first run, team roles, broadcast scope | Landed: real read/delivered mailbox counts and human mark-read; sender/thread metadata and filtered `Open bot thread`; passwordless local desktop first run; provider SSE token deltas with persisted run events and read-only replay; team/member/role cards with role-gated per-person spend; broadcast scope selector and verified optional ffmpeg path. Known follow-ups: run-history picker/event retention, team CSV export, and non-tool streaming path. |
+| Mailbox state, transcript metadata, streaming, replay, passwordless first run, team roles, broadcast scope | Landed: real read/delivered mailbox counts and human mark-read; sender/thread metadata and filtered `Open bot thread`; passwordless local desktop first run; provider SSE token deltas with persisted run events and read-only replay; run-history picker and bounded run-event retention; simple non-tool desktop streaming; team/member/role cards with role-gated per-person spend; broadcast scope selector and verified optional ffmpeg path. Remaining follow-up: team CSV export. |
 
 The event stream is typed, persisted to `run_events`, and replayable; a stop is cooperative rather
 than a kill. The usage ledger is the one meter; the hub, dashboard, and broadcast must read it rather

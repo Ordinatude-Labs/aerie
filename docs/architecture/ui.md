@@ -175,8 +175,11 @@ The hub exposes `/window/trace?since=<id>` with `run.started`, `model.asked`, `m
 event carries the clipped tool action and no tool result text; a `model.delta` carries the bounded,
 redacted content delta of a streamed answer. The provider client asks for OpenAI-compatible SSE
 when the loop has a trace sink, emits each content delta as it arrives, and accumulates tool-call
-deltas by index into the same assistant shape. A provider that answers plain JSON instead falls back
-to the non-streaming parse and emits no invented deltas.
+deltas by index into the same assistant shape. The desktop's simple non-tool turn (no connected
+machine, and a plain `model` + `messages` body) uses the same streaming client: the hub writes its
+deltas to the trace and still returns the JSON completion, so the window sees live text there too.
+A provider that answers plain JSON instead falls back to the non-streaming parse and emits no
+invented deltas. A pass-through body with extra fields still forwards unchanged.
 
 The desktop polls `/window/trace` while a turn runs and applies `model.delta` to the live
 run/answer line in the RUN panel; tool rows keep the same tool, decision, risk, and state words as
@@ -184,13 +187,19 @@ the audit-backed trace. `/window/audit` remains the fallback when the typed endp
 Every hub event is also persisted to the `run_events` table through an asynchronous single writer,
 so the ring buffer can move on or the hub can restart without losing a run. `GET
 /window/trace?run=<run_id>` reads one run's stored rows oldest first and never re-runs a tool or
-re-asks an approval. A finished run has a read-only **Replay** control in the RUN panel that steps
-through the event list with Prev/Next without sending any write to the hub.
+re-asks an approval. `GET /window/trace/runs?limit=<n>` lists recent persisted runs grouped by
+`run_id` with actor, first/last time, state, and event count, newest first. A finished run has a
+read-only **Replay** control in the RUN panel that steps through the event list with Prev/Next
+without sending any write to the hub. The RUN area also has a **Run history** picker: choosing an
+older stored run fetches its rows with `/window/trace?run=<run_id>` and uses the same read-only
+Prev/Next/Close replay controls; it never invents a step or executes anything.
 
-Honest limits: the persisted event table has no retention/pruning job yet; the RUN panel's Replay
-steps through the last finished run's list in the window, and opening an arbitrary older run from a
-run-history picker is not built (the hub route still returns its stored rows by id); a stopped run
-stops at the next loop boundary rather than killing a tool call already running.
+The hub's minute sweep (`deferred::run`) prunes stored run events: finished runs older than 30 days
+are removed as whole runs, the table is capped at 20,000 rows by deleting the oldest non-protected
+runs, and a run whose last state is `running` or whose last event is inside the last hour is kept
+for current replay. Honest limits: a stopped run still stops at the next loop boundary rather than
+killing a tool call already running; the simple non-tool streaming slice covers the local window's
+plain model/messages request, not a pass-through request with extra provider fields.
 
 ## Hub view
 
