@@ -1277,6 +1277,178 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_excludes_decision_models_and_stores_prices_and_capabilities() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 2048];
+            let _ = socket.read(&mut buffer).await;
+            let body = serde_json::json!({
+                "data": [
+                    {
+                        "id": "bison-1",
+                        "metadata": {
+                            "capabilities": {"streaming": false, "task": "decision"},
+                            "limits": {"max_output_tokens": 0},
+                            "pricing": {"input_per_million": 0.18, "output_per_million": 0.0,
+                                        "currency": "USD", "pricing_tbd": false}
+                        },
+                        "architecture": {"output_modalities": ["decisions"]}
+                    },
+                    {
+                        "id": "qwen4-35b",
+                        "metadata": {
+                            "capabilities": {"streaming": true, "tools": true, "vision": true},
+                            "pricing": {"input_per_million": 0.06, "output_per_million": 0.36,
+                                        "currency": "USD", "pricing_tbd": false}
+                        },
+                        "architecture": {"output_modalities": ["text"]}
+                    },
+                    {"id": "plain-model"}
+                ]
+            })
+            .to_string();
+            let answer = format!(
+                "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(answer.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+
+        let (store, dir) = store().await;
+        let base_url = format!("http://{address}/v1");
+        update(
+            store.pool(),
+            dir.path(),
+            &body("local", &base_url, "sk-local"),
+        )
+        .await
+        .unwrap();
+        let answer = models(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "local",
+                "base_url": base_url,
+                "api_key": "sk-local",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            answer.body["models"],
+            serde_json::json!(["qwen4-35b", "plain-model"])
+        );
+        let provider = aerie_store::providers::resolve(store.pool(), None, "local")
+            .await
+            .unwrap();
+        let price = aerie_store::prices::price_of(store.pool(), &provider.id, "qwen4-35b")
+            .await
+            .unwrap()
+            .expect("the discovered price was not stored");
+        assert_eq!(price.input_micros_per_million, 60_000);
+        assert_eq!(price.output_micros_per_million, 360_000);
+        assert_eq!(price.confidence, aerie_store::prices::Confidence::Reported);
+        assert_eq!(
+            aerie_store::prices::price_of(store.pool(), &provider.id, "bison-1")
+                .await
+                .unwrap(),
+            None,
+            "a decision model was priced"
+        );
+        let traits = aerie_store::model_fit::traits_of(store.pool(), &provider.id, "qwen4-35b")
+            .await
+            .unwrap()
+            .expect("the discovered capabilities were not stored");
+        assert!(traits.capabilities.contains(&"tools".to_owned()));
+        assert!(traits.capabilities.contains(&"vision".to_owned()));
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn refreshing_a_saved_provider_removes_decision_models_and_stores_its_prices() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 2048];
+            let _ = socket.read(&mut buffer).await;
+            let body = serde_json::json!({
+                "data": [
+                    {
+                        "id": "bison-1",
+                        "metadata": {
+                            "capabilities": {"streaming": false, "task": "decision"},
+                            "architecture": {"output_modalities": ["decisions"]}
+                        }
+                    },
+                    {
+                        "id": "qwen4-35b",
+                        "metadata": {
+                            "capabilities": {"streaming": true, "tools": true},
+                            "pricing": {"input_per_million": 0.06, "output_per_million": 0.36,
+                                        "currency": "USD", "pricing_tbd": false}
+                        },
+                        "architecture": {"output_modalities": ["text"]}
+                    },
+                    {"id": "plain-model"}
+                ]
+            })
+            .to_string();
+            let answer = format!(
+                "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(answer.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+
+        let (store, dir) = store().await;
+        let base_url = format!("http://{address}/v1");
+        let saved = serde_json::to_vec(&serde_json::json!({
+            "name": "default",
+            "base_url": base_url,
+            "models": ["bison-1", "qwen4-35b", "plain-model"],
+            "api_key": "sk-local",
+        }))
+        .unwrap();
+        update(store.pool(), dir.path(), &saved).await.unwrap();
+        let provider = aerie_store::providers::resolve(store.pool(), None, "default")
+            .await
+            .unwrap();
+        refresh_provider(store.pool(), dir.path(), &provider)
+            .await
+            .unwrap();
+        let provider = aerie_store::providers::resolve(store.pool(), None, "default")
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.models,
+            vec!["qwen4-35b".to_owned(), "plain-model".to_owned()]
+        );
+        let price = aerie_store::prices::price_of(store.pool(), &provider.id, "qwen4-35b")
+            .await
+            .unwrap()
+            .expect("the refreshed price was not stored");
+        assert_eq!(price.input_micros_per_million, 60_000);
+        assert_eq!(price.output_micros_per_million, 360_000);
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn an_edit_that_names_no_key_keeps_the_one_that_is_stored() {
         let (store, dir) = store().await;
         update(
@@ -1513,9 +1685,9 @@ pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
                 .to_owned()
         }
     };
-    let discovered = crate::provider::discover_at(&base_url, &api_key).await?;
-    // A discovery writes a row only when the endpoint sent reasoning metadata. An endpoint that
-    // sends none writes nothing, so the shipped catalog or a person's row still decides the level.
+    let discovery = crate::provider::discover_catalog_at(&base_url, &api_key).await?;
+    // A discovery writes a row only when the endpoint sent metadata. An endpoint that sends none
+    // writes nothing, so the shipped catalog or a person's row still decides the level.
     let provider = if !request.name.trim().is_empty() {
         aerie_store::providers::resolve(pool, None, request.name.trim())
             .await
@@ -1527,10 +1699,28 @@ pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             .flatten()
     };
     if let Some(provider) = provider {
-        for model in &discovered {
-            let Some(reasoning) = &model.reasoning else {
-                continue;
-            };
+        store_discovery(pool, &provider, &discovery).await;
+    }
+    let models: Vec<String> = discovery.models.into_iter().map(|model| model.id).collect();
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({ "models": models }),
+    })
+}
+
+/// Stores the metadata one discovery returned for a saved provider.
+///
+/// Reasoning records are written only when the endpoint sent a ladder; prices only when it sent a
+/// price; capabilities only when the model has no existing traits row, so an operator's claim is
+/// not replaced by a discovery. A write that fails is logged rather than returned: the discovery
+/// has already answered, and the person is looking at the model list.
+async fn store_discovery(
+    pool: &AnyPool,
+    provider: &aerie_store::providers::Provider,
+    discovery: &crate::provider::Discovery,
+) {
+    for model in &discovery.models {
+        if let Some(reasoning) = &model.reasoning {
             let new = aerie_store::provider_model_reasoning::NewRecord {
                 provider_id: provider.id.clone(),
                 model: model.id.clone(),
@@ -1544,10 +1734,97 @@ pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
                 tracing::warn!(%error, model = %model.id, "cannot store a discovered reasoning record");
             }
         }
+        if let Some(price) = &model.price
+            && let Err(error) =
+                aerie_store::prices::set(pool, &provider.id, &model.id, price.clone()).await
+        {
+            tracing::warn!(%error, model = %model.id, "cannot store a discovered price");
+        }
+        if model.capabilities.is_empty() {
+            continue;
+        }
+        match aerie_store::model_fit::traits_of(pool, &provider.id, &model.id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let traits = aerie_store::model_fit::Traits {
+                    capabilities: model.capabilities.clone(),
+                    quality: 0,
+                    latency: aerie_store::model_fit::Latency::Standard,
+                };
+                if let Err(error) =
+                    aerie_store::model_fit::set_traits(pool, &provider.id, &model.id, &traits).await
+                {
+                    tracing::warn!(%error, model = %model.id, "cannot store discovered capabilities");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, model = %model.id, "cannot read model traits");
+            }
+        }
     }
-    let models: Vec<String> = discovered.into_iter().map(|model| model.id).collect();
-    Ok(Answer {
-        status: 200,
-        body: serde_json::json!({ "models": models }),
-    })
+}
+
+/// Refreshes one saved provider from its own model list.
+///
+/// The endpoint's chat-capable metadata is stored as prices, reasoning, and capabilities. Models
+/// the endpoint marks as not chat-capable are removed from the provider's list, as long as at least
+/// one model remains. This is what repairs a row written before discovery filtered task models.
+///
+/// # Errors
+///
+/// Returns the provider's own discovery errors, and [`AerieError::Storage`] when the stored credential
+/// or models row cannot be updated.
+pub async fn refresh_provider(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    provider: &aerie_store::providers::Provider,
+) -> Result<()> {
+    let api_key = match aerie_store::providers::sealed_credential_of(pool, &provider.id).await? {
+        Some(sealed) => crate::secrets::sealer_for(pool, data_dir)
+            .await?
+            .open(&sealed)?
+            .expose()
+            .to_owned(),
+        None => String::new(),
+    };
+    let discovery = crate::provider::discover_catalog_at(&provider.base_url, &api_key).await?;
+    store_discovery(pool, provider, &discovery).await;
+    if !discovery.excluded.is_empty() {
+        let kept: Vec<String> = provider
+            .models
+            .iter()
+            .filter(|model| !discovery.excluded.contains(model))
+            .cloned()
+            .collect();
+        if !kept.is_empty() && kept.len() != provider.models.len() {
+            aerie_store::providers::set_models(pool, &provider.id, &kept).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Refreshes every enabled remote provider's discovered metadata, logging failures.
+///
+/// Loopback endpoints are skipped: they do not publish prices that matter, and a local call is
+/// already free in routing. A failure on one provider is logged and does not stop the others.
+pub async fn refresh_remote(pool: &AnyPool, data_dir: &std::path::Path) {
+    let providers = match aerie_store::providers::all(pool).await {
+        Ok(providers) => providers,
+        Err(error) => {
+            tracing::warn!(%error, "cannot list providers to refresh model metadata");
+            return;
+        }
+    };
+    for provider in providers {
+        if !provider.enabled || aerie_store::routing::is_loopback(&provider.base_url) {
+            continue;
+        }
+        if let Err(error) = refresh_provider(pool, data_dir, &provider).await {
+            tracing::warn!(
+                %error,
+                provider = %provider.name,
+                "cannot refresh a provider's model metadata"
+            );
+        }
+    }
 }

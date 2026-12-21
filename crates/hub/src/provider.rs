@@ -316,13 +316,26 @@ pub fn models_target(base_url: &str) -> Result<(crate::http::Target, String)> {
     Ok((target, format!("{}/models", path.trim_end_matches('/'))))
 }
 
-/// One model an endpoint lists, with the reasoning metadata it chose to send.
+/// One model an endpoint lists, with the metadata it chose to send.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredModel {
     /// The model identifier.
     pub id: String,
     /// The reasoning ladder the endpoint described, or `None` when it described nothing.
     pub reasoning: Option<DiscoveredReasoning>,
+    /// The price the endpoint published, or `None` when it published none.
+    pub price: Option<aerie_store::prices::Price>,
+    /// The capability words the endpoint marked true, sorted by name.
+    pub capabilities: Vec<String>,
+}
+
+/// What one endpoint's model list says.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Discovery {
+    /// The chat-capable models, with the metadata each row carried.
+    pub models: Vec<DiscoveredModel>,
+    /// The model identifiers the endpoint marked as not chat-capable.
+    pub excluded: Vec<String>,
 }
 
 /// The reasoning ladder an endpoint describes for one model.
@@ -401,7 +414,104 @@ fn discovered_reasoning(row: &serde_json::Value) -> Option<DiscoveredReasoning> 
     })
 }
 
-/// Asks an endpoint which models it serves, with the reasoning metadata each row carries.
+/// Reads whether one model row is a chat model rather than another task model.
+///
+/// A row without metadata is kept: an OpenAI-compatible endpoint that sends only an identifier is
+/// the ordinary case, and it must stay routable. A row that describes itself as another task — a
+/// decision model, for example — or that cannot produce text is dropped instead.
+fn discovered_chat_capable(row: &serde_json::Value) -> bool {
+    if let Some(task) = row
+        .pointer("/metadata/capabilities/task")
+        .and_then(serde_json::Value::as_str)
+    {
+        let task = task.trim();
+        if !task.is_empty()
+            && !task.eq_ignore_ascii_case("chat")
+            && !task.eq_ignore_ascii_case("text-generation")
+        {
+            return false;
+        }
+    }
+    if let Some(modalities) = row
+        .pointer("/architecture/output_modalities")
+        .and_then(serde_json::Value::as_array)
+    {
+        let names: Vec<&str> = modalities
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        if !names.is_empty() && !names.iter().any(|name| name.eq_ignore_ascii_case("text")) {
+            return false;
+        }
+    }
+    row.pointer("/metadata/limits/max_output_tokens")
+        .and_then(serde_json::Value::as_f64)
+        != Some(0.0)
+}
+
+/// Converts a published price in dollars per million tokens into millionths of a dollar.
+fn usd_per_million_to_micros(value: f64) -> Option<i64> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let micros = (value * 1_000_000.0).round();
+    if !micros.is_finite() || micros < 0.0 || micros > i64::MAX as f64 {
+        return None;
+    }
+    // `as` truncates, and the value was rounded above; the range check makes it exact.
+    #[allow(clippy::cast_possible_truncation)]
+    Some(micros as i64)
+}
+
+/// Reads one model row's published price, when the row carries one in dollars.
+fn discovered_price(row: &serde_json::Value) -> Option<aerie_store::prices::Price> {
+    use aerie_store::prices::{Confidence, Price};
+    let pricing = row.pointer("/metadata/pricing")?.as_object()?;
+    if pricing
+        .get("currency")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|currency| !currency.eq_ignore_ascii_case("USD"))
+    {
+        return None;
+    }
+    if pricing
+        .get("pricing_tbd")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let input = usd_per_million_to_micros(pricing.get("input_per_million")?.as_f64()?)?;
+    let output = usd_per_million_to_micros(pricing.get("output_per_million")?.as_f64()?)?;
+    Some(Price {
+        input_micros_per_million: input,
+        output_micros_per_million: output,
+        discount_percent: 0,
+        free: input == 0 && output == 0,
+        discount_until: None,
+        source: Some("the provider's model list".to_owned()),
+        confidence: Confidence::Reported,
+    })
+}
+
+/// Reads the capability names one model row marks true.
+fn discovered_capabilities(row: &serde_json::Value) -> Vec<String> {
+    let Some(capabilities) = row
+        .pointer("/metadata/capabilities")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut words: Vec<String> = capabilities
+        .iter()
+        .filter(|(_, value)| value.as_bool() == Some(true))
+        .map(|(name, _)| name.clone())
+        .collect();
+    words.sort();
+    words
+}
+
+/// Asks an endpoint which models it serves, with metadata and the non-chat ids it excluded.
 ///
 /// This is the same route an OpenAI client uses, so a key that cannot list models here is a key that
 /// will not answer a chat request either. An empty key sends no `Authorization` header at all: a
@@ -410,8 +520,9 @@ fn discovered_reasoning(row: &serde_json::Value) -> Option<DiscoveredReasoning> 
 /// # Errors
 ///
 /// Returns [`aerie_core::AerieError::Invalid`] when the endpoint refuses, naming the status and the
-/// path, and [`aerie_core::AerieError::Storage`] when the answer is not a model list.
-pub async fn discover_at(base_url: &str, api_key: &str) -> Result<Vec<DiscoveredModel>> {
+/// path, and [`aerie_core::AerieError::Storage`] when the answer is not a model list or contains no
+/// chat-capable model.
+pub async fn discover_catalog_at(base_url: &str, api_key: &str) -> Result<Discovery> {
     let (target, models_path) = models_target(base_url)?;
     let key = api_key.trim();
     let authorization = format!("Bearer {key}");
@@ -435,26 +546,46 @@ pub async fn discover_at(base_url: &str, api_key: &str) -> Result<Vec<Discovered
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the model list: {e}")))?;
-    let models: Vec<DiscoveredModel> = parsed["data"]
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let id = row["id"].as_str()?.to_owned();
-                    Some(DiscoveredModel {
-                        id,
-                        reasoning: discovered_reasoning(row),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if models.is_empty() {
+    let rows = parsed["data"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
         return Err(aerie_core::AerieError::Storage(
             "the endpoint answered with no models".to_owned(),
         ));
     }
-    Ok(models)
+    let mut discovery = Discovery::default();
+    for row in &rows {
+        let Some(id) = row["id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if !discovered_chat_capable(row) {
+            discovery.excluded.push(id);
+            continue;
+        }
+        discovery.models.push(DiscoveredModel {
+            id,
+            reasoning: discovered_reasoning(row),
+            price: discovered_price(row),
+            capabilities: discovered_capabilities(row),
+        });
+    }
+    if discovery.models.is_empty() {
+        return Err(aerie_core::AerieError::Storage(
+            "the endpoint answered with no chat-capable models".to_owned(),
+        ));
+    }
+    Ok(discovery)
+}
+
+/// Asks an endpoint which chat models it serves, with the metadata each row carries.
+///
+/// Decision and other non-chat task models are left out, so a provider list cannot route a chat
+/// request to a model that refuses it.
+///
+/// # Errors
+///
+/// Returns the same errors as [`discover_catalog_at`].
+pub async fn discover_at(base_url: &str, api_key: &str) -> Result<Vec<DiscoveredModel>> {
+    Ok(discover_catalog_at(base_url, api_key).await?.models)
 }
 
 /// Asks an endpoint which models it serves.
@@ -607,6 +738,120 @@ mod discovery_tests {
         }))
         .expect("the ladder was not read");
         assert_eq!(reasoning.default_level, Level::Low);
+    }
+
+    #[test]
+    fn decision_models_are_not_chat_models_and_plain_rows_are_kept() {
+        let decision = serde_json::json!({
+            "id": "bison-1",
+            "metadata": {
+                "capabilities": {"streaming": false, "task": "decision"},
+                "limits": {"max_output_tokens": 0}
+            },
+            "architecture": {"output_modalities": ["decisions"]}
+        });
+        assert!(!discovered_chat_capable(&decision));
+
+        // Any task other than chat is not a chat model, even without the other markers.
+        let embedding = serde_json::json!({
+            "id": "embed-1",
+            "metadata": {"capabilities": {"task": "embeddings"}}
+        });
+        assert!(!discovered_chat_capable(&embedding));
+
+        let no_text = serde_json::json!({
+            "id": "image-1",
+            "architecture": {"output_modalities": ["image"]}
+        });
+        assert!(!discovered_chat_capable(&no_text));
+
+        let no_output = serde_json::json!({
+            "id": "silent-1",
+            "metadata": {"limits": {"max_output_tokens": 0}}
+        });
+        assert!(!discovered_chat_capable(&no_output));
+
+        let chat = serde_json::json!({
+            "id": "qwen-1",
+            "metadata": {
+                "capabilities": {"streaming": true, "tools": true},
+                "limits": {"max_output_tokens": 262144}
+            },
+            "architecture": {"output_modalities": ["text"]}
+        });
+        assert!(discovered_chat_capable(&chat));
+
+        // A row with no metadata is the ordinary OpenAI-compatible shape and stays routable.
+        assert!(discovered_chat_capable(&serde_json::json!({"id": "plain"})));
+    }
+
+    #[test]
+    fn a_published_price_is_read_in_micros_and_an_unknown_one_is_skipped() {
+        use aerie_store::prices::Confidence;
+        let row = serde_json::json!({
+            "id": "qwen-1",
+            "metadata": {"pricing": {
+                "input_per_million": 0.06,
+                "output_per_million": 0.36,
+                "currency": "USD",
+                "pricing_tbd": false
+            }}
+        });
+        let price = discovered_price(&row).expect("the price was not read");
+        assert_eq!(price.input_micros_per_million, 60_000);
+        assert_eq!(price.output_micros_per_million, 360_000);
+        assert_eq!(price.confidence, Confidence::Reported);
+        assert_eq!(price.source.as_deref(), Some("the provider's model list"));
+        assert!(!price.free);
+
+        let free = serde_json::json!({
+            "id": "free-1",
+            "metadata": {"pricing": {
+                "input_per_million": 0,
+                "output_per_million": 0,
+                "currency": "USD"
+            }}
+        });
+        let price = discovered_price(&free).expect("the free price was not read");
+        assert!(price.free);
+        assert_eq!(price.input_micros_per_million, 0);
+
+        // A price that is not yet settled, or is in another currency, is not stored as dollars.
+        for pricing in [
+            serde_json::json!({
+                "input_per_million": 0.1,
+                "output_per_million": 0.2,
+                "currency": "USD",
+                "pricing_tbd": true
+            }),
+            serde_json::json!({
+                "input_per_million": 0.1,
+                "output_per_million": 0.2,
+                "currency": "EUR"
+            }),
+            serde_json::json!({
+                "input_per_million": -1,
+                "output_per_million": 0.2,
+                "currency": "USD"
+            }),
+        ] {
+            let row = serde_json::json!({"id": "odd", "metadata": {"pricing": pricing}});
+            assert_eq!(discovered_price(&row), None, "a price was invented");
+        }
+
+        let capabilities = discovered_capabilities(&serde_json::json!({
+            "id": "qwen-1",
+            "metadata": {"capabilities": {
+                "tools": true,
+                "vision": false,
+                "streaming": true,
+                "task": "chat"
+            }}
+        }));
+        assert_eq!(
+            capabilities,
+            vec!["streaming".to_owned(), "tools".to_owned()]
+        );
     }
 }
 

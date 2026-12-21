@@ -56,6 +56,19 @@ records the dialect, and
 through Custom. **vLLM** is a loopback example: its default server runs on the same machine, so the
 transport rule allows an empty key.
 
+## Model discovery and prices
+
+`Fetch models` asks the endpoint's `/models` route and keeps only models that can answer a chat
+request. A row that names a different task in `metadata.capabilities.task`, produces no `text`
+output in `architecture.output_modalities`, or reports zero `metadata.limits.max_output_tokens` is
+left out. A row with no metadata is kept, because that is the ordinary OpenAI-compatible shape.
+
+When the endpoint publishes `metadata.pricing` in USD and does not mark it to be determined, the
+input and output rates become reported rows in `model_prices`. True words in
+`metadata.capabilities` are stored as model traits when the model has no existing traits row. A
+saved remote provider is refreshed from its own model list when the hub starts, so a row written
+before filtering loses its decision models and gains prices. Loopback providers are skipped.
+
 ## Open items
 
 - This document is a stub. Fill it from the design source at the phase gate that implements the area.
