@@ -58,6 +58,36 @@ export global AerieTheme {
 
     // The focus ring, shared with the rest of the window's selection.
     out property <color> focus-ring: #5b9dff;
+
+    // Semantic accents used on live work, identity, and decisions. They are words first; these
+    // tokens only reinforce the word.
+    out property <color> accent-text: #8fb7e8;
+    out property <color> accent-strong: #6ea8fe;
+    out property <color> human: #f5b74e;
+    out property <color> success: #34d399;
+    out property <color> danger: #fb7185;
+    out property <color> success-surface: #17241f;
+    out property <color> success-border: #2b6e4f;
+    out property <color> info-surface: #1b2b3d;
+    out property <color> info-border: #2f5d99;
+    out property <color> warning-surface: #241f18;
+    out property <color> warning-border: #4a3a22;
+
+    // The one radius and spacing scale for every surface in the window.
+    out property <length> radius-chip: 6px;
+    out property <length> radius-control: 8px;
+    out property <length> radius-card: 10px;
+    out property <length> radius-window: 16px;
+    out property <length> space-1: 4px;
+    out property <length> space-2: 8px;
+    out property <length> space-3: 12px;
+    out property <length> space-4: 16px;
+    out property <length> space-6: 24px;
+
+    // Motion is restrained and only runs while live work is on screen. A reduced-motion property
+    // makes these durations zero and stops the live timer.
+    out property <duration> motion-quick: 180ms;
+    out property <duration> motion-live: 450ms;
 }
 
 // The one way this window draws a primary action. It is a component rather than a tint on the

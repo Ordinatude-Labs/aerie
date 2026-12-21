@@ -162,6 +162,15 @@ subjects or reading command-line vocabulary. Every visible control saves or stat
 
 Target: move from **3 to 5–6**.
 
+Progress on `feat/polish-collab`: Bot rows, Context **Overview**, and Manage Team show squad and role
+as words where the hub already supplies them (including the squad supervisor label); the Context
+overview keeps the reminder that a role is a label, not a permission. Context → **Messages** carries
+a factual read-only review line with real message, handoff, and decision counts, shows sender role
+and origin on rows, keeps long-thread fold/expand, and gives the newest live handoff capsule
+restrained motion. Approval cards now lead with **Approval needed** and show the requester's role and
+grant scope; their answers stay neutral and human-owned. No separate direct bot-to-bot surface was
+added. The `reduced-motion` property is exposed but not yet persisted.
+
 ### Work packages
 
 1. **Filtered thread review.** Finish the Wave 0 link from conversation and message rows to the
@@ -184,6 +193,17 @@ exchange without using the command line.
 ## Wave 6 — visual polish
 
 Target: move from **4 to 7**.
+
+Progress on `feat/polish-collab`: The desktop window uses a client-side title bar (`Window.no-frame`,
+`WindowMoveArea`, resizable border) with the robot lockup and accessible minimize, maximize/restore,
+and close controls; mobile keeps the platform frame. Shell and composer controls use the shared
+vector set in `ui/icons.slint` instead of text glyphs, with accessible labels and 44 px targets. A
+live phase animates only the streaming/live indicator, the current trace node, and the newest live
+handoff capsule, and `AppWindow.reduced-motion` stops the timer and zeroes the durations (it also
+reaches the hub view). New `AerieTheme` radius, spacing, motion, and semantic colour tokens are
+applied to the touched shell, composer, overview, Messages, and Manage Team surfaces; static guards
+cover the icons, chrome, reduced motion, tokens, and 12 px/AA rules. The 720 px and 1440 px
+screenshots and review comparison remain open.
 
 ### Work packages
 

@@ -433,6 +433,9 @@ pub fn window_size() -> Option<(f32, f32)> {
 /// Creates the window and runs it until the person closes it.
 pub fn run() -> Result<(), slint::PlatformError> {
     let window = AppWindow::new()?;
+    // Mobile platforms own the frame; the desktop draws its own title bar.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    window.set_window_controls(false);
     if let Some((width, height)) = window_size() {
         window.set_window_width(width);
         window.set_window_height(height);
@@ -6584,15 +6587,7 @@ fn wire_workspace_privilege_answer(
                 answer.as_str(),
             )) {
                 Ok(rows) => {
-                    let selected = {
-                        let state = workspace.lock().expect("the workspace lock");
-                        state
-                            .bots
-                            .get(state.selected)
-                            .map(|bot| bot.name.clone())
-                            .unwrap_or_default()
-                    };
-                    paint_privileges(&window, &rows, &selected);
+                    paint_privileges(&window, &rows, &workspace);
                     window.set_privilege_message(
                         match answer.as_str() {
                             "allow-once" => "Allowed, once.",
@@ -9154,7 +9149,57 @@ fn load_project_fit(window: &AppWindow, address: &str) {
     }
 }
 
-fn paint_privileges(window: &AppWindow, rows: &[hub::PrivilegeInfo], selected: &str) {
+/// The role label for one bot: the selected squad's role wins when it has one, otherwise the
+/// installation's bot role. Empty means the installation knows no role for it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn role_for_bot(state: &Workspace, name: &str) -> String {
+    if let Some(member) = state
+        .squad
+        .members
+        .iter()
+        .find(|member| member.name == name)
+        && !member.role.is_empty()
+    {
+        return member.role.clone();
+    }
+    state
+        .bots
+        .iter()
+        .find(|bot| bot.name == name)
+        .map(|bot| bot.role.clone())
+        .unwrap_or_default()
+}
+
+/// True when the selected squad marks this bot as its supervisor.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn supervisor_for_bot(state: &Workspace, name: &str) -> bool {
+    state
+        .squad
+        .members
+        .iter()
+        .any(|member| member.name == name && member.supervisor)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_privileges(
+    window: &AppWindow,
+    rows: &[hub::PrivilegeInfo],
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let (selected, roles) = {
+        let state = workspace.lock().expect("the workspace lock");
+        let selected = state
+            .bots
+            .get(state.selected)
+            .map(|bot| bot.name.clone())
+            .unwrap_or_default();
+        let roles: Vec<(String, String)> = state
+            .bots
+            .iter()
+            .map(|bot| (bot.name.clone(), role_for_bot(&state, &bot.name)))
+            .collect();
+        (selected, roles)
+    };
     let mut ordered: Vec<&hub::PrivilegeInfo> =
         rows.iter().filter(|row| row.subject == selected).collect();
     ordered.extend(rows.iter().filter(|row| row.subject != selected));
@@ -9163,6 +9208,12 @@ fn paint_privileges(window: &AppWindow, rows: &[hub::PrivilegeInfo], selected: &
         .map(|row| PrivilegeRow {
             id: row.id.clone().into(),
             subject: row.subject.clone().into(),
+            role: roles
+                .iter()
+                .find(|(name, _)| name == &row.subject)
+                .map(|(_, role)| role.clone())
+                .unwrap_or_default()
+                .into(),
             tool: row.tool.clone().into(),
             action: row.action.clone().into(),
             scope: row.scope.clone().into(),
@@ -9194,19 +9245,11 @@ fn paint_grants(window: &AppWindow, rows: &[hub::GrantInfo]) {
 /// up while the composer is still waiting.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn load_privileges(window: &AppWindow, address: &str, workspace: &Arc<Mutex<Workspace>>) {
-    let selected = {
-        let state = workspace.lock().expect("the workspace lock");
-        state
-            .bots
-            .get(state.selected)
-            .map(|bot| bot.name.clone())
-            .unwrap_or_default()
-    };
     match block_on(hub::privileges(address)) {
-        Ok(rows) => paint_privileges(window, &rows, &selected),
+        Ok(rows) => paint_privileges(window, &rows, workspace),
         // A hub that cannot be asked is not an error worth a sentence every half second: the card is
         // simply absent, and the next tick tries again.
-        Err(_) => paint_privileges(window, &[], &selected),
+        Err(_) => paint_privileges(window, &[], workspace),
     }
 }
 
@@ -9290,6 +9333,11 @@ fn paint_marks(window: &AppWindow) {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let state = workspace.lock().expect("the workspace lock");
+    let squad_name = if state.profile.squads && state.squad.on {
+        state.squad.name.clone()
+    } else {
+        String::new()
+    };
     let rows: Vec<BotRow> = state
         .bots
         .iter()
@@ -9303,6 +9351,9 @@ fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 bot.model.clone()
             }
             .into(),
+            role: role_for_bot(&state, &bot.name).into(),
+            squad: squad_name.clone().into(),
+            supervisor: supervisor_for_bot(&state, &bot.name),
             icon: icon::bot(&bot.color),
             color: icon::colour_of(&bot.color).into(),
         })
@@ -9322,11 +9373,30 @@ fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .bots
         .get(state.selected)
         .is_some_and(hub::BotInfo::is_full);
+    let selected_name = state
+        .bots
+        .get(state.selected)
+        .map(|bot| bot.name.clone())
+        .unwrap_or_default();
+    let bot_role = if selected_name.is_empty() {
+        String::new()
+    } else {
+        role_for_bot(&state, &selected_name)
+    };
+    let bot_squad = if selected_name.is_empty() {
+        String::new()
+    } else {
+        squad_name
+    };
+    let bot_supervisor = !selected_name.is_empty() && supervisor_for_bot(&state, &selected_name);
     drop(state);
     window.set_bots(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_bot_names(slint::ModelRc::new(slint::VecModel::from(names)));
     window.set_bot_index(index);
     window.set_bot_model(model.into());
+    window.set_bot_role(bot_role.into());
+    window.set_bot_squad(bot_squad.into());
+    window.set_bot_supervisor(bot_supervisor);
     paint_permissions(window, full);
     // An open map is a projection of this list. Repainting it here keeps a bot added or renamed in
     // the conversation visible in the map without waiting for the two-second data tick.
@@ -10452,6 +10522,37 @@ fn thread_bot(participants: &[String], bots: &[String], selected: &str) -> Strin
         .unwrap_or_default()
 }
 
+/// The read-only review line for one mailbox thread, counting only rows that exist.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn thread_review_line(group: &thread::Thread) -> String {
+    let count = group.messages.len();
+    let noun = if count == 1 { "message" } else { "messages" };
+    let handoffs = group
+        .messages
+        .iter()
+        .filter(|message| message.kind == "handoff")
+        .count();
+    let decisions = group
+        .messages
+        .iter()
+        .filter(|message| thread::needs_decision(message))
+        .count();
+    let mut line = format!("Read-only review · {count} {noun}");
+    if handoffs > 0 {
+        let word = if handoffs == 1 { "handoff" } else { "handoffs" };
+        line.push_str(&format!(" · {handoffs} {word}"));
+    }
+    if decisions > 0 {
+        let phrase = if decisions == 1 {
+            "1 needs decision".to_owned()
+        } else {
+            format!("{decisions} need decision")
+        };
+        line.push_str(&format!(" · {phrase}"));
+    }
+    line
+}
+
 /// Draws the messages addressed to the selected bot.
 ///
 /// A thread is the mailbox grouped by `thread_id`, newest conversation first. Inside a thread the
@@ -10460,7 +10561,7 @@ fn thread_bot(participants: &[String], bots: &[String], selected: &str) -> Strin
 /// rather than only a colour.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
-    let (messages, selected_bot, chosen, bot_names, was_expanded, expanded_thread) = {
+    let (messages, selected_bot, chosen, bot_names, roles, was_expanded, expanded_thread) = {
         let state = workspace.lock().expect("the workspace lock");
         let selected = state
             .bots
@@ -10468,11 +10569,17 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             .map(|bot| bot.name.clone())
             .unwrap_or_default();
         let names: Vec<String> = state.bots.iter().map(|bot| bot.name.clone()).collect();
+        let roles: Vec<(String, String)> = state
+            .bots
+            .iter()
+            .map(|bot| (bot.name.clone(), role_for_bot(&state, &bot.name)))
+            .collect();
         (
             state.mailbox.clone(),
             selected,
             state.mailbox_thread.clone(),
             names,
+            roles,
             state.mailbox_expanded,
             state.mailbox_expanded_thread.clone(),
         )
@@ -10508,12 +10615,20 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     };
     let rows: Vec<MessageRow> = active_group
         .map(|group| {
+            let newest = group.messages.len().saturating_sub(1);
             group
                 .messages
                 .iter()
-                .map(|message| MessageRow {
+                .enumerate()
+                .map(|(index, message)| MessageRow {
                     thread: message.thread_id.clone().into(),
                     from: message.from.clone().into(),
+                    role: roles
+                        .iter()
+                        .find(|(name, _)| name == &message.from)
+                        .map(|(_, role)| role.clone())
+                        .unwrap_or_default()
+                        .into(),
                     to: if message.to == aerie_store::mailbox::HUMAN {
                         "you".to_owned()
                     } else {
@@ -10529,10 +10644,12 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                     handoff: message.kind == "handoff",
                     decision: thread::needs_decision(message),
                     urgent: message.is_urgent(),
+                    newest: index == newest,
                 })
                 .collect()
         })
         .unwrap_or_default();
+    let thread_review = active_group.map(thread_review_line).unwrap_or_default();
     let threads: Vec<MessageThread> = groups
         .iter()
         .map(|group| MessageThread {
@@ -10587,6 +10704,7 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_message_thread_long(thread_long);
     window.set_message_thread_expanded(thread_expanded);
     window.set_message_thread_summary(thread_summary.into());
+    window.set_message_thread_review(thread_review.into());
     window.set_message_count(i32::try_from(total).unwrap_or(0));
     window.set_message_decisions(i32::try_from(decisions).unwrap_or(0));
     window.set_message_unread(i32::try_from(unread).unwrap_or(0));
@@ -13250,19 +13368,34 @@ fn manage_run_row(run: &hub::UsageRun, bots: &[hub::BotInfo], now: i64) -> Manag
 /// Draws the Team view. The installation card lists the owner and the installation's agents; no
 /// member is invented. The team cards below are built by [`manage_team_cards`] from the hub's read.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo]) {
+fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo], squad: &hub::SquadInfo) {
+    let squad_name = if squad.on && !squad.id.is_empty() {
+        squad.name.clone()
+    } else {
+        String::new()
+    };
     let mut rows = vec![ManageTeamRow {
         name: "This installation's owner".into(),
         role: "owner".into(),
+        squad: "".into(),
         detail: "this installation · all agents".into(),
         tag: "owner".into(),
     }];
     for bot in bots {
-        let role = if bot.role.is_empty() {
-            "bot".to_owned()
-        } else {
-            bot.role.clone()
-        };
+        let squad_member = squad.members.iter().find(|member| member.name == bot.name);
+        let mut role = squad_member
+            .map(|member| member.role.clone())
+            .filter(|role| !role.is_empty())
+            .unwrap_or_else(|| {
+                if bot.role.is_empty() {
+                    "bot".to_owned()
+                } else {
+                    bot.role.clone()
+                }
+            });
+        if squad_member.is_some_and(|member| member.supervisor) {
+            role.push_str(" · supervisor");
+        }
         let model = if bot.model.is_empty() {
             "the router chooses".to_owned()
         } else {
@@ -13278,6 +13411,12 @@ fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo]) {
         rows.push(ManageTeamRow {
             name: bot.name.clone().into(),
             role: role.into(),
+            squad: if squad_member.is_some() {
+                squad_name.clone()
+            } else {
+                String::new()
+            }
+            .into(),
             detail: format!("{model} · {state}").into(),
             tag: "agent".into(),
         });
@@ -13487,12 +13626,13 @@ fn load_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<
     window.set_manage_message(slint::SharedString::default());
     let range = manage_range_key(window.get_manage_range().as_str()).to_owned();
     let group = manage_cost_group(window.get_manage_cost_group()).to_owned();
-    let bots = {
-        // Only the bot list is needed: the screen never reads a conversation or a prompt.
+    let (bots, squad) = {
+        // Only the bot list and the selected squad's labels are needed: the screen never reads a
+        // conversation or a prompt.
         let state = workspace.lock().expect("the workspace lock");
-        state.bots.clone()
+        (state.bots.clone(), state.squad.clone())
     };
-    spawn_manage_read(window.as_weak(), address, range, group, bots);
+    spawn_manage_read(window.as_weak(), address, range, group, bots, squad);
 }
 
 /// Reads the three ledger views on a thread, then applies them on the window's thread.
@@ -13502,6 +13642,7 @@ fn spawn_manage_read(
     range: String,
     group: String,
     bots: Vec<hub::BotInfo>,
+    squad: hub::SquadInfo,
 ) {
     std::thread::spawn(move || {
         let overview = block_on(hub::usage_overview(&address, &range));
@@ -13510,7 +13651,9 @@ fn spawn_manage_read(
         let team = block_on(hub::usage_team(&address, &range));
         let now = aerie_core::now_unix();
         let _ = slint::invoke_from_event_loop(move || {
-            apply_manage_read(&weak, overview, costs, runs, team, &bots, &range, now);
+            apply_manage_read(
+                &weak, overview, costs, runs, team, &bots, &squad, &range, now,
+            );
         });
     });
 }
@@ -13523,6 +13666,7 @@ fn apply_manage_read(
     runs: std::result::Result<hub::UsageRuns, aerie_core::AerieError>,
     team: std::result::Result<hub::UsageTeamRead, aerie_core::AerieError>,
     bots: &[hub::BotInfo],
+    squad: &hub::SquadInfo,
     range: &str,
     now: i64,
 ) {
@@ -13532,7 +13676,7 @@ fn apply_manage_read(
     apply_manage_overview(&window, overview, bots, now);
     apply_manage_costs(&window, costs, range, bots);
     apply_manage_runs(&window, runs, bots, now);
-    apply_manage_team(&window, team, bots, now);
+    apply_manage_team(&window, team, bots, squad, now);
     window.set_manage_as_of(format!("read-only · updated {} UTC", utc_clock(now)).into());
 }
 
@@ -13601,9 +13745,10 @@ fn apply_manage_team(
     window: &AppWindow,
     team: std::result::Result<hub::UsageTeamRead, aerie_core::AerieError>,
     bots: &[hub::BotInfo],
+    squad: &hub::SquadInfo,
     now: i64,
 ) {
-    paint_manage_team(window, bots);
+    paint_manage_team(window, bots, squad);
     match team {
         Ok(team) => paint_manage_teams(window, &team, now),
         Err(error) => {
@@ -15345,6 +15490,91 @@ mod usability_tests {
             "",
             "a thread with no known bot participant draws no link"
         );
+    }
+
+    #[test]
+    fn squad_and_bot_roles_are_words_and_follow_the_selected_squad() {
+        let mut workspace = Workspace::default();
+        workspace.bots = vec![
+            hub::BotInfo {
+                name: "Coordinator".to_owned(),
+                role: "coordinator".to_owned(),
+                ..hub::BotInfo::default()
+            },
+            hub::BotInfo {
+                name: "Verifier".to_owned(),
+                role: "reviewer".to_owned(),
+                ..hub::BotInfo::default()
+            },
+        ];
+        workspace.squad.on = true;
+        workspace.squad.name = "Release squad".to_owned();
+        workspace.squad.members = vec![
+            hub::SquadMember {
+                name: "Coordinator".to_owned(),
+                role: "coordinator".to_owned(),
+                supervisor: true,
+                ..hub::SquadMember::default()
+            },
+            hub::SquadMember {
+                name: "Verifier".to_owned(),
+                role: "auditor".to_owned(),
+                supervisor: false,
+                ..hub::SquadMember::default()
+            },
+        ];
+        assert_eq!(role_for_bot(&workspace, "Coordinator"), "coordinator");
+        assert_eq!(
+            role_for_bot(&workspace, "Verifier"),
+            "auditor",
+            "the selected squad's role label wins"
+        );
+        assert_eq!(role_for_bot(&workspace, "Missing"), "");
+        assert!(supervisor_for_bot(&workspace, "Coordinator"));
+        assert!(!supervisor_for_bot(&workspace, "Verifier"));
+    }
+
+    #[test]
+    fn a_thread_review_line_counts_real_messages_handoffs_and_decisions() {
+        let mut rows = vec![
+            hub::MessageInfo {
+                message_id: "m-1".to_owned(),
+                thread_id: "t-1".to_owned(),
+                from: "Planner".to_owned(),
+                to: "Builder".to_owned(),
+                kind: "handoff".to_owned(),
+                origin: "bot".to_owned(),
+                body: "take the build".to_owned(),
+                created_at: 1,
+                ..hub::MessageInfo::default()
+            },
+            hub::MessageInfo {
+                message_id: "m-2".to_owned(),
+                thread_id: "t-1".to_owned(),
+                from: "Builder".to_owned(),
+                to: aerie_store::mailbox::HUMAN.to_owned(),
+                kind: "escalation".to_owned(),
+                origin: "bot".to_owned(),
+                body: "which branch?".to_owned(),
+                created_at: 2,
+                ..hub::MessageInfo::default()
+            },
+        ];
+        let group = thread::groups(&rows).remove(0);
+        assert_eq!(
+            thread_review_line(&group),
+            "Read-only review · 2 messages · 1 handoff · 1 needs decision"
+        );
+        rows.truncate(1);
+        let folded = thread::groups(&rows).remove(0);
+        assert_eq!(
+            thread_review_line(&folded),
+            "Read-only review · 1 message · 1 handoff"
+        );
+        let mut plain = rows;
+        plain[0].kind = "inform".to_owned();
+        let quiet = thread::groups(&plain).remove(0);
+        assert_eq!(thread_review_line(&quiet), "Read-only review · 1 message");
     }
 
     #[test]

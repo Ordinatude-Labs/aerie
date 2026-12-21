@@ -86,6 +86,19 @@ draws no time.
 A message bubble has a 12 px radius, one 3 px corner toward the speaker, and a body of 15 px. The
 edge is the bot's hue; the fill is the surface. No message fills the whole column.
 
+### The chrome and the icon set
+
+The desktop window uses client-side decoration (`Window.no-frame`) with a `WindowMoveArea` drag
+region, a resizable 6 px border, and accessible minimize, maximize/restore, and close controls in
+the same top bar as the robot lockup. Mobile hides those controls and keeps the platform frame.
+The Slint/Winit path does not add a system title-bar menu or native window snapping; those remain
+with the window manager.
+
+Shell and composer controls draw from one shared vector set in `crates/desktop/ui/icons.slint`:
+menu, attach, permission shield, send arrow, stop square, close, copy, history, plus,
+expand/collapse chevrons, check, and window controls. No control depends on a text glyph, and every
+icon control keeps its accessible label and 44 px target.
+
 ### The composer
 
 One box holds the message, the attachments, the project, the model, and the permission state. The
@@ -97,12 +110,16 @@ and has an accessible label.
 
 Tabs with counts: **Overview**, **Files**, **Secrets**, **Messages**. Empty is one line and one
 action. The computer state is a chip in the top bar. Operational paths, the key method, and the audit
-detail live in a status popover or in Settings, not in the footer. In **Messages**, a long active
-thread folds into “N messages between A and B” with an **Expand** control; expanding shows the
-existing read-only bubbles and reply composer, and **Open bot thread** opens the filtered thread
-expanded. The conversation header keeps **History** and **+ New** and adds a Rust-backed conversation
-search and a compact outline of the person's turns that filters the transcript without inventing
-matches.
+detail live in a status popover or in Settings, not in the footer. **Overview** names the selected
+bot's squad and role as words, with the reminder that a role is a label and grants, budgets, and
+approvals decide what runs. In **Messages**, a long active thread folds into “N messages between A
+and B” with an **Expand** control; expanding shows the existing read-only bubbles and reply
+composer, and **Open bot thread** opens the filtered thread expanded. The thread header states its
+read-only review line with real message, handoff, and decision counts; each row names the sender,
+role where known, and origin, and a handoff capsule names both ends and the task. An approval card is
+still human-owned and names the requesting bot, role, action, and grant scope. The conversation
+header keeps **History** and **+ New** and adds a Rust-backed conversation search and a compact
+outline of the person's turns that filters the transcript without inventing matches.
 
 ### The wizard
 
@@ -128,7 +145,9 @@ call automatically.
 The envelope in §7.26 is the source. The UI does not invent a message shape.
 
 - **Thread:** human right, bots left, handoff capsule centred, approval card amber.
-- **Identity:** sender, role, recipient, time, kind, and origin are text. Colour reinforces.
+- **Identity:** sender, role, recipient, time, kind, and origin are text. Colour reinforces. Bot rows,
+  Context overview, and Manage Team also show squad and role as words where the hub already supplies
+  them; a role remains a label, not a permission.
 - **Tool work:** compact activity lines; open one to read the full action.
 - **Origin:** the hub stamps `human`, `bot`, `system`, or `trigger`; a body that claims to be human
   still says `bot`.
@@ -257,16 +276,25 @@ if every key is unavailable, a request is refused rather than silently falling b
 - Focus is visible on every surface, including the composer and the rail.
 - Contrast is 4.5:1 for body text and 3:1 for large text; an urgent message also carries the word
   “urgent”.
-- A reduced-motion setting stops the pulse, the travel dot, and the streaming caret.
+- `AppWindow.reduced-motion` stops the live pulse timer, zeroes the guarded transition durations,
+  and reaches the hub view as `motion: hub-motion && !reduced-motion`. Motion is limited to the live
+  streaming indicator, the current trace node, and the newest handoff capsule while work is live;
+  finished rows and decorative chrome stay still. The property is exposed for a host or a later
+  persisted setting; it is not stored across restarts yet.
 - Keyboard: Tab reaches every control; Enter sends; Shift+Enter is a new line; Escape closes a
   drawer, not the wizard.
 
 ## Implementation notes
 
-- The window is Slint. The tokens above should become one `global Palette` or a small include, not
-  a literal on every rectangle.
+- The window is Slint. `crates/desktop/ui/theme.slint` holds the colour, radius, spacing, and motion
+  tokens; `crates/desktop/ui/icons.slint` holds the shared vector icon set. The main surfaces use
+  those tokens rather than copying literals.
 - `crates/desktop/src/transcript.rs` owns the folding and the row labels. A second bot must not need
   a second transcript renderer.
 - The hub's `/window/trace` feed is the source for the live trace, and `run_events` is its durable
   replay copy; `/window/audit` remains the fallback when the typed feed is unavailable.
 - The UI writes nothing new for a visual change. A settings drawer reuses the existing callbacks.
+- Client-side decoration is the Slint 1.18 + winit path: `no-frame`, `WindowMoveArea`, `minimized`,
+  `maximized`, and `close()`. Mobile keeps its platform frame (`window-controls: false`). No native
+  system menu, snap layout, or window-manager-specific title-bar behaviour is added by the custom
+  bar.

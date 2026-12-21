@@ -9,12 +9,14 @@ const APP: &str = include_str!("../ui/app.slint");
 const HUB: &str = include_str!("../ui/hub.slint");
 const MANAGE: &str = include_str!("../ui/manage.slint");
 const THEME: &str = include_str!("../ui/theme.slint");
+const ICONS: &str = include_str!("../ui/icons.slint");
 
-const UI_FILES: [(&str, &str); 4] = [
+const UI_FILES: [(&str, &str); 5] = [
     ("crates/desktop/ui/app.slint", APP),
     ("crates/desktop/ui/hub.slint", HUB),
     ("crates/desktop/ui/manage.slint", MANAGE),
     ("crates/desktop/ui/theme.slint", THEME),
+    ("crates/desktop/ui/icons.slint", ICONS),
 ];
 
 #[test]
@@ -349,6 +351,156 @@ fn empty_conversation_offers_model_starter_or_one_connect_action() {
         .find("root.settings-section = 0")
         .expect("Connect a model does not open Settings -> Models");
     assert!(settings_models < 600, "Connect a model must jump to Models");
+}
+
+#[test]
+fn main_shell_uses_the_shared_icon_set_instead_of_text_glyph_controls() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("from \"icons.slint\""),
+        "app.slint does not import the shared icon set"
+    );
+    for glyph in ["☰", "■", "↑", "×", "✓", "▸", "←", "‹"] {
+        assert!(
+            !code.contains(&format!("\"{glyph}")),
+            "app.slint still draws the text glyph control {glyph:?}; use Icon from icons.slint"
+        );
+    }
+    for kind in [
+        "menu",
+        "attach",
+        "shield",
+        "send",
+        "stop",
+        "close",
+        "copy",
+        "history",
+        "plus",
+        "chevron-down",
+        "chevron-up",
+        "chevron-right",
+        "check",
+        "minimize",
+        "maximize",
+        "restore",
+        "arrow-left",
+    ] {
+        assert!(
+            ICONS.contains(&format!("\"{kind}\"")),
+            "icons.slint has no {kind} vector"
+        );
+    }
+    assert!(
+        code.contains("accessible-label: \"Attach files\"")
+            && code.contains("accessible-label: \"Send message\"")
+            && code.contains("accessible-label: \"Stop reply\"")
+            && code.contains("accessible-label: \"Copy message\"")
+            && code.contains("accessible-label: \"Conversation history\""),
+        "an icon control lost its accessible label"
+    );
+}
+
+#[test]
+fn window_chrome_is_a_custom_title_bar_with_labelled_controls() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("no-frame: root.window-controls"),
+        "the window does not use client-side decoration"
+    );
+    assert!(
+        code.contains("WindowMoveArea"),
+        "the custom title bar has no WindowMoveArea drag region"
+    );
+    assert!(
+        code.contains("resize-border-width:"),
+        "the frameless window would not stay resizable"
+    );
+    for label in [
+        "Minimize window",
+        "Maximize window",
+        "Restore window",
+        "Close window",
+    ] {
+        assert!(
+            code.contains(&format!("\"{label}\"")),
+            "the custom title bar has no accessible {label} control"
+        );
+    }
+}
+
+#[test]
+fn reduced_motion_property_guards_every_live_animation() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("in-out property <bool> reduced-motion:"),
+        "app.slint has no reduced-motion property"
+    );
+    assert!(
+        code.contains("root.hub-motion && !root.reduced-motion"),
+        "the hub view does not respect reduced motion"
+    );
+    let animations = code.matches("animate ").count();
+    let guarded = code.matches("root.reduced-motion ? 0ms").count();
+    assert!(animations > 0, "the live indicator has no animation");
+    assert_eq!(
+        animations, guarded,
+        "every animation must fall to 0ms when reduced motion is set"
+    );
+    assert!(
+        code.contains("running: (root.chat-busy || root.trace-live) && !root.reduced-motion"),
+        "the live motion timer is not stopped by reduced motion"
+    );
+}
+
+#[test]
+fn theme_carries_the_one_radius_spacing_and_surface_scale() {
+    for token in [
+        "radius-chip",
+        "radius-control",
+        "radius-card",
+        "radius-window",
+        "space-1",
+        "space-2",
+        "space-3",
+        "space-4",
+        "space-6",
+        "motion-quick",
+        "motion-live",
+        "accent-text",
+        "accent-strong",
+        "human",
+        "success",
+        "danger",
+    ] {
+        assert!(
+            THEME.contains(token),
+            "theme.slint is missing the {token} token"
+        );
+    }
+    let app = without_comments(APP);
+    assert!(
+        app.contains("AerieTheme.radius-card") && app.contains("AerieTheme.space-3"),
+        "the main surfaces do not use the shared radius and spacing tokens"
+    );
+}
+
+#[test]
+fn bot_collaboration_words_survive_in_the_ui() {
+    let code = without_comments(APP);
+    for phrase in [
+        "Squad · ",
+        "Role · ",
+        "Read-only review",
+        "Approval needed",
+        "handoff · ",
+        "Needs decision",
+        "A reply below is sent as you",
+    ] {
+        assert!(
+            code.contains(phrase),
+            "the bot collaboration UI lost the word phrase {phrase:?}"
+        );
+    }
 }
 
 /// Parses literal `font-size: <n>px` values on one line.

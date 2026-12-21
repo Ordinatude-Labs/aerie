@@ -1,0 +1,44 @@
+// One small icon set for the shell and its controls.
+//
+// Icons are shared vector paths rather than text glyphs: a glyph depends on the font a machine
+// happens to have, and a missing glyph is a blank button. Each control keeps its own accessible
+// role and label; the icon is paint and never the only signal.
+
+import { AerieTheme } from "theme.slint";
+
+export component Icon inherits Rectangle {
+    in property <string> kind;
+    in property <length> icon-size: 18px;
+    in property <color> tint: AerieTheme.text-secondary;
+
+    width: root.icon-size;
+    height: root.icon-size;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: root.kind == "stop" || root.kind == "shield" ? root.tint : transparent;
+        stroke: root.kind == "stop" || root.kind == "shield" ? transparent : root.tint;
+        stroke-width: root.kind == "stop" || root.kind == "shield" ? 0px : 2px;
+        commands: root.kind == "menu" ? "M 4 7 H 20 M 4 12 H 20 M 4 17 H 20"
+            : root.kind == "attach" ? "M 20 11.5 L 11.5 20 A 4.5 4.5 0 0 1 5.1 13.6 L 14.5 4.2 A 3.2 3.2 0 0 1 19 8.7 L 10 17.7 A 1.9 1.9 0 0 1 7.3 15 L 15.2 7.1"
+            : root.kind == "shield" ? "M 12 2 L 21 5 L 21 11 C 21 16.2 17.2 20.1 12 22 C 6.8 20.1 3 16.2 3 11 L 3 5 Z"
+            : root.kind == "send" ? "M 12 20 V 5 M 6 11 L 12 5 L 18 11"
+            : root.kind == "stop" ? "M 6 6 H 18 V 18 H 6 Z"
+            : root.kind == "close" ? "M 6 6 L 18 18 M 18 6 L 6 18"
+            : root.kind == "copy" ? "M 9 9 H 19 V 19 H 9 Z M 15 5 H 5 V 15"
+            : root.kind == "history" ? "M 4 12 A 8 8 0 1 1 6.34 6.34 M 4 5 V 10 H 9 M 12 8 V 12 L 15 14"
+            : root.kind == "plus" ? "M 12 5 V 19 M 5 12 H 19"
+            : root.kind == "chevron-down" ? "M 6 9 L 12 15 L 18 9"
+            : root.kind == "chevron-up" ? "M 6 15 L 12 9 L 18 15"
+            : root.kind == "chevron-right" ? "M 9 6 L 15 12 L 9 18"
+            : root.kind == "check" ? "M 5 12 L 10 17 L 19 7"
+            : root.kind == "minimize" ? "M 5 12 H 19"
+            : root.kind == "maximize" ? "M 6 6 H 18 V 18 H 6 Z"
+            : root.kind == "restore" ? "M 8 8 H 18 V 18 H 8 Z M 5 15 V 5 H 15"
+            : root.kind == "arrow-left" ? "M 19 12 H 5 M 11 6 L 5 12 L 11 18"
+            : "";
+    }
+}
