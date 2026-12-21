@@ -2105,6 +2105,14 @@ export component AppWindow inherits Window {
     in-out property <[TraceRow]> trace-rows: [];
     in-out property <bool> trace-live: false;
     in-out property <string> trace-message: "";
+    // The read-only replay: step through the finished run's event list without changing the hub.
+    in-out property <bool> trace-replay-available: false;
+    in-out property <bool> trace-replay-active: false;
+    in-out property <string> trace-replay-label: "";
+    callback trace-replay-start();
+    callback trace-replay-prev();
+    callback trace-replay-next();
+    callback trace-replay-close();
     // How many messages are waiting behind the reply that is on its way.
     in-out property <int> chat-queued: 0;
     // What the conversation is estimated to cost in context tokens, and the model's window when the
@@ -6712,14 +6720,14 @@ export component AppWindow inherits Window {
                                 }
 
                                 // The last run: what the hub recorded while the answer was being
-                                // made. It is drawn from audit rows, so it cannot show a step that
+                                // made. It is drawn from run events, so it cannot show a step that
                                 // did not happen.
-                                if root.trace-rows.length > 0 || root.trace-live : VerticalLayout {
+                                if root.trace-rows.length > 0 || root.trace-live || root.trace-replay-available : VerticalLayout {
                                     spacing: 6px;
                                     HorizontalLayout {
                                         spacing: 6px;
                                         Text {
-                                            text: "RUN";
+                                            text: root.trace-replay-active ? "REPLAY" : "RUN";
                                             color: AerieTheme.text-muted;
                                             font-size: 12px;
                                             font-weight: 600;
@@ -6763,6 +6771,100 @@ export component AppWindow inherits Window {
                                         color: AerieTheme.text-secondary;
                                         font-size: 12px;
                                         wrap: word-wrap;
+                                    }
+                                    if root.trace-replay-active : HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: root.trace-replay-label;
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Rectangle {
+                                            width: 56px;
+                                            height: 28px;
+                                            border-radius: 5px;
+                                            background: trace-prev-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-3;
+                                            Text {
+                                                text: "Prev";
+                                                color: AerieTheme.text-primary;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            trace-prev-area := TouchArea {
+                                                clicked => { root.trace-replay-prev(); }
+                                                accessible-role: button;
+                                                accessible-label: "Previous replay step";
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 56px;
+                                            height: 28px;
+                                            border-radius: 5px;
+                                            background: trace-next-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-3;
+                                            Text {
+                                                text: "Next";
+                                                color: AerieTheme.text-primary;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            trace-next-area := TouchArea {
+                                                clicked => { root.trace-replay-next(); }
+                                                accessible-role: button;
+                                                accessible-label: "Next replay step";
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 56px;
+                                            height: 28px;
+                                            border-radius: 5px;
+                                            background: trace-close-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-3;
+                                            Text {
+                                                text: "Close";
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            trace-close-area := TouchArea {
+                                                clicked => { root.trace-replay-close(); }
+                                                accessible-role: button;
+                                                accessible-label: "Close replay";
+                                            }
+                                        }
+                                    }
+                                    if !root.trace-replay-active && root.trace-replay-available : HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Rectangle {
+                                            width: 64px;
+                                            height: 28px;
+                                            border-radius: 5px;
+                                            background: trace-replay-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-3;
+                                            Text {
+                                                text: "Replay";
+                                                color: AerieTheme.text-primary;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            trace-replay-area := TouchArea {
+                                                clicked => { root.trace-replay-start(); }
+                                                accessible-role: button;
+                                                accessible-label: "Replay the finished run";
+                                            }
+                                        }
+                                        Text {
+                                            text: "Step through the stored events; no tool runs again.";
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
                                     }
                                 }
 

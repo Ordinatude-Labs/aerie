@@ -60,13 +60,16 @@ fact that the audit chain is live. A click on the hub opens Settings → Install
 | Message arcs | the mailbox for the selected squad, plus the live event stream when it exists | event-driven |
 | Commands | the transcript for the selected bot, and `/window/trace` `tool.started` / `tool.finished` events for other bots | event-driven; a 400 ms poll is the fallback |
 | Current task | the board task owned by the bot, or the last prompt | on a board or transcript change |
-| Run state | the audit-backed run trace, then the event stream | event-driven |
+| Run state | the run-event stream (`/window/trace`), with `/window/audit` as the fallback | event-driven |
 
-The hub's `GET /window/trace?since=<id>` now carries `run.started`, `model.asked`,
-`tool.started`, `tool.finished`, `run.finished`, and `run.failed`, with a clipped action and no
-result text. That is enough for the terminal and the trace to show the action while it runs. The
-older `/window/audit` rows remain the fallback; they carry the tool, risk, and decision but not the
-action. The terminal must not invent a command.
+The hub's `GET /window/trace?since=<id>` carries `run.started`, `model.asked`, `model.delta`,
+`tool.started`, `tool.finished`, `run.finished`, `run.failed`, and `run.cancelled`, with a clipped
+action, no result text, and a bounded redacted delta for streamed model text. That is enough for the
+terminal and the trace to show the action and live answer while a run is active. The older
+`/window/audit` rows remain the fallback; they carry the tool, risk, and decision but not the
+action. `GET /window/trace?run=<run_id>` replays one run's persisted `run_events` rows oldest first
+without running a tool or asking an approval; it reads rows only. The terminal must not invent a
+command.
 
 ## Performance and the GPU
 

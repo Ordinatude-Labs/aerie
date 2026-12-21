@@ -1,28 +1,32 @@
 //! The live run-event feed that the hub view and the trace draw.
 //!
-//! The feed is **one normalized, in-memory event stream**, not a second transcript. A turn appends
-//! seven kinds of event — `run.started`, `model.asked`, `tool.started`, `tool.finished`,
-//! `run.finished`, `run.failed`, and `run.cancelled` — to a bounded ring buffer. Each event carries
-//! a monotonically increasing id, the run it belongs to, a timestamp, the actor, the tool, a
-//! clipped action, the decision, the risk class, and a state word.
+//! The feed is **one normalized event stream**, not a second transcript. A turn appends events —
+//! `run.started`, `model.asked`, `model.delta`, `tool.started`, `tool.finished`, `run.finished`,
+//! `run.failed`, and `run.cancelled` — to a bounded ring buffer. Each event carries a monotonically
+//! increasing id, the run it belongs to, a timestamp, the actor, the tool, a clipped action, the
+//! decision, the risk class, a state word, and the bounded text of a model delta.
+//!
+//! A hub built with a store also persists each event to `run_events` through a single background
+//! writer, so a finished run can be replayed after the ring moves on or the hub restarts. Writes
+//! never block the tool loop, and replay reads rows only: it never runs a tool or asks an approval.
 //!
 //! What is deliberately **not** here:
 //!
-//! - **No token-level streaming.** The model's partial words are not events. A provider call is one
-//!   `model.asked` when it starts, and the answer arrives in the transcript when the turn ends.
+//! - **No tool output and no credentials.** A tool's result is what the model already has; an event
+//!   carries only the action the card would draw, redacted and clipped. Model deltas are redacted and
+//!   bounded too, and no tool result is ever copied into the feed.
 //! - **No cancel in the feed itself.** The feed stays read-only. A stop arrives by
 //!   `POST /window/cancel`, and its one effect on this log is a `run.cancelled` event when the
 //!   loop reaches a boundary.
-//! - **No tool output and no credentials.** A tool's result is what the model already has; an event
-//!   carries only the action the card would draw, redacted and clipped. A trace is for watching, not
-//!   for reading a file or a secret back out of the hub.
-//! - **No second source of truth.** The transcript still stores the conversation. This buffer is a
-//!   short-lived feed a reader polls with `since=<id>`.
+//! - **No second source of truth.** The transcript still stores the conversation. This feed is what
+//!   the window polls with `since=<id>`, and the stored rows are its durable replay copy.
 //!
-//! The buffer is in memory and per process on purpose: a restart starts the ids again, and an
-//! event older than the ring is gone. A reader sees the gap through [`Page::truncated`].
+//! The in-memory buffer is bounded per process: a restart starts the live ids again and an event
+//! older than the ring is gone from memory, but a persistent log keeps unique run ids and its stored
+//! rows remain replayable. A reader sees an in-memory gap through [`Page::truncated`].
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 /// The default number of events a process keeps.
@@ -37,7 +41,10 @@ pub const DEFAULT_CAPACITY: usize = 256;
 /// whole file in an argument must not turn the feed into a copy of that file.
 pub const ACTION_CAP: usize = 180;
 
-/// The seven things that happen in a run.
+/// The number of characters a model delta keeps in an event.
+pub const DELTA_CAP: usize = 2_000;
+
+/// The eight things that happen in a run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub enum EventKind {
     /// A turn began.
@@ -46,6 +53,9 @@ pub enum EventKind {
     /// The model was asked, before the provider call.
     #[serde(rename = "model.asked")]
     ModelAsked,
+    /// The model streamed a piece of its answer.
+    #[serde(rename = "model.delta")]
+    ModelDelta,
     /// A tool call was about to run.
     #[serde(rename = "tool.started")]
     ToolStarted,
@@ -70,11 +80,28 @@ impl EventKind {
         match self {
             Self::RunStarted => "run.started",
             Self::ModelAsked => "model.asked",
+            Self::ModelDelta => "model.delta",
             Self::ToolStarted => "tool.started",
             Self::ToolFinished => "tool.finished",
             Self::RunFinished => "run.finished",
             Self::RunFailed => "run.failed",
             Self::RunCancelled => "run.cancelled",
+        }
+    }
+
+    /// Reads the wire word back, or `None` when it is not a known kind.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "run.started" => Some(Self::RunStarted),
+            "model.asked" => Some(Self::ModelAsked),
+            "model.delta" => Some(Self::ModelDelta),
+            "tool.started" => Some(Self::ToolStarted),
+            "tool.finished" => Some(Self::ToolFinished),
+            "run.finished" => Some(Self::RunFinished),
+            "run.failed" => Some(Self::RunFailed),
+            "run.cancelled" => Some(Self::RunCancelled),
+            _ => None,
         }
     }
 }
@@ -87,7 +114,8 @@ impl EventKind {
 pub struct Event {
     /// Monotonically increasing within this process, starting at 1.
     pub id: u64,
-    /// The run this event belongs to, `run-<n>`.
+    /// The run this event belongs to, `run-<n>`, with a short suffix when the log is persistent so
+    /// a restarted hub cannot reuse an older stored run id.
     pub run_id: String,
     /// What happened.
     pub kind: EventKind,
@@ -106,6 +134,8 @@ pub struct Event {
     /// A state word from the live flow contract: `running`, `done`, `blocked`, `failed`, or
     /// `cancelled`.
     pub state: String,
+    /// The bounded, redacted content of a `model.delta`; empty for every other kind.
+    pub text: String,
 }
 
 /// What a reader gets for `since=<id>`.
@@ -129,6 +159,7 @@ struct Pending<'a> {
     decision: &'a str,
     risk: &'a str,
     state: &'a str,
+    text: &'a str,
 }
 
 #[derive(Debug)]
@@ -142,14 +173,67 @@ struct Inner {
     current_run: Option<String>,
 }
 
-/// A clonable, in-memory run-event feed.
+enum PersistMessage {
+    Event(aerie_store::run_events::Record),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+struct Persist {
+    tx: tokio::sync::mpsc::UnboundedSender<PersistMessage>,
+}
+
+impl fmt::Debug for TraceLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TraceLog")
+            .field("persistent", &self.persist.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Starts the one ordered writer for a TraceLog's persisted events.
+fn start_persister(pool: sqlx::AnyPool) -> Persist {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PersistMessage>();
+    let write = async move {
+        while let Some(message) = rx.recv().await {
+            match message {
+                PersistMessage::Event(record) => {
+                    if let Err(error) = aerie_store::run_events::append(&pool, &record).await {
+                        tracing::warn!(%error, "cannot persist a run event");
+                    }
+                }
+                PersistMessage::Flush(done) => {
+                    let _ = done.send(());
+                }
+            }
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn(write);
+        }
+        Err(_) => {
+            std::thread::spawn(move || {
+                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    runtime.block_on(write);
+                }
+            });
+        }
+    }
+    Persist { tx }
+}
+
+/// A clonable run-event feed, in memory and optionally persisted.
 ///
-/// Cloning shares the same buffer. The log is safe to hand to a request task, a loop, and the window
-/// route at once; every method takes the lock for the one mutation it makes and never panics on a
-/// poisoned lock.
-#[derive(Clone, Debug)]
+/// Cloning shares the same buffer and writer. The log is safe to hand to a request task, a loop, and
+/// the window route at once; every method takes the lock for the one mutation it makes and never
+/// panics on a poisoned lock.
+#[derive(Clone)]
 pub struct TraceLog {
     inner: Arc<Mutex<Inner>>,
+    persist: Option<Arc<Persist>>,
 }
 
 impl Default for TraceLog {
@@ -177,7 +261,22 @@ impl TraceLog {
                 dropped_through: 0,
                 current_run: None,
             })),
+            persist: None,
         }
+    }
+
+    /// A log that keeps [`DEFAULT_CAPACITY`] events and persists each one.
+    #[must_use]
+    pub fn persistent(pool: sqlx::AnyPool) -> Self {
+        Self::persistent_with_capacity(pool, DEFAULT_CAPACITY)
+    }
+
+    /// A log that keeps `capacity` events and persists each one.
+    #[must_use]
+    pub fn persistent_with_capacity(pool: sqlx::AnyPool, capacity: usize) -> Self {
+        let mut log = Self::with_capacity(capacity);
+        log.persist = Some(Arc::new(start_persister(pool)));
+        log
     }
 
     /// Starts a run and makes it the current one.
@@ -189,7 +288,15 @@ impl TraceLog {
         // must not be given the same name just because neither has appended an event yet.
         let seq = inner.next_run;
         inner.next_run += 1;
-        let run_id = format!("run-{seq}");
+        // A persisted log must not reuse `run-1` after a restart: stored rows from the old process
+        // would otherwise be mixed into the new run's replay. The in-memory log keeps the plain
+        // sequential name its tests and callers already know.
+        let run_id = if self.persist.is_some() {
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            format!("run-{seq}-{}", &suffix[..8])
+        } else {
+            format!("run-{seq}")
+        };
         inner.current_run = Some(run_id.clone());
         drop(inner);
         self.start_run_event(&run_id, actor);
@@ -206,6 +313,7 @@ impl TraceLog {
             decision: "",
             risk: "",
             state: "running",
+            text: "",
         });
     }
 
@@ -220,6 +328,25 @@ impl TraceLog {
             decision: "",
             risk: "",
             state: "running",
+            text: "",
+        });
+    }
+
+    /// Records one bounded content delta from a streamed model answer.
+    pub fn model_delta(&self, run_id: &str, actor: &str, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        self.append(Pending {
+            run_id,
+            actor,
+            kind: EventKind::ModelDelta,
+            tool: "",
+            action: "",
+            decision: "",
+            risk: "",
+            state: "running",
+            text: &clip_delta(delta),
         });
     }
 
@@ -234,6 +361,7 @@ impl TraceLog {
             decision: "",
             risk: "",
             state: "running",
+            text: "",
         });
     }
 
@@ -261,6 +389,7 @@ impl TraceLog {
             decision,
             risk,
             state,
+            text: "",
         });
     }
 
@@ -290,6 +419,7 @@ impl TraceLog {
             decision: "",
             risk: "",
             state,
+            text: "",
         });
         let mut inner = self.lock();
         if inner.current_run.as_deref() == Some(run_id) {
@@ -317,27 +447,76 @@ impl TraceLog {
         }
     }
 
+    /// Returns the in-memory events of one run, oldest first.
+    #[must_use]
+    pub fn for_run(&self, run_id: &str) -> Vec<Event> {
+        let inner = self.lock();
+        inner
+            .events
+            .iter()
+            .filter(|event| event.run_id == run_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Waits until every event already queued for persistence has been written.
+    ///
+    /// A log with no store returns at once. Replay routes call this before reading rows, so an event
+    /// from a turn that just finished is never missing because the background writer was behind.
+    pub async fn flush(&self) {
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if persist.tx.send(PersistMessage::Flush(tx)).is_ok() {
+            let _ = rx.await;
+        }
+    }
+
     fn append(&self, pending: Pending<'_>) -> u64 {
         let mut inner = self.lock();
         let id = inner.next_id;
         inner.next_id += 1;
+        let ts = aerie_core::now_unix();
+        let record = self
+            .persist
+            .as_ref()
+            .map(|_| aerie_store::run_events::Record {
+                event_id: i64::try_from(id).unwrap_or(i64::MAX),
+                run_id: pending.run_id.to_owned(),
+                kind: pending.kind.as_str().to_owned(),
+                ts,
+                actor: pending.actor.to_owned(),
+                tool: pending.tool.to_owned(),
+                action: pending.action.to_owned(),
+                decision: pending.decision.to_owned(),
+                risk: pending.risk.to_owned(),
+                state: pending.state.to_owned(),
+                text: pending.text.to_owned(),
+            });
         let event = Event {
             id,
             run_id: pending.run_id.to_owned(),
             kind: pending.kind,
-            ts: aerie_core::now_unix(),
+            ts,
             actor: pending.actor.to_owned(),
             tool: pending.tool.to_owned(),
             action: pending.action.to_owned(),
             decision: pending.decision.to_owned(),
             risk: pending.risk.to_owned(),
             state: pending.state.to_owned(),
+            text: pending.text.to_owned(),
         };
         inner.events.push_back(event);
         while inner.events.len() > inner.capacity {
             if let Some(dropped) = inner.events.pop_front() {
                 inner.dropped_through = dropped.id;
             }
+        }
+        if let (Some(persist), Some(record)) = (&self.persist, record) {
+            // Unbounded send: the lock is held for the moment it takes to queue the owned record and
+            // never for the database write, so the tool loop is not blocked.
+            let _ = persist.tx.send(PersistMessage::Event(record));
         }
         id
     }
@@ -379,6 +558,11 @@ impl<'a> TraceSink<'a> {
         self.log.model_asked(run_id, self.actor);
     }
 
+    /// Records one streamed piece of the model's answer.
+    pub fn model_delta(self, run_id: &str, delta: &str) {
+        self.log.model_delta(run_id, self.actor, delta);
+    }
+
     /// Records a tool call about to run.
     pub fn tool_started(self, run_id: &str, tool: &str, action: &str) {
         self.log.tool_started(run_id, self.actor, tool, action);
@@ -417,6 +601,20 @@ pub fn clip_action(action: &str) -> String {
     let text = redacted.trim();
     let mut clipped: String = text.chars().take(ACTION_CAP).collect();
     if text.chars().count() > ACTION_CAP {
+        clipped.push('…');
+    }
+    clipped
+}
+
+/// Redacts and clips one model delta for the feed.
+///
+/// Whitespace is kept because a delta can be a single space between two words. The text is bounded
+/// and redacted as a safety net; a tool result is never passed here.
+#[must_use]
+pub fn clip_delta(delta: &str) -> String {
+    let redacted = aerie_core::Redactor::new().redact(delta);
+    let mut clipped: String = redacted.chars().take(DELTA_CAP).collect();
+    if redacted.chars().count() > DELTA_CAP {
         clipped.push('…');
     }
     clipped
@@ -550,5 +748,78 @@ mod tests {
 
         // A short clean action is left alone.
         assert_eq!(clip_action("  notes.txt  "), "notes.txt");
+    }
+
+    #[test]
+    fn a_model_delta_keeps_spacing_and_is_bounded_and_redacted() {
+        let log = TraceLog::new();
+        let run = log.start_run("bot-1");
+        log.model_asked(&run, "bot-1");
+        log.model_delta(&run, "bot-1", "Hel");
+        log.model_delta(&run, "bot-1", " ");
+        log.model_delta(&run, "bot-1", "lo");
+        log.model_delta(&run, "bot-1", &"x".repeat(DELTA_CAP + 50));
+        log.model_delta(&run, "bot-1", "key sk-abcdefghijklmnop1234");
+        log.model_delta(&run, "bot-1", "");
+        log.finish_run(&run, "bot-1");
+
+        let events = log.for_run(&run);
+        let deltas: Vec<&Event> = events
+            .iter()
+            .filter(|event| event.kind == EventKind::ModelDelta)
+            .collect();
+        // The empty delta wrote no event, and spacing was preserved.
+        assert_eq!(deltas.len(), 5);
+        assert_eq!(deltas[0].text, "Hel");
+        assert_eq!(deltas[1].text, " ");
+        assert_eq!(deltas[2].text, "lo");
+        assert!(deltas[3].text.chars().count() <= DELTA_CAP + 1);
+        assert!(!deltas[4].text.contains("sk-abcdefghijklmnop1234"));
+        assert!(deltas[4].text.contains(aerie_core::redact::PLACEHOLDER));
+        assert!(
+            events
+                .iter()
+                .filter(|event| event.kind != EventKind::ModelDelta)
+                .all(|event| event.text.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_persistent_log_stores_every_event_and_flushes_before_replay_reads() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let log = TraceLog::persistent(store.pool().clone());
+        let run = log.start_run("bot-1");
+        log.model_asked(&run, "bot-1");
+        log.model_delta(&run, "bot-1", "Hel");
+        log.model_delta(&run, "bot-1", "lo");
+        log.tool_started(&run, "bot-1", "read_file", "notes.txt");
+        log.tool_finished(&run, "bot-1", "read_file", "notes.txt", "allowed", "R0");
+        log.finish_run(&run, "bot-1");
+        log.flush().await;
+
+        let rows = aerie_store::run_events::for_run(store.pool(), &run)
+            .await
+            .unwrap();
+        let kinds: Vec<&str> = rows.iter().map(|row| row.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "run.started",
+                "model.asked",
+                "model.delta",
+                "model.delta",
+                "tool.started",
+                "tool.finished",
+                "run.finished"
+            ]
+        );
+        assert_eq!(rows[2].text, "Hel");
+        assert_eq!(rows[3].text, "lo");
+        assert!(rows.iter().all(|row| row.run_id == run));
+        assert!(
+            rows.iter()
+                .all(|row| row.kind != "model.delta" || !row.text.is_empty())
+        );
+        store.close().await;
     }
 }

@@ -76,19 +76,43 @@ struct Embedded {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Clone, Debug)]
 struct TraceStep {
-    /// The audit row's identifier. Zero for the rows the window adds itself (the prompt and the
-    /// answer), because those are not audit rows.
+    /// The trace event or audit row identifier. Zero for the rows the window adds itself (the
+    /// prompt and the answer), because those are not hub rows.
     id: i64,
     label: String,
     detail: String,
     state: String,
 }
 
+/// The label and detail a finished tool row carries, shared by the audit fallback and the run trace.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn tool_trace_step(id: i64, tool: &str, decision: &str, risk: &str) -> TraceStep {
+    let detail = if risk.is_empty() {
+        decision.to_owned()
+    } else {
+        format!("{decision} · {risk}")
+    };
+    TraceStep {
+        id,
+        label: if tool.is_empty() {
+            "tool".to_owned()
+        } else {
+            tool.to_owned()
+        },
+        detail,
+        state: if decision == "refused" {
+            "refused".to_owned()
+        } else {
+            "done".to_owned()
+        },
+    }
+}
+
 /// Turns one audit row into a trace step, or `None` when it is not a tool call.
 ///
 /// The trace draws only what the hub recorded. The risk and decision are kept as words so a refused
-/// call is legible without colour, and the label falls back to the action when the tool name is
-/// missing rather than drawing an empty row.
+/// call is legible without colour, and the label falls back to the tool placeholder when the tool
+/// name is missing rather than drawing an empty row.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn trace_step(event: &hub::AuditEvent) -> Option<TraceStep> {
     if event.action != "tool.call" {
@@ -100,21 +124,94 @@ fn trace_step(event: &hub::AuditEvent) -> Option<TraceStep> {
         .unwrap_or("tool");
     let decision = event.detail["decision"].as_str().unwrap_or_default();
     let risk = event.detail["risk"].as_str().unwrap_or_default();
-    let detail = if risk.is_empty() {
-        decision.to_owned()
+    Some(tool_trace_step(event.id, tool, decision, risk))
+}
+
+/// Turns one typed run event into a trace row.
+///
+/// Tool events use the same words and colours the audit-backed trace used. A `model.delta` keeps
+/// the bounded text the hub emitted; nothing is invented for an event without text.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn trace_step_from_event(event: &hub::TraceEvent) -> Option<TraceStep> {
+    let id = i64::try_from(event.id).unwrap_or(i64::MAX);
+    let actor = if event.actor.is_empty() {
+        "Aerie".to_owned()
     } else {
-        format!("{decision} · {risk}")
+        event.actor.clone()
     };
-    Some(TraceStep {
-        id: event.id,
-        label: tool.to_owned(),
-        detail,
-        state: if decision == "refused" {
-            "refused".to_owned()
-        } else {
-            "done".to_owned()
-        },
-    })
+    let state = if event.state == "running" || event.state.is_empty() {
+        "live".to_owned()
+    } else {
+        event.state.clone()
+    };
+    match event.kind.as_str() {
+        "run.started" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: "run started".to_owned(),
+            state,
+        }),
+        "model.asked" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: "asking the model".to_owned(),
+            state,
+        }),
+        "model.delta" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: event.text.clone(),
+            state,
+        }),
+        "tool.started" => Some(TraceStep {
+            id,
+            label: if event.tool.is_empty() {
+                "tool".to_owned()
+            } else {
+                event.tool.clone()
+            },
+            detail: event.action.clone(),
+            state: "live".to_owned(),
+        }),
+        "tool.finished" => Some(tool_trace_step(
+            id,
+            &event.tool,
+            &event.decision,
+            &event.risk,
+        )),
+        "run.finished" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: "reply received".to_owned(),
+            state: "done".to_owned(),
+        }),
+        "run.failed" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: "the reply did not arrive".to_owned(),
+            state: "failed".to_owned(),
+        }),
+        "run.cancelled" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: "stopped by you".to_owned(),
+            state: "cancelled".to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+/// The replay rows up to `cursor`: the stored event list stepped through one event at a time.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn replay_steps(events: &[hub::TraceEvent], cursor: usize) -> Vec<TraceStep> {
+    let Some(last) = events.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    events
+        .iter()
+        .take(cursor.min(last) + 1)
+        .filter_map(trace_step_from_event)
+        .collect()
 }
 
 /// What the hub view remembers between opens: which mode it is in, where the camera points, and
@@ -234,12 +331,25 @@ struct Workspace {
     /// The conversation those two sets belong to. Switching bots forgets them, because a group index
     /// means a different run of calls in a different conversation.
     shown: String,
-    /// The last run, drawn from the hub's audit rows. `trace_running` is the poller's switch; the
+    /// The last run, drawn from the hub's run events. `trace_running` is the poller's switch; the
     /// baseline is the highest row that existed before the prompt, so an older call is never shown
     /// as part of this turn.
     trace: Vec<TraceStep>,
     trace_running: bool,
+    /// The audit row baseline used only when `/window/trace` is unavailable.
     trace_baseline: i64,
+    /// The highest typed trace event id already applied.
+    trace_since: u64,
+    /// The run the poller is following, so another run's events are not mixed in.
+    trace_run: String,
+    /// The event list of the last run, stored here for the read-only replay control.
+    trace_events: Vec<hub::TraceEvent>,
+    /// The answer text streamed so far for the live run/answer line.
+    trace_live_answer: String,
+    /// The replay cursor into `trace_events`, or `None` when replay is not open.
+    trace_replay: Option<usize>,
+    /// True while the typed trace feed is available; false uses the audit fallback.
+    trace_from_events: bool,
     trace_message: String,
     /// The manager's usage read for the hub map, when the dashboard is enabled. `None` means the
     /// cost overlay is off or the read failed; the map still draws.
@@ -1576,6 +1686,80 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
     wire_chat_chat_copy(window, workspace);
     wire_chat_chat_quote(window, workspace);
     wire_chat_chat_open_thread(window, slot, workspace);
+    wire_chat_chat_trace_replay(window, workspace);
+}
+
+/// Wires the read-only replay controls for the last finished run.
+///
+/// Replay steps only through the event list the window already holds. It sends nothing to the hub
+/// and changes no tool or approval state.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_trace_replay(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_trace_replay_start({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                if state.trace_running || state.trace_events.is_empty() {
+                    return;
+                }
+                state.trace_replay = Some(0);
+            }
+            paint_trace(&window, &workspace);
+        }
+    });
+    window.on_trace_replay_prev({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                if let Some(cursor) = state.trace_replay.as_mut() {
+                    *cursor = cursor.saturating_sub(1);
+                } else {
+                    return;
+                }
+            }
+            paint_trace(&window, &workspace);
+        }
+    });
+    window.on_trace_replay_next({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                let last = state.trace_events.len().saturating_sub(1);
+                if let Some(cursor) = state.trace_replay.as_mut() {
+                    *cursor = (*cursor + 1).min(last);
+                } else {
+                    return;
+                }
+            }
+            paint_trace(&window, &workspace);
+        }
+    });
+    window.on_trace_replay_close({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            workspace.lock().expect("the workspace lock").trace_replay = None;
+            paint_trace(&window, &workspace);
+        }
+    });
 }
 
 /// The words of one said message in the current transcript, by source message index.
@@ -2236,18 +2420,31 @@ fn begin_chat_turn(window: &AppWindow, turn: ChatTurn) {
     >::new())));
     window.set_chat_file_message(slint::SharedString::default());
 
-    // Establish the trace before the request leaves. The audit row identifier is monotonic, so the
-    // highest row already present is the line between "before this turn" and "part of it". A failed
-    // read leaves a baseline of zero; the trace is then only the prompt and the answer, never a
-    // guess.
-    let baseline = block_on(hub::audit(&turn.address))
+    // Establish the trace before the request leaves. Event ids are monotonic, so the highest id
+    // already present is the line between "before this turn" and "part of it". If the typed feed
+    // is unavailable, the audit row baseline is the fallback; a failed read leaves zero, so the
+    // trace is then only the prompt and the answer, never a guess.
+    let (from_events, since) = match block_on(hub::trace(&turn.address, 0)) {
+        Ok(page) => (
+            true,
+            page.events.iter().map(|event| event.id).max().unwrap_or(0),
+        ),
+        Err(_) => (false, 0),
+    };
+    let audit_baseline = block_on(hub::audit(&turn.address))
         .map(|events| events.iter().map(|event| event.id).max().unwrap_or(0))
         .unwrap_or(0);
     {
         let mut state = turn.workspace.lock().expect("the workspace lock");
         state.trace.clear();
         state.trace_running = true;
-        state.trace_baseline = baseline;
+        state.trace_baseline = audit_baseline;
+        state.trace_since = since;
+        state.trace_run.clear();
+        state.trace_events.clear();
+        state.trace_live_answer.clear();
+        state.trace_replay = None;
+        state.trace_from_events = from_events;
         state.trace_message.clear();
         state.trace.push(TraceStep {
             id: 0,
@@ -2424,6 +2621,9 @@ fn apply_chat_turn(
         &outcome,
     );
     window.set_chat_busy(false);
+    // One final read closes the race between the hub writing `run.finished` and the poller
+    // stopping, so the stored event list can be replayed to the end.
+    let _ = poll_trace_data(&turn.address, &turn.workspace);
     finish_trace(&turn.workspace, &turn.bot, end);
     paint_trace(window, &turn.workspace);
     show_turn_end(window, &turn, end, &outcome);
@@ -2537,8 +2737,17 @@ fn record_finished_turn(
 fn finish_trace(workspace: &Arc<Mutex<Workspace>>, bot: &str, end: TurnEnd) {
     let mut state = workspace.lock().expect("the workspace lock");
     state.trace_running = false;
+    state.trace_replay = None;
+    let live_answer = state.trace_live_answer.clone();
     let (detail, state_word) = match end {
-        TurnEnd::Replied => ("reply received".to_owned(), "done"),
+        TurnEnd::Replied => (
+            if live_answer.is_empty() {
+                "reply received".to_owned()
+            } else {
+                live_answer
+            },
+            "done",
+        ),
         TurnEnd::Stopped => ("stopped by you".to_owned(), "cancelled"),
         TurnEnd::Failed => ("the reply did not arrive".to_owned(), "failed"),
     };
@@ -2550,7 +2759,9 @@ fn finish_trace(workspace: &Arc<Mutex<Workspace>>, bot: &str, end: TurnEnd) {
     {
         step.detail = detail;
         step.state = state_word.to_owned();
-    } else {
+    } else if !state.trace.last().is_some_and(|step| {
+        step.label != "You" && matches!(step.state.as_str(), "done" | "failed" | "cancelled")
+    }) {
         state.trace.push(TraceStep {
             id: 0,
             label: bot.to_owned(),
@@ -2972,32 +3183,60 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     }
 }
 
-/// Draws the last run from the workspace's trace steps.
+/// Draws the last run from the workspace's trace steps, or the replay cursor's slice.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_trace(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
-    let (rows, live, message) = {
+    let (rows, live, message, replay_available, replay_active, replay_label) = {
         let state = workspace.lock().expect("the workspace lock");
-        let rows: Vec<TraceRow> = state
-            .trace
-            .iter()
-            .map(|step| TraceRow {
-                label: step.label.clone().into(),
-                detail: step.detail.clone().into(),
-                state: step.state.clone().into(),
-            })
-            .collect();
-        (rows, state.trace_running, state.trace_message.clone())
+        let replay_active = state.trace_replay.is_some();
+        let steps: Vec<TraceStep> = if let Some(cursor) = state.trace_replay {
+            replay_steps(&state.trace_events, cursor)
+        } else {
+            state.trace.clone()
+        };
+        let rows: Vec<TraceRow> = steps.iter().map(trace_row).collect();
+        let replay_label = state.trace_replay.map_or_else(String::new, |cursor| {
+            if state.trace_events.is_empty() {
+                "Replay".to_owned()
+            } else {
+                format!(
+                    "Replay · {} of {}",
+                    cursor.min(state.trace_events.len() - 1) + 1,
+                    state.trace_events.len()
+                )
+            }
+        });
+        (
+            rows,
+            state.trace_running && !replay_active,
+            state.trace_message.clone(),
+            !state.trace_running && !state.trace_events.is_empty(),
+            replay_active,
+            replay_label,
+        )
     };
     window.set_trace_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_trace_live(live);
     window.set_trace_message(message.into());
+    window.set_trace_replay_available(replay_available);
+    window.set_trace_replay_active(replay_active);
+    window.set_trace_replay_label(replay_label.into());
 }
 
-/// Watches the hub's audit rows while a turn is in flight.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn trace_row(step: &TraceStep) -> TraceRow {
+    TraceRow {
+        label: step.label.clone().into(),
+        detail: step.detail.clone().into(),
+        state: step.state.clone().into(),
+    }
+}
+
+/// Watches the hub's run-event feed while a turn is in flight.
 ///
-/// The hub writes one `tool.call` row when a call finishes. Polling that read is the smallest way to
-/// make the trace true now: no new event protocol, no invented step, and a tool that has not happened
-/// cannot appear. The poller stops when the reply path clears `trace_running`.
+/// The feed carries `model.delta` as tokens arrive and the tool events as they happen, so a row
+/// only appears after the hub emitted it. When `/window/trace` is unavailable the poller falls
+/// back to the audit rows; it never invents progress.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn spawn_trace_poll(window: &AppWindow, address: String, workspace: Arc<Mutex<Workspace>>) {
     let weak = window.as_weak();
@@ -3014,12 +3253,9 @@ fn trace_running(workspace: &Arc<Mutex<Workspace>>) -> bool {
     workspace.lock().expect("the workspace lock").trace_running
 }
 
-/// One audit read, applied only when it added a step.
+/// One trace read, applied and painted only when it added or changed a step.
 fn poll_trace(weak: &slint::Weak<AppWindow>, address: &str, workspace: &Arc<Mutex<Workspace>>) {
-    let Ok(events) = block_on(hub::audit(address)) else {
-        return;
-    };
-    if !apply_trace_events(workspace, events) {
+    if !poll_trace_data(address, workspace) {
         return;
     }
     let weak = weak.clone();
@@ -3029,6 +3265,203 @@ fn poll_trace(weak: &slint::Weak<AppWindow>, address: &str, workspace: &Arc<Mute
             paint_trace(&window, &workspace);
         }
     });
+}
+
+/// Reads `/window/trace` (or the audit fallback) and records what arrived.
+fn poll_trace_data(address: &str, workspace: &Arc<Mutex<Workspace>>) -> bool {
+    let (from_events, since) = {
+        let state = workspace.lock().expect("the workspace lock");
+        (state.trace_from_events, state.trace_since)
+    };
+    if from_events {
+        match block_on(hub::trace(address, since)) {
+            Ok(page) => return apply_live_trace_page(workspace, page),
+            Err(_) => {
+                workspace
+                    .lock()
+                    .expect("the workspace lock")
+                    .trace_from_events = false;
+            }
+        }
+    }
+    let Ok(events) = block_on(hub::audit(address)) else {
+        return false;
+    };
+    apply_trace_events(workspace, events)
+}
+
+/// Adds the typed run events after the baseline and updates the live rows.
+fn apply_live_trace_page(workspace: &Arc<Mutex<Workspace>>, page: hub::TracePage) -> bool {
+    let mut changed = false;
+    let mut state = workspace.lock().expect("the workspace lock");
+    if state.trace_run.is_empty()
+        && let Some(run_id) = page.run_id.as_deref().filter(|run| !run.is_empty())
+    {
+        state.trace_run = run_id.to_owned();
+    }
+    for event in page.events {
+        if event.id > state.trace_since {
+            state.trace_since = event.id;
+        }
+        if state
+            .trace_events
+            .iter()
+            .any(|existing| existing.id == event.id)
+        {
+            continue;
+        }
+        if state.trace_run.is_empty() && !event.run_id.is_empty() {
+            state.trace_run = event.run_id.clone();
+        }
+        if !state.trace_run.is_empty() && event.run_id != state.trace_run {
+            continue;
+        }
+        state.trace_events.push(event.clone());
+        apply_live_trace_event(&mut state, &event);
+        changed = true;
+    }
+    changed
+}
+
+/// The longest live answer line kept for the RUN panel while tokens stream.
+const LIVE_ANSWER_CAP: usize = 4_000;
+
+fn cap_live_answer(text: &mut String) {
+    let count = text.chars().count();
+    if count <= LIVE_ANSWER_CAP {
+        return;
+    }
+    let skip = count - LIVE_ANSWER_CAP;
+    if let Some((index, _)) = text.char_indices().nth(skip) {
+        text.drain(..index);
+    }
+}
+
+/// Applies one typed event to the live trace rows for the RUN panel.
+fn apply_live_trace_event(state: &mut Workspace, event: &hub::TraceEvent) {
+    let id = i64::try_from(event.id).unwrap_or(i64::MAX);
+    let actor = if event.actor.is_empty() {
+        "Aerie".to_owned()
+    } else {
+        event.actor.clone()
+    };
+    match event.kind.as_str() {
+        "run.started" => {
+            if let Some(step) = state
+                .trace
+                .iter_mut()
+                .rev()
+                .find(|step| step.state == "live")
+            {
+                step.label = actor;
+                step.detail = "running".to_owned();
+            }
+        }
+        "model.asked" => {
+            state.trace_live_answer.clear();
+            if let Some(step) = state
+                .trace
+                .iter_mut()
+                .rev()
+                .find(|step| step.state == "live")
+            {
+                step.label = actor;
+                step.detail = "asking the model".to_owned();
+                step.state = "live".to_owned();
+            } else {
+                state.trace.push(TraceStep {
+                    id,
+                    label: actor,
+                    detail: "asking the model".to_owned(),
+                    state: "live".to_owned(),
+                });
+            }
+        }
+        "model.delta" => {
+            if event.text.is_empty() {
+                return;
+            }
+            state.trace_live_answer.push_str(&event.text);
+            cap_live_answer(&mut state.trace_live_answer);
+            let detail = state.trace_live_answer.clone();
+            if let Some(step) = state
+                .trace
+                .iter_mut()
+                .rev()
+                .find(|step| step.state == "live")
+            {
+                step.label = actor;
+                step.detail = detail;
+                step.state = "live".to_owned();
+            } else {
+                state.trace.push(TraceStep {
+                    id,
+                    label: actor,
+                    detail,
+                    state: "live".to_owned(),
+                });
+            }
+        }
+        "tool.started" => {
+            let label = if event.tool.is_empty() {
+                "tool".to_owned()
+            } else {
+                event.tool.clone()
+            };
+            let detail = if event.action.is_empty() {
+                "running".to_owned()
+            } else {
+                event.action.clone()
+            };
+            state.trace.push(TraceStep {
+                id,
+                label,
+                detail,
+                state: "live".to_owned(),
+            });
+        }
+        "tool.finished" => {
+            let label = if event.tool.is_empty() {
+                "tool".to_owned()
+            } else {
+                event.tool.clone()
+            };
+            let finished = tool_trace_step(id, &event.tool, &event.decision, &event.risk);
+            if let Some(step) = state.trace.iter_mut().rev().find(|step| {
+                step.state == "live"
+                    && step.label == label
+                    && (event.action.is_empty() || step.detail == event.action)
+            }) {
+                step.id = finished.id;
+                step.detail = finished.detail;
+                step.state = finished.state;
+            } else {
+                state.trace.push(finished);
+            }
+        }
+        "run.finished" => end_live_trace_step(state, &actor, "reply received", "done"),
+        "run.failed" => end_live_trace_step(state, &actor, "the reply did not arrive", "failed"),
+        "run.cancelled" => end_live_trace_step(state, &actor, "stopped by you", "cancelled"),
+        _ => {}
+    }
+}
+
+fn end_live_trace_step(state: &mut Workspace, actor: &str, fallback: &str, state_word: &str) {
+    let detail = if state_word == "done" && !state.trace_live_answer.is_empty() {
+        state.trace_live_answer.clone()
+    } else {
+        fallback.to_owned()
+    };
+    if let Some(step) = state
+        .trace
+        .iter_mut()
+        .rev()
+        .find(|step| step.state == "live")
+    {
+        step.label = actor.to_owned();
+        step.detail = detail;
+        step.state = state_word.to_owned();
+    }
 }
 
 /// Adds the audit rows the transcript has not drawn yet, and says whether it added any.
@@ -13490,6 +13923,105 @@ mod conversation_tests {
             "refused"
         );
         assert!(trace_step(&hub::AuditEvent::default()).is_none());
+    }
+
+    fn streamed_event(id: u64, kind: &str, state: &str) -> hub::TraceEvent {
+        hub::TraceEvent {
+            id,
+            run_id: "run-1".to_owned(),
+            kind: kind.to_owned(),
+            ts: 1,
+            actor: "Aerie".to_owned(),
+            state: state.to_owned(),
+            ..hub::TraceEvent::default()
+        }
+    }
+
+    #[test]
+    fn live_model_deltas_fill_the_answer_line_and_tools_match_the_audit_trace() {
+        let mut state = Workspace::default();
+        state.trace_running = true;
+        state.trace_from_events = true;
+        state.trace.push(TraceStep {
+            id: 0,
+            label: "You".to_owned(),
+            detail: "say hello".to_owned(),
+            state: "done".to_owned(),
+        });
+        state.trace.push(TraceStep {
+            id: 0,
+            label: "Aerie".to_owned(),
+            detail: "working".to_owned(),
+            state: "live".to_owned(),
+        });
+        let workspace = Arc::new(Mutex::new(state));
+        let mut tool_started = streamed_event(5, "tool.started", "running");
+        tool_started.tool = "read_file".to_owned();
+        tool_started.action = "notes.txt".to_owned();
+        let mut tool_finished = streamed_event(6, "tool.finished", "done");
+        tool_finished.tool = "read_file".to_owned();
+        tool_finished.action = "notes.txt".to_owned();
+        tool_finished.decision = "allowed".to_owned();
+        tool_finished.risk = "R0".to_owned();
+        let mut first = streamed_event(3, "model.delta", "running");
+        first.text = "Hel".to_owned();
+        let mut second = streamed_event(4, "model.delta", "running");
+        second.text = "lo".to_owned();
+        let page = hub::TracePage {
+            events: vec![
+                streamed_event(1, "run.started", "running"),
+                streamed_event(2, "model.asked", "running"),
+                first,
+                second,
+                tool_started,
+                tool_finished,
+                streamed_event(7, "run.finished", "done"),
+            ],
+            run_id: Some("run-1".to_owned()),
+            truncated: false,
+        };
+        assert!(apply_live_trace_page(&workspace, page));
+        let state = workspace.lock().expect("the workspace lock");
+        assert_eq!(state.trace_events.len(), 7);
+        assert_eq!(state.trace.len(), 3);
+        assert_eq!(state.trace[0].label, "You");
+        assert_eq!(state.trace[1].label, "Aerie");
+        assert_eq!(state.trace[1].detail, "Hello");
+        assert_eq!(state.trace[1].state, "done");
+        assert_eq!(state.trace[2].label, "read_file");
+        assert_eq!(state.trace[2].detail, "allowed · R0");
+        assert_eq!(state.trace[2].state, "done");
+
+        // The audit fallback and the typed trace draw a tool row the same way.
+        let audit = hub::AuditEvent {
+            id: 9,
+            action: "tool.call".to_owned(),
+            detail: serde_json::json!({
+                "tool": "run",
+                "decision": "refused",
+                "risk": "R1",
+            }),
+            ..hub::AuditEvent::default()
+        };
+        let from_audit = trace_step(&audit).expect("a tool call");
+        let mut from_trace = streamed_event(9, "tool.finished", "blocked");
+        from_trace.tool = "run".to_owned();
+        from_trace.decision = "refused".to_owned();
+        from_trace.risk = "R1".to_owned();
+        let from_trace = trace_step_from_event(&from_trace).expect("a tool event");
+        assert_eq!(from_audit.label, from_trace.label);
+        assert_eq!(from_audit.detail, from_trace.detail);
+        assert_eq!(from_audit.state, from_trace.state);
+
+        // Replay steps through the stored event list up to the cursor, with no network.
+        let steps = replay_steps(&state.trace_events, 3);
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].detail, "run started");
+        assert_eq!(steps[2].detail, "Hel");
+        let all = replay_steps(&state.trace_events, 99);
+        assert_eq!(all.len(), 7);
+        assert_eq!(all[4].label, "read_file");
+        assert_eq!(all[6].state, "done");
     }
 
     #[test]

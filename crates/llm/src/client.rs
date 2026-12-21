@@ -15,7 +15,9 @@ use aerie_core::{AerieError, Result};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::json;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
@@ -31,6 +33,9 @@ const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The largest provider message that an error keeps.
 const MAX_PROVIDER_MESSAGE: usize = 500;
+
+/// The largest response header block the streaming client accepts.
+const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 
 /// An API key that never appears in a log.
 ///
@@ -329,12 +334,32 @@ pub fn message_json(message: &Message) -> serde_json::Value {
 /// the base URL does not parse. Returns [`AerieError::Internal`] when the body
 /// cannot be encoded.
 pub fn prepare(config: &Config, messages: &[Message]) -> Result<PreparedRequest> {
+    prepare_with_stream(config, messages, false)
+}
+
+/// Builds the URL and JSON body for one streaming chat request, without a network.
+///
+/// # Errors
+///
+/// Returns the same errors as [`prepare`].
+pub fn prepare_streaming(config: &Config, messages: &[Message]) -> Result<PreparedRequest> {
+    prepare_with_stream(config, messages, true)
+}
+
+fn prepare_with_stream(
+    config: &Config,
+    messages: &[Message],
+    stream: bool,
+) -> Result<PreparedRequest> {
     config.validate()?;
     let endpoint = Endpoint::parse(&config.base_url)?;
     let mut request = json!({
         "model": config.model,
         "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
     });
+    if stream {
+        request["stream"] = serde_json::Value::Bool(true);
+    }
     if !config.tools.is_empty() {
         // The OpenAI shape: `[{"type":"function","function":{name,description,parameters}}]`. It is
         // written here rather than derived from `ToolSpec`, because this is the only place that speaks
@@ -456,6 +481,645 @@ pub async fn complete_with_tool_calls(
         .map_err(|e| AerieError::Config(format!("the provider response is not JSON: {e}")))?;
     let assistant = assistant_in(&value)?;
     Ok((assistant, usage_of(&value)))
+}
+
+/// Sends one streaming chat request and returns the reply text with its token usage.
+///
+/// Content deltas are passed to `on_delta` as they arrive. A provider that answers plain JSON
+/// instead of an event stream still returns its reply and usage, and emits no deltas.
+///
+/// # Errors
+///
+/// Returns the same errors as [`complete`].
+pub async fn complete_streaming(
+    config: &Config,
+    messages: &[Message],
+    on_delta: impl FnMut(&str),
+) -> Result<(String, crate::TokenUsage)> {
+    let (assistant, usage) = complete_streaming_with_tool_calls(config, messages, on_delta).await?;
+    Ok((assistant.content, usage))
+}
+
+/// Sends one streaming chat request and returns the assistant's turn and usage.
+///
+/// The request asks the provider for `"stream": true` and reads the response incrementally. SSE
+/// `data:` events are parsed as they arrive, content deltas go to `on_delta`, and tool-call deltas
+/// are accumulated by index. A plain JSON response (a provider that ignored the stream flag) is
+/// parsed by the non-streaming shape and emits no deltas.
+///
+/// # Errors
+///
+/// Returns the same errors as [`complete`]. The error never contains the API key.
+pub async fn complete_streaming_with_tool_calls(
+    config: &Config,
+    messages: &[Message],
+    mut on_delta: impl FnMut(&str),
+) -> Result<(crate::Assistant, crate::TokenUsage)> {
+    let prepared = prepare_streaming(config, messages)?;
+    let endpoint = Endpoint::parse(&config.base_url)?;
+    let path = endpoint.request_path();
+    let key = config.api_key.expose();
+    let stream = streaming_exchange(&endpoint, &prepared, key, &path, &mut on_delta);
+    let answer = tokio::time::timeout(REQUEST_TIMEOUT, stream)
+        .await
+        .map_err(|_| {
+            AerieError::Config(format!(
+                "the provider did not answer within {} s",
+                REQUEST_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|error| match error {
+            AerieError::Config(text) => AerieError::Config(redact(&text, key)),
+            other => other,
+        })?;
+    Ok(answer)
+}
+
+/// One accumulated tool-call delta.
+#[derive(Clone, Debug, Default)]
+struct AccumCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Accumulates content, tool-call deltas, and usage from a stream.
+#[derive(Debug, Default)]
+struct StreamAccumulator {
+    content: String,
+    tool_calls: Vec<Option<AccumCall>>,
+    usage: crate::TokenUsage,
+    events: u32,
+    done: bool,
+}
+
+impl StreamAccumulator {
+    fn apply_json(
+        &mut self,
+        value: &serde_json::Value,
+        on_delta: &mut impl FnMut(&str),
+    ) -> Result<()> {
+        if let Some(message) = provider_error_message(value) {
+            return Err(AerieError::Config(format!(
+                "the provider stream reported an error: {message}"
+            )));
+        }
+        if value.get("usage").is_some_and(|usage| !usage.is_null()) {
+            self.usage = usage_of(value);
+        }
+        let Some(choice) = value
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|choices| choices.first())
+        else {
+            self.events = self.events.saturating_add(1);
+            return Ok(());
+        };
+        if let Some(delta) = choice.get("delta") {
+            if let Some(text) = delta.get("content").and_then(serde_json::Value::as_str)
+                && !text.is_empty()
+            {
+                self.content.push_str(text);
+                on_delta(text);
+            }
+            if let Some(calls) = delta
+                .get("tool_calls")
+                .and_then(serde_json::Value::as_array)
+            {
+                for (position, call) in calls.iter().enumerate() {
+                    let index = call
+                        .get("index")
+                        .and_then(serde_json::Value::as_u64)
+                        .map_or(position, |index| {
+                            usize::try_from(index).unwrap_or(usize::MAX)
+                        });
+                    if self.tool_calls.len() <= index {
+                        self.tool_calls.resize(index + 1, None);
+                    }
+                    let slot = self.tool_calls[index].get_or_insert_with(AccumCall::default);
+                    if let Some(id) = call
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        && slot.id.is_empty()
+                    {
+                        slot.id = id.to_owned();
+                    }
+                    if let Some(function) = call.get("function") {
+                        if let Some(name) = function
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|name| !name.is_empty())
+                        {
+                            // Some providers split the name across deltas; others repeat the full
+                            // name on the closing chunk. Append only when it adds characters.
+                            if slot.name.is_empty() {
+                                slot.name.push_str(name);
+                            } else if slot.name != name {
+                                slot.name.push_str(name);
+                            }
+                        }
+                        if let Some(arguments) = function.get("arguments") {
+                            match arguments {
+                                serde_json::Value::String(text) => slot.arguments.push_str(text),
+                                serde_json::Value::Null => {}
+                                other => slot.arguments.push_str(&other.to_string()),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.events = self.events.saturating_add(1);
+        Ok(())
+    }
+
+    fn into_parts(self) -> (crate::Assistant, crate::TokenUsage) {
+        let tool_calls = self
+            .tool_calls
+            .into_iter()
+            .flatten()
+            .map(|call| crate::ToolCall {
+                id: call.id,
+                name: call.name,
+                arguments: call.arguments,
+            })
+            .collect();
+        (
+            crate::Assistant {
+                content: self.content,
+                tool_calls,
+            },
+            self.usage,
+        )
+    }
+}
+
+/// Reads one provider error message from a JSON value.
+fn provider_error_message(value: &serde_json::Value) -> Option<String> {
+    let error = value.get("error")?;
+    if error.is_null() {
+        return None;
+    }
+    Some(
+        error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| error.as_str().map(str::to_owned))
+            .unwrap_or_else(|| error.to_string()),
+    )
+}
+
+/// Parses Server-Sent Events incrementally into `StreamAccumulator`.
+#[derive(Default)]
+struct SseParser {
+    line: Vec<u8>,
+    data: Vec<String>,
+}
+
+impl SseParser {
+    fn feed(
+        &mut self,
+        bytes: &[u8],
+        accumulator: &mut StreamAccumulator,
+        on_delta: &mut impl FnMut(&str),
+    ) -> Result<()> {
+        for &byte in bytes {
+            if accumulator.done {
+                break;
+            }
+            if byte == b'\n' {
+                self.complete_line(accumulator, on_delta)?;
+            } else {
+                self.line.push(byte);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        accumulator: &mut StreamAccumulator,
+        on_delta: &mut impl FnMut(&str),
+    ) -> Result<()> {
+        if accumulator.done {
+            return Ok(());
+        }
+        if !self.line.is_empty() {
+            self.complete_line(accumulator, on_delta)?;
+        }
+        self.dispatch(accumulator, on_delta)
+    }
+
+    fn complete_line(
+        &mut self,
+        accumulator: &mut StreamAccumulator,
+        on_delta: &mut impl FnMut(&str),
+    ) -> Result<()> {
+        let mut bytes = std::mem::take(&mut self.line);
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| AerieError::Config("the provider stream is not UTF-8".to_owned()))?;
+        if text.is_empty() {
+            return self.dispatch(accumulator, on_delta);
+        }
+        if text.starts_with(':') {
+            return Ok(());
+        }
+        if let Some(rest) = text.strip_prefix("data:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            self.data.push(value.to_owned());
+        }
+        Ok(())
+    }
+
+    fn dispatch(
+        &mut self,
+        accumulator: &mut StreamAccumulator,
+        on_delta: &mut impl FnMut(&str),
+    ) -> Result<()> {
+        if self.data.is_empty() {
+            return Ok(());
+        }
+        let data = self.data.join("\n");
+        self.data.clear();
+        if data.trim() == "[DONE]" {
+            accumulator.done = true;
+            return Ok(());
+        }
+        let value: serde_json::Value = serde_json::from_str(&data).map_err(|e| {
+            AerieError::Config(format!("the provider stream event is not JSON: {e}"))
+        })?;
+        accumulator.apply_json(&value, on_delta)
+    }
+}
+
+/// Whether a streamed body is SSE or a plain JSON fallback.
+enum StreamMode {
+    Undecided(Vec<u8>),
+    Sse(SseParser),
+    Json(Vec<u8>),
+}
+
+impl StreamMode {
+    fn new(content_type: &str) -> Self {
+        let lower = content_type.to_ascii_lowercase();
+        if lower.contains("text/event-stream") {
+            Self::Sse(SseParser::default())
+        } else if lower.contains("json") {
+            Self::Json(Vec::new())
+        } else {
+            Self::Undecided(Vec::new())
+        }
+    }
+
+    fn feed(
+        &mut self,
+        chunk: &[u8],
+        accumulator: &mut StreamAccumulator,
+        on_delta: &mut impl FnMut(&str),
+    ) -> Result<bool> {
+        match self {
+            Self::Sse(parser) => {
+                parser.feed(chunk, accumulator, on_delta)?;
+                Ok(accumulator.done)
+            }
+            Self::Json(buffer) => {
+                buffer.extend_from_slice(chunk);
+                Ok(false)
+            }
+            Self::Undecided(buffer) => {
+                buffer.extend_from_slice(chunk);
+                let Some(first) = buffer
+                    .iter()
+                    .copied()
+                    .find(|byte| !byte.is_ascii_whitespace())
+                else {
+                    return Ok(false);
+                };
+                if first == b'{' || first == b'[' {
+                    let data = std::mem::take(buffer);
+                    *self = Self::Json(data);
+                    Ok(false)
+                } else {
+                    let data = std::mem::take(buffer);
+                    let mut parser = SseParser::default();
+                    parser.feed(&data, accumulator, on_delta)?;
+                    *self = Self::Sse(parser);
+                    Ok(accumulator.done)
+                }
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        accumulator: &mut StreamAccumulator,
+        on_delta: &mut impl FnMut(&str),
+    ) -> Result<()> {
+        if let Self::Sse(parser) = self {
+            if !accumulator.done {
+                parser.finish(accumulator, on_delta)?;
+            }
+            return Ok(());
+        }
+        if let Self::Undecided(buffer) = self {
+            let data = std::mem::take(buffer);
+            *self = Self::Json(data);
+        }
+        Ok(())
+    }
+}
+
+/// How the response body is framed.
+enum BodyChunking {
+    Chunked,
+    Length(usize),
+    UntilClose,
+}
+
+/// Reads a response body incrementally, calling `on_chunk` for each available piece.
+///
+/// Returning `true` from `on_chunk` stops reading early, which is what `[DONE]` does.
+async fn read_stream_body<R, F>(
+    reader: &mut R,
+    chunking: BodyChunking,
+    mut on_chunk: F,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    F: FnMut(&[u8]) -> Result<bool>,
+{
+    let mut total: u64 = 0;
+    match chunking {
+        BodyChunking::Chunked => loop {
+            let mut size_line = Vec::new();
+            let read = reader
+                .read_until(b'\n', &mut size_line)
+                .await
+                .map_err(|e| AerieError::Config(format!("cannot read the provider reply: {e}")))?;
+            if read == 0 {
+                return Err(AerieError::Config(
+                    "the provider sent a truncated chunk header".to_owned(),
+                ));
+            }
+            let text = std::str::from_utf8(&size_line).map_err(|_| {
+                AerieError::Config("the provider sent a chunk header that is not UTF-8".to_owned())
+            })?;
+            let line = text.trim_end_matches(['\r', '\n']);
+            let size_text = line.split(';').next().unwrap_or(line).trim();
+            let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+                AerieError::Config(format!(
+                    "the provider sent an invalid chunk size: {size_text}"
+                ))
+            })?;
+            if size == 0 {
+                loop {
+                    let mut trailer = Vec::new();
+                    let read = reader.read_until(b'\n', &mut trailer).await.map_err(|e| {
+                        AerieError::Config(format!("cannot read the provider reply: {e}"))
+                    })?;
+                    if read == 0 {
+                        break;
+                    }
+                    let text = std::str::from_utf8(&trailer).map_err(|_| {
+                        AerieError::Config(
+                            "the provider sent a chunk header that is not UTF-8".to_owned(),
+                        )
+                    })?;
+                    if text.trim_end_matches(['\r', '\n']).is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            total = total.saturating_add(size as u64);
+            if total > MAX_RESPONSE_BYTES {
+                return Err(AerieError::Config(format!(
+                    "the provider response is over {MAX_RESPONSE_BYTES} bytes"
+                )));
+            }
+            let mut chunk = vec![0_u8; size];
+            reader.read_exact(&mut chunk).await.map_err(|_| {
+                AerieError::Config("the provider sent a truncated chunk".to_owned())
+            })?;
+            let mut terminator = Vec::new();
+            let read = reader
+                .read_until(b'\n', &mut terminator)
+                .await
+                .map_err(|e| AerieError::Config(format!("cannot read the provider reply: {e}")))?;
+            if read == 0 {
+                return Err(AerieError::Config(
+                    "the provider sent a truncated chunk".to_owned(),
+                ));
+            }
+            let text = std::str::from_utf8(&terminator).map_err(|_| {
+                AerieError::Config("the provider sent a chunk header that is not UTF-8".to_owned())
+            })?;
+            if !text.is_empty() && text != "\r\n" && text != "\n" {
+                return Err(AerieError::Config(
+                    "the provider sent an invalid chunk terminator".to_owned(),
+                ));
+            }
+            if on_chunk(&chunk)? {
+                break;
+            }
+        },
+        BodyChunking::Length(length) => {
+            let mut remaining = length;
+            let mut buffer = [0_u8; 8192];
+            while remaining > 0 {
+                let max = remaining.min(buffer.len());
+                let read = reader.read(&mut buffer[..max]).await.map_err(|e| {
+                    AerieError::Config(format!("cannot read the provider reply: {e}"))
+                })?;
+                if read == 0 {
+                    return Err(AerieError::Config(format!(
+                        "the provider response is shorter than its content length ({length} bytes)"
+                    )));
+                }
+                remaining -= read;
+                total = total.saturating_add(read as u64);
+                if total > MAX_RESPONSE_BYTES {
+                    return Err(AerieError::Config(format!(
+                        "the provider response is over {MAX_RESPONSE_BYTES} bytes"
+                    )));
+                }
+                if on_chunk(&buffer[..read])? {
+                    break;
+                }
+            }
+        }
+        BodyChunking::UntilClose => {
+            let mut buffer = [0_u8; 8192];
+            loop {
+                let read = reader.read(&mut buffer).await.map_err(|e| {
+                    AerieError::Config(format!("cannot read the provider reply: {e}"))
+                })?;
+                if read == 0 {
+                    break;
+                }
+                total = total.saturating_add(read as u64);
+                if total > MAX_RESPONSE_BYTES {
+                    return Err(AerieError::Config(format!(
+                        "the provider response is over {MAX_RESPONSE_BYTES} bytes"
+                    )));
+                }
+                if on_chunk(&buffer[..read])? {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sends one streaming request and reads the response incrementally.
+async fn streaming_exchange<F: FnMut(&str)>(
+    endpoint: &Endpoint,
+    request: &PreparedRequest,
+    key: &str,
+    path: &str,
+    on_delta: &mut F,
+) -> Result<(crate::Assistant, crate::TokenUsage)> {
+    let mut stream = connect(endpoint).await?;
+    let extra: String = request
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        path,
+        endpoint.host_header(),
+        request.body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| AerieError::Config(format!("cannot send the provider request: {e}")))?;
+    stream
+        .write_all(request.body.as_bytes())
+        .await
+        .map_err(|e| AerieError::Config(format!("cannot send the provider body: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| AerieError::Config(format!("cannot flush the provider request: {e}")))?;
+    let mut reader = BufReader::new(stream);
+
+    let mut status_line = String::new();
+    let read = reader
+        .read_line(&mut status_line)
+        .await
+        .map_err(|e| AerieError::Config(format!("cannot read the provider reply: {e}")))?;
+    if read == 0 {
+        return Err(AerieError::Config(
+            "the provider sent an empty status line".to_owned(),
+        ));
+    }
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|text| text.parse::<u16>().ok())
+        .ok_or_else(|| {
+            AerieError::Config(format!(
+                "the provider sent an invalid status line: {}",
+                status_line.trim()
+            ))
+        })?;
+    let mut content_type = String::new();
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut header_bytes = status_line.len();
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await.map_err(|_| {
+            AerieError::Config("the provider sent response headers that are not UTF-8".to_owned())
+        })?;
+        if read == 0 {
+            return Err(AerieError::Config(
+                "the provider response has no header terminator".to_owned(),
+            ));
+        }
+        header_bytes += read;
+        if header_bytes > MAX_RESPONSE_HEADER_BYTES {
+            return Err(AerieError::Config(
+                "the provider response headers are too large".to_owned(),
+            ));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if name == "content-length" {
+                content_length = value.parse::<usize>().ok();
+            }
+            if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+            if name == "content-type" {
+                content_type = value.to_owned();
+            }
+        }
+    }
+    let chunking = if chunked {
+        BodyChunking::Chunked
+    } else if let Some(length) = content_length {
+        BodyChunking::Length(length)
+    } else {
+        BodyChunking::UntilClose
+    };
+
+    if !(200..300).contains(&status) {
+        let mut body = Vec::new();
+        read_stream_body(&mut reader, chunking, |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(false)
+        })
+        .await?;
+        return Err(AerieError::Config(format!(
+            "the provider returned HTTP {status}: {}",
+            redact(&provider_message(&body), key)
+        )));
+    }
+
+    let mut mode = StreamMode::new(&content_type);
+    let mut accumulator = StreamAccumulator::default();
+    read_stream_body(&mut reader, chunking, |chunk| {
+        mode.feed(chunk, &mut accumulator, on_delta)
+    })
+    .await?;
+    mode.finish(&mut accumulator, on_delta)?;
+    match mode {
+        StreamMode::Json(buffer) => {
+            let value: serde_json::Value = serde_json::from_slice(&buffer).map_err(|e| {
+                AerieError::Config(format!("the provider response is not JSON: {e}"))
+            })?;
+            if let Some(message) = provider_error_message(&value) {
+                return Err(AerieError::Config(format!(
+                    "the provider returned an error: {message}"
+                )));
+            }
+            let assistant = assistant_in(&value)?;
+            Ok((assistant, usage_of(&value)))
+        }
+        StreamMode::Sse(_) => {
+            if accumulator.events == 0 {
+                return Err(AerieError::Config(
+                    "the provider stream had no data events".to_owned(),
+                ));
+            }
+            Ok(accumulator.into_parts())
+        }
+        StreamMode::Undecided(_) => unreachable!("finish turns an undecided body into JSON"),
+    }
 }
 
 /// Reads the assistant message out of a reply, including the calls it asked for.
@@ -1404,6 +2068,235 @@ mod tests {
             !text.contains("sk-test-secret"),
             "the error leaks the key: {text}"
         );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn a_streaming_prepare_asks_for_a_stream_and_keeps_the_same_request() {
+        let config = config("https://api.example.test/v1");
+        let plain: serde_json::Value =
+            serde_json::from_str(&prepare(&config, &[user("hi")]).unwrap().body).unwrap();
+        assert!(plain.get("stream").is_none(), "{plain}");
+        let streaming: serde_json::Value =
+            serde_json::from_str(&prepare_streaming(&config, &[user("hi")]).unwrap().body).unwrap();
+        assert_eq!(streaming["stream"], true, "{streaming}");
+        assert_eq!(streaming["model"], "gpt-4o-mini");
+        assert_eq!(streaming["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn an_sse_parser_accumulates_split_content_tool_calls_and_usage() {
+        let mut parser = SseParser::default();
+        let mut accumulator = StreamAccumulator::default();
+        let mut deltas = Vec::new();
+        let mut on_delta = |delta: &str| deltas.push(delta.to_owned());
+        let events = [
+            json!({"choices":[{"delta":{"content":"Hel"}}]}).to_string(),
+            json!({"choices":[{"delta":{"content":"lo"}}]}).to_string(),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":"call-1","function":{"name":"read_file","arguments":"{\"path\":"}}
+            ]}}]})
+            .to_string(),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"function":{"arguments":"\"notes.txt\"}"}}
+            ]}}]})
+            .to_string(),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":1,"id":"call-2","function":{"name":"list_files","arguments":"{}"}}
+            ]}}]})
+            .to_string(),
+            json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7}}).to_string(),
+        ];
+        let mut stream = String::new();
+        stream.push_str(": keep-alive\r\n\r\n");
+        for event in &events {
+            stream.push_str(&format!("data: {event}\r\n\r\n"));
+        }
+        stream.push_str("data: [DONE]\r\n\r\n");
+        // Feed in awkward byte splits across lines and events.
+        for piece in stream.as_bytes().chunks(7) {
+            parser.feed(piece, &mut accumulator, &mut on_delta).unwrap();
+        }
+        parser.finish(&mut accumulator, &mut on_delta).unwrap();
+
+        assert_eq!(deltas, ["Hel", "lo"]);
+        assert!(accumulator.done);
+        let (assistant, usage) = accumulator.into_parts();
+        assert_eq!(assistant.content, "Hello");
+        assert_eq!(assistant.tool_calls.len(), 2);
+        assert_eq!(assistant.tool_calls[0].id, "call-1");
+        assert_eq!(assistant.tool_calls[0].name, "read_file");
+        assert_eq!(assistant.tool_calls[0].arguments, r#"{"path":"notes.txt"}"#);
+        assert_eq!(assistant.tool_calls[1].id, "call-2");
+        assert_eq!(assistant.tool_calls[1].name, "list_files");
+        assert_eq!(usage.input_tokens, 5);
+        assert_eq!(usage.output_tokens, 7);
+    }
+
+    async fn write_chunk(stream: &mut TcpStream, text: &str) {
+        let frame = format!("{:x}\r\n{text}\r\n", text.len());
+        stream.write_all(frame.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_chunked_sse_stream_emits_deltas_before_the_rest_arrives() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let first_seen = Arc::new(tokio::sync::Notify::new());
+        let first_seen_server = Arc::clone(&first_seen);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let text = String::from_utf8(request).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            assert!(head.contains("Accept: text/event-stream"), "{head}");
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["stream"], true, "{body}");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let first = format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content":"first"}}]})
+            );
+            write_chunk(&mut stream, &first).await;
+            // The server waits for the client's callback before sending the rest: a client that
+            // buffered the whole body would time out here.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                first_seen_server.notified(),
+            )
+            .await
+            .expect("the first delta was not emitted before the stream completed");
+            let second = format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content":" second"}}]})
+            );
+            write_chunk(&mut stream, &second).await;
+            write_chunk(
+                &mut stream,
+                &format!("data: {}\n\n", json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"call-1","function":{"name":"read_file","arguments":"{\"path\":"}}
+                ]}}]})),
+            )
+            .await;
+            write_chunk(
+                &mut stream,
+                &format!(
+                    "data: {}\n\n",
+                    json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"function":{"arguments":"\"notes.txt\"}"}}
+                    ]}}]})
+                ),
+            )
+            .await;
+            write_chunk(
+                &mut stream,
+                &format!(
+                    "data: {}\n\n",
+                    json!({"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4}})
+                ),
+            )
+            .await;
+            write_chunk(&mut stream, "data: [DONE]\n\n").await;
+            stream.write_all(b"0\r\n\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let config = config(&format!("http://{address}"));
+        let mut deltas = Vec::new();
+        let (assistant, usage) =
+            complete_streaming_with_tool_calls(&config, &[user("hi")], |delta| {
+                deltas.push(delta.to_owned());
+                first_seen.notify_one();
+            })
+            .await
+            .unwrap();
+        assert_eq!(deltas, ["first", " second"]);
+        assert_eq!(assistant.content, "first second");
+        assert_eq!(assistant.tool_calls.len(), 1);
+        assert_eq!(assistant.tool_calls[0].id, "call-1");
+        assert_eq!(assistant.tool_calls[0].name, "read_file");
+        assert_eq!(assistant.tool_calls[0].arguments, r#"{"path":"notes.txt"}"#);
+        assert_eq!(usage.input_tokens, 3);
+        assert_eq!(usage.output_tokens, 4);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_plain_json_reply_to_a_streaming_request_falls_back_without_deltas() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let text = String::from_utf8(request).unwrap();
+            let (_, body) = text.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["stream"], true, "{body}");
+            write_response(
+                &mut stream,
+                "200 OK",
+                r#"{"choices":[{"message":{"role":"assistant","content":"plain reply","tool_calls":[{"id":"call-9","function":{"name":"run","arguments":"{}"}}]}}],"usage":{"prompt_tokens":2,"completion_tokens":6}}"#,
+            )
+            .await;
+        });
+
+        let config = config(&format!("http://{address}"));
+        let mut deltas = Vec::new();
+        let (assistant, usage) =
+            complete_streaming_with_tool_calls(&config, &[user("hi")], |delta| {
+                deltas.push(delta.to_owned())
+            })
+            .await
+            .unwrap();
+        assert!(
+            deltas.is_empty(),
+            "a plain JSON reply invented deltas: {deltas:?}"
+        );
+        assert_eq!(assistant.content, "plain reply");
+        assert_eq!(assistant.tool_calls.len(), 1);
+        assert_eq!(assistant.tool_calls[0].name, "run");
+        assert_eq!(usage.input_tokens, 2);
+        assert_eq!(usage.output_tokens, 6);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_streaming_provider_error_is_redacted_and_keeps_the_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let text = String::from_utf8(request).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            assert!(head.contains("Accept: text/event-stream"), "{head}");
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["stream"], true, "{body}");
+            write_response(
+                &mut stream,
+                "401 Unauthorized",
+                r#"{"error":{"message":"bad key sk-test-secret"}}"#,
+            )
+            .await;
+        });
+
+        let config = config(&format!("http://{address}"));
+        let error = complete_streaming_with_tool_calls(&config, &[user("hi")], |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(http_status(&error), Some(401));
+        let text = error.to_string();
+        assert!(
+            !text.contains("sk-test-secret"),
+            "the error leaks the key: {text}"
+        );
+        assert!(text.contains("Secret(<redacted>)"), "{text}");
         server.await.unwrap();
     }
 }

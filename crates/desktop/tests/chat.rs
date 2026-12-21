@@ -143,6 +143,14 @@ async fn the_window_sends_a_prompt_with_no_key_and_gets_the_reply() {
         reply.calls.is_empty(),
         "a turn that ran no tools reported calls"
     );
+    // A provider that answers plain JSON to a streaming request produces no invented deltas.
+    let page = hub::trace(&running.address, 0)
+        .await
+        .expect("the live trace is readable");
+    assert!(
+        page.events.iter().all(|event| event.kind != "model.delta"),
+        "a plain JSON reply invented a model delta"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

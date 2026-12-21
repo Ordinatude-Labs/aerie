@@ -664,6 +664,7 @@ impl Hub {
         requests_per_minute: u32,
         data_dir: Option<PathBuf>,
     ) -> Self {
+        let trace = crate::trace::TraceLog::persistent(pool.clone());
         Self {
             pool,
             broker: crate::broker::Broker::new(),
@@ -671,7 +672,7 @@ impl Hub {
             data_dir,
             limiter: Limiter::new(requests_per_minute),
             sessions: None,
-            trace: crate::trace::TraceLog::new(),
+            trace,
             cancels: crate::cancel::Cancels::new(),
         }
     }
@@ -3382,7 +3383,7 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
         return error_response(ApiErrorCode::NotFound, "no such window surface");
     }
     if name == "trace" {
-        return window_trace(state, target);
+        return window_trace(state, target).await;
     }
     if name == "scene" {
         let Some(pool) = state.pool() else {
@@ -3729,12 +3730,57 @@ async fn window_scene(pool: &sqlx::AnyPool) -> Response {
     )
 }
 
-/// The live run-event feed, which is process state rather than a store read.
-fn window_trace<A: Api>(state: &A, target: &str) -> Response {
+/// The live run-event feed and the stored replay of one run.
+///
+/// `?since=<id>` is the live in-memory read. `?run=<run_id>` is a read-only replay of one run's
+/// stored events, oldest first; replay reads rows (or the in-memory copy when a fake has no store)
+/// and never runs a tool or asks an approval.
+async fn window_trace<A: Api>(state: &A, target: &str) -> Response {
+    let query = path_query(target);
+    let names_run = query
+        .split('&')
+        .any(|pair| pair == "run" || pair.starts_with("run="));
+    if names_run {
+        let run = query_value(query, "run").map_or("", str::trim);
+        if run.is_empty() {
+            return error_response(ApiErrorCode::InvalidRequest, "run names a run id");
+        }
+        if let Some(trace) = state.trace() {
+            trace.flush().await;
+        }
+        let mut events = Vec::new();
+        if let Some(pool) = state.pool() {
+            match aerie_store::run_events::for_run(pool, run).await {
+                Ok(rows) => {
+                    events = rows.into_iter().filter_map(replay_event).collect();
+                }
+                Err(error) => {
+                    tracing::error!(%error, "the run replay read failed");
+                    return error_response(ApiErrorCode::Internal, "the read failed");
+                }
+            }
+        }
+        if events.is_empty()
+            && let Some(trace) = state.trace()
+        {
+            events = trace.for_run(run);
+        }
+        if events.is_empty() {
+            return error_response(ApiErrorCode::NotFound, "no events for that run");
+        }
+        return json_response(
+            200,
+            &serde_json::json!({
+                "events": events,
+                "run_id": run,
+                "truncated": false,
+            }),
+        );
+    }
     let Some(trace) = state.trace() else {
         return error_response(ApiErrorCode::NotFound, "this hub keeps no live trace");
     };
-    let since = match query_value(path_query(target), "since") {
+    let since = match query_value(query, "since") {
         None => 0,
         Some(value) => match value.parse::<u64>() {
             Ok(id) => id,
@@ -3744,6 +3790,23 @@ fn window_trace<A: Api>(state: &A, target: &str) -> Response {
         },
     };
     json_response(200, &trace.since(since))
+}
+
+fn replay_event(record: aerie_store::run_events::Record) -> Option<crate::trace::Event> {
+    let kind = crate::trace::EventKind::parse(&record.kind)?;
+    Some(crate::trace::Event {
+        id: u64::try_from(record.event_id).unwrap_or(0),
+        run_id: record.run_id,
+        kind,
+        ts: record.ts,
+        actor: record.actor,
+        tool: record.tool,
+        action: record.action,
+        decision: record.decision,
+        risk: record.risk,
+        state: record.state,
+        text: record.text,
+    })
 }
 
 /// The manager's usage surfaces, which are absent while the dashboard is off.
@@ -11044,6 +11107,86 @@ mod tests {
             b"",
         )
         .await;
+        assert_eq!(status, 400, "{body}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_window_replays_one_persisted_run_oldest_first_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let old_run;
+        {
+            let store = aerie_store::Store::open(&path).await.unwrap();
+            let trace = crate::trace::TraceLog::persistent(store.pool().clone());
+            let run = trace.start_run("bot-1");
+            old_run = run.clone();
+            trace.model_asked(&run, "bot-1");
+            trace.model_delta(&run, "bot-1", "Hel");
+            trace.model_delta(&run, "bot-1", "lo");
+            trace.tool_started(&run, "bot-1", "read_file", "notes.txt");
+            trace.tool_finished(&run, "bot-1", "read_file", "notes.txt", "allowed", "R0");
+            trace.finish_run(&run, "bot-1");
+            trace.flush().await;
+            drop(trace);
+            store.close().await;
+        }
+
+        // A new process opens the same store. Its live ring knows nothing of the old run, so the
+        // replay route has to read the stored rows.
+        let store = aerie_store::Store::open(&path).await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let trace = crate::trace::TraceLog::persistent(store.pool().clone());
+        let new_run = trace.start_run("bot-1");
+        assert_ne!(new_run, old_run, "a restart reused a persisted run id");
+        trace.finish_run(&new_run, "bot-1");
+        trace.flush().await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = Fake::with_reply("unused");
+        state.pool = Some(store.pool().clone());
+        state.trace = Some(trace);
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
+
+        let path = format!("/window/trace?run={old_run}");
+        let (status, body) = send(address, &head("GET", &path, None, 0), b"").await;
+        assert_eq!(status, 200, "{body}");
+        let events = body["events"].as_array().unwrap();
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "run.started",
+                "model.asked",
+                "model.delta",
+                "model.delta",
+                "tool.started",
+                "tool.finished",
+                "run.finished"
+            ]
+        );
+        assert!(events.iter().all(|event| event["run_id"] == old_run));
+        assert_eq!(events[2]["text"], "Hel");
+        assert_eq!(events[3]["text"], "lo");
+        assert_eq!(events[5]["action"], "notes.txt");
+        assert_eq!(events[5]["decision"], "allowed");
+        assert!(events.iter().all(|event| event.get("result").is_none()));
+
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/trace?run=missing", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 404, "{body}");
+        let (status, body) = send(address, &head("GET", "/window/trace?run=", None, 0), b"").await;
         assert_eq!(status, 400, "{body}");
         store.close().await;
     }
