@@ -9,6 +9,7 @@
 //   * every node is a focusable, labelled element, and its state is a word as well as a colour.
 
 import { Button } from "std-widgets.slint";
+import { AerieTheme } from "theme.slint";
 
 /// One node in the map. The position is already projected and normalised: `nx` and `ny` are in
 /// scene units, and the view multiplies them by its shorter half-size.
@@ -87,15 +88,15 @@ component HubToggle inherits FocusScope {
         width: 100%;
         height: 100%;
         border-radius: 8px;
-        background: root.on ? #22344e : #121a26;
+        background: root.on ? AerieTheme.selected-fill : AerieTheme.surface-1;
         border-width: root.has-focus ? 2px : 1px;
-        border-color: root.has-focus ? #8fb7e8 : (root.on ? #5b9dff : #26303d);
+        border-color: root.has-focus ? #8fb7e8 : (root.on ? AerieTheme.selected-border : AerieTheme.border);
 
         Text {
             text: root.label;
             width: parent.width;
             height: parent.height;
-            color: root.on ? #eef3fb : #a3adbb;
+            color: root.on ? AerieTheme.text-primary : AerieTheme.text-secondary;
             font-size: 12px;
             font-weight: 600;
             horizontal-alignment: center;
@@ -104,6 +105,7 @@ component HubToggle inherits FocusScope {
 
         TouchArea {
             clicked => { root.toggled(); }
+            accessible-role: none;
         }
     }
 }
@@ -162,7 +164,7 @@ export component HubView inherits Rectangle {
     callback orbit(dx: length, dy: length);
     callback zoom(delta: length);
 
-    background: #070a0f;
+    background: AerieTheme.ink-background;
 
     // One scene unit is the shorter half of the view, less a margin for labels and the inspector.
     // Everything projected through that unit keeps its aspect on a wide window.
@@ -216,7 +218,7 @@ export component HubView inherits Rectangle {
         // The hub's own bar: the way back is named, then the mode, the motion switch, and the facts.
         Rectangle {
             height: root.compact ? 52px : 56px;
-            background: #0d131c;
+            background: AerieTheme.surface-0;
             HorizontalLayout {
                 padding-left: 12px;
                 padding-right: 16px;
@@ -241,7 +243,7 @@ export component HubView inherits Rectangle {
                         border-radius: 8px;
                         background: back-area.has-hover ? #1b2532 : transparent;
                         border-width: back-focus.has-focus ? 2px : 1px;
-                        border-color: back-focus.has-focus ? #8fb7e8 : #26303d;
+                        border-color: back-focus.has-focus ? #8fb7e8 : AerieTheme.border;
                         Text {
                             text: "‹  Back to chat";
                             width: parent.width;
@@ -254,20 +256,21 @@ export component HubView inherits Rectangle {
                         }
                         back-area := TouchArea {
                             clicked => { root.close(); }
+                            accessible-role: none;
                         }
                     }
                 }
 
                 Text {
                     text: "Hub";
-                    color: #eef3fb;
-                    font-size: 17px;
+                    color: AerieTheme.text-primary;
+                    font-size: 18px;
                     font-weight: 700;
                     vertical-alignment: center;
                 }
                 Text {
                     text: root.mode == "3d" ? "3D orbit" : "2D map";
-                    color: #7d8a9c;
+                    color: AerieTheme.text-muted;
                     font-size: 12px;
                     vertical-alignment: center;
                 }
@@ -276,7 +279,7 @@ export component HubView inherits Rectangle {
 
                 if !root.compact : Text {
                     text: "live · " + root.bot-count + " bots · " + root.client-count + " clients";
-                    color: root.live ? #a7f3d0 : #a3adbb;
+                    color: root.live ? #a7f3d0 : AerieTheme.text-secondary;
                     font-size: 12px;
                     vertical-alignment: center;
                 }
@@ -310,7 +313,7 @@ export component HubView inherits Rectangle {
         Rectangle {
             vertical-stretch: 1;
             clip: true;
-            background: #070a0f;
+            background: AerieTheme.ink-background;
 
             // A cool pool of light behind the hub, drawn as two translucent circles rather than a
             // gradient so the software renderer has nothing new to do.
@@ -348,6 +351,7 @@ export component HubView inherits Rectangle {
             drag-area := TouchArea {
                 width: parent.width;
                 height: parent.height;
+                accessible-role: none;
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
                         root.dragging = true;
@@ -429,7 +433,7 @@ export component HubView inherits Rectangle {
                     height: 88px;
                     border-radius: 44px;
                     border-width: 2px;
-                    border-color: #5b9dff;
+                    border-color: AerieTheme.selected-border;
                 }
 
                 if node.kind == "hub" : Rectangle {
@@ -500,7 +504,7 @@ export component HubView inherits Rectangle {
                         y: 88px;
                         width: parent.width;
                         color: #8fb7e8;
-                        font-size: 11px;
+                        font-size: 12px;
                         horizontal-alignment: center;
                         overflow: elide;
                     }
@@ -548,7 +552,7 @@ export component HubView inherits Rectangle {
                         x: 0px;
                         y: 42px + node.radius * root.unit * 1.35;
                         width: parent.width;
-                        color: node.selected ? #ffffff : #e7f0fc;
+                        color: node.selected ? #ffffff : AerieTheme.text-primary;
                         font-size: 12px;
                         font-weight: 700;
                         horizontal-alignment: center;
@@ -560,7 +564,7 @@ export component HubView inherits Rectangle {
                         y: 42px + node.radius * root.unit * 1.35 + 14px;
                         width: parent.width;
                         color: node.selected ? #cfd9e6 : #8c9eb4;
-                        font-size: 11px;
+                        font-size: 12px;
                         horizontal-alignment: center;
                         overflow: elide;
                     }
@@ -570,7 +574,7 @@ export component HubView inherits Rectangle {
                         y: 42px + node.radius * root.unit * 1.35 + 28px;
                         width: parent.width;
                         color: node.selected ? #a9d1ff : #7fa8d7;
-                        font-size: 9px;
+                        font-size: 12px;
                         horizontal-alignment: center;
                         overflow: elide;
                     }
@@ -602,7 +606,7 @@ export component HubView inherits Rectangle {
                         y: 42px + node.radius * root.unit * 1.5;
                         width: parent.width;
                         color: #bed3e8;
-                        font-size: 11px;
+                        font-size: 12px;
                         font-weight: 600;
                         horizontal-alignment: center;
                         overflow: elide;
@@ -612,8 +616,8 @@ export component HubView inherits Rectangle {
                         x: 0px;
                         y: 42px + node.radius * root.unit * 1.5 + 13px;
                         width: parent.width;
-                        color: #7d8a9c;
-                        font-size: 10px;
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
                         horizontal-alignment: center;
                         overflow: elide;
                     }
@@ -623,6 +627,7 @@ export component HubView inherits Rectangle {
                     width: parent.width;
                     height: 104px;
                     clicked => { root.pick(index); }
+                    accessible-role: none;
                 }
             }
 
@@ -637,7 +642,7 @@ export component HubView inherits Rectangle {
                 border-radius: 6px;
                 background: #080d14;
                 border-width: 1px;
-                border-color: node.selected ? node.accent : #1f2936;
+                border-color: node.selected ? node.accent : AerieTheme.border;
                 opacity: node.opacity;
                 clip: true;
 
@@ -647,28 +652,28 @@ export component HubView inherits Rectangle {
                     Text {
                         text: "bash · " + node.name;
                         color: #96a9be;
-                        font-size: 10px;
+                        font-size: 12px;
                         font-family: "monospace";
                     }
                     Text {
                         text: node.command;
                         color: node.accent;
-                        font-size: 10px;
+                        font-size: 12px;
                         font-family: "monospace";
                         overflow: elide;
                     }
                     Text {
                         text: node.command-detail;
                         color: #b4c8dc;
-                        font-size: 10px;
+                        font-size: 12px;
                         font-family: "monospace";
                         overflow: elide;
                     }
                     Rectangle { height: 1px; background: #1b2532; }
                     Text {
                         text: node.previous != "" ? node.previous : "no earlier command recorded";
-                        color: #7d8a9c;
-                        font-size: 10px;
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
                         font-family: "monospace";
                         overflow: elide;
                     }
@@ -681,13 +686,13 @@ export component HubView inherits Rectangle {
                     Text {
                         text: "›";
                         color: node.accent;
-                        font-size: 10px;
+                        font-size: 12px;
                         vertical-alignment: center;
                     }
                     Text {
                         text: node.command;
                         color: #a9bbcf;
-                        font-size: 10px;
+                        font-size: 12px;
                         font-family: "monospace";
                         vertical-alignment: center;
                         overflow: elide;
@@ -703,9 +708,9 @@ export component HubView inherits Rectangle {
                 width: 248px;
                 height: 330px;
                 border-radius: 10px;
-                background: #0d131c;
+                background: AerieTheme.surface-0;
                 border-width: 1px;
-                border-color: #26303d;
+                border-color: AerieTheme.border;
                 opacity: 0.98;
 
                 VerticalLayout {
@@ -714,62 +719,62 @@ export component HubView inherits Rectangle {
 
                     Text {
                         text: "SELECTED NODE";
-                        color: #7d8a9c;
-                        font-size: 10px;
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
                         font-weight: 700;
                         letter-spacing: 1.5px;
                     }
                     Text {
                         text: root.selected-name;
-                        color: #eef3fb;
-                        font-size: 16px;
+                        color: AerieTheme.text-primary;
+                        font-size: 18px;
                         font-weight: 700;
                         overflow: elide;
                     }
                     Text {
                         text: root.selected-role + " · " + root.selected-state;
-                        color: #a3adbb;
-                        font-size: 11px;
+                        color: AerieTheme.text-secondary;
+                        font-size: 12px;
                         overflow: elide;
                     }
                     Text {
                         text: root.selected-kind == "bot" ? "model · " + root.selected-model : root.selected-model;
-                        color: #7d8a9c;
-                        font-size: 10px;
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
                         overflow: elide;
                     }
                     Text {
                         text: root.selected-kind == "bot" ? root.selected-calls + " recorded calls" : root.selected-detail;
-                        color: #7d8a9c;
-                        font-size: 10px;
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
                         overflow: elide;
                     }
                     if root.selected-metric != "" : Text {
                         text: root.selected-metric + (root.selected-metric-note != "" ? " · " + root.selected-metric-note : "");
                         color: #8fb7e8;
-                        font-size: 10px;
+                        font-size: 12px;
                         overflow: elide;
                     }
-                    Rectangle { height: 1px; background: #1f2936; }
+                    Rectangle { height: 1px; background: AerieTheme.border; }
 
                     Text {
                         text: "CURRENT TASK";
-                        color: #7d8a9c;
-                        font-size: 9px;
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
                         font-weight: 700;
                         letter-spacing: 1px;
                     }
                     Text {
                         text: root.selected-kind == "bot" ? (root.selected-detail != "" ? root.selected-detail : "no prompt recorded") : root.selected-detail;
                         color: #d5e1ef;
-                        font-size: 11px;
+                        font-size: 12px;
                         wrap: word-wrap;
                     }
 
                     Text {
                         text: "LAST COMMAND";
-                        color: #7d8a9c;
-                        font-size: 9px;
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
                         font-weight: 700;
                         letter-spacing: 1px;
                     }
@@ -778,21 +783,21 @@ export component HubView inherits Rectangle {
                         border-radius: 6px;
                         background: #080d14;
                         border-width: 1px;
-                        border-color: #1f2936;
+                        border-color: AerieTheme.border;
                         VerticalLayout {
                             padding: 5px;
                             spacing: 1px;
                             Text {
                                 text: root.selected-has-command ? root.selected-command : "nothing recorded yet";
-                                color: root.selected-has-command ? #cfe2ff : #7d8a9c;
-                                font-size: 10px;
+                                color: root.selected-has-command ? #cfe2ff : AerieTheme.text-muted;
+                                font-size: 12px;
                                 font-family: "monospace";
                                 overflow: elide;
                             }
                             Text {
                                 text: root.selected-has-command ? root.selected-command-detail : "the transcript has no tool call for this bot";
-                                color: #7d8a9c;
-                                font-size: 9px;
+                                color: AerieTheme.text-muted;
+                                font-size: 12px;
                                 font-family: "monospace";
                                 overflow: elide;
                             }
@@ -804,7 +809,7 @@ export component HubView inherits Rectangle {
                     Rectangle {
                         height: 34px;
                         border-radius: 7px;
-                        background: root.selected-bot >= 0 && open-area.has-hover ? #1d3a63 : #14243b;
+                        background: root.selected-bot >= 0 && open-area.has-hover ? AerieTheme.selected-fill : AerieTheme.selected-fill;
                         border-width: 1px;
                         border-color: #2f5d99;
                         accessible-role: button;
@@ -813,8 +818,8 @@ export component HubView inherits Rectangle {
                             text: root.selected-bot >= 0 ? "Open conversation  →" : "Select a bot to open its conversation";
                             width: parent.width;
                             height: parent.height;
-                            color: root.selected-bot >= 0 ? #d6e6ff : #7d8a9c;
-                            font-size: 11px;
+                            color: root.selected-bot >= 0 ? #d6e6ff : AerieTheme.text-muted;
+                            font-size: 12px;
                             font-weight: 600;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -822,6 +827,7 @@ export component HubView inherits Rectangle {
                         open-area := TouchArea {
                             enabled: root.selected-bot >= 0;
                             clicked => { root.open-conversation(); }
+                            accessible-role: none;
                         }
                     }
                 }
@@ -835,16 +841,16 @@ export component HubView inherits Rectangle {
                 width: parent.width - 16px;
                 height: 64px;
                 border-radius: 8px;
-                background: #0d131c;
+                background: AerieTheme.surface-0;
                 border-width: 1px;
-                border-color: #26303d;
+                border-color: AerieTheme.border;
                 HorizontalLayout {
                     padding-left: 10px;
                     padding-right: 10px;
                     spacing: 8px;
                     Text {
                         text: root.selected-name + " · " + root.selected-role;
-                        color: #eef3fb;
+                        color: AerieTheme.text-primary;
                         font-size: 12px;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
@@ -854,7 +860,7 @@ export component HubView inherits Rectangle {
                         width: 132px;
                         height: 40px;
                         border-radius: 7px;
-                        background: root.selected-bot >= 0 ? #14243b : #121a26;
+                        background: root.selected-bot >= 0 ? AerieTheme.selected-fill : AerieTheme.surface-1;
                         border-width: 1px;
                         border-color: #2f5d99;
                         accessible-role: button;
@@ -863,14 +869,15 @@ export component HubView inherits Rectangle {
                             text: root.selected-bot >= 0 ? "Open conversation" : "Select a bot";
                             width: parent.width;
                             height: parent.height;
-                            color: root.selected-bot >= 0 ? #d6e6ff : #7d8a9c;
-                            font-size: 11px;
+                            color: root.selected-bot >= 0 ? #d6e6ff : AerieTheme.text-muted;
+                            font-size: 12px;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
                         TouchArea {
                             enabled: root.selected-bot >= 0;
                             clicked => { root.open-conversation(); }
+                            accessible-role: none;
                         }
                     }
                 }
@@ -881,15 +888,15 @@ export component HubView inherits Rectangle {
         // leaving a person to discover it.
         Rectangle {
             height: 30px;
-            background: #0d131c;
+            background: AerieTheme.surface-0;
             HorizontalLayout {
                 padding-left: 12px;
                 padding-right: 12px;
                 spacing: 10px;
                 Text {
                     text: root.mode == "3d" ? "drag to orbit · wheel to zoom · click a bot to select" : "click a bot to select · edges are hub connections";
-                    color: #7d8a9c;
-                    font-size: 11px;
+                    color: AerieTheme.text-muted;
+                    font-size: 12px;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                     overflow: elide;
@@ -897,28 +904,28 @@ export component HubView inherits Rectangle {
                 if root.dots-summary != "" : Text {
                     text: root.dots-summary;
                     color: #8fb7e8;
-                    font-size: 11px;
+                    font-size: 12px;
                     vertical-alignment: center;
                     overflow: elide;
                 }
                 if root.gl-message != "" : Text {
                     text: root.gl-message;
-                    color: #a3adbb;
-                    font-size: 11px;
+                    color: AerieTheme.text-secondary;
+                    font-size: 12px;
                     vertical-alignment: center;
                     overflow: elide;
                 }
                 if root.hour-summary != "" : Text {
                     text: root.hour-summary;
                     color: #8fb7e8;
-                    font-size: 11px;
+                    font-size: 12px;
                     vertical-alignment: center;
                     overflow: elide;
                 }
                 Text {
                     text: root.live ? "turn in flight · 30 fps while live" : "static when idle · no GL context";
-                    color: #7d8a9c;
-                    font-size: 11px;
+                    color: AerieTheme.text-muted;
+                    font-size: 12px;
                     vertical-alignment: center;
                     overflow: elide;
                 }

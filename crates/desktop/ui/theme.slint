@@ -1,4 +1,4 @@
-// The window's action colour, in one place.
+// The window's visual system, in one place.
 //
 // Slint's ready-made `Button` with `primary: true` takes its fill from the platform's accent
 // (`FluentPalette.accent-background`, built from the desktop's highlight colour). A primary action
@@ -11,6 +11,8 @@
 export global AerieTheme {
     // The installation's own colour: the mark's body and the fill of a primary action.
     out property <color> aerie-blue: #3b6ea5;
+    // Action blue is the same product colour, named for the control that uses it.
+    out property <color> action-blue: #3b6ea5;
     // White on Aerie blue is 5.3:1 — WCAG AA for the button's label.
     out property <color> on-aerie-blue: #ffffff;
     // One step darker while a pointer rests on the action, darker again while it is held. Both keep
@@ -20,6 +22,40 @@ export global AerieTheme {
     // An unavailable action is quiet, not a second colour.
     out property <color> aerie-blue-disabled: #2a3441;
     out property <color> on-aerie-blue-disabled: #7d8a9c;
+
+    // The ink background and the three raised surface levels. Deeper is quieter; raised is nearer.
+    out property <color> ink-background: #0f1217;
+    out property <color> surface-0: #15181d;
+    out property <color> surface-1: #1b1f26;
+    out property <color> surface-2: #232830;
+    out property <color> surface-3: #2b313b;
+    // A recessed surface for fields, tables, and inset lists.
+    out property <color> surface-inset: #111722;
+
+    // Rules and card edges.
+    out property <color> border: #2a3441;
+    out property <color> border-strong: #3b4553;
+
+    // Primary, secondary, and muted text. Secondary is 6.5:1 on the ink surface.
+    out property <color> text-primary: #eef3fb;
+    out property <color> text-secondary: #a3adbb;
+    out property <color> text-muted: #7d8a9c;
+
+    // The one selected pattern: fill, ring, and a check mark where there is room.
+    out property <color> selected-fill: #1d2a3c;
+    out property <color> selected-border: #5b9dff;
+    out property <color> selected-text: #eef3fb;
+
+    // Destructive controls: stop, remove, revoke, deny.
+    out property <color> destructive: #a33f3f;
+    out property <color> destructive-hover: #b64c4c;
+    out property <color> destructive-pressed: #7e2f2f;
+    out property <color> on-destructive: #ffffff;
+    out property <color> destructive-surface: #33201f;
+    out property <color> destructive-surface-hover: #472a29;
+    out property <color> destructive-border: #6b3a3a;
+    out property <color> destructive-text: #e8b4b4;
+
     // The focus ring, shared with the rest of the window's selection.
     out property <color> focus-ring: #5b9dff;
 }
@@ -40,14 +76,14 @@ export component PrimaryButton inherits Rectangle {
     min-height: max(32px, action-layout.min-height);
     horizontal-stretch: 0;
     vertical-stretch: 0;
-    border-radius: 4px;
+    border-radius: 6px;
     forward-focus: action-focus;
 
     background: !root.enabled
         ? AerieTheme.aerie-blue-disabled
         : (root.holding
             ? AerieTheme.aerie-blue-pressed
-            : (root.hovering ? AerieTheme.aerie-blue-hover : AerieTheme.aerie-blue));
+            : (root.hovering ? AerieTheme.aerie-blue-hover : AerieTheme.action-blue));
 
     action-layout := HorizontalLayout {
         padding-left: 12px;
@@ -58,6 +94,7 @@ export component PrimaryButton inherits Rectangle {
         Text {
             text: root.text;
             color: root.enabled ? AerieTheme.on-aerie-blue : AerieTheme.on-aerie-blue-disabled;
+            font-size: 13px;
             horizontal-alignment: center;
             vertical-alignment: center;
             accessible-role: none;
@@ -92,7 +129,80 @@ export component PrimaryButton inherits Rectangle {
         y: -2px;
         width: root.width + 4px;
         height: root.height + 4px;
-        border-radius: 6px;
+        border-radius: 8px;
+        border-width: 2px;
+        border-color: AerieTheme.focus-ring;
+    }
+}
+
+// A destructive action uses the same shape as a primary action and the one destructive colour, so
+// stop, remove, and revoke read the same everywhere.
+export component DestructiveButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    private property <bool> hovering: action.has-hover && root.enabled;
+    private property <bool> holding: action.pressed && root.enabled;
+
+    min-width: max(64px, action-layout.min-width);
+    min-height: max(32px, action-layout.min-height);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 6px;
+    forward-focus: action-focus;
+
+    background: !root.enabled
+        ? AerieTheme.surface-3
+        : (root.holding
+            ? AerieTheme.destructive-pressed
+            : (root.hovering ? AerieTheme.destructive-hover : AerieTheme.destructive));
+
+    action-layout := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.enabled ? AerieTheme.on-destructive : AerieTheme.text-muted;
+            font-size: 13px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    action := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        accessible-role: button;
+        accessible-enabled: root.enabled;
+        accessible-label: root.text;
+        accessible-action-default => { root.clicked(); }
+    }
+
+    action-focus := FocusScope {
+        x: 0;
+        width: 0; // Do not react on clicks
+        enabled <=> root.enabled;
+
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if action-focus.has-focus && root.enabled : Rectangle {
+        x: -2px;
+        y: -2px;
+        width: root.width + 4px;
+        height: root.height + 4px;
+        border-radius: 8px;
         border-width: 2px;
         border-color: AerieTheme.focus-ring;
     }
