@@ -119,6 +119,7 @@ dependencies = [
  "aerie-llm",
  "aerie-orbit",
  "aerie-store",
+ "arboard",
  "i-slint-backend-testing",
  "ksni",
  "notify-rust",
