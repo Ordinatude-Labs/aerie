@@ -91,6 +91,21 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
             })
         })
         .collect();
+        // The stored prices travel with the provider so opening Settings can show what each model
+        // costs without asking the endpoint again. An unpriced model simply has no row here.
+        let mut prices = Vec::new();
+        for model in &provider.models {
+            if let Ok(Some(price)) = aerie_store::prices::price_of(pool, &provider.id, model).await
+            {
+                prices.push(serde_json::json!({
+                    "model": model,
+                    "input_micros_per_million": price.input_micros_per_million,
+                    "output_micros_per_million": price.output_micros_per_million,
+                    "discount_percent": price.discount_percent,
+                    "free": price.free,
+                }));
+            }
+        }
         rows.push(serde_json::json!({
             "name": provider.name,
             "kind": provider.kind.as_str(),
@@ -101,6 +116,7 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
             "has_key": !sealed.is_empty(),
             "headers": headers,
             "model_reasoning": model_reasoning,
+            "prices": prices,
             // The one this installation answers with, so a window opening afresh can show what is
             // configured rather than an empty form that looks like nothing was saved.
             "active": active.as_deref() == Some(provider.name.as_str()),
@@ -1346,9 +1362,35 @@ mod tests {
             answer.body["models"],
             serde_json::json!(["qwen4-35b", "plain-model"])
         );
+        assert_eq!(
+            answer.body["details"][0]["id"],
+            serde_json::json!("qwen4-35b")
+        );
+        assert_eq!(
+            answer.body["details"][0]["input_micros_per_million"],
+            serde_json::json!(60_000)
+        );
+        assert_eq!(
+            answer.body["details"][0]["output_micros_per_million"],
+            serde_json::json!(360_000)
+        );
         let provider = aerie_store::providers::resolve(store.pool(), None, "local")
             .await
             .unwrap();
+        assert_eq!(
+            provider.models,
+            vec!["qwen4-35b".to_owned(), "plain-model".to_owned()],
+            "fetching models persisted the chat-capable list"
+        );
+        let listed = snapshot(store.pool()).await.unwrap();
+        assert_eq!(
+            listed["providers"][0]["prices"][0]["model"],
+            serde_json::json!("qwen4-35b")
+        );
+        assert_eq!(
+            listed["providers"][0]["prices"][0]["input_micros_per_million"],
+            serde_json::json!(60_000)
+        );
         let price = aerie_store::prices::price_of(store.pool(), &provider.id, "qwen4-35b")
             .await
             .unwrap()
@@ -1698,13 +1740,40 @@ pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             .ok()
             .flatten()
     };
+    let models: Vec<String> = discovery
+        .models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect();
+    let details: Vec<serde_json::Value> = discovery
+        .models
+        .iter()
+        .map(|model| {
+            serde_json::json!({
+                "id": model.id,
+                "input_micros_per_million": model.price.as_ref().map(|price| price.input_micros_per_million),
+                "output_micros_per_million": model.price.as_ref().map(|price| price.output_micros_per_million),
+                "discount_percent": model.price.as_ref().map_or(0, |price| price.discount_percent),
+                "free": model.price.as_ref().is_some_and(|price| price.free),
+                "capabilities": model.capabilities.clone(),
+            })
+        })
+        .collect();
     if let Some(provider) = provider {
         store_discovery(pool, &provider, &discovery).await;
+        // Fetch models is the explicit refresh of the provider's chat list: persist the chat-capable
+        // ids beside the prices and capabilities so the next message and the next Settings open see
+        // the same list this answer showed.
+        if !models.is_empty()
+            && let Err(error) =
+                aerie_store::providers::set_models(pool, &provider.id, &models).await
+        {
+            tracing::warn!(%error, provider = %provider.name, "cannot store discovered models");
+        }
     }
-    let models: Vec<String> = discovery.models.into_iter().map(|model| model.id).collect();
     Ok(Answer {
         status: 200,
-        body: serde_json::json!({ "models": models }),
+        body: serde_json::json!({ "models": models, "details": details }),
     })
 }
 

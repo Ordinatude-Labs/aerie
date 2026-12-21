@@ -243,6 +243,29 @@ export struct ProviderGrantRow {
     active: bool,
 }
 
+// One provider preset a person can start from: its name, where it points, and whether it needs an
+// internet key. The detail is a sentence so a local choice reads as local, not as a bare URL.
+export struct ProviderPresetRow {
+    name: string,
+    detail: string,
+    base_url: string,
+    needs_key: bool,
+}
+
+// One chat model a discovery or a saved provider listed, with its price in words.
+export struct ProviderModelRow {
+    name: string,
+    detail: string,
+    selected: bool,
+}
+
+// One real Settings search match: the goal group it jumps to and the field that matched.
+export struct SettingsSearchResult {
+    section: int,
+    title: string,
+    detail: string,
+}
+
 // One domain pack: what it is, and the one action its state offers. `primary` is the action word
 // (`install`, `approve`, `enable`, `disable`) and `primary-label` is what the button says.
 // One model's usage on one key today, for the expanded row.
@@ -1232,9 +1255,10 @@ component Wizard inherits Rectangle {
     // The shape this endpoint reads the reasoning effort in. A preset fills it; every value stays
     // editable, and `omitted` sends no key for a strict OpenAI-compatible endpoint.
     in-out property <string> reasoning: "openai";
-    // The provider presets, as names. A preset fills the form and writes nothing: the address is
-    // applied by the window, and every field stays editable.
+    // The provider presets, as names and as readable cards. A preset fills the form and writes
+    // nothing: the address is applied by the window, and every field stays editable.
     in-out property <[string]> presets: [];
+    in-out property <[ProviderPresetRow]> preset-rows: [];
     in-out property <string> network-mode;
     in-out property <string> tailnet-dns;
     in-out property <string> tailscale-credential;
@@ -1272,12 +1296,14 @@ component Wizard inherits Rectangle {
     // helper of its own and a field of spaces is not an answer.
     property <bool> name-valid: !name.is-empty && name.character-count <= 64;
     property <bool> owner-valid: !owner.is-empty;
+    // A loopback endpoint runs on this machine: it needs no internet and may have no key.
+    property <bool> local-provider: base-url.starts-with("http://127.0.0.1")
+        || base-url.starts-with("http://localhost") || base-url.starts-with("http://[::1]");
     property <bool> models-valid: provider-mode == "none"
         || (!base-url.is-empty
-            && (base-url.starts-with("https://") || base-url.starts-with("http://127.0.0.1")
-                || base-url.starts-with("http://localhost") || base-url.starts-with("http://[::1]"))
+            && (base-url.starts-with("https://") || local-provider)
             && !models.is-empty
-            && (!api-key.is-empty || base-url.starts-with("http://")));
+            && (!api-key.is-empty || local-provider));
     property <bool> network-valid: network-mode == "skip"
         || (network-mode == "credential" && !tailnet-dns.is-empty && !tailscale-credential.is-empty)
         || (network-mode == "join" && !join-code.is-empty);
@@ -1486,36 +1512,41 @@ component Wizard inherits Rectangle {
                             spacing: 8px;
                             SetupOption {
                                 title: "Use a model provider";
-                                detail: "An HTTPS endpoint and its key. Aerie asks it for the model list.";
+                                detail: "Pick a hosted endpoint for an API key, or a local loopback provider that needs no internet and may have no key.";
                                 selected: root.provider-mode != "none";
                                 chosen => { root.provider-mode = "provider"; }
                             }
+                            // A provider with no key is a valid choice to make later, not a wall:
+                            // the explicit branch stays visible before Next is tried.
+                            if root.provider-mode != "none" : HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Button {
+                                    text: "Continue without a model";
+                                    clicked => {
+                                        root.provider-mode = "none";
+                                        root.next();
+                                    }
+                                }
+                                Text {
+                                    text: "Chat, files, secrets, and teams still work; nothing answers until a model is connected.";
+                                    color: AerieTheme.text-secondary;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
                             if root.provider-mode != "none" : VerticalLayout {
                                 spacing: 6px;
-                                Text { text: "Start from"; color: AerieTheme.text-secondary; font-size: 13px; }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    alignment: start;
-                                    for name[idx] in root.presets : Rectangle {
-                                        height: 28px;
-                                        border-radius: 6px;
-                                        background: preset-area.has-hover ? AerieTheme.surface-3 : AerieTheme.surface-1;
-                                        HorizontalLayout {
-                                            padding-left: 10px;
-                                            padding-right: 10px;
-                                            Text {
-                                                text: name;
-                                                color: AerieTheme.text-secondary;
-                                                font-size: 12px;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        preset-area := TouchArea {
-                                            clicked => { root.preset(name); }
-                                            accessible-role: button;
-                                            accessible-label: "Use preset " + name;
-                                        }
-                                    }
+                                Text { text: "Start from a preset"; color: AerieTheme.text-secondary; font-size: 13px; }
+                                for preset[idx] in root.preset-rows : SetupOption {
+                                    title: preset.name;
+                                    detail: preset.detail;
+                                    selected: preset.base-url == ""
+                                        ? root.base-url == ""
+                                        : root.base-url == preset.base_url;
+                                    chosen => { root.preset(preset.name); }
                                 }
                                 Text { text: "Base URL"; color: AerieTheme.text-secondary; font-size: 13px; }
                                 LineEdit {
@@ -1523,57 +1554,54 @@ component Wizard inherits Rectangle {
                                     min-height: field-height;
                                     placeholder-text: "https://api.openai.com/v1";
                                 }
-                                Text { text: "API key"; color: AerieTheme.text-secondary; font-size: 13px; }
+                                if root.local-provider : Text {
+                                    text: "Local loopback provider: it runs on this machine, needs no internet, and may have no API key.";
+                                    color: #8fb7e8;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                Text { text: "API key (optional for a local provider)"; color: AerieTheme.text-secondary; font-size: 13px; }
                                 LineEdit {
                                     text <=> root.api-key;
                                     min-height: field-height;
                                     input-type: password;
-                                    placeholder-text: "sk-…";
+                                    placeholder-text: "sk-… (leave empty for local)";
                                 }
-                                Text { text: "Models (comma separated)"; color: AerieTheme.text-secondary; font-size: 13px; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Button {
+                                        text: root.busy ? "Fetching…" : "Fetch models";
+                                        enabled: !root.busy;
+                                        clicked => { root.wants-models(root.base-url, root.api-key); }
+                                    }
+                                    Text {
+                                        text: "Fetches the chat models and their prices.";
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                Text { text: "Default model (filled by Fetch models)"; color: AerieTheme.text-secondary; font-size: 13px; }
                                 LineEdit {
                                     text <=> root.models;
                                     min-height: field-height;
-                                    placeholder-text: "gpt-4o-mini, gpt-4o";
-                                }
-                                Text { text: "Reasoning dialect (openai, openrouter, omitted)"; color: AerieTheme.text-secondary; font-size: 13px; }
-                                LineEdit {
-                                    text <=> root.reasoning;
-                                    min-height: field-height;
-                                    placeholder-text: "openai";
-                                }
-                                Button {
-                                    text: root.busy ? "Fetching…" : "Fetch models";
-                                    enabled: !root.busy;
-                                    clicked => { root.wants-models(root.base-url, root.api-key); }
+                                    placeholder-text: "gpt-4o-mini";
                                 }
                             }
-                            // A provider with no key is a valid choice to make later, not a wall.
-                            // Say what is missing and offer the other branch where the fields are,
-                            // instead of leaving the only way forward as a Skip that looks like it
-                            // abandons the step.
-                            if root.provider-mode != "none" && !root.models-valid : VerticalLayout {
-                                spacing: 6px;
-                                Text {
-                                    text: "Next needs a base URL, at least one model, and an API key — or continue without a model.";
-                                    color: #f5b74e;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    alignment: start;
-                                    PrimaryButton {
-                                        text: "Continue without a model";
-                                        clicked => {
-                                            root.provider-mode = "none";
-                                            root.next();
-                                        }
-                                    }
-                                }
+                            if root.provider-mode != "none" && !root.models-valid : Text {
+                                text: root.local-provider
+                                    ? "Next needs a base URL and at least one model — or continue without a model."
+                                    : "Next needs a base URL, at least one model, and an API key — or continue without a model.";
+                                color: #f5b74e;
+                                font-size: 12px;
+                                wrap: word-wrap;
                             }
                             SetupOption {
                                 title: "No model provider";
-                                detail: "Chat, files, secrets and teams still work; nothing answers.";
+                                detail: "Chat, files, secrets and teams still work; nothing answers. Connect a model later in Settings → Models.";
                                 selected: root.provider-mode == "none";
                                 chosen => { root.provider-mode = "none"; }
                             }
@@ -1961,31 +1989,30 @@ export component AppWindow inherits Window {
     // Settings is opened from the menu, and it is the whole body while it is open.
     in-out property <bool> settings-open: false;
     callback settings-toggle();
-    // The settings sections, in the order the left navigation draws them. The chosen one is view
-    // state: it decides which section of the same page is shown, and never what is written.
+    // The settings sections, in the goal-based order the left navigation draws them. The chosen one
+    // is view state: it decides which group of the same page is shown, and never what is written.
     property <[string]> settings-sections: [
-        "Providers",
         "Models",
         "Work",
-        "Network",
         "Teams",
         "Security",
-        "Budgets and permissions",
-        "Management",
         "Advanced"
     ];
     property <[string]> settings-section-notes: [
-        "Where model requests go, and the key that pays for them.",
-        "Which model plans, works, and does utility calls.",
-        "The profile and the surfaces the window draws.",
-        "The Tailscale network this installation joins.",
-        "Who shares a vault, and whose machines can reach each other.",
-        "The checks, the fleet facts, and the permissions in force.",
-        "Each bot's cap and narrowing lists, and each squad's pool.",
-        "The manager dashboard and the live broadcast, both off by default.",
-        "The installation's name, address, and master key."
+        "Connect a model provider, see its chat models and prices, and choose which model plans, works, and does utility calls.",
+        "The profile, the surfaces the window draws, domain packs, memory, deferred work, connectors, and glossary.",
+        "The Tailscale network, teams and members, provider grants, access requests, reviews, peer requests, and audit export.",
+        "The security checks, standing grants, bot budgets, project and tool narrowing, and squad pools.",
+        "The installation's name and address, the manager dashboard, and the live broadcast."
     ];
     property <int> settings-section: 0;
+    // Settings search: a real filter over the goal groups and their fields, filled by Rust from the
+    // query. Clicking a result jumps to the group that owns the field.
+    in-out property <string> settings-search: "";
+    in-out property <[SettingsSearchResult]> settings-search-results: [];
+    callback settings-search-changed(query: string);
+    // Remembering the last section visited keeps a return from the hub on the same goal.
+    in-out property <int> settings-last-section: 0;
     // The context panel's tab. View state, like the settings section: no hub call changes it.
     in-out property <int> context-tab: 0;
 
@@ -2173,6 +2200,12 @@ export component AppWindow inherits Window {
     in-out property <int> chat-latency: 0;
     // Why the router picked the model it did, and what it would cost. Empty until the hub answers.
     in-out property <string> chat-model-reason: "";
+    // True when a model can answer a new question. The empty conversation uses it to offer a
+    // starter prompt instead of a task that would fail, or one Connect a model action.
+    in-out property <bool> chat-model-ready: false;
+    // A short post-setup cue, set when the wizard finishes: the prompt may already hold a starter
+    // question, and this says why it is there. Nothing is sent automatically.
+    in-out property <string> chat-first-cue: "";
     // A cheaper model that could do the same work, or empty. "Not now" and "Never" are different
     // answers: the first applies once, the second silences the task class until the row changes.
     in-out property <string> chat-suggestion: "";
@@ -2221,6 +2254,12 @@ export component AppWindow inherits Window {
 
     // Settings: the provider and its key, the installation, security, and teams.
     in-out property <[PanelRow]> provider-rows: [];
+    // The presets as selectable cards, and the chat models + prices Fetch models discovered.
+    in-out property <[ProviderPresetRow]> settings-presets: [];
+    in-out property <[ProviderModelRow]> settings-discovered-models: [];
+    // The raw model list, reasoning dialect, headers, and enabled switch live behind this
+    // disclosure so everyday connection stays three fields and one fetch.
+    in-out property <bool> settings-provider-advanced: false;
     in-out property <string> settings-name: "";
     in-out property <string> settings-reasoning: "openai";
     in-out property <string> settings-base-url: "";
@@ -2248,6 +2287,11 @@ export component AppWindow inherits Window {
         || settings-api-key != settings-api-key-baseline
         || settings-headers != settings-headers-baseline
         || settings-enabled != settings-enabled-baseline;
+    // A loopback provider runs on this machine: no internet and no key are required.
+    property <bool> settings-provider-local:
+        settings-base-url.starts-with("http://127.0.0.1")
+        || settings-base-url.starts-with("http://localhost")
+        || settings-base-url.starts-with("http://[::1]");
     // The provider key pool. A non-empty pool replaces the provider key above; the value is
     // write-only and the rows carry only states and usage. The drawer is where the pool is managed;
     // the Settings card is the summary a person can read without opening it.
@@ -2705,6 +2749,7 @@ export component AppWindow inherits Window {
     in-out property <string> form-team-project: "";
     callback team-revoke-role(team: string, binding: string);
     callback provider-chosen(name: string);
+    callback settings-preset(name: string);
     callback provider-save(name: string, reasoning: string, base-url: string, models: string, api-key: string, enabled: bool, headers: string);
     // The name travels with it, because an empty key field means "use the key that is stored for
     // this provider" and the hub is the only thing that can open it.
@@ -2798,6 +2843,7 @@ export component AppWindow inherits Window {
     in-out property <string> setup-models: "";
     in-out property <string> setup-reasoning: "openai";
     in-out property <[string]> setup-presets: [];
+    in-out property <[ProviderPresetRow]> setup-preset-rows: [];
     in-out property <string> setup-network-mode: "skip";
     in-out property <string> setup-tailnet-dns: "";
     in-out property <string> setup-tailscale-credential: "";
@@ -3114,13 +3160,72 @@ export component AppWindow inherits Window {
                         color: AerieTheme.text-primary;
                         font-size: 24px;
                     }
-                    Rectangle { height: 8px; }
+                    LineEdit {
+                        text <=> root.settings-search;
+                        min-height: root.field-height;
+                        placeholder-text: "Search settings";
+                        accessible-label: "Search settings";
+                        edited(text) => { root.settings-search-changed(text); }
+                        accepted(text) => { root.settings-search-changed(text); }
+                    }
+                    Rectangle { height: 4px; }
 
-                    for label[i] in root.settings-sections : SettingsNavItem {
-                        label: label;
-                        selected: root.settings-section == i;
-                        touch-target: root.touch-target;
-                        chosen => { root.settings-section = i; }
+                    if root.settings-search == "" : VerticalLayout {
+                        spacing: 4px;
+                        for label[i] in root.settings-sections : SettingsNavItem {
+                            label: label;
+                            selected: root.settings-section == i;
+                            touch-target: root.touch-target;
+                            chosen => {
+                                root.settings-section = i;
+                                root.settings-last-section = i;
+                            }
+                        }
+                    }
+                    if root.settings-search != "" : VerticalLayout {
+                        spacing: 4px;
+                        if root.settings-search-results.length == 0 : Text {
+                            text: "No setting matches “" + root.settings-search + "”.";
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        for result in root.settings-search-results : Rectangle {
+                            height: 56px;
+                            border-radius: 6px;
+                            background: search-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-1;
+                            border-width: 1px;
+                            border-color: AerieTheme.border;
+                            VerticalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 2px;
+                                Text {
+                                    text: result.title;
+                                    color: AerieTheme.text-primary;
+                                    font-size: 13px;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: result.detail;
+                                    color: AerieTheme.text-secondary;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
+                            }
+                            search-area := TouchArea {
+                                clicked => {
+                                    root.settings-section = result.section;
+                                    root.settings-last-section = result.section;
+                                    root.settings-search = "";
+                                    root.settings-search-changed("");
+                                }
+                                accessible-role: button;
+                                accessible-label: "Open " + result.title;
+                            }
+                        }
                     }
 
                     Rectangle { vertical-stretch: 1; }
@@ -3142,6 +3247,32 @@ export component AppWindow inherits Window {
                             clicked => { root.settings-toggle(); }
                         }
                         Rectangle { horizontal-stretch: 1; }
+                    }
+                    if compact : LineEdit {
+                        text <=> root.settings-search;
+                        min-height: root.field-height;
+                        placeholder-text: "Search settings";
+                        accessible-label: "Search settings";
+                        edited(text) => { root.settings-search-changed(text); }
+                        accepted(text) => { root.settings-search-changed(text); }
+                    }
+                    if compact && root.settings-search != "" : VerticalLayout {
+                        spacing: 4px;
+                        if root.settings-search-results.length == 0 : Text {
+                            text: "No setting matches “" + root.settings-search + "”.";
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        for result in root.settings-search-results : Button {
+                            text: result.title + " · " + result.detail;
+                            clicked => {
+                                root.settings-section = result.section;
+                                root.settings-last-section = result.section;
+                                root.settings-search = "";
+                                root.settings-search-changed("");
+                            }
+                        }
                     }
 
                     // The section header is outside the scroll: it is the one thing that must stay
@@ -3197,19 +3328,18 @@ export component AppWindow inherits Window {
                                 alignment: start;
                                 spacing: 12px;
 
-                            // Providers: the list this installation stores, and the form for the
-                            // one that answers. A save takes effect on the next message: the router
-                            // reads these rows for every request, so nothing has to be restarted.
+                            // Models: connect a provider, see its chat models and prices, keep the
+                            // raw controls behind Advanced, then pick the model roles.
                             if root.settings-section == 0 : VerticalLayout {
                                 spacing: 12px;
                                 SettingsCard {
-                                    title: "Configured providers";
-                                    detail: "Every provider this installation stores. Selecting one fills the form below; a key that is stored is never sent back to this window.";
-                                    if root.provider-rows.length == 0 : Text {
-                                        text: "No provider yet. Fill the form below and save.";
+                                    title: "Connect a model";
+                                    detail: "Choose a provider, paste its key if it needs one, and fetch the chat models it serves. A loopback provider runs on this machine: it needs no internet and may have no API key.";
+                                    if root.provider-rows.length > 0 : Text {
+                                        text: "Configured providers";
                                         color: AerieTheme.text-secondary;
-                                        font-size: 13px;
-                                        wrap: word-wrap;
+                                        font-size: 12px;
+                                        font-weight: 600;
                                     }
                                     for row[i] in root.provider-rows : Rectangle {
                                         border-radius: 8px;
@@ -3228,10 +3358,21 @@ export component AppWindow inherits Window {
                                             accessible-label: row.title;
                                         }
                                     }
-                                }
-                                SettingsCard {
-                                    title: "Provider details";
-                                    detail: "Where model requests go. A save takes effect on the next message; a key left empty keeps the one that is stored.";
+                                    if root.provider-rows.length == 0 : Text {
+                                        text: "No provider yet. Pick a preset below, paste a key if the preset needs one, and save.";
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                    Text { text: "Start from a preset"; color: AerieTheme.text-secondary; font-size: 13px; }
+                                    for preset[idx] in root.settings-presets : SetupOption {
+                                        title: preset.name;
+                                        detail: preset.detail;
+                                        selected: preset.base-url == ""
+                                            ? root.settings-base-url == ""
+                                            : root.settings-base-url == preset.base_url;
+                                        chosen => { root.settings-preset(preset.name); }
+                                    }
                                     Text { text: "Name"; color: AerieTheme.text-secondary; font-size: 13px; }
                                     LineEdit {
                                         text <=> root.settings-name;
@@ -3244,41 +3385,18 @@ export component AppWindow inherits Window {
                                         min-height: root.field-height;
                                         placeholder-text: "https://api.example.com/v1";
                                     }
-                                    Text { text: "Reasoning dialect (openai, openrouter, omitted)"; color: AerieTheme.text-secondary; font-size: 13px; }
-                                    LineEdit {
-                                        text <=> root.settings-reasoning;
-                                        min-height: root.field-height;
-                                        placeholder-text: "openai";
+                                    if root.settings-provider-local : Text {
+                                        text: "Local loopback provider: it runs on this machine, needs no internet, and may have no API key.";
+                                        color: #8fb7e8;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
                                     }
-                                    Text { text: "API key (empty keeps the stored key)"; color: AerieTheme.text-secondary; font-size: 13px; }
+                                    Text { text: "API key (empty keeps the stored key; optional for a local provider)"; color: AerieTheme.text-secondary; font-size: 13px; }
                                     LineEdit {
                                         text <=> root.settings-api-key;
                                         min-height: root.field-height;
                                         input-type: password;
-                                        placeholder-text: "sk-…";
-                                    }
-                                    Text { text: "Models (comma separated)"; color: AerieTheme.text-secondary; font-size: 13px; }
-                                    LineEdit {
-                                        text <=> root.settings-models;
-                                        min-height: root.field-height;
-                                        placeholder-text: "gpt-4o-mini, gpt-4o";
-                                    }
-                                    Text {
-                                        text: "Extra headers (Name: value, one per line). Empty keeps what is stored. A stored value is never shown again.";
-                                        color: AerieTheme.text-secondary;
-                                        font-size: 13px;
-                                        wrap: word-wrap;
-                                    }
-                                    TextEdit {
-                                        text <=> root.settings-headers;
-                                        height: 58px;
-                                        wrap: word-wrap;
-                                        font-size: 13px;
-                                        placeholder-text: "api-key: …";
-                                    }
-                                    CheckBox {
-                                        text: "Enabled";
-                                        checked <=> root.settings-enabled;
+                                        placeholder-text: "sk-… (leave empty for local)";
                                     }
                                     HorizontalLayout {
                                         spacing: 8px;
@@ -3307,6 +3425,93 @@ export component AppWindow inherits Window {
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
+                                    if root.settings-discovered-models.length > 0 : VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "Chat models and prices";
+                                            color: AerieTheme.text-primary;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: "Click a model to make it the default. Prices are stored with the provider.";
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        for model[row] in root.settings-discovered-models : Rectangle {
+                                            border-radius: 8px;
+                                            background: model.selected ? AerieTheme.selected-fill : AerieTheme.surface-inset;
+                                            border-width: 1px;
+                                            border-color: model.selected ? AerieTheme.selected-border : transparent;
+                                            VerticalLayout {
+                                                padding: 8px;
+                                                spacing: 2px;
+                                                Text { text: model.name; color: AerieTheme.text-primary; font-size: 13px; }
+                                                Text { text: model.detail; color: AerieTheme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                                            }
+                                            model-area := TouchArea {
+                                                clicked => { root.settings-models = model.name; }
+                                                accessible-role: button;
+                                                accessible-label: "Use model " + model.name;
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: root.touch-target;
+                                        border-radius: 6px;
+                                        background: advanced-area.has-hover ? AerieTheme.surface-2 : transparent;
+                                        Text {
+                                            x: 8px;
+                                            width: parent.width - 16px;
+                                            height: parent.height;
+                                            text: root.settings-provider-advanced
+                                                ? "▾ Advanced provider settings"
+                                                : "▸ Advanced provider settings";
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                        advanced-area := TouchArea {
+                                            clicked => { root.settings-provider-advanced = !root.settings-provider-advanced; }
+                                            accessible-role: button;
+                                            accessible-label: "Advanced provider settings";
+                                            accessible-checkable: true;
+                                            accessible-checked: root.settings-provider-advanced;
+                                        }
+                                    }
+                                    if root.settings-provider-advanced : VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "Models (comma separated)"; color: AerieTheme.text-secondary; font-size: 13px; }
+                                        LineEdit {
+                                            text <=> root.settings-models;
+                                            min-height: root.field-height;
+                                            placeholder-text: "gpt-4o-mini, gpt-4o";
+                                        }
+                                        Text { text: "Reasoning dialect (openai, openrouter, omitted)"; color: AerieTheme.text-secondary; font-size: 13px; }
+                                        LineEdit {
+                                            text <=> root.settings-reasoning;
+                                            min-height: root.field-height;
+                                            placeholder-text: "openai";
+                                        }
+                                        Text {
+                                            text: "Extra headers (Name: value, one per line). Empty keeps what is stored. A stored value is never shown again.";
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                        }
+                                        TextEdit {
+                                            text <=> root.settings-headers;
+                                            height: 58px;
+                                            wrap: word-wrap;
+                                            font-size: 13px;
+                                            placeholder-text: "api-key: …";
+                                        }
+                                        CheckBox {
+                                            text: "Enabled";
+                                            checked <=> root.settings-enabled;
+                                        }
+                                    }
                                     if root.settings-message != "" : Text {
                                         text: root.settings-message;
                                         color: AerieTheme.text-secondary;
@@ -3314,7 +3519,6 @@ export component AppWindow inherits Window {
                                         wrap: word-wrap;
                                     }
                                 }
-                            }
 
                                 SettingsCard {
                                     title: "Key pool";
@@ -3363,10 +3567,6 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                            // Models: the role each kind of call prefers. A role is a preference,
-                            // not a permission, and empty means the router decides.
-                            if root.settings-section == 1 : VerticalLayout {
-                                spacing: 12px;
                                 SettingsCard {
                                     title: "Model roles";
                                     detail: "Which model plans, works, and does utility calls. A role is a preference, not a permission: the router still applies the grant, the residency rule, the capability bar, and the budget. Empty means the router decides. Write provider/model, for example local/small.";
@@ -3414,7 +3614,7 @@ export component AppWindow inherits Window {
 
                             // Work: the profile, the six surfaces it governs, and the packs that
                             // propose work types. Changing either never deletes a bot or its work.
-                            if root.settings-section == 2 : VerticalLayout {
+                            if root.settings-section == 1 : VerticalLayout {
                                 spacing: 12px;
                                 SettingsCard {
                                     title: "How you work";
@@ -4226,7 +4426,7 @@ export component AppWindow inherits Window {
 
                             // Network: the tailnet this installation joins. Nothing here creates a
                             // network or joins a machine to one; a person brings their own.
-                            if root.settings-section == 3 : VerticalLayout {
+                            if root.settings-section == 2 : VerticalLayout {
                                 spacing: 12px;
                                 SettingsCard {
                                     title: "Tailscale network";
@@ -4310,7 +4510,7 @@ export component AppWindow inherits Window {
 
                             // Teams: who shares a vault and whose work is reviewed by whom. A team
                             // also owns one network node, shared per person.
-                            if root.settings-section == 4 : VerticalLayout {
+                            if root.settings-section == 2 : VerticalLayout {
                                 spacing: 12px;
                                 SettingsCard {
                                     title: "Your teams";
@@ -5305,7 +5505,7 @@ export component AppWindow inherits Window {
 
                             // Security: the checklist first, then the fleet facts, then the grants
                             // that stand. A permission a person cannot take back has no owner.
-                            if root.settings-section == 5 : VerticalLayout {
+                            if root.settings-section == 3 : VerticalLayout {
                                 spacing: 12px;
                                 Panel {
                                     title: "SECURITY CHECKLIST";
@@ -5391,17 +5591,19 @@ export component AppWindow inherits Window {
                             // line already had. The controls are drawn from the hub's answer and
                             // every save redraws from the board the hub returns, so a field cannot
                             // look saved when the store refused it.
-                            if root.settings-section == 6 : VerticalLayout {
+                            if root.settings-section == 3 : VerticalLayout {
+                                spacing: 12px;
+                                if !root.limits-available && root.limits-message != "" : Text {
+                                    text: root.limits-message;
+                                    color: AerieTheme.text-secondary;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.limits-available : VerticalLayout {
                                 spacing: 12px;
                                 SettingsCard {
                                     title: "A bot's budget";
                                     detail: "Tokens are counted across one UTC day, micro-units across one UTC month. Zero means no cap. The turn that crosses a cap is allowed; the next one is refused.";
-                                    if !root.limits-available : Text {
-                                        text: "The limits route is not connected in this build, so these controls cannot be saved yet.";
-                                        color: AerieTheme.text-secondary;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
                                     if root.limits-bot-names.length == 0 && root.limits-available : Text {
                                         text: "No bot to budget yet.";
                                         color: AerieTheme.text-secondary;
@@ -5597,22 +5799,17 @@ export component AppWindow inherits Window {
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }
+                                }
                             }
 
                             // Management: two independent options, both off by default. The manager is
                             // the owner in v1, and an enable is audited. The window draws the state
                             // from the hub's properties; it does not pretend a switch persisted.
-                            if root.settings-section == 7 : VerticalLayout {
+                            if root.settings-section == 4 : VerticalLayout {
                                 spacing: 12px;
-                                SettingsCard {
+                                if root.management-available : SettingsCard {
                                     title: "Management";
                                     detail: "The manager is this installation's owner in v1. Turning either option on is recorded in the audit log.";
-                                    if !root.management-available : Text {
-                                        text: "The management route is not connected in this build, so these controls cannot be saved yet.";
-                                        color: AerieTheme.text-secondary;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
                                     ManagementOption {
                                         title: "Manager dashboard";
                                         detail: "The hub's management view, including the live cost overlay. The overlay follows this switch and is not shown while the dashboard is off.";
@@ -5728,10 +5925,16 @@ export component AppWindow inherits Window {
                                         wrap: word-wrap;
                                     }
                                 }
+                                if !root.management-available && root.management-message != "" : Text {
+                                    text: root.management-message;
+                                    color: AerieTheme.text-secondary;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
                             }
 
                             // Advanced: the installation's own identity. Read once, changed rarely.
-                            if root.settings-section == 8 : VerticalLayout {
+                            if root.settings-section == 4 : VerticalLayout {
                                 spacing: 12px;
                                 SettingsCard {
                                     title: "Installation";
@@ -6276,34 +6479,63 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 padding: 18px;
                                 spacing: 8px;
-                                Text {
-                                    text: "What should Aerie do?";
+                                if !root.chat-model-ready : Text {
+                                    text: "Connect a model to start";
                                     color: AerieTheme.text-primary;
                                     font-size: 18px;
                                     font-weight: 600;
                                 }
-                                Text {
+                                if root.chat-model-ready : Text {
+                                    text: "Send your first question";
+                                    color: AerieTheme.text-primary;
+                                    font-size: 18px;
+                                    font-weight: 600;
+                                }
+                                if !root.chat-model-ready : Text {
+                                    text: "No model is connected yet. Chat stays stored on this machine; connect a model in Settings → Models when you are ready.";
+                                    color: AerieTheme.text-secondary;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if !root.chat-model-ready && root.chat-model-reason != "" : Text {
+                                    text: root.chat-model-reason;
+                                    color: AerieTheme.text-secondary;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if !root.chat-model-ready : HorizontalLayout {
+                                    alignment: start;
+                                    PrimaryButton {
+                                        text: "Connect a model";
+                                        clicked => {
+                                            root.settings-section = 0;
+                                            root.settings-last-section = 0;
+                                            root.settings-toggle();
+                                        }
+                                    }
+                                }
+                                if root.chat-model-ready : Text {
                                     text: "Describe the outcome, not the steps. Aerie plans the work and asks before it does anything destructive.";
                                     color: AerieTheme.text-secondary;
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }
-                                Rectangle { height: 4px; }
-                                Button {
-                                    text: "Summarize this week's open work";
-                                    clicked => { root.chat-prompt = "Summarize this week's open work and what is blocking it."; }
+                                if root.chat-model-ready && root.chat-model-reason != "" : Text {
+                                    text: "Model and cost: " + root.chat-model-reason;
+                                    color: #8fb7e8;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
                                 }
-                                Button {
-                                    text: "Check the build and explain what changed";
-                                    clicked => { root.chat-prompt = "Check the current build and explain what changed since the last one."; }
+                                if root.chat-model-ready && root.chat-first-cue != "" : Text {
+                                    text: root.chat-first-cue;
+                                    color: #f5b74e;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
                                 }
-                                Button {
-                                    text: "Draft a release checklist";
-                                    clicked => { root.chat-prompt = "Draft a release checklist for the next build, with the evidence each step needs."; }
-                                }
-                                if root.chat-model-reason.starts-with("No model") : PrimaryButton {
-                                    text: "Connect a model";
-                                    clicked => { root.settings-toggle(); }
+                                if root.chat-model-ready : Rectangle { height: 4px; }
+                                if root.chat-model-ready : Button {
+                                    text: "What can you help me do right now?";
+                                    clicked => { root.chat-prompt = "What can you help me do right now?"; }
                                 }
                             }
                         }
@@ -9107,6 +9339,7 @@ export component AppWindow inherits Window {
         pack-index <=> root.setup-pack-index;
         summary <=> root.setup-summary;
         presets <=> root.setup-presets;
+        preset-rows <=> root.setup-preset-rows;
         next => { root.setup-next(); }
         back => { root.setup-back(); }
         skip => { root.setup-skip(); }

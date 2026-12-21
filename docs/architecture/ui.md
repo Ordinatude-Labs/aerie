@@ -109,8 +109,19 @@ matches.
 Seven screens: name, owner, how you work, models, network, team, summary. A segmented progress bar
 and “Step N of 7” in the head. The body is content-height up to 620 px, with the footer below it and
 a bottom pad so the last row is never clipped. The primary action is the accent; Skip is a text
-action; Back is secondary. The model step can proceed without a provider through an explicit action,
-not a hidden skip. The summary uses human labels and offers Edit on each row.
+action; Back is secondary. The model step shows provider presets as readable choice cards rather than
+small chips, and **Continue without a model** is always visible while a provider is chosen instead of
+appearing only after a failed Next. A loopback provider says it needs no internet and may have no
+API key. The summary uses human labels and offers Edit on each row.
+
+### The empty conversation
+
+The empty conversation uses the real model state, not a guessed task. When a model can answer it
+shows **Send your first question**, one clear starter prompt, and the current model and cost context.
+When no model is connected it shows the reason and one **Connect a model** action that opens
+Settings → Models; it does not offer a starter task that would fail. After first-run setup with a
+model, the window leaves a starter question in the composer and says to send it, but never sends a
+call automatically.
 
 ## Bot-to-bot communication
 
@@ -192,9 +203,28 @@ The dashboard never writes, approves, or returns a secret. A person's spend is a
 a team role grants more. Every chart has a text value and a table alternative; the view is not a
 second console for starting work.
 
+## Settings
+
+Settings has five goal-based groups: **Models**, **Work**, **Teams**, **Security**, and **Advanced**.
+**Models** holds the provider connection card, **Fetch models** with the discovered chat models and
+prices, the provider key pool, and the model roles. **Work** holds the profile, surfaces, domain
+packs, memory, deferred work, connectors, and glossary. **Teams** holds the Tailscale network, teams,
+roles and bindings, provider grants, requests, reviews, peers, and audit export. **Security** holds
+the checklist, standing grants, budgets, project/tool narrowing, and squad pools. **Advanced** holds
+the installation identity, manager dashboard, and live broadcast.
+
+The provider connection card shows presets as choice cards, then name, base URL, and API key. Raw
+model lists, reasoning dialect, extra headers, and the enabled switch live behind the
+`settings-provider-advanced` disclosure. **Fetch models** persists and displays the chat-capable
+models with their prices through the existing discovery and price store. A loopback provider is
+labelled as local: no internet and no key required. Settings search is a real filter over groups and
+fields; choosing a result jumps to its group. Settings keeps the 680 px content cap, named Close,
+sticky dirty bar, accessible labels, and 12 px minimum text, and does not draw a panel whose route is
+not available.
+
 ## Key pool
 
-Settings → Providers keeps the provider form and a **Key pool** card. The first build shows
+Settings → Models keeps the provider connection card and a **Key pool** card. The first build shows
 healthy, disabled, quarantined, at-cap, and rate-limited keys, today's tokens and month cost against
 each cap, and the key that will answer next. A **Manage keys** drawer holds the actions: enable,
 disable, clear, test, remove (two-step), edit caps, set a rolling rate, pause with a reason, and add.

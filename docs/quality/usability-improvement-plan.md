@@ -54,6 +54,13 @@ These branches are in progress now. Land them before the score-focused waves.
 
 Target: move from **4 to 7**.
 
+Progress on `feat/time-settings`: Settings → Models has a preset-card connection form with
+**Fetch models** displaying and persisting chat models and prices, raw fields behind the
+`settings-provider-advanced` disclosure, and explicit loopback wording. The first-run Models step
+shows preset cards and a visible **Continue without a model** action. The empty conversation and
+post-setup flow show a starter prompt with model/cost context when connected, or one **Connect a
+model** action when not. A full Xvfb walkthrough and screenshots remain open.
+
 ### Work packages
 
 1. **Provider connection card.** Replace the long provider form as the first path with a card:
@@ -123,6 +130,13 @@ step through later. The trace and transcript agree on the same run.
 ## Wave 4 — settings simplicity
 
 Target: move from **3 to 7**.
+
+Progress on `feat/time-settings`: Settings navigation is grouped as **Models**, **Work**, **Teams**,
+**Security**, and **Advanced** with a real group/field search and jump. The provider connection card
+leads Models, with raw provider fields behind **Advanced** and route-not-connected placeholders
+removed. The 680 px column, Close control, sticky dirty bar, accessibility labels, and 12 px minimum
+typography remain guarded by static tests. Remembering the last section across restarts and the full
+team and role surface remain follow-ups.
 
 ### Work packages
 
