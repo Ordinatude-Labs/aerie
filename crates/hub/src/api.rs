@@ -3396,6 +3396,9 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
     if name == "usage" || name == "overview" || name == "runs" {
         return window_usage(pool, name, target).await;
     }
+    if name == "team" {
+        return window_team(pool, target).await;
+    }
     if name == "subtasks" {
         return window_subtasks(pool, target).await;
     }
@@ -3777,6 +3780,168 @@ async fn window_usage(pool: &sqlx::AnyPool, name: &str, target: &str) -> Respons
             tracing::error!(%error, name, "the usage read failed");
             error_response(ApiErrorCode::Internal, "the read failed")
         }
+    }
+}
+
+/// The manager's Team tab: teams, members, roles, bindings, invitations, and permitted spend.
+///
+/// The same dashboard switch and range gate as the other management reads. The loopback window is
+/// the installation's owner, so it asks as the owner; [`team_read`] takes the viewer separately so
+/// the per-person spend rule is one check that a member-scoped caller can use too.
+async fn window_team(pool: &sqlx::AnyPool, target: &str) -> Response {
+    let settings = match aerie_store::management::read(pool).await {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::error!(%error, "the management settings failed");
+            return error_response(ApiErrorCode::Internal, "the read failed");
+        }
+    };
+    if !settings.dashboard_enabled {
+        return error_response(ApiErrorCode::NotFound, "the manager dashboard is off");
+    }
+    let (range, from, to) = match usage_range(path_query(target)) {
+        Ok(range) => range,
+        Err(message) => return error_response(ApiErrorCode::InvalidRequest, message),
+    };
+    let viewer = match aerie_store::bootstrap::current_owner(pool).await {
+        Ok(owner) => owner.user_id.to_string(),
+        Err(_) => String::new(),
+    };
+    match team_read(pool, &viewer, &range, from, to).await {
+        Ok(body) => json_response(200, &body),
+        Err(error) => {
+            tracing::error!(%error, "the team read failed");
+            error_response(ApiErrorCode::Internal, "the read failed")
+        }
+    }
+}
+
+/// Builds the Team tab answer for one viewer and range.
+///
+/// The range aggregate is always returned. Per-person spend is attached to each member only for a
+/// team whose viewer passes [`aerie_store::teams::can_read_usage`]: the installation owner, a bound
+/// `team_owner`, or an active member with a role carrying `usage.read` bound on that team. Without
+/// that, the member rows carry their name and status and no spend field at all. Invitations carry
+/// state, role, scope, and expiry and never the token or its hash.
+async fn team_read(
+    pool: &sqlx::AnyPool,
+    viewer_user_id: &str,
+    range: &str,
+    from: i64,
+    to: i64,
+) -> Result<serde_json::Value> {
+    let totals = aerie_store::usage_events::totals(pool, from, to).await?;
+    let by_user: std::collections::BTreeMap<String, aerie_store::usage_events::Totals> =
+        aerie_store::usage_events::by_user(pool, from, to)
+            .await?
+            .into_iter()
+            .map(|group| (group.key, group.totals))
+            .collect();
+    let overview = aerie_store::teams::overview(pool).await?;
+    let projects = aerie_store::projects::list(pool).await.unwrap_or_default();
+    let mut teams = Vec::with_capacity(overview.len());
+    for team in overview {
+        let per_person =
+            aerie_store::teams::can_read_usage(pool, &team.team.id, viewer_user_id).await?;
+        let bindings = aerie_store::teams::bindings(pool, &team.team.id).await?;
+        let mut members = Vec::with_capacity(team.members.len());
+        for member in &team.members {
+            let name = if member.display_name.trim().is_empty() {
+                aerie_store::users::get_by_id(pool, &member.user_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|user| user.username)
+                    .unwrap_or_else(|| member.user_id.clone())
+            } else {
+                member.display_name.clone()
+            };
+            let mut row = json!({
+                "name": name,
+                "status": member.status,
+            });
+            if per_person {
+                let member_totals = by_user.get(&member.user_id).cloned().unwrap_or_default();
+                row["spend"] = usage_totals_json(&member_totals);
+            }
+            members.push(row);
+        }
+        let invitations = team
+            .invitations
+            .iter()
+            .map(|invitation| {
+                json!({
+                    "id": invitation.id,
+                    "role": invitation.role,
+                    "scope_type": invitation.scope_type,
+                    "scope_id": invitation.scope_id,
+                    "scope_name": scope_display_name(
+                        &projects,
+                        &team.team.name,
+                        &invitation.scope_type,
+                        &invitation.scope_id,
+                    ),
+                    "email": invitation.email,
+                    "expires_at": invitation.expires_at,
+                    "accepted": invitation.accepted,
+                    "revoked": invitation.revoked,
+                })
+            })
+            .collect::<Vec<_>>();
+        let bindings = bindings
+            .iter()
+            .map(|binding| {
+                json!({
+                    "id": binding.id,
+                    "member_id": binding.member_id,
+                    "member": binding.member_name,
+                    "role": binding.role,
+                    "scope_type": binding.scope_type,
+                    "scope_id": binding.scope_id,
+                    "scope_name": scope_display_name(
+                        &projects,
+                        &team.team.name,
+                        &binding.scope_type,
+                        &binding.scope_id,
+                    ),
+                })
+            })
+            .collect::<Vec<_>>();
+        teams.push(json!({
+            "id": team.team.id,
+            "name": team.team.name,
+            "slug": team.team.slug,
+            "per_person": per_person,
+            "members": members,
+            "roles": team.roles.iter().map(|role| role.name.clone()).collect::<Vec<_>>(),
+            "bindings": bindings,
+            "invitations": invitations,
+        }));
+    }
+    Ok(json!({
+        "range": range,
+        "from": from,
+        "to": to,
+        "totals": usage_totals_json(&totals),
+        "teams": serde_json::Value::Array(teams),
+    }))
+}
+
+/// The name a binding or invitation scope is drawn with.
+fn scope_display_name(
+    projects: &[aerie_store::projects::Project],
+    team: &str,
+    scope_type: &str,
+    scope_id: &str,
+) -> String {
+    match scope_type {
+        "project" => projects
+            .iter()
+            .find(|project| project.id == scope_id)
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| scope_id.to_owned()),
+        "team" => team.to_owned(),
+        _ => scope_id.to_owned(),
     }
 }
 
@@ -11198,6 +11363,234 @@ mod tests {
         )
         .await;
         assert_eq!(status, 400);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_window_team_route_is_gated_and_lists_team_spend_without_tokens() {
+        let (store, address) = window_listener().await;
+        let owner = aerie_store::bootstrap::current_owner(store.pool())
+            .await
+            .unwrap();
+        let owner_id = owner.user_id.to_string();
+        let bob = aerie_store::users::create(
+            store.pool(),
+            "bob",
+            "another long password",
+            aerie_store::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &owner_id)
+            .await
+            .unwrap();
+        aerie_store::teams::add_member(store.pool(), &team, &bob.id, "active")
+            .await
+            .unwrap();
+        let project = aerie_store::projects::create(store.pool(), "release")
+            .await
+            .unwrap();
+        let (_invitation, token) = aerie_store::teams::invite(
+            store.pool(),
+            &team,
+            "reviewer",
+            "project",
+            &project.id,
+            "",
+            &owner_id,
+            3600,
+        )
+        .await
+        .unwrap();
+        let now = aerie_core::now_unix();
+        for (user_id, cost) in [(&owner_id, 40_i64), (&bob.id, 60_i64)] {
+            let event = aerie_store::usage_events::New {
+                run_id: Some("run-team"),
+                task_id: None,
+                conversation_id: None,
+                bot_id: Some("bot-1"),
+                user_id: Some(user_id),
+                project_id: None,
+                provider_id: None,
+                provider: "main",
+                model: "qwen",
+                kind: "chat",
+                input_tokens: 100,
+                output_tokens: 10,
+                cost_micros: cost,
+                estimated: false,
+                started_at: now - 10,
+                finished_at: Some(now - 9),
+                status: "done",
+            };
+            aerie_store::usage_events::record(store.pool(), &event)
+                .await
+                .unwrap();
+        }
+
+        // The route does not exist until the manager enables the dashboard.
+        let (status, _) = send(
+            address,
+            &head("GET", "/window/team?range=24h", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        aerie_store::management::change(
+            store.pool(),
+            aerie_store::management::Action::DashboardOn,
+            None,
+            &owner_id,
+        )
+        .await
+        .unwrap();
+
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/team?range=24h", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["range"], "24h");
+        assert_eq!(body["totals"]["calls"], 2);
+        assert_eq!(body["totals"]["cost_micros"], 100);
+        let teams = body["teams"].as_array().unwrap();
+        assert_eq!(teams.len(), 1);
+        let team_row = &teams[0];
+        assert_eq!(team_row["name"], "Lab");
+        assert_eq!(team_row["per_person"], true);
+        let members = team_row["members"].as_array().unwrap();
+        let bob_row = members
+            .iter()
+            .find(|member| member["name"] == "bob")
+            .expect("bob is listed");
+        assert_eq!(bob_row["status"], "active");
+        assert_eq!(bob_row["spend"]["calls"], 1);
+        assert_eq!(bob_row["spend"]["cost_micros"], 60);
+        let owner_row = members
+            .iter()
+            .find(|member| member["name"] == "owner")
+            .expect("the owner is listed");
+        assert_eq!(owner_row["spend"]["cost_micros"], 40);
+        let bindings = team_row["bindings"].as_array().unwrap();
+        assert!(bindings.iter().any(|binding| {
+            binding["role"] == "team_owner"
+                && binding["scope_type"] == "team"
+                && binding["scope_name"] == "Lab"
+        }));
+        let invitations = team_row["invitations"].as_array().unwrap();
+        assert_eq!(invitations.len(), 1);
+        assert_eq!(invitations[0]["role"], "reviewer");
+        assert_eq!(invitations[0]["scope_name"], "release");
+        assert_eq!(invitations[0]["accepted"], false);
+        let text = body.to_string();
+        assert!(!text.contains(&token), "the team route held the token");
+        assert!(!text.contains(&aerie_core::hash::sha256_hex(token.as_bytes())));
+        // The range gate is the same one the usage routes use.
+        let (status, _) = send(
+            address,
+            &head("GET", "/window/team?range=30m", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 400);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn team_spend_is_aggregate_only_without_a_bound_role_grant() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let owner_id = owner.user_id.to_string();
+        let bob = aerie_store::users::create(
+            store.pool(),
+            "bob",
+            "another long password",
+            aerie_store::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &owner_id)
+            .await
+            .unwrap();
+        let bob_member = aerie_store::teams::add_member(store.pool(), &team, &bob.id, "active")
+            .await
+            .unwrap();
+        let now = aerie_core::now_unix();
+        for (user_id, cost) in [(&owner_id, 40_i64), (&bob.id, 60_i64)] {
+            let event = aerie_store::usage_events::New {
+                run_id: Some("run-team"),
+                task_id: None,
+                conversation_id: None,
+                bot_id: Some("bot-1"),
+                user_id: Some(user_id),
+                project_id: None,
+                provider_id: None,
+                provider: "main",
+                model: "qwen",
+                kind: "chat",
+                input_tokens: 100,
+                output_tokens: 10,
+                cost_micros: cost,
+                estimated: false,
+                started_at: now - 10,
+                finished_at: Some(now - 9),
+                status: "done",
+            };
+            aerie_store::usage_events::record(store.pool(), &event)
+                .await
+                .unwrap();
+        }
+
+        // Bob is a member with no binding: the range aggregate is returned, and no member has spend.
+        let read = team_read(store.pool(), &bob.id, "24h", now - 3_600, now)
+            .await
+            .unwrap();
+        assert_eq!(read["totals"]["calls"], 2);
+        assert_eq!(read["totals"]["cost_micros"], 100);
+        assert_eq!(read["teams"][0]["per_person"], false);
+        for member in read["teams"][0]["members"].as_array().unwrap() {
+            assert!(member.get("spend").is_none(), "{member}");
+        }
+
+        // A role carrying usage.read still grants nothing until it is bound on the team.
+        sqlx::query("UPDATE roles SET permissions_json = $1 WHERE id = 'role-reviewer'")
+            .bind(r#"["evidence.read","review.sign","usage.read"]"#)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let read = team_read(store.pool(), &bob.id, "24h", now - 3_600, now)
+            .await
+            .unwrap();
+        assert_eq!(read["teams"][0]["per_person"], false);
+
+        aerie_store::teams::bind(
+            store.pool(),
+            &team,
+            &bob_member,
+            "reviewer",
+            "team",
+            &team,
+            &owner_id,
+        )
+        .await
+        .unwrap();
+        let read = team_read(store.pool(), &bob.id, "24h", now - 3_600, now)
+            .await
+            .unwrap();
+        assert_eq!(read["teams"][0]["per_person"], true);
+        let bob_row = read["teams"][0]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["name"] == "bob")
+            .unwrap();
+        assert_eq!(bob_row["spend"]["cost_micros"], 60);
         store.close().await;
     }
 

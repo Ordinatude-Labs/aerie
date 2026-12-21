@@ -78,12 +78,25 @@ export struct ManageCostRow {
     fraction: float,
 }
 
-/// One person or agent in Team. V1 draws the owner and the installation's agents only.
+/// One person or agent in Team. The installation card draws the owner and its agents; the team
+/// cards below carry the real teams from the store.
 export struct ManageTeamRow {
     name: string,
     role: string,
     detail: string,
     tag: string,
+}
+
+/// One team card on the Team tab. The line fields are preformatted by Rust from the hub's read:
+/// the card never invents a member, a binding, an invitation, or a spend value.
+export struct ManageTeamCard {
+    id: string,
+    name: string,
+    detail: string,
+    note: string,
+    members: string,
+    bindings: string,
+    invitations: string,
 }
 
 /// One choice in the range or section control. A rectangle rather than the stock Button so the
@@ -238,6 +251,8 @@ export component ManageView inherits Rectangle {
     in property <string> cost-total: "";
     in property <string> cost-detail: "";
     in property <[ManageTeamRow]> team;
+    in property <[ManageTeamCard]> team-cards;
+    in property <string> team-summary: "";
     in property <string> as-of: "";
     // A read refusal, or why this view has nothing to draw. Empty is the ordinary state.
     in property <string> message: "";
@@ -848,13 +863,19 @@ export component ManageView inherits Rectangle {
                 alignment: start;
 
                 ManageCard {
-                    title: "Team";
-                    detail: "single owner in v1";                    Text {
-                        text: "Member roles, invitations, and per-person spend arrive with teams in v2. This screen does not invent members: it lists the owner and the installation's agents, and nothing else.";
+                    title: "Team spend";
+                    detail: root.team-summary;
+                    Text {
+                        text: "Members, role bindings, and invitations come from the hub's teams. Per-person spend appears only for a viewer the hub allows; otherwise only the range aggregate is shown.";
                         color: AerieTheme.text-secondary;
                         font-size: 12px;
                         wrap: word-wrap;
                     }
+                }
+
+                ManageCard {
+                    title: "Installation";
+                    detail: "owner and agents";
                     for person in root.team : Rectangle {
                         height: 52px;
                         border-radius: 6px;
@@ -901,6 +922,64 @@ export component ManageView inherits Rectangle {
                                 }
                             }
                         }
+                    }
+                }
+
+                if root.team-cards.length == 0 : ManageCard {
+                    title: "Teams";
+                    detail: "no team in the store";
+                    ManageEmpty {
+                        text: "No team exists yet. This screen does not invent members; create a team in Settings → Teams and it is listed here.";
+                    }
+                }
+
+                for team in root.team-cards : ManageCard {
+                    title: team.name;
+                    detail: team.detail;
+                    if team.note != "" : Text {
+                        text: team.note;
+                        color: AerieTheme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "MEMBERS · STATUS";
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
+                        font-weight: 700;
+                        letter-spacing: 1px;
+                    }
+                    Text {
+                        text: team.members;
+                        color: AerieTheme.text-primary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "ROLES / BINDINGS";
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
+                        font-weight: 700;
+                        letter-spacing: 1px;
+                    }
+                    Text {
+                        text: team.bindings;
+                        color: AerieTheme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "INVITATIONS";
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
+                        font-weight: 700;
+                        letter-spacing: 1px;
+                    }
+                    Text {
+                        text: team.invitations;
+                        color: AerieTheme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
                     }
                 }
                 Rectangle { height: 4px; }

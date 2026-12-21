@@ -4133,6 +4133,89 @@ pub struct UsageGrouped {
     pub groups: Vec<UsageGroup>,
 }
 
+/// One member of a team, with their spend only when the viewer may read it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageTeamMember {
+    /// The display name or username.
+    pub name: String,
+    /// `invited`, `active`, `suspended`, or `left`.
+    pub status: String,
+    /// The member's totals for the range, or `None` when per-person spend is not visible.
+    pub spend: Option<UsageTotals>,
+}
+
+/// One role binding on a team.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageTeamBinding {
+    /// The member's display name.
+    pub member: String,
+    /// The role name.
+    pub role: String,
+    /// `team`, `project`, or `machine`.
+    pub scope_type: String,
+    /// The scope's identifier.
+    pub scope_id: String,
+    /// The scope's name as a person reads it.
+    pub scope_name: String,
+}
+
+/// One invitation on a team. No token or hash is part of this shape.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageTeamInvitation {
+    /// The role the acceptance grants.
+    pub role: String,
+    /// `team`, `project`, or `machine`.
+    pub scope_type: String,
+    /// The scope's identifier.
+    pub scope_id: String,
+    /// The scope's name as a person reads it.
+    pub scope_name: String,
+    /// The account the invitation names, or empty for a link.
+    pub email: String,
+    /// When it stops working.
+    pub expires_at: i64,
+    /// True when somebody accepted it.
+    pub accepted: bool,
+    /// True when it was revoked.
+    pub revoked: bool,
+}
+
+/// One team on the manager dashboard's Team tab.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageTeam {
+    /// The team identifier.
+    pub id: String,
+    /// The team name.
+    pub name: String,
+    /// The slug.
+    pub slug: String,
+    /// True when the viewer may see this team's per-person spend.
+    pub per_person: bool,
+    /// The members, with spend only when permitted.
+    pub members: Vec<UsageTeamMember>,
+    /// The role names the team can grant.
+    pub roles: Vec<String>,
+    /// The role bindings.
+    pub bindings: Vec<UsageTeamBinding>,
+    /// The invitations with their state.
+    pub invitations: Vec<UsageTeamInvitation>,
+}
+
+/// The manager dashboard's Team read.
+#[derive(Clone, Debug, Default)]
+pub struct UsageTeamRead {
+    /// The range the hub resolved.
+    pub range: String,
+    /// Start, inclusive.
+    pub from: i64,
+    /// End, exclusive.
+    pub to: i64,
+    /// The aggregate totals for the range.
+    pub totals: UsageTotals,
+    /// The teams.
+    pub teams: Vec<UsageTeam>,
+}
+
 fn usage_totals_of(value: &serde_json::Value) -> UsageTotals {
     UsageTotals {
         calls: value["calls"].as_i64().unwrap_or(0),
@@ -4621,6 +4704,144 @@ pub async fn usage_grouped(address: &str, range: &str, group: &str) -> Result<Us
         totals: usage_totals_of(&parsed["totals"]),
         groups: usage_groups_of(&parsed["groups"]),
     })
+}
+
+/// Reads the manager dashboard's Team view.
+///
+/// The route is behind the dashboard switch, like the other management reads. Per-person spend is
+/// present only where the hub decided the viewer may see it; a refused member row has no spend.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn usage_team(address: &str, range: &str) -> Result<UsageTeamRead> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/team?range={range}");
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the team read: {e}")))?;
+    Ok(usage_team_of(&parsed, range))
+}
+
+fn usage_team_of(parsed: &serde_json::Value, range: &str) -> UsageTeamRead {
+    UsageTeamRead {
+        range: parsed["range"].as_str().unwrap_or(range).to_owned(),
+        from: parsed["from"].as_i64().unwrap_or(0),
+        to: parsed["to"].as_i64().unwrap_or(0),
+        totals: usage_totals_of(&parsed["totals"]),
+        teams: parsed["teams"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| UsageTeam {
+                        id: row["id"].as_str().unwrap_or_default().to_owned(),
+                        name: row["name"].as_str().unwrap_or_default().to_owned(),
+                        slug: row["slug"].as_str().unwrap_or_default().to_owned(),
+                        per_person: row["per_person"].as_bool().unwrap_or(false),
+                        members: row["members"]
+                            .as_array()
+                            .map(|members| {
+                                members
+                                    .iter()
+                                    .map(|member| UsageTeamMember {
+                                        name: member["name"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        status: member["status"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        spend: member
+                                            .get("spend")
+                                            .filter(|value| value.is_object())
+                                            .map(usage_totals_of),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        roles: row["roles"]
+                            .as_array()
+                            .map(|roles| {
+                                roles
+                                    .iter()
+                                    .filter_map(|role| role.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        bindings: row["bindings"]
+                            .as_array()
+                            .map(|bindings| {
+                                bindings
+                                    .iter()
+                                    .map(|binding| UsageTeamBinding {
+                                        member: binding["member"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        role: binding["role"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_type: binding["scope_type"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_id: binding["scope_id"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_name: binding["scope_name"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        invitations: row["invitations"]
+                            .as_array()
+                            .map(|invitations| {
+                                invitations
+                                    .iter()
+                                    .map(|invitation| UsageTeamInvitation {
+                                        role: invitation["role"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_type: invitation["scope_type"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_id: invitation["scope_id"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_name: invitation["scope_name"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        email: invitation["email"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        expires_at: invitation["expires_at"].as_i64().unwrap_or(0),
+                                        accepted: invitation["accepted"].as_bool().unwrap_or(false),
+                                        revoked: invitation["revoked"].as_bool().unwrap_or(false),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 /// One key in a provider's pool, as the window reads it.
@@ -7397,6 +7618,8 @@ fn join_code_in(parsed: &serde_json::Value) -> Option<JoinCode> {
 pub struct BroadcastHealth {
     /// True while the hub still accepts the process's token.
     pub enabled: bool,
+    /// The stored broadcast scope the hub reported: `lan` or `public`.
+    pub scope: String,
     /// The ffmpeg version the process found, when it found one.
     pub ffmpeg: Option<String>,
     /// Bots in the last scene it polled.
@@ -7787,6 +8010,76 @@ mod provider_grant_tests {
         assert_eq!(cost_cap("2").unwrap(), Some(2_000_000));
         assert_eq!(cost_cap("0.25").unwrap(), Some(250_000));
         assert!(cost_cap("-1").is_err());
+    }
+
+    #[test]
+    fn team_read_keeps_spend_only_when_the_hub_supplied_it() {
+        let body = serde_json::json!({
+            "range": "24h",
+            "from": 1,
+            "to": 2,
+            "totals": {"calls": 3, "input_tokens": 10, "output_tokens": 5, "cost_micros": 100, "unpriced_calls": 0},
+            "teams": [{
+                "id": "t1",
+                "name": "Lab",
+                "slug": "lab",
+                "per_person": false,
+                "members": [{"name": "bob", "status": "active"}],
+                "roles": ["reviewer"],
+                "bindings": [{
+                    "member": "bob",
+                    "role": "reviewer",
+                    "scope_type": "team",
+                    "scope_id": "t1",
+                    "scope_name": "Lab"
+                }],
+                "invitations": [{
+                    "role": "reviewer",
+                    "scope_type": "team",
+                    "scope_id": "t1",
+                    "scope_name": "Lab",
+                    "email": "",
+                    "expires_at": 10,
+                    "accepted": false,
+                    "revoked": false
+                }]
+            }]
+        });
+        let read = usage_team_of(&body, "24h");
+        assert_eq!(read.totals.calls, 3);
+        assert!(!read.teams[0].per_person);
+        assert!(read.teams[0].members[0].spend.is_none());
+        assert_eq!(read.teams[0].bindings[0].scope_name, "Lab");
+        assert_eq!(read.teams[0].invitations[0].role, "reviewer");
+
+        let mut visible = body.clone();
+        visible["teams"][0]["per_person"] = serde_json::json!(true);
+        visible["teams"][0]["members"][0]["spend"] = serde_json::json!({
+            "calls": 1,
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cost_micros": 60,
+            "unpriced_calls": 0
+        });
+        let read = usage_team_of(&visible, "24h");
+        assert!(read.teams[0].per_person);
+        assert_eq!(read.teams[0].members[0].spend.unwrap().cost_micros, 60);
+    }
+
+    #[test]
+    fn management_reads_the_stored_broadcast_scope() {
+        let state = management_of(&serde_json::json!({
+            "dashboard_enabled": true,
+            "broadcast_enabled": true,
+            "broadcast_scope": "public",
+            "broadcast_token_present": true,
+            "change_rule": "rule",
+            "updated_at": 5,
+            "updated_by": "owner",
+            "broadcast_url": "http://192.168.1.5:7090"
+        }));
+        assert_eq!(state.broadcast_scope, "public");
+        assert_eq!(state.broadcast_url, "http://192.168.1.5:7090");
     }
 
     #[test]
