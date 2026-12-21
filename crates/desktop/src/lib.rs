@@ -817,6 +817,8 @@ fn wire_setup(
         .map(|preset| slint::SharedString::from(preset.name))
         .collect();
     window.set_setup_presets(slint::ModelRc::new(slint::VecModel::from(presets)));
+    let preset_rows = store_preset_rows();
+    window.set_setup_preset_rows(slint::ModelRc::new(slint::VecModel::from(preset_rows)));
 
     let packs = aerie_hub::packs::built_in_choices();
     let pack_names: Vec<slint::SharedString> =
@@ -1024,7 +1026,7 @@ fn setup_discover_models(
     window.set_wizard_hint("Asking the endpoint for its models…".into());
     let address = slot.lock().expect("the address lock").address.clone();
     std::thread::spawn(move || {
-        let answer = block_on(hub::discover_models(
+        let answer = block_on(hub::discover_catalog(
             &address,
             "",
             base_url.as_str(),
@@ -1036,9 +1038,15 @@ fn setup_discover_models(
             };
             window.set_wizard_busy(false);
             match answer {
-                Ok(models) => {
-                    window.set_setup_models(models.join(", ").into());
-                    window.set_wizard_hint(format!("Found {} models.", models.len()).into());
+                Ok(discovered) => {
+                    window.set_setup_models(discovered.models.join(", ").into());
+                    window.set_wizard_hint(
+                        format!(
+                            "Found {} chat models. Prices are stored when setup finishes.",
+                            discovered.models.len()
+                        )
+                        .into(),
+                    );
                     window.set_wizard_message(slint::SharedString::default());
                 }
                 Err(error) => {
@@ -1207,6 +1215,7 @@ fn setup_finish(
     };
     let form = setup_form(&window, packs);
     let answers = setup_answers(&window);
+    let has_model = !form.base_url.trim().is_empty();
     window.set_wizard_busy(true);
     window.set_wizard_hint("The hub is writing the owner and the settings.".into());
     let dir = data_dir.to_path_buf();
@@ -1247,6 +1256,20 @@ fn setup_finish(
                     // the line under it, where the person lands.
                     window.set_setup_message(notes.join("; ").into());
                     window.set_wizard_open(false);
+                    // A first answer is one click away: leave a starter question in the composer
+                    // when a model was connected and say so. Nothing is sent automatically.
+                    if has_model {
+                        window.set_chat_prompt("What can you help me do right now?".into());
+                        window.set_chat_first_cue(
+                            "Model connected. Send your first question, or edit it below.".into(),
+                        );
+                    } else {
+                        window.set_chat_prompt(slint::SharedString::default());
+                        window.set_chat_first_cue(
+                            "No model is connected yet. Connect one in Settings → Models when you are ready."
+                                .into(),
+                        );
+                    }
                     refresh(&window, &slot, &dir, &workspace_after);
                 }
                 Err(error) => {
@@ -5018,12 +5041,14 @@ fn wire_workspace_settings_toggle(
         let slot = Arc::clone(slot);
         let teams_cache = Arc::clone(teams_cache);
         let providers_cache = Arc::clone(providers);
+        let workspace = Arc::clone(workspace);
         move || {
             toggle_settings(
                 weak.clone(),
                 Arc::clone(&slot),
                 Arc::clone(&providers_cache),
                 Arc::clone(&teams_cache),
+                Arc::clone(&workspace),
             );
         }
     });
@@ -5035,6 +5060,7 @@ fn toggle_settings(
     slot: Arc<Mutex<Embedded>>,
     providers_cache: Arc<Mutex<Vec<hub::ProviderInfo>>>,
     teams_cache: Arc<Mutex<Vec<hub::TeamInfo>>>,
+    workspace: Arc<Mutex<Workspace>>,
 ) {
     let Some(window) = weak.upgrade() else {
         return;
@@ -5043,8 +5069,10 @@ fn toggle_settings(
     window.set_settings_open(open);
     if !open {
         // A switch changed while Settings was open is reflected as soon as the page closes, so the
-        // Manage entry appears without a restart.
+        // Manage entry appears without a restart. A provider saved there also changes the model
+        // picker and the empty conversation, so those are read again too.
         load_management(&window, &slot);
+        refresh_selected(&window, &slot, &workspace);
         return;
     }
     window.set_manage_open(false);
@@ -5216,7 +5244,9 @@ fn apply_settings_reads(
         Ok(list) => paint_providers(window, providers_cache, list),
         Err(error) => window.set_settings_message(error.message().into()),
     }
-    if let Ok((_, roles, max_latency)) = &reads.meta {
+    if let Ok((presets, roles, max_latency)) = &reads.meta {
+        let preset_rows = hub_preset_rows(presets);
+        window.set_settings_presets(slint::ModelRc::new(slint::VecModel::from(preset_rows)));
         paint_roles(window, roles);
         paint_latency(window, max_latency.as_deref());
     }
@@ -10340,6 +10370,8 @@ fn refresh_selected(
                 .as_ref()
                 .and_then(|bot| offered.iter().position(|model| model == &bot.model))
                 .unwrap_or(0);
+            let model_ready =
+                offered.len() > 1 || fit.as_ref().is_some_and(|fit| fit.chosen.is_some());
             {
                 let mut state = workspace.lock().expect("the workspace lock");
                 state.models = offered;
@@ -10347,9 +10379,13 @@ fn refresh_selected(
             }
             window.set_chat_models(slint::ModelRc::new(slint::VecModel::from(labels)));
             window.set_chat_model(i32::try_from(index).unwrap_or(0));
+            window.set_chat_model_ready(model_ready);
             paint_fit(window, workspace);
         }
-        Err(error) => window.set_chat_file_message(error.message().into()),
+        Err(error) => {
+            window.set_chat_model_ready(false);
+            window.set_chat_file_message(error.message().into());
+        }
     }
 
     match block_on(hub::vault(
@@ -10618,6 +10654,358 @@ fn paint_packs(window: &AppWindow, packs: &hub::Packs) {
     window.set_pack_installed(slint::ModelRc::new(slint::VecModel::from(installed)));
 }
 
+/// One preset as a readable card: local loopback choices say they need no internet or key.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn provider_preset_row(name: &str, base_url: &str, needs_key: bool) -> ProviderPresetRow {
+    let local = aerie_store::routing::is_loopback(base_url);
+    let detail = if base_url.is_empty() {
+        "Your own endpoint. A loopback URL runs locally with no internet and no key.".to_owned()
+    } else if local {
+        format!("Local · {base_url} · no internet and no key needed")
+    } else if needs_key {
+        format!("{base_url} · needs an API key")
+    } else {
+        format!("{base_url} · no key needed")
+    };
+    ProviderPresetRow {
+        name: name.into(),
+        detail: detail.into(),
+        base_url: base_url.into(),
+        needs_key,
+    }
+}
+
+/// The store's own presets, in card order for the wizard and Settings.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn store_preset_rows() -> Vec<ProviderPresetRow> {
+    aerie_store::providers::PRESETS
+        .iter()
+        .map(|preset| provider_preset_row(preset.name, preset.base_url, preset.needs_key))
+        .collect()
+}
+
+/// The hub's presets, in card order for the Settings provider card.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn hub_preset_rows(presets: &[hub::ProviderPreset]) -> Vec<ProviderPresetRow> {
+    presets
+        .iter()
+        .map(|preset| provider_preset_row(&preset.name, &preset.base_url, preset.needs_key))
+        .collect()
+}
+
+/// One model's price in words, never inventing a zero for an unpriced model.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn model_price_text(
+    input: Option<i64>,
+    output: Option<i64>,
+    free: bool,
+    discount: i64,
+    local: bool,
+) -> String {
+    if free {
+        return "free".to_owned();
+    }
+    match (input, output) {
+        (Some(input), Some(output)) => {
+            let mut parts = vec![
+                format!("{} in", per_million(input)),
+                format!("{} out", per_million(output)),
+            ];
+            if discount > 0 {
+                parts.push(format!("{discount}% off"));
+            }
+            parts.join(" · ")
+        }
+        _ if local => "local · no API cost".to_owned(),
+        _ => "price not published".to_owned(),
+    }
+}
+
+/// The discovered chat models as selectable rows with their prices.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn discovered_model_rows(
+    discovered: &hub::DiscoveredModels,
+    base_url: &str,
+    selected: &str,
+) -> Vec<ProviderModelRow> {
+    let local = aerie_store::routing::is_loopback(base_url);
+    let selected = selected.trim();
+    discovered
+        .models
+        .iter()
+        .map(|name| {
+            let detail = discovered.details.iter().find(|detail| detail.id == *name);
+            let price = detail.map_or_else(
+                || model_price_text(None, None, false, 0, local),
+                |detail| {
+                    model_price_text(
+                        detail.input_micros_per_million,
+                        detail.output_micros_per_million,
+                        detail.free,
+                        detail.discount_percent,
+                        local,
+                    )
+                },
+            );
+            let detail = match detail {
+                Some(detail) if !detail.capabilities.is_empty() => {
+                    format!("{price} · {}", detail.capabilities.join(", "))
+                }
+                _ => price,
+            };
+            ProviderModelRow {
+                name: name.clone().into(),
+                detail: detail.into(),
+                selected: selected == name.as_str(),
+            }
+        })
+        .collect()
+}
+
+/// The saved provider's models as rows, using the stored prices when discovery has seen them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn saved_model_rows(provider: &hub::ProviderInfo) -> Vec<ProviderModelRow> {
+    let local = aerie_store::routing::is_loopback(&provider.base_url);
+    provider
+        .models
+        .iter()
+        .map(|model| {
+            let price = provider.prices.iter().find(|price| price.model == *model);
+            let detail = price.map_or_else(
+                || model_price_text(None, None, false, 0, local),
+                |price| {
+                    model_price_text(
+                        Some(price.input_micros_per_million),
+                        Some(price.output_micros_per_million),
+                        price.free,
+                        price.discount_percent,
+                        local,
+                    )
+                },
+            );
+            ProviderModelRow {
+                name: model.clone().into(),
+                detail: detail.into(),
+                selected: provider.models.len() == 1,
+            }
+        })
+        .collect()
+}
+
+/// The Settings search index: each group's fields, searched as real text.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const SETTINGS_SEARCH_FIELDS: [(&str, usize, &str, &str); 30] = [
+    (
+        "Models",
+        0,
+        "Provider connection",
+        "Preset, provider name, base URL, API key, save and reload",
+    ),
+    (
+        "Models",
+        0,
+        "Fetch models and prices",
+        "See discovered chat models and their prices",
+    ),
+    (
+        "Models",
+        0,
+        "Advanced provider settings",
+        "Raw model list, reasoning dialect, extra headers, enabled",
+    ),
+    (
+        "Models",
+        0,
+        "Key pool",
+        "Manage provider keys, caps, and rate limits",
+    ),
+    (
+        "Models",
+        0,
+        "Model roles",
+        "Planner, worker, and utility provider/model choices",
+    ),
+    (
+        "Work",
+        1,
+        "How you work",
+        "Profile and the surfaces the window draws",
+    ),
+    (
+        "Work",
+        1,
+        "Surfaces",
+        "Squads, board, routines, workspace, lab, and integrations",
+    ),
+    (
+        "Work",
+        1,
+        "Memory",
+        "Facts, preferences, procedures, decisions, and lessons",
+    ),
+    (
+        "Work",
+        1,
+        "Deferred queue",
+        "Paid work window and promoted light work",
+    ),
+    (
+        "Work",
+        1,
+        "Connectors",
+        "Allowed host, deny list, and assignment",
+    ),
+    (
+        "Work",
+        1,
+        "Domain packs",
+        "Install, approve, enable, and disable packs",
+    ),
+    (
+        "Work",
+        1,
+        "Glossary",
+        "Plain-language meanings for the words this window uses",
+    ),
+    (
+        "Teams",
+        2,
+        "Tailscale network",
+        "OAuth client, tailnet DNS, join code, and machines",
+    ),
+    (
+        "Teams",
+        2,
+        "Your teams",
+        "Create a team, members, invitations, and node sharing",
+    ),
+    (
+        "Teams",
+        2,
+        "Roles and bindings",
+        "Bind a team role to a member and revoke it",
+    ),
+    (
+        "Teams",
+        2,
+        "Provider grants",
+        "Share provider access with a team or member",
+    ),
+    ("Teams", 2, "Access requests", "Answer a request for access"),
+    (
+        "Teams",
+        2,
+        "Reviews",
+        "Assignments waiting for this account",
+    ),
+    (
+        "Teams",
+        2,
+        "Peer requests",
+        "Ask a peer for a provider token",
+    ),
+    ("Teams", 2, "Audit export", "Export the team audit file"),
+    (
+        "Security",
+        3,
+        "Security checklist",
+        "Checklist, fleet facts, and standing grants",
+    ),
+    (
+        "Security",
+        3,
+        "Standing grants",
+        "Revoke a grant that outlives one call",
+    ),
+    (
+        "Security",
+        3,
+        "A bot's budget",
+        "Daily tokens and monthly cost caps",
+    ),
+    (
+        "Security",
+        3,
+        "Projects and tools",
+        "Narrow a bot's projects and tools",
+    ),
+    (
+        "Security",
+        3,
+        "A squad's pool",
+        "Shared squad token and cost ceiling",
+    ),
+    (
+        "Advanced",
+        4,
+        "Management",
+        "Manager dashboard and live broadcast, both off by default",
+    ),
+    (
+        "Advanced",
+        4,
+        "Manager dashboard",
+        "Enable the read-only management view",
+    ),
+    (
+        "Advanced",
+        4,
+        "Live broadcast",
+        "Share the hub screen with a TV and rotate the token",
+    ),
+    (
+        "Advanced",
+        4,
+        "Installation",
+        "Installation name, hub address, and master key",
+    ),
+    (
+        "Advanced",
+        4,
+        "Rename",
+        "Change the name this hub answers to",
+    ),
+];
+
+/// Filters the Settings groups and fields by a real substring query.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn settings_search(query: &str) -> Vec<SettingsSearchResult> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut results: Vec<SettingsSearchResult> = Vec::new();
+    for (group, section, title, detail) in SETTINGS_SEARCH_FIELDS {
+        let haystack = format!("{group} {title} {detail}").to_lowercase();
+        if haystack.contains(&query) {
+            results.push(SettingsSearchResult {
+                section: i32::try_from(section).unwrap_or(0),
+                title: format!("{group} · {title}").into(),
+                detail: detail.into(),
+            });
+        }
+    }
+    // Goal-group labels and notes are searchable too, so a broad word like "security" returns the
+    // group even when no field label repeats it.
+    for (index, label) in ["Models", "Work", "Teams", "Security", "Advanced"]
+        .iter()
+        .enumerate()
+    {
+        if label.to_lowercase().contains(&query)
+            && !results
+                .iter()
+                .any(|result| result.section == i32::try_from(index).unwrap_or(0))
+        {
+            results.push(SettingsSearchResult {
+                section: i32::try_from(index).unwrap_or(0),
+                title: (*label).to_owned().into(),
+                detail: "Open this Settings group".into(),
+            });
+        }
+    }
+    results
+}
+
 /// Draws the three model roles into their fields, as `provider/model` or empty.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_roles(window: &AppWindow, roles: &[hub::RoleInfo]) {
@@ -10860,6 +11248,10 @@ fn fill_provider_form(window: &AppWindow, provider: &hub::ProviderInfo) {
     window.set_settings_api_key("".into());
     // The header values are sealed too, so the field starts empty; empty keeps what is stored.
     window.set_settings_headers("".into());
+    // The saved provider's chat models and stored prices travel with the form, so opening Settings
+    // shows what was fetched rather than an empty list beside a configured row.
+    let rows = saved_model_rows(provider);
+    window.set_settings_discovered_models(slint::ModelRc::new(slint::VecModel::from(rows)));
     // The baseline is the form Rust just wrote: edits are measured against this, not against an
     // assumed value.
     window.set_settings_name_baseline(name.into());
@@ -10872,6 +11264,8 @@ fn fill_provider_form(window: &AppWindow, provider: &hub::ProviderInfo) {
     window.set_settings_message(
         if provider.has_key {
             "In use. A key is stored: leave the field empty to keep it, or type a new one."
+        } else if aerie_store::routing::is_loopback(&provider.base_url) {
+            "In use as a local loopback provider: no internet and no key are required."
         } else {
             "In use, with no key stored for it."
         }
@@ -10891,6 +11285,8 @@ fn wire_settings(
     providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
 ) {
     wire_settings_provider_chosen(window, slot, providers);
+    wire_settings_settings_preset(window);
+    wire_settings_search(window);
     wire_settings_provider_save(window, slot, providers);
     wire_settings_roles_save(window, slot, providers);
     wire_settings_pack_action(window, slot, providers);
@@ -10947,6 +11343,56 @@ fn wire_settings_provider_chosen(
     });
 }
 
+/// Fills the provider card from one preset; writes nothing, like the wizard's preset cards.
+fn wire_settings_settings_preset(window: &AppWindow) {
+    window.on_settings_preset({
+        let weak = window.as_weak();
+        move |name| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(preset) = aerie_store::providers::preset(name.as_str()) else {
+                return;
+            };
+            window.set_settings_name(preset.name.into());
+            window.set_settings_base_url(preset.base_url.into());
+            window.set_settings_reasoning(preset.reasoning.as_str().into());
+            window.set_settings_models(slint::SharedString::default());
+            window.set_settings_discovered_models(slint::ModelRc::new(slint::VecModel::from(
+                Vec::<ProviderModelRow>::new(),
+            )));
+            if !preset.needs_key {
+                window.set_settings_api_key(slint::SharedString::default());
+            }
+            window.set_settings_message(
+                if aerie_store::routing::is_loopback(preset.base_url) {
+                    format!(
+                        "{} selected: local loopback, no internet and no key needed. Fetch models when ready.",
+                        preset.name
+                    )
+                } else {
+                    format!("{} selected. Paste the API key, then Fetch models.", preset.name)
+                }
+                .into(),
+            );
+        }
+    });
+}
+
+/// Filters the Settings groups and fields as a person types.
+fn wire_settings_search(window: &AppWindow) {
+    window.on_settings_search_changed({
+        let weak = window.as_weak();
+        move |query| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let results = settings_search(query.as_str());
+            window.set_settings_search_results(slint::ModelRc::new(slint::VecModel::from(results)));
+        }
+    });
+}
+
 #[allow(unused_variables)]
 fn wire_settings_provider_save(
     window: &AppWindow,
@@ -10978,12 +11424,35 @@ fn wire_settings_provider_save(
                 if outcome.is_ok() {
                     // Store the endpoint's published prices and capabilities after the save,
                     // without delaying the settings answer. A refused discovery leaves the saved
-                    // provider intact.
+                    // provider intact. The rows are then drawn on the window too, so a first-time
+                    // provider keeps the models and prices Fetch models or the save discovered.
                     let address = address.clone();
                     let name = name.to_string();
                     let base_url = base_url.to_string();
+                    let weak_after = weak.clone();
                     std::thread::spawn(move || {
-                        let _ = block_on(hub::discover_models(&address, &name, &base_url, ""));
+                        let Ok(discovered) =
+                            block_on(hub::discover_catalog(&address, &name, &base_url, ""))
+                        else {
+                            return;
+                        };
+                        let endpoint = base_url.clone();
+                        let joined = discovered.models.join(", ");
+                        let rows = discovered_model_rows(&discovered, &endpoint, &joined);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(window) = weak_after.upgrade() else {
+                                return;
+                            };
+                            if window.get_settings_name().as_str() != name.as_str() {
+                                return;
+                            }
+                            window.set_settings_discovered_models(slint::ModelRc::new(
+                                slint::VecModel::from(rows),
+                            ));
+                            if !joined.is_empty() {
+                                window.set_settings_models(joined.into());
+                            }
+                        });
                     });
                 }
                 let _ = slint::invoke_from_event_loop(move || {
@@ -11139,21 +11608,31 @@ fn wire_settings_settings_discover(
             let address = slot.lock().expect("the address lock").address.clone();
             let weak = weak.clone();
             std::thread::spawn(move || {
-                let answer = block_on(hub::discover_models(
+                let answer = block_on(hub::discover_catalog(
                     &address,
                     name.as_str(),
                     base_url.as_str(),
                     api_key.as_str(),
                 ));
+                let endpoint = base_url.to_string();
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = weak.upgrade() else {
                         return;
                     };
                     match answer {
-                        Ok(models) => {
-                            window.set_settings_models(models.join(", ").into());
+                        Ok(discovered) => {
+                            let joined = discovered.models.join(", ");
+                            window.set_settings_models(joined.clone().into());
+                            let rows = discovered_model_rows(&discovered, &endpoint, &joined);
+                            window.set_settings_discovered_models(slint::ModelRc::new(
+                                slint::VecModel::from(rows),
+                            ));
                             window.set_settings_message(
-                                format!("{} models found.", models.len()).into(),
+                                format!(
+                                    "{} chat models found. Prices are stored with the provider.",
+                                    discovered.models.len()
+                                )
+                                .into(),
                             );
                         }
                         Err(error) => window.set_settings_message(error.message().into()),
@@ -14497,5 +14976,103 @@ mod usability_tests {
         assert_eq!(chat_message_text(&workspace, 2).as_deref(), Some("hi"));
         assert!(chat_message_text(&workspace, 1).is_none());
         assert!(chat_message_text(&workspace, -1).is_none());
+    }
+
+    #[test]
+    fn settings_search_filters_real_fields_and_jumps_to_the_group() {
+        assert!(settings_search("   ").is_empty());
+        assert!(settings_search("no such setting").is_empty());
+
+        let provider = settings_search("fetch models");
+        assert!(!provider.is_empty());
+        assert!(provider.iter().all(|result| result.section == 0));
+        assert!(
+            provider[0].title.contains("Models"),
+            "the result names the goal group: {:?}",
+            provider[0].title
+        );
+
+        let budget = settings_search("budget");
+        assert!(!budget.is_empty());
+        assert!(
+            budget.iter().any(|result| result.section == 3),
+            "budget belongs to Security: {budget:?}"
+        );
+        let teams = settings_search("tailscale");
+        assert!(teams.iter().any(|result| result.section == 2));
+        let advanced = settings_search("broadcast");
+        assert!(advanced.iter().any(|result| result.section == 4));
+    }
+
+    #[test]
+    fn provider_cards_and_prices_speak_local_and_never_invent_zero() {
+        let local = provider_preset_row("Ollama", "http://127.0.0.1:11434/v1", false);
+        assert!(local.detail.contains("no internet"), "{}", local.detail);
+        assert!(local.detail.contains("no key"), "{}", local.detail);
+        let remote = provider_preset_row("OpenAI", "https://api.openai.com/v1", true);
+        assert!(
+            remote.detail.contains("needs an API key"),
+            "{}",
+            remote.detail
+        );
+
+        assert_eq!(
+            model_price_text(None, None, false, 0, false),
+            "price not published"
+        );
+        assert_eq!(
+            model_price_text(None, None, false, 0, true),
+            "local · no API cost"
+        );
+        assert_eq!(model_price_text(Some(0), Some(0), true, 0, false), "free");
+        let priced = model_price_text(Some(60_000), Some(360_000), false, 10, false);
+        assert!(priced.contains("$0.06/M"), "{priced}");
+        assert!(priced.contains("$0.36/M"), "{priced}");
+        assert!(priced.contains("10% off"), "{priced}");
+    }
+
+    #[test]
+    fn discovered_and_saved_models_are_selectable_rows_with_prices() {
+        let discovered = hub::DiscoveredModels {
+            models: vec!["qwen4-35b".to_owned(), "plain".to_owned()],
+            details: vec![
+                hub::DiscoveredModelInfo {
+                    id: "qwen4-35b".to_owned(),
+                    input_micros_per_million: Some(60_000),
+                    output_micros_per_million: Some(360_000),
+                    discount_percent: 0,
+                    free: false,
+                    capabilities: vec!["tools".to_owned()],
+                },
+                hub::DiscoveredModelInfo {
+                    id: "plain".to_owned(),
+                    ..hub::DiscoveredModelInfo::default()
+                },
+            ],
+        };
+        let rows = discovered_model_rows(&discovered, "https://example.test/v1", "qwen4-35b");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].selected);
+        assert!(rows[0].detail.contains("$0.06/M"), "{}", rows[0].detail);
+        assert!(rows[0].detail.contains("tools"), "{}", rows[0].detail);
+        assert_eq!(rows[1].detail.as_str(), "price not published");
+
+        let provider = hub::ProviderInfo {
+            name: "local".to_owned(),
+            base_url: "http://127.0.0.1:8000/v1".to_owned(),
+            models: vec!["small".to_owned()],
+            prices: vec![hub::ModelPriceInfo {
+                model: "small".to_owned(),
+                input_micros_per_million: 0,
+                output_micros_per_million: 0,
+                discount_percent: 0,
+                free: true,
+            }],
+            ..hub::ProviderInfo::default()
+        };
+        let saved = saved_model_rows(&provider);
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].selected, "the single saved model is the default");
+        assert_eq!(saved[0].detail.as_str(), "free");
     }
 }

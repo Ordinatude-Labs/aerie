@@ -1651,6 +1651,50 @@ pub async fn discover_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<Vec<String>> {
+    Ok(discover_catalog(address, name, base_url, api_key)
+        .await?
+        .models)
+}
+
+/// One discovered chat model, with the price and capabilities the endpoint published.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct DiscoveredModelInfo {
+    /// The model identifier.
+    pub id: String,
+    /// Input price per million tokens in millionths of a dollar, or `None` when unpublished.
+    pub input_micros_per_million: Option<i64>,
+    /// Output price per million tokens in millionths of a dollar, or `None` when unpublished.
+    pub output_micros_per_million: Option<i64>,
+    /// A discount in whole percent.
+    pub discount_percent: i64,
+    /// True when the endpoint marked the model free.
+    pub free: bool,
+    /// The capability words the endpoint marked true.
+    pub capabilities: Vec<String>,
+}
+
+/// The chat models and metadata one discovery answered with.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct DiscoveredModels {
+    /// The chat-capable model identifiers.
+    pub models: Vec<String>,
+    /// The per-model metadata, parallel to the ids but tolerant of an older hub answer.
+    pub details: Vec<DiscoveredModelInfo>,
+}
+
+/// Asks the hub which chat models an endpoint serves, with their published prices and capabilities.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the status and the path.
+pub async fn discover_catalog(
+    address: &str,
+    name: &str,
+    base_url: &str,
+    api_key: &str,
+) -> Result<DiscoveredModels> {
     let body = serde_json::json!({
         "name": name,
         "base_url": base_url,
@@ -1673,14 +1717,16 @@ pub async fn discover_models(
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the model list: {e}")))?;
-    Ok(parsed["models"]
+    let models = parsed["models"]
         .as_array()
         .map(|rows| {
             rows.iter()
                 .filter_map(|model| model.as_str().map(str::to_owned))
                 .collect()
         })
-        .unwrap_or_default())
+        .unwrap_or_default();
+    let details = serde_json::from_value(parsed["details"].clone()).unwrap_or_default();
+    Ok(DiscoveredModels { models, details })
 }
 
 /// One model provider, as the settings surface shows it.
@@ -1706,8 +1752,25 @@ pub struct ProviderInfo {
     pub has_key: bool,
     /// The names of the extra headers the provider carries. No value is ever read here.
     pub headers: Vec<String>,
+    /// The prices stored for this provider's models, when discovery has seen them.
+    pub prices: Vec<ModelPriceInfo>,
     /// True for the one this installation answers with, so a window opening afresh can show it.
     pub active: bool,
+}
+
+/// One stored price, flattened to the units the window formats.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ModelPriceInfo {
+    /// The model the price belongs to.
+    pub model: String,
+    /// Input price per million tokens in millionths of a dollar.
+    pub input_micros_per_million: i64,
+    /// Output price per million tokens in millionths of a dollar.
+    pub output_micros_per_million: i64,
+    /// A discount in whole percent.
+    pub discount_percent: i64,
+    /// True when the price row says the model costs nothing.
+    pub free: bool,
 }
 
 /// Saves how one bot answers a privilege request, and returns the mode the hub stored.
@@ -2040,6 +2103,27 @@ fn providers_in(body: &serde_json::Value) -> Vec<ProviderInfo> {
                             names
                                 .iter()
                                 .filter_map(|name| name.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    prices: row["prices"]
+                        .as_array()
+                        .map(|prices| {
+                            prices
+                                .iter()
+                                .filter_map(|price| {
+                                    Some(ModelPriceInfo {
+                                        model: price["model"].as_str()?.to_owned(),
+                                        input_micros_per_million: price["input_micros_per_million"]
+                                            .as_i64()?,
+                                        output_micros_per_million:
+                                            price["output_micros_per_million"].as_i64()?,
+                                        discount_percent: price["discount_percent"]
+                                            .as_i64()
+                                            .unwrap_or(0),
+                                        free: price["free"].as_bool().unwrap_or(false),
+                                    })
+                                })
                                 .collect()
                         })
                         .unwrap_or_default(),

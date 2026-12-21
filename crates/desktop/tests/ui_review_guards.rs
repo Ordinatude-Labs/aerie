@@ -227,6 +227,130 @@ fn custom_touch_areas_have_accessible_role_or_label() {
     );
 }
 
+#[test]
+fn settings_navigation_is_goal_based_and_searchable() {
+    let code = without_comments(APP);
+    for group in ["Models", "Work", "Teams", "Security", "Advanced"] {
+        assert!(
+            code.contains(&format!("\"{group}\"")),
+            "settings navigation is missing the {group} goal group"
+        );
+    }
+    assert!(
+        code.contains("property <string> settings-search:"),
+        "app.slint has no Settings search property"
+    );
+    assert!(
+        code.contains("callback settings-search-changed(query: string)"),
+        "app.slint has no real Settings search callback"
+    );
+    assert!(
+        code.contains("settings-search-results"),
+        "app.slint does not draw real Settings search results"
+    );
+    assert!(
+        code.contains("settings-section-notes"),
+        "app.slint has no Settings group notes"
+    );
+}
+
+#[test]
+fn provider_advanced_disclosure_hides_raw_provider_fields() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("property <bool> settings-provider-advanced:"),
+        "app.slint has no settings-provider-advanced disclosure property"
+    );
+    let marker = "if root.settings-provider-advanced : VerticalLayout {";
+    let pos = code
+        .find(marker)
+        .expect("the provider raw fields are not behind the Advanced disclosure");
+    let open = pos + marker.len() - 1;
+    let pairs = brace_pairs(&code);
+    let close = pairs
+        .iter()
+        .find_map(|&(left, right)| (left == open).then_some(right))
+        .expect("the Advanced disclosure block has no closing brace");
+    let body = &code[open..=close];
+    for field in [
+        "Models (comma separated)",
+        "Reasoning dialect",
+        "Extra headers",
+        "Enabled",
+    ] {
+        assert!(
+            body.contains(field),
+            "{field} is not inside the Advanced provider disclosure"
+        );
+    }
+}
+
+#[test]
+fn settings_removes_route_placeholders_and_keeps_chrome() {
+    let code = without_comments(APP);
+    assert!(
+        !code.contains("route is not connected"),
+        "Settings still draws a route-not-connected placeholder"
+    );
+    assert!(code.contains("680px"), "the 680px content cap was lost");
+    assert!(code.contains("\"Close\""), "the Close control was lost");
+    assert!(
+        code.contains("Unsaved changes"),
+        "the sticky dirty bar was lost"
+    );
+    assert!(
+        code.contains("settings-close"),
+        "the settings close control was lost"
+    );
+}
+
+#[test]
+fn first_run_models_step_offers_preset_cards_and_visible_continue_without_model() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("for preset[idx] in root.preset-rows : SetupOption"),
+        "the first-run Models step does not draw preset cards"
+    );
+    let continue_pos = code
+        .find("text: \"Continue without a model\"")
+        .expect("Continue without a model is missing from the wizard");
+    let invalid_pos = code
+        .find("if root.provider-mode != \"none\" && !root.models-valid")
+        .expect("the models validation line is missing");
+    assert!(
+        continue_pos < invalid_pos,
+        "Continue without a model is only offered after a failed Next"
+    );
+    assert!(
+        code.contains("needs no internet") && code.contains("may have no API key"),
+        "local loopback provider wording is missing from the wizard or Settings"
+    );
+}
+
+#[test]
+fn empty_conversation_offers_model_starter_or_one_connect_action() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("property <bool> chat-model-ready:"),
+        "the empty conversation has no real connected-model state"
+    );
+    assert!(
+        code.contains("Send your first question"),
+        "the empty conversation does not offer a first-question cue"
+    );
+    assert!(
+        code.contains("Model and cost:") || code.contains("Model and cost"),
+        "the empty conversation does not show model/cost context"
+    );
+    let connect = code
+        .rfind("text: \"Connect a model\"")
+        .expect("the empty conversation has no Connect a model action");
+    let settings_models = code[connect..]
+        .find("root.settings-section = 0")
+        .expect("Connect a model does not open Settings -> Models");
+    assert!(settings_models < 600, "Connect a model must jump to Models");
+}
+
 /// Parses literal `font-size: <n>px` values on one line.
 fn literal_font_sizes(line: &str) -> Vec<u32> {
     let mut sizes = Vec::new();
