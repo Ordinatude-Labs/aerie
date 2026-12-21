@@ -2487,7 +2487,12 @@ mod tests {
         let answer = bots(store.pool(), Some(dir.path()), None).await.unwrap();
         let row = &answer.body["bots"][0];
         let path = std::path::PathBuf::from(row["workspace_path"].as_str().unwrap());
-        assert!(path.starts_with(&root), "the default is inside the root");
+        assert_eq!(path, dir.path().join("workspaces").join("aerie"));
+        assert_eq!(
+            std::fs::canonicalize(path.parent().unwrap()).unwrap(),
+            root,
+            "the default is inside the root"
+        );
         assert_eq!(path.file_name().unwrap(), "aerie");
 
         let choose = serde_json::to_vec(&serde_json::json!({
@@ -2501,7 +2506,10 @@ mod tests {
         let row = &answer.body["bots"][0];
         assert_eq!(row["workspace"], "clients/acme");
         let chosen = std::path::PathBuf::from(row["workspace_path"].as_str().unwrap());
-        assert_eq!(chosen, root.join("clients/acme"));
+        assert_eq!(
+            std::fs::canonicalize(&chosen).unwrap(),
+            root.join("clients/acme")
+        );
         assert!(
             chosen.is_dir(),
             "the directory is made, so a bot can work in it"

@@ -1293,7 +1293,14 @@ impl CronjobAction {
 /// cannot walk out even if the filesystem check below has nothing to canonicalise yet.
 fn relative_path(path: &str) -> std::result::Result<&std::path::Path, String> {
     let relative = std::path::Path::new(path.trim());
-    if relative.is_absolute() {
+    // On Windows a leading slash is a root without a drive, so `is_absolute` is false while
+    // joining it still replaces the workspace with the drive root. Refuse the root component as
+    // well as an absolute path, or `/etc/passwd` would escape the workspace there.
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| matches!(part, std::path::Component::RootDir))
+    {
         return Err(format!(
             "{path:?} is absolute; a path is relative to the bot's workspace"
         ));

@@ -573,7 +573,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("tickets.sqlite");
         std::fs::File::create(&database).unwrap();
-        let url = format!("sqlite://{}", database.display());
+        let url = aerie_store::pool::sqlite_url(&database);
         sqlx::any::install_default_drivers();
         let setup = AnyPoolOptions::new()
             .max_connections(1)
