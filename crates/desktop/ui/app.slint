@@ -21,6 +21,7 @@
 
 import { LineEdit, Button, ScrollView, CheckBox, ComboBox, TextEdit } from "std-widgets.slint";
 import { AerieTheme, PrimaryButton, DestructiveButton } from "theme.slint";
+import { Icon } from "icons.slint";
 import { HubView, HubNode, HubEdge, HubDot } from "hub.slint";
 import {
     ManageView,
@@ -120,6 +121,13 @@ export struct AttachedFile {
 export struct BotRow {
     name: string,
     detail: string,
+    // The role label the installation or squad gives this bot, as words. A role is a label, not a
+    // permission: grants and approvals still decide what runs.
+    role: string,
+    // The squad this bot belongs to in the selected view, or empty when squads are off.
+    squad: string,
+    // True when this member is the selected squad's one supervisor.
+    supervisor: bool,
     // The mark, with its body in this bot's colour. An image rather than a colour name because the
     // icon is drawn by the window's Rust side, which is the only place that can parse the artwork.
     icon: image,
@@ -140,6 +148,8 @@ export struct ColorChip {
 export struct PrivilegeRow {
     id: string,
     subject: string,
+    // The requesting bot's role label where known, or empty.
+    role: string,
     tool: string,
     action: string,
     scope: string,
@@ -427,6 +437,8 @@ export struct WorkspaceVersionRow {
 export struct MessageRow {
     thread: string,
     from: string,
+    // The sender's role label where known, or empty for a person or unknown sender.
+    role: string,
     to: string,
     body: string,
     kind: string,
@@ -437,6 +449,9 @@ export struct MessageRow {
     handoff: bool,
     decision: bool,
     urgent: bool,
+    // True for the newest row in the active thread, so a live handoff can be marked without
+    // animating older rows.
+    newest: bool,
 }
 
 // One thread in the selected bot's mailbox, as the Messages tab lists it.
@@ -581,15 +596,17 @@ component SettingsNavItem inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
     }
-    if root.selected : Text {
-        x: parent.width - 28px;
-        width: 20px;
+    if root.selected : Rectangle {
+        x: parent.width - 32px;
+        width: 24px;
         height: parent.height;
-        text: "✓";
-        color: AerieTheme.selected-border;
-        font-size: 12px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+        Icon {
+            kind: "check";
+            icon-size: 14px;
+            tint: AerieTheme.selected-border;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
     }
     nav-area := TouchArea {
         clicked => { root.chosen(); }
@@ -614,11 +631,10 @@ component ChoiceChip inherits Rectangle {
         padding-right: 10px;
         spacing: 6px;
         alignment: center;
-        Text {
-            text: root.selected ? "✓" : "";
-            color: AerieTheme.selected-border;
-            font-size: 12px;
-            vertical-alignment: center;
+        if root.selected : Icon {
+            kind: "check";
+            icon-size: 14px;
+            tint: AerieTheme.selected-border;
         }
         Text {
             text: root.label;
@@ -727,9 +743,9 @@ component ContextTab inherits Rectangle {
     in property <int> count: 0;
     in property <bool> selected;
     callback chosen();
-    height: 34px;
+    height: 44px;
     horizontal-stretch: 1;
-    border-radius: 6px;
+    border-radius: AerieTheme.radius-chip;
     background: selected ? AerieTheme.selected-fill : (tab-area.has-hover ? AerieTheme.surface-2 : transparent);
     border-width: 1px;
     border-color: selected ? AerieTheme.selected-border : transparent;
@@ -796,15 +812,12 @@ component SetupOption inherits Rectangle {
             border-width: 1.5px;
             border-color: selected ? AerieTheme.selected-border : #4a5566;
             background: selected ? AerieTheme.selected-border : transparent;
-            Text {
-                text: selected ? "✓" : "";
-                width: parent.width;
-                height: parent.height;
-                color: #07111f;
-                font-size: 12px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            if selected : Icon {
+                kind: "check";
+                icon-size: 14px;
+                tint: #07111f;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
             }
         }
         VerticalLayout {
@@ -851,13 +864,16 @@ component SetupOption inherits Rectangle {
 component BotListItem inherits Rectangle {
     in property <string> name;
     in property <string> detail;
+    in property <string> role;
+    in property <string> squad;
+    in property <bool> supervisor;
     in property <image> icon;
     in property <bool> selected;
     in property <length> touch-target;
     callback chosen();
     callback icon-clicked();
-    height: touch-target;
-    border-radius: 8px;
+    min-height: max(touch-target, 56px);
+    border-radius: AerieTheme.radius-control;
     border-width: 1px;
     border-color: selected ? AerieTheme.selected-border : transparent;
     background: selected ? AerieTheme.selected-fill : transparent;
@@ -895,17 +911,26 @@ component BotListItem inherits Rectangle {
                 font-size: 15px;
             }
             Text {
-                text: root.detail;
+                text: (root.role == ""
+                        ? (root.supervisor ? "supervisor" : "")
+                        : root.role + (root.supervisor ? " · supervisor" : ""))
+                    + (root.detail != ""
+                        && (root.role != "" || root.supervisor) ? " · " + root.detail : root.detail);
                 color: AerieTheme.text-secondary;
                 font-size: 12px;
                 overflow: elide;
             }
+            if root.squad != "" : Text {
+                text: "Squad · " + root.squad;
+                color: AerieTheme.text-muted;
+                font-size: 12px;
+                overflow: elide;
+            }
         }
-        if root.selected : Text {
-            text: "✓";
-            color: AerieTheme.selected-border;
-            font-size: 12px;
-            vertical-alignment: center;
+        if root.selected : Icon {
+            kind: "check";
+            icon-size: 14px;
+            tint: AerieTheme.selected-border;
         }
     }
 }
@@ -1835,6 +1860,11 @@ component Wizard inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: root.app-name;
+    // A client-side title bar so the chrome uses the same ink surface and robot lockup as the
+    // window. Slint 1.18 + winit provide `no-frame`, `WindowMoveArea`, `minimized`, `maximized`,
+    // and `close()`. The border stays resizable through `resize-border-width`.
+    no-frame: root.window-controls;
+    resize-border-width: 6px;
     // The window size. Rust sets it before the window is shown: the desktop size, or the phone
     // preview size. On a phone the platform resizes the window, which replaces this binding.
     in-out property <length> window-width: 1180px;
@@ -1842,6 +1872,11 @@ export component AppWindow inherits Window {
     width: window-width;
     height: window-height;
     background: AerieTheme.surface-0;
+    // Turn the custom controls off on mobile, where the platform owns the frame.
+    in-out property <bool> window-controls: true;
+    // Reduced motion stops every live pulse and zeroes the guarded transitions. It is a property
+    // so a host or a later settings store can set it without changing the animation source.
+    in-out property <bool> reduced-motion: false;
 
     // What the installation calls itself. The hub owns it; the window only shows it.
     in-out property <string> app-name: "Aerie";
@@ -1970,6 +2005,10 @@ export component AppWindow inherits Window {
     callback bot-icon-clicked(index: int);
     // The installation's mark, drawn in the title bar. One image, set from Rust.
     in-out property <image> app-icon;
+    // The selected bot's role and squad, as words, for the Context overview.
+    in-out property <string> bot-role: "";
+    in-out property <string> bot-squad: "";
+    in-out property <bool> bot-supervisor: false;
     // The customize panel: open, whose bot, what colour it has now, and what it says.
     in-out property <bool> customize-open: false;
     in-out property <string> customize-name: "";
@@ -2448,6 +2487,9 @@ export component AppWindow inherits Window {
     in-out property <bool> message-thread-long: false;
     in-out property <bool> message-thread-expanded: false;
     in-out property <string> message-thread-summary: "";
+    // A factual read-only review line for the active thread: real message, handoff, and decision
+    // counts, never a progress claim.
+    in-out property <string> message-thread-review: "";
     callback message-thread-chosen(id: string);
     callback message-thread-toggle();
     // Select the named bot and open its existing conversation when it has one, or a fresh one when
@@ -2922,30 +2964,42 @@ export component AppWindow inherits Window {
             root.chat-elapsed += 1;
         }
     }
+    // One live phase drives the streaming indicator, the current trace node, and a live handoff
+    // capsule. It runs only while work is live and reduced motion is off.
+    property <float> live-phase: 0;
+    Timer {
+        interval: 450ms;
+        running: (root.chat-busy || root.trace-live) && !root.reduced-motion;
+        triggered => {
+            root.live-phase = root.live-phase >= 0.5 ? 0 : 1;
+        }
+    }
 
     VerticalLayout {
-        // The top bar: the menu, the installation's name, and — on a phone, where the bot column is
-        // folded away — which bot answers.
+        // The top bar: the menu, the installation's name, the window controls, and — on a phone,
+        // where the bot column is folded away — which bot answers.
         Rectangle {
             height: compact ? 56px : 52px;
             background: AerieTheme.surface-1;
+            // Drag area for the client-side title bar. Plain clicks fall through to the controls.
+            if root.window-controls : WindowMoveArea { enabled: true; }
             HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 16px;
-                spacing: 8px;
+                padding-left: AerieTheme.space-3;
+                padding-right: AerieTheme.space-2;
+                spacing: AerieTheme.space-2;
                 alignment: start;
 
                 if !root.wizard-open : Rectangle {
                     width: root.touch-target;
                     height: root.touch-target;
-                    border-radius: 6px;
+                    border-radius: AerieTheme.radius-chip;
                     background: menu-area.has-hover ? AerieTheme.surface-2 : transparent;
-                    Text {
-                        text: "☰";
-                        color: AerieTheme.text-secondary;
-                        font-size: 18px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    Icon {
+                        kind: "menu";
+                        icon-size: 20px;
+                        tint: AerieTheme.text-secondary;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
                     }
                     menu-area := TouchArea {
                         clicked => { root.settings-toggle(); }
@@ -2961,8 +3015,8 @@ export component AppWindow inherits Window {
                     source: root.app-icon;
                     // The artwork is 2:3 (it is a whole robot, not a glyph), and an image in a layout
                     // fits by containing, so these are the shape of the drawing and not a stretch.
-                    width: 24px;
-                    height: 36px;
+                    width: 26px;
+                    height: 38px;
                 }
 
                 Text {
@@ -3112,6 +3166,66 @@ export component AppWindow inherits Window {
                     width: 180px;
                     selected(value) => { root.bot-chosen(root.bot-index); }
                 }
+
+                // Client-side window controls. They are ordinary labelled buttons with 44 px
+                // targets and are hidden only where the platform owns the frame.
+                if root.window-controls : HorizontalLayout {
+                    spacing: 0px;
+                    Rectangle {
+                        width: root.touch-target;
+                        height: root.touch-target;
+                        border-radius: AerieTheme.radius-chip;
+                        background: min-area.has-hover ? AerieTheme.surface-2 : transparent;
+                        Icon {
+                            kind: "minimize";
+                            icon-size: 16px;
+                            tint: AerieTheme.text-secondary;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        min-area := TouchArea {
+                            clicked => { root.minimized = true; }
+                            accessible-role: button;
+                            accessible-label: "Minimize window";
+                        }
+                    }
+                    Rectangle {
+                        width: root.touch-target;
+                        height: root.touch-target;
+                        border-radius: AerieTheme.radius-chip;
+                        background: max-area.has-hover ? AerieTheme.surface-2 : transparent;
+                        Icon {
+                            kind: root.maximized ? "restore" : "maximize";
+                            icon-size: 16px;
+                            tint: AerieTheme.text-secondary;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        max-area := TouchArea {
+                            clicked => { root.maximized = !root.maximized; }
+                            accessible-role: button;
+                            accessible-label: root.maximized ? "Restore window" : "Maximize window";
+                        }
+                    }
+                    Rectangle {
+                        width: root.touch-target;
+                        height: root.touch-target;
+                        border-radius: AerieTheme.radius-chip;
+                        background: close-area.has-hover ? AerieTheme.destructive : transparent;
+                        Icon {
+                            kind: "close";
+                            icon-size: 16px;
+                            tint: close-area.has-hover ? AerieTheme.on-destructive : AerieTheme.text-secondary;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        close-area := TouchArea {
+                            clicked => { root.close(); }
+                            accessible-role: button;
+                            accessible-label: "Close window";
+                        }
+                    }
+                }
             }
         }
 
@@ -3135,18 +3249,22 @@ export component AppWindow inherits Window {
                     // The menu icon still toggles this page, but it should not be the only way out.
                     // A named back action is cheaper than learning that the hamburger is a toggle.
                     Rectangle {
-                        width: 136px;
+                        width: 148px;
                         height: root.touch-target;
-                        border-radius: 6px;
+                        border-radius: AerieTheme.radius-chip;
                         background: settings-back.has-hover ? AerieTheme.surface-2 : transparent;
-                        Text {
-                            x: 10px;
-                            width: parent.width - 20px;
-                            height: parent.height;
-                            text: "← Back to chat";
-                            color: AerieTheme.text-secondary;
-                            font-size: 13px;
-                            vertical-alignment: center;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            alignment: center;
+                            Icon { kind: "arrow-left"; icon-size: 16px; tint: AerieTheme.text-secondary; }
+                            Text {
+                                text: "Back to chat";
+                                color: AerieTheme.text-secondary;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
                         }
                         settings-back := TouchArea {
                             clicked => { root.settings-toggle(); }
@@ -3193,7 +3311,7 @@ export component AppWindow inherits Window {
                         for result in root.settings-search-results : Rectangle {
                             height: 56px;
                             border-radius: 6px;
-                            background: search-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-1;
+                            background: settings-search-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-1;
                             border-width: 1px;
                             border-color: AerieTheme.border;
                             VerticalLayout {
@@ -3215,7 +3333,7 @@ export component AppWindow inherits Window {
                                     overflow: elide;
                                 }
                             }
-                            search-area := TouchArea {
+                            settings-search-area := TouchArea {
                                 clicked => {
                                     root.settings-section = result.section;
                                     root.settings-last-section = result.section;
@@ -3243,7 +3361,7 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         alignment: start;
                         Button {
-                            text: "← Back to chat";
+                            text: "Back to chat";
                             clicked => { root.settings-toggle(); }
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -3459,18 +3577,24 @@ export component AppWindow inherits Window {
                                     }
                                     Rectangle {
                                         height: root.touch-target;
-                                        border-radius: 6px;
+                                        border-radius: AerieTheme.radius-chip;
                                         background: advanced-area.has-hover ? AerieTheme.surface-2 : transparent;
-                                        Text {
-                                            x: 8px;
-                                            width: parent.width - 16px;
-                                            height: parent.height;
-                                            text: root.settings-provider-advanced
-                                                ? "▾ Advanced provider settings"
-                                                : "▸ Advanced provider settings";
-                                            color: AerieTheme.text-secondary;
-                                            font-size: 13px;
-                                            vertical-alignment: center;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 6px;
+                                            alignment: center;
+                                            Icon {
+                                                kind: root.settings-provider-advanced ? "chevron-down" : "chevron-right";
+                                                icon-size: 16px;
+                                                tint: AerieTheme.text-secondary;
+                                            }
+                                            Text {
+                                                text: "Advanced provider settings";
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 13px;
+                                                vertical-alignment: center;
+                                            }
                                         }
                                         advanced-area := TouchArea {
                                             clicked => { root.settings-provider-advanced = !root.settings-provider-advanced; }
@@ -4599,15 +4723,15 @@ export component AppWindow inherits Window {
                                             }
                                             Rectangle { horizontal-stretch: 1; }
                                             if member.status != "left" : Rectangle {
-                                                width: 28px;
-                                                height: 28px;
-                                                border-radius: 4px;
-                                                Text {
-                                                    text: "×";
-                                                    color: AerieTheme.destructive-text;
-                                                    font-size: 15px;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
+                                                width: root.touch-target;
+                                                height: root.touch-target;
+                                                border-radius: AerieTheme.radius-chip;
+                                                Icon {
+                                                    kind: "close";
+                                                    icon-size: 14px;
+                                                    tint: AerieTheme.destructive-text;
+                                                    x: (parent.width - self.width) / 2;
+                                                    y: (parent.height - self.height) / 2;
                                                 }
                                                 TouchArea {
                                                     clicked => {
@@ -4960,15 +5084,15 @@ export component AppWindow inherits Window {
                                             }
                                             Rectangle { horizontal-stretch: 1; }
                                             Rectangle {
-                                                width: 28px;
-                                                height: 28px;
-                                                border-radius: 4px;
-                                                Text {
-                                                    text: "×";
-                                                    color: AerieTheme.destructive-text;
-                                                    font-size: 15px;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
+                                                width: root.touch-target;
+                                                height: root.touch-target;
+                                                border-radius: AerieTheme.radius-chip;
+                                                Icon {
+                                                    kind: "close";
+                                                    icon-size: 14px;
+                                                    tint: AerieTheme.destructive-text;
+                                                    x: (parent.width - self.width) / 2;
+                                                    y: (parent.height - self.height) / 2;
                                                 }
                                                 TouchArea {
                                                     clicked => { root.team-revoke(invitation.detail); }
@@ -6020,7 +6144,7 @@ export component AppWindow inherits Window {
                 dots-summary: root.hub-dots-summary;
                 address: root.hub-loopback;
                 mode: root.hub-mode;
-                motion: root.hub-motion;
+                motion: root.hub-motion && !root.reduced-motion;
                 live: root.chat-busy;
                 compact: root.compact;
                 selected-name: root.hub-selected-name;
@@ -6135,12 +6259,15 @@ export component AppWindow inherits Window {
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Rectangle {
-                        height: 28px;
-                        border-radius: 6px;
+                        height: root.touch-target;
+                        border-radius: AerieTheme.radius-chip;
                         background: history-area.has-hover ? AerieTheme.surface-3 : transparent;
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
+                            spacing: 6px;
+                            alignment: center;
+                            Icon { kind: "history"; icon-size: 16px; tint: AerieTheme.text-secondary; }
                             Text {
                                 text: root.chat-history-open ? "Close history" : "History";
                                 color: AerieTheme.text-secondary;
@@ -6155,15 +6282,18 @@ export component AppWindow inherits Window {
                         }
                     }
                     Rectangle {
-                        height: 28px;
-                        border-radius: 6px;
+                        height: root.touch-target;
+                        border-radius: AerieTheme.radius-chip;
                         background: new-area.has-hover ? AerieTheme.surface-3 : transparent;
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
+                            spacing: 6px;
+                            alignment: center;
+                            Icon { kind: "plus"; icon-size: 16px; tint: AerieTheme.accent-strong; }
                             Text {
-                                text: "+ New";
-                                color: #6ea8fe;
+                                text: "New";
+                                color: AerieTheme.accent-strong;
                                 font-size: 12px;
                                 font-weight: 600;
                                 vertical-alignment: center;
@@ -6192,7 +6322,7 @@ export component AppWindow inherits Window {
                     Rectangle {
                         height: root.field-height;
                         border-radius: 6px;
-                        background: search-area.has-hover ? AerieTheme.surface-3 : AerieTheme.surface-1;
+                        background: conversation-search-area.has-hover ? AerieTheme.surface-3 : AerieTheme.surface-1;
                         border-width: 1px;
                         border-color: AerieTheme.border;
                         HorizontalLayout {
@@ -6206,7 +6336,7 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                             }
                         }
-                        search-area := TouchArea {
+                        conversation-search-area := TouchArea {
                             clicked => { root.chat-search-requested(root.chat-search); }
                             accessible-role: button;
                             accessible-label: "Search conversations";
@@ -6605,12 +6735,16 @@ export component AppWindow inherits Window {
                                                 horizontal-stretch: 1;
                                             }
                                             Rectangle {
-                                                height: 24px;
-                                                border-radius: 5px;
+                                                height: root.touch-target;
+                                                min-width: root.touch-target;
+                                                border-radius: AerieTheme.radius-chip;
                                                 background: code-copy-area.has-hover ? AerieTheme.surface-3 : transparent;
                                                 HorizontalLayout {
                                                     padding-left: 8px;
                                                     padding-right: 8px;
+                                                    spacing: 6px;
+                                                    alignment: center;
+                                                    Icon { kind: "copy"; icon-size: 15px; tint: AerieTheme.text-secondary; }
                                                     Text {
                                                         text: "Copy";
                                                         color: AerieTheme.text-secondary;
@@ -6657,12 +6791,16 @@ export component AppWindow inherits Window {
                                     spacing: 4px;
                                     alignment: start;
                                     Rectangle {
-                                        height: 28px;
-                                        border-radius: 5px;
+                                        height: root.touch-target;
+                                        min-width: root.touch-target;
+                                        border-radius: AerieTheme.radius-chip;
                                         background: copy-area.has-hover ? AerieTheme.surface-2 : transparent;
                                         HorizontalLayout {
                                             padding-left: 8px;
                                             padding-right: 8px;
+                                            spacing: 6px;
+                                            alignment: center;
+                                            Icon { kind: "copy"; icon-size: 15px; tint: AerieTheme.text-secondary; }
                                             Text {
                                                 text: "Copy";
                                                 color: AerieTheme.text-secondary;
@@ -6677,8 +6815,9 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     Rectangle {
-                                        height: 28px;
-                                        border-radius: 5px;
+                                        height: root.touch-target;
+                                        min-width: root.touch-target;
+                                        border-radius: AerieTheme.radius-chip;
                                         background: quote-area.has-hover ? AerieTheme.surface-2 : transparent;
                                         HorizontalLayout {
                                             padding-left: 8px;
@@ -6697,15 +6836,19 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     if row.open_thread : Rectangle {
-                                        height: 28px;
-                                        border-radius: 5px;
+                                        height: root.touch-target;
+                                        min-width: root.touch-target;
+                                        border-radius: AerieTheme.radius-chip;
                                         background: thread-area.has-hover ? AerieTheme.surface-2 : transparent;
                                         HorizontalLayout {
                                             padding-left: 8px;
                                             padding-right: 8px;
+                                            spacing: 6px;
+                                            alignment: center;
+                                            Icon { kind: "chevron-right"; icon-size: 15px; tint: AerieTheme.accent-text; }
                                             Text {
                                                 text: "Open bot thread";
-                                                color: #8fb7e8;
+                                                color: AerieTheme.accent-text;
                                                 font-size: 12px;
                                                 vertical-alignment: center;
                                             }
@@ -6858,15 +7001,23 @@ export component AppWindow inherits Window {
                 // Four answers and no default: a card that could time out into "allow" would be a
                 // permission nobody gave.
                 for privilege[i] in root.privilege-rows : Rectangle {
-                    border-radius: 10px;
-                    background: #241f18;
+                    border-radius: AerieTheme.radius-card;
+                    background: AerieTheme.warning-surface;
                     border-width: 1px;
-                    border-color: #4a3a22;
+                    border-color: AerieTheme.warning-border;
                     VerticalLayout {
-                        padding: 12px;
-                        spacing: 8px;
+                        padding: AerieTheme.space-3;
+                        spacing: AerieTheme.space-2;
                         Text {
-                            text: privilege.subject + " wants to run " + privilege.tool;
+                            text: "Approval needed";
+                            color: AerieTheme.human;
+                            font-size: 12px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: privilege.subject
+                                + (privilege.role != "" ? " · " + privilege.role : "")
+                                + " wants to run " + privilege.tool;
                             color: AerieTheme.text-primary;
                             font-size: 13px;
                             font-weight: 600;
@@ -6878,6 +7029,12 @@ export component AppWindow inherits Window {
                             font-size: 12px;
                             wrap: word-wrap;
                         }
+                        Text {
+                            text: "Grant scope: " + privilege.scope + " · answered by you";
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
                         HorizontalLayout {
                             spacing: 6px;
                             alignment: start;
@@ -6885,9 +7042,9 @@ export component AppWindow inherits Window {
                             // never the one under the cursor.
                             for answer[aidx] in root.privilege-answers : Rectangle {
                                 width: 104px;
-                                height: 30px;
-                                border-radius: 6px;
-                                background: answer-area.has-hover ? #3a3128 : #2b2620;
+                                height: root.touch-target;
+                                border-radius: AerieTheme.radius-chip;
+                                background: answer-area.has-hover ? AerieTheme.surface-3 : AerieTheme.surface-2;
                                 Text {
                                     text: answer.label;
                                     color: AerieTheme.text-primary;
@@ -6914,25 +7071,25 @@ export component AppWindow inherits Window {
                 // The composer: one box that holds a message, the files it carries, and the model
                 // that answers it. Enter sends, Shift+Enter is a new line.
                 Rectangle {
-                    border-radius: 10px;
+                    border-radius: AerieTheme.radius-card;
                     background: AerieTheme.surface-1;
                     border-width: 1px;
                     border-color: chat-box.has-focus ? AerieTheme.border-strong : AerieTheme.surface-3;
 
                     VerticalLayout {
-                        padding: 8px;
-                        spacing: 6px;
+                        padding: AerieTheme.space-2;
+                        spacing: AerieTheme.space-2;
 
                         if root.chat-files.length > 0 : HorizontalLayout {
                             spacing: 6px;
                             alignment: start;
                             for file[idx] in root.chat-files : Rectangle {
-                                border-radius: 6px;
+                                border-radius: AerieTheme.radius-chip;
                                 background: AerieTheme.surface-3;
-                                height: 26px;
+                                min-height: root.touch-target;
                                 HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 4px;
+                                    padding-left: 10px;
+                                    padding-right: 0px;
                                     spacing: 6px;
                                     alignment: start;
                                     Text {
@@ -6948,16 +7105,16 @@ export component AppWindow inherits Window {
                                         vertical-alignment: center;
                                     }
                                     Rectangle {
-                                        width: 22px;
-                                        height: 22px;
-                                        border-radius: 4px;
+                                        width: root.touch-target;
+                                        height: root.touch-target;
+                                        border-radius: AerieTheme.radius-chip;
                                         background: transparent;
-                                        Text {
-                                            text: "×";
-                                            color: AerieTheme.text-secondary;
-                                            font-size: 15px;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                                        Icon {
+                                            kind: "close";
+                                            icon-size: 14px;
+                                            tint: AerieTheme.text-secondary;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
                                         }
                                         TouchArea {
                                             clicked => { root.chat-detach(idx); }
@@ -6989,20 +7146,20 @@ export component AppWindow inherits Window {
                         }
 
                         HorizontalLayout {
-                            spacing: 8px;
+                            spacing: AerieTheme.space-2;
                             alignment: start;
 
                             Rectangle {
                                 width: root.touch-target;
                                 height: root.touch-target;
-                                border-radius: 6px;
+                                border-radius: AerieTheme.radius-chip;
                                 background: attach-area.has-hover ? AerieTheme.surface-2 : transparent;
-                                Text {
-                                    text: "+";
-                                    color: root.picker-available ? AerieTheme.text-secondary : #4a515c;
-                                    font-size: 20px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
+                                Icon {
+                                    kind: "attach";
+                                    icon-size: 18px;
+                                    tint: root.picker-available ? AerieTheme.text-secondary : AerieTheme.text-muted;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
                                 }
                                 attach-area := TouchArea {
                                     enabled: root.picker-available;
@@ -7018,15 +7175,15 @@ export component AppWindow inherits Window {
                             // and every target stays at the 44 px height.
                             Rectangle {
                                 height: root.touch-target;
-                                border-radius: 8px;
+                                border-radius: AerieTheme.radius-control;
                                 background: AerieTheme.surface-2;
                                 border-width: 1px;
                                 border-color: AerieTheme.border;
                                 horizontal-stretch: 1;
                                 HorizontalLayout {
-                                    padding-left: 4px;
-                                    padding-right: 8px;
-                                    spacing: 4px;
+                                    padding-left: AerieTheme.space-1;
+                                    padding-right: AerieTheme.space-2;
+                                    spacing: AerieTheme.space-1;
                                     alignment: start;
 
                                     ComboBox {
@@ -7055,30 +7212,21 @@ export component AppWindow inherits Window {
                                     // with a guard mark so the state is not colour alone.
                                     Rectangle {
                                         height: root.touch-target;
-                                        border-radius: 6px;
+                                        border-radius: AerieTheme.radius-chip;
                                         background: permissions-area.has-hover ? AerieTheme.surface-3 : transparent;
                                         HorizontalLayout {
-                                            padding-left: 8px;
-                                            padding-right: 8px;
+                                            padding-left: AerieTheme.space-2;
+                                            padding-right: AerieTheme.space-2;
                                             spacing: 5px;
                                             alignment: center;
-                                            Rectangle {
-                                                width: 12px;
-                                                height: 16px;
-                                                Path {
-                                                    x: 0.5px;
-                                                    y: 1px;
-                                                    width: 11px;
-                                                    height: 14px;
-                                                    viewbox-width: 12;
-                                                    viewbox-height: 16;
-                                                    fill: root.permissions-full ? #6ea8fe : AerieTheme.text-secondary;
-                                                    commands: "M 6 0 L 12 3 L 12 8 L 6 16 L 0 8 L 0 3 Z";
-                                                }
+                                            Icon {
+                                                kind: "shield";
+                                                icon-size: 16px;
+                                                tint: root.permissions-full ? AerieTheme.accent-strong : AerieTheme.text-secondary;
                                             }
                                             Text {
                                                 text: root.permissions-label;
-                                                color: root.permissions-full ? #6ea8fe : AerieTheme.text-secondary;
+                                                color: root.permissions-full ? AerieTheme.accent-strong : AerieTheme.text-secondary;
                                                 font-size: 12px;
                                                 vertical-alignment: center;
                                             }
@@ -7117,12 +7265,12 @@ export component AppWindow inherits Window {
                                 background: stop-area.pressed
                                     ? AerieTheme.destructive-pressed
                                     : (stop-area.has-hover ? AerieTheme.destructive-hover : AerieTheme.destructive);
-                                Text {
-                                    text: "■";
-                                    color: AerieTheme.on-destructive;
-                                    font-size: 15px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
+                                Icon {
+                                    kind: "stop";
+                                    icon-size: 15px;
+                                    tint: AerieTheme.on-destructive;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
                                 }
                                 stop-area := TouchArea {
                                     clicked => { root.chat-stop(); }
@@ -7135,12 +7283,12 @@ export component AppWindow inherits Window {
                                 height: root.touch-target;
                                 border-radius: 22px;
                                 background: root.chat-prompt == "" ? AerieTheme.surface-3 : AerieTheme.aerie-blue;
-                                Text {
-                                    text: "↑";
-                                    color: root.chat-prompt == "" ? AerieTheme.text-muted : AerieTheme.on-aerie-blue;
-                                    font-size: 18px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
+                                Icon {
+                                    kind: "send";
+                                    icon-size: 18px;
+                                    tint: root.chat-prompt == "" ? AerieTheme.text-muted : AerieTheme.on-aerie-blue;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
                                 }
                                 send-area := TouchArea {
                                     clicked => {
@@ -7154,10 +7302,26 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        if root.chat-busy : Text {
-                            text: "Working · \{root.chat-elapsed}s · Enter queues the next message";
-                            color: #34d399;
-                            font-size: 12px;
+                        if root.chat-busy : HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: AerieTheme.success;
+                                opacity: root.reduced-motion ? 1 : (root.live-phase >= 0.5 ? 1 : 0.35);
+                                animate opacity {
+                                    duration: root.reduced-motion ? 0ms : AerieTheme.motion-live;
+                                    easing: ease-in-out;
+                                }
+                            }
+                            Text {
+                                text: "Working · \{root.chat-elapsed}s · Enter queues the next message";
+                                color: AerieTheme.success;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
                         }
 
                         if root.chat-model-reason != "" : Text {
@@ -7331,7 +7495,40 @@ export component AppWindow inherits Window {
                                 spacing: 12px;
 
                             if root.context-tab == 0 : VerticalLayout {
-                                spacing: 12px;
+                                spacing: AerieTheme.space-3;
+
+                                // The selected bot's squad and role as words. A role is a label for
+                                // assignment and review; the grant and approval rows still decide
+                                // what the bot may do.
+                                if root.bot-role != "" || root.bot-squad != "" : Rectangle {
+                                    border-radius: AerieTheme.radius-card;
+                                    background: AerieTheme.surface-1;
+                                    border-width: 1px;
+                                    border-color: AerieTheme.border;
+                                    VerticalLayout {
+                                        padding: AerieTheme.space-3;
+                                        spacing: AerieTheme.space-1;
+                                        if root.bot-squad != "" : Text {
+                                            text: "Squad · " + root.bot-squad;
+                                            color: AerieTheme.text-primary;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                        }
+                                        if root.bot-role != "" : Text {
+                                            text: "Role · " + root.bot-role + (root.bot-supervisor ? " · supervisor" : "");
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: "A role is a label; grants, budgets, and approvals decide what runs.";
+                                            color: AerieTheme.text-muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
 
                                 // The computer state lives in the top-bar chip. Only a refusal or
                                 // status sentence stays here, because it explains one press and
@@ -7357,10 +7554,26 @@ export component AppWindow inherits Window {
                                             font-weight: 600;
                                         }
                                         Rectangle { horizontal-stretch: 1; }
-                                        if root.trace-live : Text {
-                                            text: "live";
-                                            color: #34d399;
-                                            font-size: 12px;
+                                        if root.trace-live : HorizontalLayout {
+                                            spacing: 5px;
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 7px;
+                                                height: 7px;
+                                                border-radius: 4px;
+                                                background: AerieTheme.success;
+                                                opacity: root.reduced-motion ? 1 : (root.live-phase >= 0.5 ? 1 : 0.35);
+                                                animate opacity {
+                                                    duration: root.reduced-motion ? 0ms : AerieTheme.motion-live;
+                                                    easing: ease-in-out;
+                                                }
+                                            }
+                                            Text {
+                                                text: "live";
+                                                color: AerieTheme.success;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                            }
                                         }
                                     }
                                     for row[i] in root.trace-rows : HorizontalLayout {
@@ -7370,8 +7583,15 @@ export component AppWindow inherits Window {
                                             height: 7px;
                                             border-radius: 4px;
                                             background: row.state == "refused" ? AerieTheme.destructive-text
-                                                : (row.state == "live" ? #34d399
+                                                : (row.state == "live" ? AerieTheme.success
                                                 : (row.state == "failed" ? AerieTheme.destructive-text : AerieTheme.selected-border));
+                                            // Only the current trace node pulses; finished rows stay still.
+                                            opacity: root.reduced-motion ? 1
+                                                : (row.state == "live" ? (root.live-phase >= 0.5 ? 1 : 0.35) : 1);
+                                            animate opacity {
+                                                duration: root.reduced-motion ? 0ms : AerieTheme.motion-live;
+                                                easing: ease-in-out;
+                                            }
                                         }
                                         VerticalLayout {
                                             spacing: 1px;
@@ -8530,8 +8750,21 @@ export component AppWindow inherits Window {
                                     wrap: word-wrap;
                                 }
                                 if root.message-threads.length > 0 : Text {
-                                    text: "Threads this bot is part of. Choose one to read it.";
+                                    text: "Threads this bot is part of. Choose one to review it.";
                                     color: AerieTheme.text-secondary;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.message-thread-review != "" : Text {
+                                    text: root.message-thread-review;
+                                    color: AerieTheme.accent-text;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+                                if root.message-threads.length > 0 : Text {
+                                    text: "Read-only review: rows come from the hub. A reply below is sent as you; an approval stays on its human card.";
+                                    color: AerieTheme.text-muted;
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }
@@ -8539,7 +8772,7 @@ export component AppWindow inherits Window {
                                     text: root.message-decisions == 1
                                         ? "Needs decision: 1"
                                         : "Needs decision: \{root.message-decisions}";
-                                    color: #f5b74e;
+                                    color: AerieTheme.human;
                                     font-size: 12px;
                                     font-weight: 600;
                                 }
@@ -8547,7 +8780,7 @@ export component AppWindow inherits Window {
                                     text: root.message-unread == 1
                                         ? "Unread: 1"
                                         : "Unread: \{root.message-unread}";
-                                    color: #8fb7e8;
+                                    color: AerieTheme.accent-text;
                                     font-size: 12px;
                                     font-weight: 600;
                                 }
@@ -8575,7 +8808,7 @@ export component AppWindow inherits Window {
                                     Rectangle {
                                         width: 100%;
                                         height: 100%;
-                                        border-radius: 8px;
+                                        border-radius: AerieTheme.radius-control;
                                         background: thread.active ? AerieTheme.selected-fill : AerieTheme.surface-1;
                                         border-width: parent.has-focus ? 2px : 1px;
                                         border-color: parent.has-focus ? AerieTheme.focus-ring : (thread.active ? AerieTheme.selected-border : AerieTheme.border);
@@ -8591,11 +8824,10 @@ export component AppWindow inherits Window {
                                             padding-top: 6px;
                                             padding-bottom: 6px;
                                             spacing: 6px;
-                                            Text {
-                                                text: thread.active ? "▸" : "·";
-                                                color: thread.active ? #8fb7e8 : AerieTheme.text-muted;
-                                                font-size: 12px;
-                                                vertical-alignment: center;
+                                            if thread.active : Icon {
+                                                kind: "chevron-right";
+                                                icon-size: 16px;
+                                                tint: AerieTheme.accent-text;
                                             }
                                             VerticalLayout {
                                                 spacing: 1px;
@@ -8603,7 +8835,7 @@ export component AppWindow inherits Window {
                                                 alignment: center;
                                                 Text {
                                                     text: thread.title;
-                                                    color: thread.active ? AerieTheme.text-primary : #cfd9e6;
+                                                    color: AerieTheme.text-primary;
                                                     font-size: 12px;
                                                     font-weight: 600;
                                                     overflow: elide;
@@ -8616,7 +8848,7 @@ export component AppWindow inherits Window {
                                                 }
                                                 if thread.decisions > 0 : Text {
                                                     text: "Needs decision";
-                                                    color: #f5b74e;
+                                                    color: AerieTheme.human;
                                                     font-size: 12px;
                                                     font-weight: 600;
                                                 }
@@ -8624,11 +8856,11 @@ export component AppWindow inherits Window {
                                             if thread.bot != "" : Rectangle {
                                                 width: 84px;
                                                 height: root.touch-target;
-                                                border-radius: 6px;
+                                                border-radius: AerieTheme.radius-chip;
                                                 background: thread-chat-area.has-hover ? AerieTheme.surface-3 : transparent;
                                                 Text {
                                                     text: "Open chat";
-                                                    color: #8fb7e8;
+                                                    color: AerieTheme.accent-text;
                                                     font-size: 12px;
                                                     font-weight: 600;
                                                     horizontal-alignment: center;
@@ -8655,15 +8887,22 @@ export component AppWindow inherits Window {
                                         wrap: word-wrap;
                                     }
                                     Rectangle {
-                                        height: 28px;
-                                        border-radius: 6px;
+                                        height: root.touch-target;
+                                        border-radius: AerieTheme.radius-chip;
                                         background: thread-toggle-area.has-hover ? AerieTheme.surface-3 : transparent;
                                         HorizontalLayout {
                                             padding-left: 8px;
                                             padding-right: 8px;
+                                            spacing: 6px;
+                                            alignment: center;
+                                            Icon {
+                                                kind: root.message-thread-expanded ? "chevron-up" : "chevron-down";
+                                                icon-size: 15px;
+                                                tint: AerieTheme.accent-text;
+                                            }
                                             Text {
                                                 text: root.message-thread-expanded ? "Collapse" : "Expand";
-                                                color: #8fb7e8;
+                                                color: AerieTheme.accent-text;
                                                 font-size: 12px;
                                                 font-weight: 600;
                                                 vertical-alignment: center;
@@ -8688,23 +8927,34 @@ export component AppWindow inherits Window {
                                         // A handoff belongs to neither end, so it is a capsule in the
                                         // middle rather than a bubble with a side.
                                         if message.handoff : Rectangle {
-                                            border-radius: 16px;
-                                            background: #1b2b3d;
+                                            border-radius: AerieTheme.radius-window;
+                                            background: AerieTheme.info-surface;
                                             border-width: 1px;
-                                            border-color: #2f5d99;
+                                            // The newest handoff pulses only while work is live. With
+                                            // reduced motion it stays still at its resting colour.
+                                            border-color: message.newest && (root.chat-busy || root.trace-live) && !root.reduced-motion && root.live-phase < 0.5
+                                                ? AerieTheme.selected-border
+                                                : AerieTheme.info-border;
+                                            animate border-color, background {
+                                                duration: root.reduced-motion ? 0ms : AerieTheme.motion-live;
+                                                easing: ease-in-out;
+                                            }
                                             VerticalLayout {
                                                 padding: 8px;
                                                 spacing: 3px;
                                                 Text {
-                                                    text: "handoff · " + message.from + " → " + message.to;
-                                                    color: #cfe2ff;
+                                                    text: "handoff · " + message.from
+                                                        + (message.role != "" ? " (" + message.role + ")" : "")
+                                                        + " → " + message.to;
+                                                    color: AerieTheme.text-primary;
                                                     font-size: 12px;
                                                     font-weight: 700;
                                                     horizontal-alignment: center;
+                                                    wrap: word-wrap;
                                                 }
                                                 Text {
                                                     text: message.body;
-                                                    color: #d5e1ef;
+                                                    color: AerieTheme.text-primary;
                                                     font-size: 12px;
                                                     wrap: word-wrap;
                                                 }
@@ -8720,21 +8970,21 @@ export component AppWindow inherits Window {
                                             alignment: message.side == "right" ? end : start;
                                             Rectangle {
                                                 width: 92%;
-                                                border-radius: 10px;
-                                                background: message.side == "right" ? #17241f : AerieTheme.surface-1;
+                                                border-radius: AerieTheme.radius-card;
+                                                background: message.side == "right" ? AerieTheme.success-surface : AerieTheme.surface-1;
                                                 // The edge is the origin's colour; the badge below
                                                 // repeats it in words.
                                                 border-width: 1px;
                                                 border-color: message.side == "right"
-                                                    ? #2b6e4f
-                                                    : (message.urgent ? #6b3a3a : AerieTheme.border);
+                                                    ? AerieTheme.success-border
+                                                    : (message.urgent ? AerieTheme.destructive-border : AerieTheme.border);
                                                 VerticalLayout {
                                                     padding: 8px;
                                                     spacing: 4px;
                                                     HorizontalLayout {
                                                         spacing: 6px;
                                                         Text {
-                                                            text: message.from;
+                                                            text: message.from + (message.role != "" ? " · " + message.role : "");
                                                             color: message.urgent ? AerieTheme.destructive-text : AerieTheme.text-primary;
                                                             font-size: 12px;
                                                             font-weight: 600;
@@ -8744,7 +8994,7 @@ export component AppWindow inherits Window {
                                                             width: 50px;
                                                             height: 18px;
                                                             border-radius: 9px;
-                                                            background: message.origin == "human" ? #2b6e4f : AerieTheme.surface-3;
+                                                            background: message.origin == "human" ? AerieTheme.success-border : AerieTheme.surface-3;
                                                             Text {
                                                                 text: message.origin;
                                                                 color: AerieTheme.text-primary;
@@ -8765,7 +9015,7 @@ export component AppWindow inherits Window {
                                                     }
                                                     Text {
                                                         text: message.body;
-                                                        color: #d5e1ef;
+                                                        color: AerieTheme.text-primary;
                                                         font-size: 12px;
                                                         wrap: word-wrap;
                                                     }
@@ -8780,7 +9030,7 @@ export component AppWindow inherits Window {
                                                         Rectangle { horizontal-stretch: 1; }
                                                         if message.decision : Text {
                                                             text: "Needs decision";
-                                                            color: #f5b74e;
+                                                            color: AerieTheme.human;
                                                             font-size: 12px;
                                                             font-weight: 600;
                                                         }
