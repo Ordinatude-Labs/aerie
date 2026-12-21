@@ -78,7 +78,10 @@ would enable it. There is no selection by background alone.
 A message has a sender, a time, and a body. Human messages are on the right; bot messages are on the
 left with the bot's avatar and role. Tool work is a compact line, not a bubble: “3 steps · 1 refused”.
 A handoff is a capsule between the two ends, with both names and the task. An approval is a card with
-the exact action, the risk class, and the two answers.
+the exact action, the risk class, and the two answers. Rich message text is parsed in Rust into
+plain paragraphs, list/quote lines, and inset monospaced code blocks with a **Copy** action; inline
+Markdown is reduced to readable text and HTML is never interpreted. A row with no stored timestamp
+draws no time.
 
 A message bubble has a 12 px radius, one 3 px corner toward the speaker, and a body of 15 px. The
 edge is the bot's hue; the fill is the surface. No message fills the whole column.
@@ -94,7 +97,12 @@ and has an accessible label.
 
 Tabs with counts: **Overview**, **Files**, **Secrets**, **Messages**. Empty is one line and one
 action. The computer state is a chip in the top bar. Operational paths, the key method, and the audit
-detail live in a status popover or in Settings, not in the footer.
+detail live in a status popover or in Settings, not in the footer. In **Messages**, a long active
+thread folds into “N messages between A and B” with an **Expand** control; expanding shows the
+existing read-only bubbles and reply composer, and **Open bot thread** opens the filtered thread
+expanded. The conversation header keeps **History** and **+ New** and adds a Rust-backed conversation
+search and a compact outline of the person's turns that filters the transcript without inventing
+matches.
 
 ### The wizard
 

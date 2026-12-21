@@ -120,6 +120,7 @@ dependencies = [
  "aerie-orbit",
  "aerie-store",
  "arboard",
+ "chrono",
  "i-slint-backend-testing",
  "ksni",
  "notify-rust",

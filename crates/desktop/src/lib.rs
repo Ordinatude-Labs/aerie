@@ -383,6 +383,14 @@ struct Workspace {
     mailbox: Vec<hub::MessageInfo>,
     /// The thread the Messages tab is showing. Empty means the newest thread.
     mailbox_thread: String,
+    /// Whether the active long mailbox thread is expanded in place. Short threads stay open.
+    mailbox_expanded: bool,
+    /// The thread the expansion flag belongs to, so changing threads starts from the real default.
+    mailbox_expanded_thread: String,
+    /// The user turn the transcript is filtered to, or `None` for the whole conversation.
+    chat_filter: Option<usize>,
+    /// The last conversation-search request, so an older answer cannot overwrite a newer one.
+    search_generation: i64,
 }
 
 /// The size of the desktop window.
@@ -1584,6 +1592,7 @@ fn restore_recent(window: &AppWindow, address: &str, workspace: &Arc<Mutex<Works
                     content: message.content.clone(),
                     sender: message.sender.clone(),
                     thread_id: message.thread_id.clone(),
+                    created_at: message.created_at,
                 })
             })
             .collect();
@@ -1648,6 +1657,7 @@ fn open_conversation(
                                     content: message.content.clone(),
                                     sender: message.sender.clone(),
                                     thread_id: message.thread_id.clone(),
+                                    created_at: message.created_at,
                                 })
                             })
                             .collect();
@@ -1657,6 +1667,7 @@ fn open_conversation(
                         state.open_groups.clear();
                         state.open_steps.clear();
                         state.shown.clear();
+                        state.chat_filter = None;
                     }
                     window.set_chat_history_open(false);
                     window.set_chat_message(slint::SharedString::default());
@@ -1685,8 +1696,12 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
     wire_chat_chat_stop(window, slot, workspace);
     wire_chat_chat_retry(window, slot, workspace);
     wire_chat_chat_copy(window, workspace);
+    wire_chat_chat_copy_code(window, workspace);
     wire_chat_chat_quote(window, workspace);
     wire_chat_chat_open_thread(window, slot, workspace);
+    wire_chat_chat_search(window, slot, workspace);
+    wire_chat_chat_search_chosen(window, slot, workspace);
+    wire_chat_chat_outline(window, workspace);
     wire_chat_chat_trace_replay(window, workspace);
 }
 
@@ -1775,6 +1790,264 @@ fn chat_message_text(workspace: &Arc<Mutex<Workspace>>, index: i32) -> Option<St
     let history = current_history(&state, &bot)?;
     let message = history.get(index)?;
     (message.role != transcript::CALL_ROLE).then(|| message.content.clone())
+}
+
+/// The code of one fenced block in a said message, by source message and block ordinal.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn chat_code_text(workspace: &Arc<Mutex<Workspace>>, index: i32, block: i32) -> Option<String> {
+    let index = usize::try_from(index).ok()?;
+    let block = usize::try_from(block).ok()?;
+    let state = workspace.lock().expect("the workspace lock");
+    let bot = conversation_name(&state);
+    let history = current_history(&state, &bot)?;
+    let message = history.get(index)?;
+    if message.role == transcript::CALL_ROLE {
+        return None;
+    }
+    match transcript::parse(&message.content).into_iter().nth(block)? {
+        transcript::Block::Code { code, .. } => Some(code),
+        _ => None,
+    }
+}
+
+/// Wires Copy on a fenced code block: copy the code without its fence or language line.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_copy_code(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_chat_copy_code({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |index, block| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(text) = chat_code_text(&workspace, index, block) else {
+                return;
+            };
+            match copy_to_clipboard(&text) {
+                Ok(()) => window.set_chat_action_message("Copied code.".into()),
+                Err(error) => {
+                    window.set_chat_action_message(format!("Could not copy: {error}").into());
+                }
+            }
+        }
+    });
+}
+
+/// Searches the current transcript and the bot's stored conversations through Rust.
+///
+/// The current transcript is searched locally; stored conversations are read one by one from the
+/// hub and only real matching rows are shown with an excerpt. A generation counter stops an older
+/// search answer from replacing a newer query.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_search(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_chat_search_requested({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |query| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let query = query.trim().to_owned();
+            if query.is_empty() {
+                window.set_chat_search_rows(slint::ModelRc::new(slint::VecModel::from(Vec::<
+                    ChatSearchRow,
+                >::new(
+                ))));
+                window.set_chat_search_message(slint::SharedString::default());
+                return;
+            }
+            let (address, bot, history, current_id, generation) = {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.search_generation += 1;
+                let generation = state.search_generation;
+                let bot = conversation_name(&state);
+                let key = history_key(&state, &bot);
+                let history = state.histories.get(&key).cloned().unwrap_or_default();
+                let current_id = state.current.get(&bot).cloned().filter(|id| !id.is_empty());
+                let address = slot.lock().expect("the address lock").address.clone();
+                (address, bot, history, current_id, generation)
+            };
+            window.set_chat_search_message("Searching…".into());
+            let weak = weak.clone();
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let mut rows: Vec<ChatSearchRow> = Vec::new();
+                let mut message = String::new();
+                for hit in transcript::search_messages(&history, &query)
+                    .into_iter()
+                    .take(20)
+                {
+                    rows.push(ChatSearchRow {
+                        title: "This conversation".into(),
+                        detail: format!("{} · current", hit.role).into(),
+                        excerpt: hit.excerpt.into(),
+                        conversation: String::new().into(),
+                        index: i32::try_from(hit.turn_index).unwrap_or(i32::MAX),
+                    });
+                }
+                if !address.is_empty() {
+                    match block_on(hub::conversations(&address, &bot)) {
+                        Ok(summaries) => {
+                            let mut stored = 0usize;
+                            for summary in summaries.iter().take(20) {
+                                if current_id.as_deref() == Some(summary.id.as_str()) {
+                                    continue;
+                                }
+                                let subject = conversation::subject(&summary.title);
+                                let title = if subject.is_empty() {
+                                    "Untitled".to_owned()
+                                } else {
+                                    subject.to_owned()
+                                };
+                                match block_on(hub::conversation(&address, &summary.id)) {
+                                    Ok(stored_conversation) => {
+                                        let hits = transcript::search_stored(
+                                            &stored_conversation.messages,
+                                            &query,
+                                        );
+                                        if hits.is_empty() {
+                                            if stored < 20
+                                                && title
+                                                    .to_lowercase()
+                                                    .contains(&query.to_lowercase())
+                                            {
+                                                rows.push(ChatSearchRow {
+                                                    title: title.into(),
+                                                    detail: "Stored conversation · title".into(),
+                                                    excerpt: conversation::detail(
+                                                        summary.message_count,
+                                                        summary.updated_at,
+                                                        aerie_core::now_unix(),
+                                                    )
+                                                    .into(),
+                                                    conversation: summary.id.clone().into(),
+                                                    index: -1,
+                                                });
+                                                stored += 1;
+                                            }
+                                        } else {
+                                            for hit in hits.into_iter().take(3) {
+                                                if stored >= 20 {
+                                                    break;
+                                                }
+                                                rows.push(ChatSearchRow {
+                                                    title: title.clone().into(),
+                                                    detail: format!("{} · stored", hit.role).into(),
+                                                    excerpt: hit.excerpt.into(),
+                                                    conversation: summary.id.clone().into(),
+                                                    index: -1,
+                                                });
+                                                stored += 1;
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        if message.is_empty() {
+                                            message = error.message().to_owned();
+                                        }
+                                    }
+                                }
+                                if stored >= 20 {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(error) => message = error.message().to_owned(),
+                    }
+                }
+                if rows.is_empty() && message.is_empty() {
+                    message = format!("No matches for \"{query}\".");
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    if workspace
+                        .lock()
+                        .expect("the workspace lock")
+                        .search_generation
+                        != generation
+                    {
+                        return;
+                    }
+                    window.set_chat_search_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+                    window.set_chat_search_message(message.into());
+                });
+            });
+        }
+    });
+}
+
+/// Opens one search result: a stored conversation, or the matching turn in the current transcript.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_search_chosen(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_chat_search_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |conversation, index| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let id = conversation.to_string();
+            if !id.is_empty() {
+                let bot = {
+                    let state = workspace.lock().expect("the workspace lock");
+                    conversation_name(&state)
+                };
+                open_conversation(&window, &slot, &workspace, bot, id);
+                return;
+            }
+            if let Ok(index) = usize::try_from(index) {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.chat_filter = Some(index);
+            }
+            paint_chat(&window, &workspace);
+        }
+    });
+}
+
+/// Connects the user-turn outline and its Show all control to the transcript filter.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_outline(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_chat_outline_chosen({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |index| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if let Ok(index) = usize::try_from(index) {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.chat_filter = if state.chat_filter == Some(index) {
+                    None
+                } else {
+                    Some(index)
+                };
+            }
+            paint_chat(&window, &workspace);
+        }
+    });
+    window.on_chat_filter_clear({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            workspace.lock().expect("the workspace lock").chat_filter = None;
+            paint_chat(&window, &workspace);
+        }
+    });
 }
 
 /// Puts text on the desktop clipboard, reporting a failure rather than panicking without one.
@@ -1866,6 +2139,8 @@ fn wire_chat_chat_open_thread(
             {
                 let mut state = workspace.lock().expect("the workspace lock");
                 state.mailbox_thread = thread.clone();
+                state.mailbox_expanded_thread = thread.clone();
+                state.mailbox_expanded = true;
             }
             window.set_context_tab(3);
             window.invoke_bot_chosen(i32::try_from(index).unwrap_or(0));
@@ -1880,7 +2155,9 @@ fn wire_chat_chat_open_thread(
                 if present {
                     drop(state);
                     let mut state = workspace.lock().expect("the workspace lock");
-                    state.mailbox_thread = thread;
+                    state.mailbox_thread = thread.clone();
+                    state.mailbox_expanded_thread = thread;
+                    state.mailbox_expanded = true;
                     drop(state);
                     paint_messages(&window, &workspace);
                     mark_active_thread_read(&window, &slot, &workspace);
@@ -1971,6 +2248,7 @@ fn wire_chat_chat_new(
                                 state.open_groups.clear();
                                 state.open_steps.clear();
                                 state.shown.clear();
+                                state.chat_filter = None;
                             }
                             window.set_chat_history_open(false);
                             window.set_chat_message(slint::SharedString::default());
@@ -2381,6 +2659,7 @@ fn send_chat(
                 content: shown.clone(),
                 sender: String::new(),
                 thread_id: String::new(),
+                created_at: aerie_core::now_unix(),
             });
     }
     begin_chat_turn(
@@ -2532,6 +2811,7 @@ fn run_chat_turn(turn: ChatTurn) {
                 content: instructions.clone(),
                 sender: String::new(),
                 thread_id: String::new(),
+                created_at: 0,
             },
         );
     }
@@ -2713,6 +2993,7 @@ fn record_finished_turn(
                     }),
                     sender: String::new(),
                     thread_id: String::new(),
+                    created_at: 0,
                 });
             }
             history.push(hub::ChatMessage {
@@ -2720,6 +3001,7 @@ fn record_finished_turn(
                 content: reply.content.clone(),
                 sender: bot.to_owned(),
                 thread_id: thread_id.to_owned(),
+                created_at: aerie_core::now_unix(),
             });
         }
         // A refusal is not a turn: the question leaves the transcript so the conversation is not
@@ -2932,6 +3214,7 @@ async fn queued_turn(
             content: body.to_owned(),
             sender: String::new(),
             thread_id: String::new(),
+            created_at: aerie_core::now_unix(),
         });
         history.clone()
     };
@@ -3000,6 +3283,7 @@ fn apply_queued_reply(
                         }),
                         sender: String::new(),
                         thread_id: String::new(),
+                        created_at: 0,
                     });
                 }
                 history.push(hub::ChatMessage {
@@ -3007,6 +3291,7 @@ fn apply_queued_reply(
                     content: reply.content,
                     sender: bot.to_owned(),
                     thread_id: thread_id.to_owned(),
+                    created_at: aerie_core::now_unix(),
                 });
             }
             paint_chat(window, workspace);
@@ -3115,6 +3400,7 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         state.open_groups.clear();
         state.open_steps.clear();
         state.shown = key.clone();
+        state.chat_filter = None;
     }
     let title = state
         .current
@@ -3131,38 +3417,170 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             }
         });
     let bot_names: Vec<String> = state.bots.iter().map(|bot| bot.name.clone()).collect();
+    let bot_roles: Vec<(String, String)> = state
+        .bots
+        .iter()
+        .map(|bot| (bot.name.clone(), bot.role.clone()))
+        .collect();
+    let assistant_role = state
+        .bots
+        .get(state.selected)
+        .map(|bot| bot.role.clone())
+        .unwrap_or_default();
     let mailbox = state.mailbox.clone();
-    let rows: Vec<ChatRow> = state
-        .histories
-        .get(&key)
-        .map(|history| {
-            transcript::rows_named(history, &bot, &state.open_groups, &state.open_steps)
+    let history = state.histories.get(&key).cloned().unwrap_or_default();
+    let outline_entries = transcript::outline(&history);
+    if let Some(start) = state.chat_filter
+        && transcript::turn_range(&history, start).is_none()
+    {
+        state.chat_filter = None;
+    }
+    let filter = state.chat_filter;
+    let filter_label = filter
+        .and_then(|start| {
+            outline_entries
+                .iter()
+                .find(|entry| entry.index == start)
+                .map(|entry| entry.label.clone())
+        })
+        .unwrap_or_default();
+    let outline_rows: Vec<ChatOutlineRow> = outline_entries
+        .iter()
+        .map(|entry| ChatOutlineRow {
+            label: entry.label.clone().into(),
+            time: entry.time.clone().into(),
+            index: i32::try_from(entry.index).unwrap_or(i32::MAX),
+            selected: filter == Some(entry.index),
+        })
+        .collect();
+    let drawn = if history.is_empty() {
+        Vec::new()
+    } else {
+        transcript::rows_identified(
+            &history,
+            &bot,
+            &assistant_role,
+            &state.open_groups,
+            &state.open_steps,
+        )
+    };
+    let drawn =
+        if let Some((start, end)) = filter.and_then(|at| transcript::turn_range(&history, at)) {
+            // A folded call group has no step rows to carry its own index, so include a header when any
+            // call in its run lies inside the selected turn.
+            let mut groups_in_turn = std::collections::BTreeSet::new();
+            let mut group: i32 = -1;
+            let mut at = 0;
+            while at < history.len() {
+                if history[at].role == transcript::CALL_ROLE {
+                    group += 1;
+                    let run_end = history[at..]
+                        .iter()
+                        .position(|message| message.role != transcript::CALL_ROLE)
+                        .map_or(history.len(), |offset| at + offset);
+                    if at < end && run_end > start {
+                        groups_in_turn.insert(group);
+                    }
+                    at = run_end;
+                } else {
+                    at += 1;
+                }
+            }
+            let start_i = i32::try_from(start).unwrap_or(i32::MAX);
+            let end_i = i32::try_from(end).unwrap_or(i32::MAX);
+            drawn
                 .into_iter()
-                .map(|row| {
-                    let open_thread = !row.mine
-                        && open_bot_thread_target(
-                            &row.sender,
-                            &row.thread_id,
-                            &bot_names,
-                            &mailbox,
-                        )
-                        .is_some();
-                    ChatRow {
-                        role: row.role.into(),
-                        text: row.text.into(),
-                        mine: row.mine,
-                        step: row.step,
-                        header: row.header,
-                        group: row.group,
-                        index: row.index,
-                        sender: row.sender.into(),
-                        thread: row.thread_id.into(),
-                        open_thread,
+                .filter(|row| {
+                    if row.header {
+                        groups_in_turn.contains(&row.group)
+                    } else {
+                        row.index >= start_i && row.index < end_i
                     }
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        } else {
+            drawn
+        };
+    let mut rows: Vec<ChatRow> = Vec::new();
+    for row in drawn {
+        let transcript::Row {
+            role,
+            role_detail,
+            text,
+            mine,
+            step,
+            header,
+            group,
+            index,
+            sender,
+            thread_id,
+            created_at: _,
+            time,
+            blocks,
+        } = row;
+        let detail = if mine {
+            String::new()
+        } else {
+            bot_roles
+                .iter()
+                .find(|(name, _)| name == &role)
+                .map(|(_, role)| role.clone())
+                .filter(|role| !role.is_empty())
+                .unwrap_or(role_detail)
+        };
+        let open_thread =
+            !mine && open_bot_thread_target(&sender, &thread_id, &bot_names, &mailbox).is_some();
+        if step || header || blocks.is_empty() {
+            rows.push(ChatRow {
+                role: role.into(),
+                role_detail: detail.into(),
+                text: text.into(),
+                mine,
+                step,
+                header,
+                group,
+                index,
+                sender: sender.into(),
+                thread: thread_id.into(),
+                open_thread,
+                time: time.into(),
+                code: false,
+                language: String::new().into(),
+                block: -1,
+                first: true,
+                last: !(step || header),
+            });
+            continue;
+        }
+        let last = blocks.len() - 1;
+        for (at, block) in blocks.iter().enumerate() {
+            let (block_text, code, language) = match block {
+                transcript::Block::Code { language, code } => {
+                    (code.clone(), true, language.clone())
+                }
+                other => (other.rendered_text().to_owned(), false, String::new()),
+            };
+            rows.push(ChatRow {
+                role: role.clone().into(),
+                role_detail: detail.clone().into(),
+                text: block_text.into(),
+                mine,
+                step,
+                header,
+                group,
+                index,
+                sender: sender.clone().into(),
+                thread: thread_id.clone().into(),
+                open_thread,
+                time: time.clone().into(),
+                code,
+                language: language.into(),
+                block: i32::try_from(at).unwrap_or(-1),
+                first: at == 0,
+                last: at == last,
+            });
+        }
+    }
     // Retry is offered only where it is a replacement: an idle turn, no sentence in the composer's
     // message slot, and a transcript that ends on an answer to a question this window still holds.
     // A stopped turn ends on its question, and a failed one has already put it back in the box.
@@ -3178,6 +3596,13 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_chat_title(title.into());
     window.set_chat_retry_available(retry);
     window.set_chat_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_chat_outline_rows(slint::ModelRc::new(slint::VecModel::from(outline_rows)));
+    window.set_chat_filter_index(
+        filter
+            .and_then(|index| i32::try_from(index).ok())
+            .unwrap_or(-1),
+    );
+    window.set_chat_filter_label(filter_label.into());
     // A new transcript row is a new terminal line if the map is open.
     if window.get_hub_open() {
         paint_hub(window, workspace);
@@ -9839,10 +10264,28 @@ fn wire_threads(
             };
             {
                 let mut state = workspace.lock().expect("the workspace lock");
-                state.mailbox_thread = id.to_string();
+                let next = id.to_string();
+                if state.mailbox_thread != next {
+                    state.mailbox_expanded_thread.clear();
+                }
+                state.mailbox_thread = next;
             }
             paint_messages(&window, &workspace);
             mark_active_thread_read(&window, &slot, &workspace);
+        }
+    });
+    window.on_message_thread_toggle({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.mailbox_expanded = !state.mailbox_expanded;
+            }
+            paint_messages(&window, &workspace);
         }
     });
     window.on_message_open_bot({
@@ -9987,7 +10430,7 @@ fn thread_bot(participants: &[String], bots: &[String], selected: &str) -> Strin
 /// rather than only a colour.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
-    let (messages, selected_bot, chosen, bot_names) = {
+    let (messages, selected_bot, chosen, bot_names, was_expanded, expanded_thread) = {
         let state = workspace.lock().expect("the workspace lock");
         let selected = state
             .bots
@@ -10000,6 +10443,8 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             selected,
             state.mailbox_thread.clone(),
             names,
+            state.mailbox_expanded,
+            state.mailbox_expanded_thread.clone(),
         )
     };
     let now = aerie_core::now_unix();
@@ -10017,9 +10462,21 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             .map(|group| group.id.clone())
             .unwrap_or_default()
     };
-    let rows: Vec<MessageRow> = groups
-        .iter()
-        .find(|group| group.id == active)
+    let active_group = groups.iter().find(|group| group.id == active);
+    let thread_long = active_group.is_some_and(thread::Thread::is_long);
+    let thread_summary = active_group
+        .map(thread::Thread::summary_line)
+        .unwrap_or_default();
+    let thread_expanded = if thread_long {
+        if expanded_thread == active {
+            was_expanded
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+    let rows: Vec<MessageRow> = active_group
         .map(|group| {
             group
                 .messages
@@ -10066,7 +10523,9 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .collect();
     {
         let mut state = workspace.lock().expect("the workspace lock");
-        state.mailbox_thread = active;
+        state.mailbox_thread = active.clone();
+        state.mailbox_expanded = thread_expanded;
+        state.mailbox_expanded_thread = active;
     }
     let all_messages: Vec<&hub::MessageInfo> = groups
         .iter()
@@ -10095,6 +10554,9 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .count();
     window.set_message_threads(slint::ModelRc::new(slint::VecModel::from(threads)));
     window.set_message_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_message_thread_long(thread_long);
+    window.set_message_thread_expanded(thread_expanded);
+    window.set_message_thread_summary(thread_summary.into());
     window.set_message_count(i32::try_from(total).unwrap_or(0));
     window.set_message_decisions(i32::try_from(decisions).unwrap_or(0));
     window.set_message_unread(i32::try_from(unread).unwrap_or(0));
@@ -14473,6 +14935,7 @@ mod usability_tests {
                     content: "hello".to_owned(),
                     sender: String::new(),
                     thread_id: String::new(),
+                    created_at: 0,
                 },
                 hub::ChatMessage {
                     role: transcript::CALL_ROLE,
@@ -14483,12 +14946,14 @@ mod usability_tests {
                     }),
                     sender: String::new(),
                     thread_id: String::new(),
+                    created_at: 0,
                 },
                 hub::ChatMessage {
                     role: "assistant",
                     content: "hi".to_owned(),
                     sender: "Aerie".to_owned(),
                     thread_id: String::new(),
+                    created_at: 0,
                 },
             ],
         );

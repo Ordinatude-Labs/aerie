@@ -134,6 +134,7 @@ async fn the_window_sends_a_prompt_with_no_key_and_gets_the_reply() {
             content: "Are you there?".to_owned(),
             sender: String::new(),
             thread_id: String::new(),
+            created_at: 0,
         }],
     )
     .await
@@ -177,6 +178,7 @@ async fn a_turn_that_ran_tools_reports_what_it_did() {
             content: "What is in notes.txt?".to_owned(),
             sender: String::new(),
             thread_id: String::new(),
+            created_at: 0,
         }],
     )
     .await
@@ -283,6 +285,7 @@ async fn a_hub_with_no_owner_refuses_the_window_rather_than_answering() {
             content: "Are you there?".to_owned(),
             sender: String::new(),
             thread_id: String::new(),
+            created_at: 0,
         }],
     )
     .await;
@@ -329,6 +332,7 @@ async fn a_hub_with_no_provider_refuses_with_a_sentence() {
             content: "Are you there?".to_owned(),
             sender: String::new(),
             thread_id: String::new(),
+            created_at: 0,
         }],
     )
     .await
