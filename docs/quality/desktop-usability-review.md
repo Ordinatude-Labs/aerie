@@ -338,3 +338,13 @@ The work packages that raise these scores are in the
 - **A filtered view of a bot thread is enough.** A person does not need a separate direct
   bot-to-bot thread surface. Clicking a conversation or message tied to a bot thread opens that
   thread in **Context → Messages**, where the exchange can be reviewed read-only for transparency.
+
+## Walkthrough — 21 December 2026
+
+A fresh-profile walkthrough under Xvfb at 1180x800, 720x800, and 1440x900 completed the first-run
+flow through Finish and inspected the empty conversation, Settings Models in desktop and compact
+layouts, and the main shell at all three sizes. It found and fixed layout defects in the option
+cards, Settings sticky bar placement, Context tab truncation, composer bottom clipping, custom title
+bar alignment, owner-step key wording, and the compact attach-path field. The full record is in the
+[usability improvement plan](usability-improvement-plan.md#walkthrough-record--21-december-2026).
+A live provider call was not made in this walkthrough; streaming and replay are covered by tests.
