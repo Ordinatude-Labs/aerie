@@ -273,6 +273,9 @@ pub async fn bot_workspace(
             "the body is not a workspace change: it needs a name".to_owned(),
         ));
     };
+    // Check the name before it is joined and normalised for storage, so `..` and a
+    // rooted path are refused here rather than silently dropped by the separator pass.
+    aerie_store::bots::validate_workspace(&request.workspace)?;
     let bot = aerie_store::bots::resolve(pool, &request.name).await?;
     let root = data_dir.join("workspaces");
     let root = std::fs::create_dir_all(&root)
