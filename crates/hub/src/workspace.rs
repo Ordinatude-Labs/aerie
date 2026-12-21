@@ -273,6 +273,9 @@ pub async fn bot_workspace(
             "the body is not a workspace change: it needs a name".to_owned(),
         ));
     };
+    // Check the name before it is joined and normalised for storage, so `..` and a
+    // rooted path are refused here rather than silently dropped by the separator pass.
+    aerie_store::bots::validate_workspace(&request.workspace)?;
     let bot = aerie_store::bots::resolve(pool, &request.name).await?;
     let root = data_dir.join("workspaces");
     let root = std::fs::create_dir_all(&root)
@@ -294,9 +297,19 @@ pub async fn bot_workspace(
     std::fs::create_dir_all(&chosen)
         .map_err(|e| AerieError::Storage(format!("create {}: {e}", chosen.display())))?;
     // The check runs on the resolved path, and the resolved path is what is stored, so a link cannot
-    // be resolved differently on a second start.
-    let stored = chosen.strip_prefix(&root).unwrap_or(&chosen);
-    aerie_store::bots::set_workspace(pool, &bot.name, &stored.display().to_string()).await?;
+    // be resolved differently on a second start. The stored name is portable: forward slashes
+    // between directories, as the validator requires, rather than the host's separator.
+    let stored = chosen
+        .strip_prefix(&root)
+        .unwrap_or(&chosen)
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    aerie_store::bots::set_workspace(pool, &bot.name, &stored).await?;
     bots(pool, Some(data_dir), None).await
 }
 
@@ -2487,7 +2500,12 @@ mod tests {
         let answer = bots(store.pool(), Some(dir.path()), None).await.unwrap();
         let row = &answer.body["bots"][0];
         let path = std::path::PathBuf::from(row["workspace_path"].as_str().unwrap());
-        assert!(path.starts_with(&root), "the default is inside the root");
+        assert_eq!(path, dir.path().join("workspaces").join("aerie"));
+        assert_eq!(
+            std::fs::canonicalize(path.parent().unwrap()).unwrap(),
+            root,
+            "the default is inside the root"
+        );
         assert_eq!(path.file_name().unwrap(), "aerie");
 
         let choose = serde_json::to_vec(&serde_json::json!({
@@ -2501,7 +2519,10 @@ mod tests {
         let row = &answer.body["bots"][0];
         assert_eq!(row["workspace"], "clients/acme");
         let chosen = std::path::PathBuf::from(row["workspace_path"].as_str().unwrap());
-        assert_eq!(chosen, root.join("clients/acme"));
+        assert_eq!(
+            std::fs::canonicalize(&chosen).unwrap(),
+            root.join("clients/acme")
+        );
         assert!(
             chosen.is_dir(),
             "the directory is made, so a bot can work in it"
@@ -2759,6 +2780,7 @@ mod tests {
         drop(dir);
     }
 
+    #[cfg(unix)]
     /// A Unix socket that answers admin requests from a queue, so the lifecycle is proved without an
     /// agent: each request line is recorded and the next scripted answer is written back.
     fn fake_admin(
@@ -2808,6 +2830,7 @@ mod tests {
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_start_writes_awake_only_when_the_machine_answered() {
         // The defect: Start wrote `starting` and nothing else, so the window said "starting" forever.
@@ -2884,6 +2907,7 @@ mod tests {
         drop(dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_bots_network_policy_reaches_the_container_request() {
         // A bot in `off` must not get an egress-capable container by pressing Start, and a bot in
@@ -2941,6 +2965,7 @@ mod tests {
         drop(dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_stop_clears_the_container_identifier_after_the_machine_confirms() {
         let (store, dir) = store().await;
@@ -2981,6 +3006,7 @@ mod tests {
         drop(dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_reconcile_turns_a_stale_awake_computer_into_stopped() {
         // The machine rebooted: the row says awake and the container is gone. The window must not

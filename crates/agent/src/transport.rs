@@ -2257,6 +2257,7 @@ const PERSIST_REPORT_EVERY: Duration = Duration::from_secs(60);
 ///
 /// A baseline that cannot be read is a warning and not a session failure: the report is how an
 /// operator sees a change, and a machine that cannot report must still run jobs.
+#[cfg(unix)]
 fn persist_report(
     config: &AgentConfig,
     data_dir: &Path,
@@ -2297,6 +2298,15 @@ fn persist_report(
             None
         }
     }
+}
+
+/// The persistence guard is Unix-only, so another platform never reports a protected change.
+#[cfg(not(unix))]
+fn persist_report(
+    _config: &AgentConfig,
+    _data_dir: &Path,
+) -> Option<aerie_protocol::messages::PersistStatus> {
+    None
 }
 
 /// Sends one report.
@@ -2377,6 +2387,7 @@ fn send_capture_state(
 /// grant that fails now would fail then, so this is a second check on the same fact — worth it
 /// because what it prevents is an unverifiable grant sitting on disk for a week, which reads
 /// like an approval to whoever opens the file.
+#[cfg(unix)]
 fn store_persist_grants(
     data_dir: &Path,
     machine_id: &str,
@@ -2417,6 +2428,16 @@ fn store_persist_grants(
         accepted.push(grant.clone());
     }
     crate::persist::add_grants(data_dir, &accepted)
+}
+
+/// Another platform has no persistence guard, so no grant is stored there.
+#[cfg(not(unix))]
+fn store_persist_grants(
+    _data_dir: &Path,
+    _machine_id: &str,
+    _grants: &[aerie_policy::grant::ApprovalGrant],
+) -> Result<usize> {
+    Ok(0)
 }
 
 /// Runs one session: hello, welcome, then heartbeat until the hub closes.
@@ -2922,6 +2943,7 @@ pub fn watch_interval(config: &crate::config::PersistConfig) -> Option<Duration>
 ///
 /// A baseline that does not exist is not an error: [`crate::persist::check`] returns nothing
 /// to do for a path this machine has not been told to protect.
+#[cfg(unix)]
 pub async fn watch_persistence(
     config: AgentConfig,
     store: aerie_store::Store,
@@ -2951,6 +2973,7 @@ pub async fn watch_persistence(
 ///
 /// Returns [`aerie_core::AerieError::Invalid`] when the baseline names a copy that is missing,
 /// and [`aerie_core::AerieError::Storage`] when an audit row cannot be written.
+#[cfg(unix)]
 pub async fn watch_once(
     config: &AgentConfig,
     store: &aerie_store::Store,
@@ -2981,6 +3004,7 @@ pub async fn connect_forever(
     use rand::Rng as _;
     // The watch outlives a session: a change made while the agent is reconnecting is still a
     // change somebody should know about.
+    #[cfg(unix)]
     if let Some(interval) = watch_interval(&config.persist) {
         let store = store.clone();
         let dir = data_dir.to_path_buf();
@@ -3013,7 +3037,7 @@ pub async fn connect_forever(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod persist_grant_tests {
     use super::*;
     use aerie_core::Nonce;
@@ -3093,6 +3117,7 @@ mod persist_grant_tests {
 mod watch_tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_watch_puts_a_changed_file_back_and_records_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -3215,6 +3240,7 @@ mod watch_tests {
         assert_eq!(watch_interval(&config), Some(Duration::from_secs(30)));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_machine_with_no_baseline_watches_nothing() {
         let dir = tempfile::tempdir().unwrap();

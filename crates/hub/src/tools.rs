@@ -1293,7 +1293,14 @@ impl CronjobAction {
 /// cannot walk out even if the filesystem check below has nothing to canonicalise yet.
 fn relative_path(path: &str) -> std::result::Result<&std::path::Path, String> {
     let relative = std::path::Path::new(path.trim());
-    if relative.is_absolute() {
+    // On Windows a leading slash is a root without a drive, so `is_absolute` is false while
+    // joining it still replaces the workspace with the drive root. Refuse the root component as
+    // well as an absolute path, or `/etc/passwd` would escape the workspace there.
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| matches!(part, std::path::Component::RootDir))
+    {
         return Err(format!(
             "{path:?} is absolute; a path is relative to the bot's workspace"
         ));
@@ -6462,6 +6469,7 @@ mod tests {
         assert_eq!(ids[MAX_PARALLEL], format!("c{MAX_PARALLEL}"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_schedule_is_created_at_a_persons_request_and_never_on_the_models_own() {
         // A schedule is work that runs later with nobody watching, so it is asked about exactly as a
@@ -8470,6 +8478,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_subtask_process_carries_its_subtask_and_secret_to_the_job() {
         // The model asks for a process and one secret. The job must carry the subtask identifier,
@@ -8582,6 +8591,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_run_asks_the_admin_channel_for_a_container_job_and_waits_for_it() {
         // The request shape is the contract with the machine: the workspace as the working directory,
@@ -8625,6 +8635,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_run_of_an_argv_that_needs_an_approval_records_its_class_and_does_not_run() {
         // `run` has no gate — the container is the boundary — but the machine's queue still refuses an
@@ -8676,6 +8687,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_approved_destructive_host_command_runs_with_the_approval_the_queue_wants() {
         // The gate spent the privilege card and then sent `approval: None`; admin::queue classifies
@@ -8783,6 +8795,7 @@ mod tests {
         store.close().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_read_that_the_machine_refuses_is_a_sentence_not_a_failure() {
         // A refusal from the machine is something the model can act on, so it is a tool result.
@@ -8831,6 +8844,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_command_on_this_machine_waits_for_the_card_and_obeys_it() {
         // The whole difference between the two run tools (ADR 0045): this one is asked about first.
@@ -8915,6 +8929,7 @@ mod tests {
         store.close().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_card_is_a_request_and_an_answer_is_a_decision_in_the_audit() {
         // The chain had one row per call and nothing that said a person was *asked*. A request, the
@@ -8996,6 +9011,7 @@ mod tests {
         store.close().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_always_grant_is_decided_once_and_used_by_every_call_it_covers() {
         // The gap the audit found: a decision and a use are different events. One `always` answer is
@@ -9078,6 +9094,7 @@ mod tests {
         store.close().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_revoked_session_grant_raises_the_card_again() {
         // "For this session" is a grant a person can see and take back. The memory *is* the grant, so
@@ -9151,6 +9168,7 @@ mod tests {
         store.close().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_bot_with_no_image_asks_for_a_container_and_never_for_the_host() {
         // An empty image is a request for the machine's default image, and `Some("")` never meant
@@ -9200,6 +9218,7 @@ mod tests {
         bot
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_full_bot_runs_an_r0_host_action_without_a_card_and_records_its_class() {
         // The action's class, not a constant: `ls` on the host is R0 whatever the tool is called, so a
@@ -9254,6 +9273,7 @@ mod tests {
         store.close().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_full_bot_is_still_asked_about_an_r2_host_action_and_a_refusal_runs_nothing() {
         // The policy crate's invariant, which this gate ignored: R2 and R3 always need a person, in
@@ -9326,6 +9346,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     /// A Unix socket that answers admin requests, so the executor's shape is proved without an agent.
     ///
     /// A run is answered with a queued job and then a finished one; a file read is answered with a

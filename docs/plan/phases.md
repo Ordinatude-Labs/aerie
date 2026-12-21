@@ -510,11 +510,11 @@ Phase 7 is still not a release condition. Last update 2026-12-17.
 ## Phase 11 status
 
 Status: reopened by [ADR 0030](../decisions/0030-native-desktop-app.md) and answered by
-[ADR 0031](../decisions/0031-mobile-clients-are-unverified.md): configured, not executed. ADR 0029 dropped the track
-when a client meant a second application; the shared Slint UI removes that reason and leaves packaging. The four
-non-done rows below are tracked by issue [#47](https://github.com/Ordinatude-Labs/aerie/issues/47), because the plan's
-own rule is that every non-done row has an issue and every phase with remaining work has a tracker. Last update
-2026-11-10.
+[ADR 0031](../decisions/0031-mobile-clients-are-unverified.md): the Windows client is built and run on Windows, and the
+mobile clients are configured, not executed. ADR 0029 dropped the track when a client meant a second application; the
+shared Slint UI removes that reason and leaves packaging. The three non-done rows below are tracked by issue
+[#47](https://github.com/Ordinatude-Labs/aerie/issues/47), because the plan's own rule is that every non-done row has an
+issue and every phase with remaining work has a tracker. Last update 2026-12-20.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -522,7 +522,7 @@ own rule is that every non-done row has an issue and every phase with remaining 
 | A window that three platforms can enter | done | `crates/desktop/src/lib.rs`; `main` delegates to `run`, Android calls `android_main`, and iOS calls `aerie_ios_main` from its scene delegate. Windows still opens showing the hub it started and the status line it read back |
 | Android build configuration | configured, not executed | `android/`: Gradle project, `android.app.NativeActivity` over `libaerie_desktop.so`, INTERNET permission; Slint `backend-android-activity-06`, which renders with Skia. No SDK, NDK, JDK, Gradle, or `adb` on this host, so no APK exists |
 | iOS build configuration | configured, not executed | `ios/project.yml` (XcodeGen), `App.swift`, `BridgingHeader.h`, and an `Info.plist` whose scene manifest names `SlintWindowSceneDelegate`. No macOS, Xcode, or `xcodegen` here, so no `.app` or `.ipa` exists |
-| Windows client | blocked on a system package, not on code | the **target installs** (`rustup target list --installed` had it on 2026-11-10) and the build stops before the link: `libsqlite3-sys`, which SQLite is compiled through, needs a C compiler for the target and there is no `x86_64-w64-mingw32-gcc`, so `aerie-desktop --target x86_64-pc-windows-gnu` fails in the build script with `ToolNotFound`. Past that, `rust-lld` with `link-self-contained=yes` fails on the mingw import libraries. So the blocker is a cross C toolchain and then the link, not the target. Wine 9.0 is installed with nothing to run, `makensis` is absent, and the Docker socket is not readable by this account |
+| Windows client | done | built and run on the Windows 11 host `beast` (build 26300, Rust 1.99.1, `x86_64-pc-windows-msvc`): `cargo build --workspace --bins` produced `aerie-desktop.exe`, `aerie-hub.exe`, and `aerie-agent.exe`; `aerie-desktop.exe` opened a visible window in the active console session showing the first-run wizard (`Set up Aerie`, step 1 of 7), captured in a 2560x1440 screenshot; `cargo test --workspace --quiet` passed with 0 failed and 1 ignored under Git Bash (the live-provider test). The run found and fixed the gaps that had drifted onto Windows: Unix-only persistence, descriptor/file secret paths, and Unix-socket and `/proc` tests were gated; `which` tries `PATHEXT`; SQLite test URLs go through `aerie_store::pool::sqlite_url`; a bot's workspace is stored with `/` on every platform; and `relative_path` refuses a rooted `/...` path on Windows. The GNU cross-compile from Linux still needs `x86_64-w64-mingw32-gcc`, but the client is proven on Windows itself (row 398) |
 | Certificate pinning, Keystore/Keychain tokens, biometrics, device capabilities, consent screens, push, offline queue, rooted-device policy | not built | the mobile client is the same window, so none of these exists; they were the content of the Capacitor client ADR 0029 dropped and they are not replaced by sharing the layout |
 
 A preview is a window, not a phone: it proves the layout at a width and nothing about touch, the Android backend, or

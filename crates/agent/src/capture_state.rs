@@ -191,6 +191,8 @@ mod tests {
         assert!(live(dir.path(), 150).unwrap().is_empty());
     }
 
+    /// Only Linux has the `/proc` liveness check this test relies on.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_record_whose_process_is_gone_is_dropped() {
         // A capture that was killed never writes an end. The pid in the name is the whole
@@ -234,6 +236,7 @@ mod tests {
     }
 
     /// A process identifier that is almost certainly not running, and is checked when it is.
+    #[cfg(target_os = "linux")]
     fn dead_pid() -> u32 {
         for candidate in [4_000_000_u32, 3_999_999, 3_999_998] {
             if !alive(candidate) {

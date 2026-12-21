@@ -174,10 +174,14 @@ impl SessionRegistry {
 
     /// Releases the slot, when this session still owns it.
     ///
+    /// Returns true when this session owned the slot and removed it, and false when a
+    /// replacement already holds the machine's slot. The answer matters to cleanup: an
+    /// evicted session must not forget the captures its replacement reported.
+    ///
     /// # Errors
     ///
     /// Returns [`aerie_core::AerieError::Internal`] when the lock is poisoned.
-    pub fn detach(&self, handle: &SessionHandle) -> aerie_core::Result<()> {
+    pub fn detach(&self, handle: &SessionHandle) -> aerie_core::Result<bool> {
         let mut inner = self
             .inner
             .lock()
@@ -189,7 +193,7 @@ impl SessionRegistry {
         if owned {
             inner.slots.remove(&handle.machine_id);
         }
-        Ok(())
+        Ok(owned)
     }
 
     /// Checks a frame against the slot.
@@ -334,9 +338,15 @@ mod tests {
         let machine = MachineId::new();
         let first = registry.attach_with_close(&machine).unwrap().0;
         let second = registry.attach_with_close(&machine).unwrap().0;
-        registry.detach(&first).unwrap();
+        assert!(
+            !registry.detach(&first).unwrap(),
+            "the evicted session owns nothing"
+        );
         assert_eq!(registry.len().unwrap(), 1);
-        registry.detach(&second).unwrap();
+        assert!(
+            registry.detach(&second).unwrap(),
+            "the live session owns the slot"
+        );
         assert!(registry.is_empty().unwrap());
     }
 }

@@ -75,9 +75,36 @@ pub fn runtime(config: &AgentConfig) -> Result<(&'static str, ContainerRuntime)>
 #[must_use]
 pub fn which(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
+    // Windows names an executable `podman.exe`, and `Command::new("podman")` finds it
+    // through PATHEXT while a bare `dir.join("podman")` does not. Try the extensions
+    // there for the same reason: the runtime is installed, so the check must find it.
+    #[cfg(windows)]
+    {
+        let extensions: Vec<String> = std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_owned())
+            .split(';')
+            .filter(|extension| !extension.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        self::which_with(&path, program, &extensions)
+    }
+    #[cfg(not(windows))]
+    {
+        self::which_with(&path, program, &[String::new()])
+    }
+}
+
+/// Finds a program on `path`, trying each executable extension in turn.
+fn which_with(path: &std::ffi::OsStr, program: &str, extensions: &[String]) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path) {
+        for extension in extensions {
+            let candidate = dir.join(format!("{program}{extension}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Returns the image a job asked for, checked against the allowlist.

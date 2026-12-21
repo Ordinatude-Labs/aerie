@@ -1209,6 +1209,7 @@ mod tests {
         assert!(outcome.content.contains("read-only"), "{}", outcome.content);
     }
 
+    #[cfg(unix)]
     /// A Unix socket that answers the admin requests a container or host command makes.
     ///
     /// The point is only that the call reached the machine: a run is answered with a queued job and a
@@ -1248,6 +1249,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_declared_write_can_run_in_the_container_and_on_the_host_through_the_gate() {
         let dir = tempfile::tempdir().unwrap();
@@ -2010,7 +2012,9 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            error.message().contains("pause, resume, run-now, add, or edit"),
+            error
+                .message()
+                .contains("pause, resume, run-now, add, or edit"),
             "{}",
             error.message()
         );

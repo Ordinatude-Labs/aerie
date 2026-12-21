@@ -580,7 +580,7 @@ mod tests {
     async fn a_bot_that_existed_before_membership_lands_in_the_default_squad() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("membership-upgrade.db");
-        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let url = crate::pool::sqlite_url(&path);
         sqlx::any::install_default_drivers();
         let pool = AnyPoolOptions::new()
             .max_connections(1)

@@ -16,8 +16,10 @@ cargo build -p aerie-desktop
 
 Linux needs `libx11`, `libxcb`, `fontconfig`, and `freetype`; there is no GTK, WebKit, GL, or EGL in
 the dependency list. The session bus is used for the platform credential store, notifications, and
-the tray. The packaged builds are produced by `installer/desktop/build.sh`, which writes `SHA256SUMS`
-and signs it when `AERIE_RELEASE_KEY` is set.
+the tray. On Windows the same command builds `target\debug\aerie-desktop.exe`, which starts its own
+hub and shows the first-run window; the embedded admin channel and job execution remain Unix-only,
+as [the Windows installer note](windows-installer.md) says. The packaged builds are produced by
+`installer/desktop/build.sh`, which writes `SHA256SUMS` and signs it when `AERIE_RELEASE_KEY` is set.
 
 The window keeps its data in `~/.local/share/aerie`. Nothing is written beside the binary, and no
 path has to be chosen before the first run.

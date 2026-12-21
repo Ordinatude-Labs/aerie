@@ -1306,11 +1306,14 @@ where
         u64::from(context.heartbeat_interval_secs) * u64::from(MISSED_HEARTBEATS),
     );
     let outcome = session_loop(socket, &context, &handle, quiet, &mut closed).await;
-    context.registry.detach(&handle)?;
+    let owned = context.registry.detach(&handle)?;
     // A capture is a fact about a live session, so the banner goes when the session does. An
     // agent that dies mid-capture must not leave the interface saying that a machine is reading
-    // somebody's screen.
-    crate::captures::forget(&machine_id.to_string());
+    // somebody's screen. An evicted session does not own the slot any more, so its cleanup must
+    // not forget what the session that replaced it has already reported.
+    if owned {
+        crate::captures::forget(&machine_id.to_string());
+    }
     tracing::info!(machine_id = %machine_id, epoch = handle.epoch, "agent session closed");
     start_event(&context, "machine.offline", &machine_id);
     outcome
@@ -2972,7 +2975,10 @@ mod integration {
             ))))
             .await
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Generous because the suite runs this beside hundreds of other tests, and a debug
+        // build on a loaded Windows host can take longer than five seconds to schedule the
+        // session task that reads the frame.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while std::time::Instant::now() < deadline
             && !crate::captures::list(now)
                 .iter()
@@ -2980,18 +2986,27 @@ mod integration {
         {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let active = crate::captures::list(now);
+        let active: Vec<_> = crate::captures::list(now)
+            .into_iter()
+            .filter(|capture| capture.machine == machine)
+            .collect();
         assert_eq!(active.len(), 1, "{active:?}");
         assert_eq!(active[0].machine, machine);
         assert_eq!(active[0].kind, "screen");
 
         drop(socket);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline && !crate::captures::list(now).is_empty() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline
+            && crate::captures::list(now)
+                .iter()
+                .any(|capture| capture.machine == machine)
+        {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(
-            crate::captures::list(now).is_empty(),
+            !crate::captures::list(now)
+                .iter()
+                .any(|capture| capture.machine == machine),
             "a capture outlived the session that reported it"
         );
 

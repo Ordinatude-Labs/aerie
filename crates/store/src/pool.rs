@@ -202,7 +202,8 @@ impl Store {
 /// relative path that does not exist. The path is percent-encoded instead, so
 /// it stays opaque and survives the round trip on every platform. `mode=rwc`
 /// is how a missing file is created.
-fn sqlite_url(path: &Path) -> String {
+#[must_use]
+pub fn sqlite_url(path: &Path) -> String {
     let mut url = String::from("sqlite:");
     for byte in path.to_string_lossy().bytes() {
         match byte {

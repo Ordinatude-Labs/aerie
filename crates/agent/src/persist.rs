@@ -52,7 +52,8 @@ pub const HISTORY_DIR: &str = "persist-history";
 pub const HISTORY_FILE: &str = "persist-history.json";
 
 /// How many replaced baselines one path keeps unless the config says otherwise.
-pub const DEFAULT_HISTORY_KEEP: u64 = 10;
+#[cfg(test)]
+pub const DEFAULT_HISTORY_KEEP: u64 = crate::config::DEFAULT_PERSIST_HISTORY_KEEP;
 
 /// One protected file and the copy of it that the agent restores.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
