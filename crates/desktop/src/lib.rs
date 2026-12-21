@@ -344,9 +344,12 @@ struct Workspace {
     trace_run: String,
     /// The event list of the last run, stored here for the read-only replay control.
     trace_events: Vec<hub::TraceEvent>,
+    /// The events the Replay controls are stepping through: a copy of the last run's list or the
+    /// stored events of an older run chosen from the run-history picker.
+    trace_replay_events: Vec<hub::TraceEvent>,
     /// The answer text streamed so far for the live run/answer line.
     trace_live_answer: String,
-    /// The replay cursor into `trace_events`, or `None` when replay is not open.
+    /// The replay cursor into `trace_replay_events`, or `None` when replay is not open.
     trace_replay: Option<usize>,
     /// True while the typed trace feed is available; false uses the audit fallback.
     trace_from_events: bool,
@@ -1726,6 +1729,7 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
     wire_chat_chat_search_chosen(window, slot, workspace);
     wire_chat_chat_outline(window, workspace);
     wire_chat_chat_trace_replay(window, workspace);
+    wire_chat_chat_trace_history(window, slot, workspace);
 }
 
 /// Wires the read-only replay controls for the last finished run.
@@ -1746,6 +1750,7 @@ fn wire_chat_chat_trace_replay(window: &AppWindow, workspace: &Arc<Mutex<Workspa
                 if state.trace_running || state.trace_events.is_empty() {
                     return;
                 }
+                state.trace_replay_events = state.trace_events.clone();
                 state.trace_replay = Some(0);
             }
             paint_trace(&window, &workspace);
@@ -1778,7 +1783,7 @@ fn wire_chat_chat_trace_replay(window: &AppWindow, workspace: &Arc<Mutex<Workspa
             };
             {
                 let mut state = workspace.lock().expect("the workspace lock");
-                let last = state.trace_events.len().saturating_sub(1);
+                let last = state.trace_replay_events.len().saturating_sub(1);
                 if let Some(cursor) = state.trace_replay.as_mut() {
                     *cursor = (*cursor + 1).min(last);
                 } else {
@@ -1795,8 +1800,166 @@ fn wire_chat_chat_trace_replay(window: &AppWindow, workspace: &Arc<Mutex<Workspa
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            workspace.lock().expect("the workspace lock").trace_replay = None;
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.trace_replay = None;
+                state.trace_replay_events.clear();
+            }
             paint_trace(&window, &workspace);
+        }
+    });
+}
+
+/// One stored run in the Context RUN history picker.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn trace_run_row(run: &hub::TraceRun, now: i64) -> TraceRunRow {
+    let actor = if run.actor.is_empty() {
+        run.run_id.as_str()
+    } else {
+        run.actor.as_str()
+    };
+    let state = if run.state.is_empty() {
+        "stored"
+    } else {
+        run.state.as_str()
+    };
+    let count = run.event_count.max(0);
+    let noun = if count == 1 { "event" } else { "events" };
+    TraceRunRow {
+        id: run.run_id.clone().into(),
+        title: format!("{actor} · {state}").into(),
+        detail: format!("{count} {noun} · {}", conversation::ago(run.last_ts, now)).into(),
+    }
+}
+
+/// Wires the stored-run picker in the Context RUN area.
+///
+/// Opening it lists recent persisted runs. Choosing one reads its stored events with
+/// `/window/trace?run=` and hands them to the same read-only Prev/Next/Close replay controls; no
+/// tool is run and no approval is asked again.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_trace_history(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_trace_history_toggle({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let open = !window.get_trace_history_open();
+            window.set_trace_history_open(open);
+            if !open {
+                return;
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                window.set_trace_history_rows(slint::ModelRc::new(slint::VecModel::from(Vec::<
+                    TraceRunRow,
+                >::new(
+                ))));
+                window.set_trace_history_message("The hub is not ready yet.".into());
+                return;
+            }
+            window.set_trace_history_message("Loading recent runs…".into());
+            let weak = window.as_weak();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::trace_runs(&address, 20));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(runs) => {
+                            let now = aerie_core::now_unix();
+                            let rows: Vec<TraceRunRow> =
+                                runs.iter().map(|run| trace_run_row(run, now)).collect();
+                            window.set_trace_history_rows(slint::ModelRc::new(
+                                slint::VecModel::from(rows),
+                            ));
+                            window.set_trace_history_message(if runs.is_empty() {
+                                "No stored runs yet. A finished turn is kept here for replay."
+                                    .into()
+                            } else {
+                                slint::SharedString::default()
+                            });
+                        }
+                        Err(error) => {
+                            window.set_trace_history_rows(slint::ModelRc::new(
+                                slint::VecModel::from(Vec::<TraceRunRow>::new()),
+                            ));
+                            window.set_trace_history_message(error.message().into());
+                        }
+                    }
+                });
+            });
+        }
+    });
+    window.on_trace_history_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |id| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let id = id.to_string();
+            if id.is_empty() {
+                return;
+            }
+            if workspace.lock().expect("the workspace lock").trace_running {
+                window.set_trace_history_message(
+                    "A run is still in progress; stop it before replaying an older run.".into(),
+                );
+                return;
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                window.set_trace_history_message("The hub is not ready yet.".into());
+                return;
+            }
+            window.set_trace_history_message("Loading the stored run…".into());
+            let weak = window.as_weak();
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::trace_run(&address, &id));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(events) if !events.is_empty() => {
+                            let applied = {
+                                let mut state = workspace.lock().expect("the workspace lock");
+                                if state.trace_running {
+                                    false
+                                } else {
+                                    state.trace_replay_events = events;
+                                    state.trace_replay = Some(0);
+                                    true
+                                }
+                            };
+                            if applied {
+                                window.set_trace_history_open(false);
+                                window.set_trace_history_message(slint::SharedString::default());
+                                paint_trace(&window, &workspace);
+                            } else {
+                                window.set_trace_history_message(
+                                    "A run started while loading; close the live run first.".into(),
+                                );
+                            }
+                        }
+                        Ok(_) => window
+                            .set_trace_history_message("No stored events for that run.".into()),
+                        Err(error) => {
+                            window.set_trace_history_message(error.message().into());
+                        }
+                    }
+                });
+            });
         }
     });
 }
@@ -2745,6 +2908,7 @@ fn begin_chat_turn(window: &AppWindow, turn: ChatTurn) {
         state.trace_since = since;
         state.trace_run.clear();
         state.trace_events.clear();
+        state.trace_replay_events.clear();
         state.trace_live_answer.clear();
         state.trace_replay = None;
         state.trace_from_events = from_events;
@@ -3044,6 +3208,7 @@ fn finish_trace(workspace: &Arc<Mutex<Workspace>>, bot: &str, end: TurnEnd) {
     let mut state = workspace.lock().expect("the workspace lock");
     state.trace_running = false;
     state.trace_replay = None;
+    state.trace_replay_events.clear();
     let live_answer = state.trace_live_answer.clone();
     let (detail, state_word) = match end {
         TurnEnd::Replied => (
@@ -3639,19 +3804,19 @@ fn paint_trace(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         let state = workspace.lock().expect("the workspace lock");
         let replay_active = state.trace_replay.is_some();
         let steps: Vec<TraceStep> = if let Some(cursor) = state.trace_replay {
-            replay_steps(&state.trace_events, cursor)
+            replay_steps(&state.trace_replay_events, cursor)
         } else {
             state.trace.clone()
         };
         let rows: Vec<TraceRow> = steps.iter().map(trace_row).collect();
         let replay_label = state.trace_replay.map_or_else(String::new, |cursor| {
-            if state.trace_events.is_empty() {
+            if state.trace_replay_events.is_empty() {
                 "Replay".to_owned()
             } else {
                 format!(
                     "Replay · {} of {}",
-                    cursor.min(state.trace_events.len() - 1) + 1,
-                    state.trace_events.len()
+                    cursor.min(state.trace_replay_events.len() - 1) + 1,
+                    state.trace_replay_events.len()
                 )
             }
         });
@@ -15255,6 +15420,42 @@ mod conversation_tests {
         assert_eq!(all.len(), 7);
         assert_eq!(all[4].label, "read_file");
         assert_eq!(all[6].state, "done");
+    }
+
+    #[test]
+    fn a_stored_run_row_names_the_actor_state_and_count_and_replays_read_only() {
+        let run = hub::TraceRun {
+            run_id: "run-old".to_owned(),
+            actor: "Builder".to_owned(),
+            first_ts: 100,
+            last_ts: 160,
+            state: "done".to_owned(),
+            event_count: 4,
+        };
+        let row = trace_run_row(&run, 220);
+        assert_eq!(row.id, "run-old");
+        assert!(row.title.contains("Builder"), "{}", row.title);
+        assert!(row.title.contains("done"), "{}", row.title);
+        assert!(row.detail.contains("4 events"), "{}", row.detail);
+        assert!(row.detail.contains("1m ago"), "{}", row.detail);
+
+        // A chosen stored run supplies the replay event list; the last session run's list stays
+        // untouched so closing replay returns to it.
+        let mut state = Workspace::default();
+        state.trace_events = vec![streamed_event(8, "run.started", "running")];
+        state.trace_replay_events = vec![
+            streamed_event(1, "run.started", "running"),
+            streamed_event(2, "run.finished", "done"),
+        ];
+        state.trace_replay = Some(1);
+        let steps = replay_steps(&state.trace_replay_events, 1);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].detail, "run started");
+        assert_eq!(steps[1].state, "done");
+        state.trace_replay = None;
+        state.trace_replay_events.clear();
+        assert_eq!(state.trace_events.len(), 1);
+        assert_eq!(state.trace_events[0].id, 8);
     }
 
     #[test]
