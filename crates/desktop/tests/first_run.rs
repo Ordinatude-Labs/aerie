@@ -48,7 +48,7 @@ async fn a_person_can_name_the_hub_and_create_the_owner_without_a_terminal() {
         &SetupForm {
             name: "Sentinel".to_owned(),
             owner: "owner".to_owned(),
-            password: "a long enough password".to_owned(),
+            password: String::new(),
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
@@ -87,7 +87,7 @@ async fn the_first_run_installs_and_enables_the_pack_it_chose() {
         &SetupForm {
             name: "Sentinel".to_owned(),
             owner: "owner".to_owned(),
-            password: "a long enough password".to_owned(),
+            password: String::new(),
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
@@ -112,7 +112,7 @@ async fn the_first_run_installs_and_enables_the_pack_it_chose() {
         &SetupForm {
             name: "Sentinel".to_owned(),
             owner: "owner".to_owned(),
-            password: "a long enough password".to_owned(),
+            password: String::new(),
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
@@ -165,7 +165,7 @@ async fn the_first_run_answer_sets_the_bots_and_settings_can_change_it() {
         &SetupForm {
             name: "Sentinel".to_owned(),
             owner: "owner".to_owned(),
-            password: "a long enough password".to_owned(),
+            password: String::new(),
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
@@ -239,7 +239,7 @@ async fn the_route_refuses_a_first_run_with_no_token() {
         &SetupForm {
             name: "Sentinel".to_owned(),
             owner: "owner".to_owned(),
-            password: "a long enough password".to_owned(),
+            password: String::new(),
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),

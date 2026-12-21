@@ -37,7 +37,7 @@ async fn set_up(scratch: &Scratch, profile: &str) -> hub::Running {
         &SetupForm {
             name: "Sentinel".to_owned(),
             owner: "owner".to_owned(),
-            password: "a long enough password".to_owned(),
+            password: String::new(),
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),

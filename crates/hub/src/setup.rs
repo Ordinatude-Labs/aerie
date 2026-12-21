@@ -17,8 +17,10 @@
 //!
 //! # What it writes
 //!
-//! The owner account and workspace through [`aerie_store::bootstrap_owner`], and the installation's
-//! model provider — the row with no owner — through [`aerie_store::providers::add`]. The credential
+//! The owner account and workspace through [`aerie_store::bootstrap_owner_without_password`] when
+//! the first run carries no password (the desktop path), or [`aerie_store::bootstrap_owner`] when a
+//! client sends one, and the installation's model provider — the row with no owner — through
+//! [`aerie_store::providers::add`]. The credential
 //! is sealed with this hub's master key, which is the key the chat path opens it with. A first run
 //! that leaves the provider out is allowed: a hub that serves only the interface and the webhooks
 //! is a real deployment, and every model request then says so.
@@ -91,7 +93,7 @@ pub async fn status(pool: &AnyPool) -> Result<Status> {
 pub struct FirstRun {
     /// The owner account name.
     pub owner: String,
-    /// The owner's password.
+    /// The owner's password, or empty for a passwordless owner (the desktop first run).
     pub password: String,
     /// The workspace name, or empty for the default.
     pub workspace: String,
@@ -187,7 +189,11 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
         }
         None => None,
     };
-    aerie_store::bootstrap_owner(pool, run.owner.trim(), &run.password, workspace).await?;
+    if run.password.is_empty() {
+        aerie_store::bootstrap_owner_without_password(pool, run.owner.trim(), workspace).await?;
+    } else {
+        aerie_store::bootstrap_owner(pool, run.owner.trim(), &run.password, workspace).await?;
+    }
     let owner = aerie_store::bootstrap::current_owner(pool).await?;
     // The name is the installation's, not the owner's, so it is stored before the provider: a hub
     // with no provider still introduces itself by name.
@@ -264,8 +270,10 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::Invalid`] for a short password, an unknown provider kind, or a provider
-/// the store would refuse.
+/// Returns [`AerieError::Invalid`] for a non-empty password shorter than ten characters, an
+/// unknown provider kind, or a provider the store would refuse. An empty password is accepted:
+/// the desktop first run is passwordless, while a client that still sends a password keeps the
+/// existing length rule.
 pub fn check(run: &FirstRun) -> Result<()> {
     if run.owner.trim().is_empty() {
         return Err(AerieError::Invalid(
@@ -285,7 +293,7 @@ pub fn check(run: &FirstRun) -> Result<()> {
     };
     // A pack the build does not ship is refused before anything is written, like a bad endpoint.
     crate::packs::built_in(pack)?;
-    if run.password.chars().count() < 10 {
+    if !run.password.is_empty() && run.password.chars().count() < 10 {
         return Err(AerieError::Invalid(
             "the owner password is shorter than ten characters".to_owned(),
         ));
@@ -568,6 +576,30 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.code(), "policy_denied", "{refused}");
         assert!(refused.message().contains("already has an owner"));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_password_creates_an_owner_that_cannot_authenticate_with_a_password() {
+        let (store, dir) = store().await;
+        let mut passwordless = run(None);
+        passwordless.password = String::new();
+        check(&passwordless).unwrap();
+        complete(store.pool(), dir.path(), &passwordless)
+            .await
+            .unwrap();
+        assert!(status(store.pool()).await.unwrap().has_owner);
+        let owner = aerie_store::current_owner(store.pool()).await.unwrap();
+        let stored: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+            .bind(owner.user_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert!(!aerie_store::auth::verify_password(&stored, ""));
+        assert!(!aerie_store::auth::verify_password(
+            &stored,
+            "a long password 1"
+        ));
         store.close().await;
     }
 

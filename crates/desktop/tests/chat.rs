@@ -107,7 +107,7 @@ async fn started(scratch: &Scratch, base_url: &str) -> hub::Running {
         &SetupForm {
             name: "Aerie".to_owned(),
             owner: "owner".to_owned(),
-            password: "a long enough password".to_owned(),
+            password: String::new(),
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
@@ -296,7 +296,7 @@ async fn a_hub_with_no_provider_refuses_with_a_sentence() {
         &SetupForm {
             name: "Aerie".to_owned(),
             owner: "owner".to_owned(),
-            password: "a long enough password".to_owned(),
+            password: String::new(),
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),

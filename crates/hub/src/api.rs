@@ -4800,6 +4800,9 @@ fn parse_first_run(body: &[u8]) -> std::result::Result<crate::setup::FirstRun, S
     #[derive(serde::Deserialize)]
     struct Request {
         owner: String,
+        // The desktop first run is passwordless and sends an empty password; a client that omits
+        // the field is the same answer. A non-empty value still follows the existing length rule.
+        #[serde(default)]
         password: String,
         #[serde(default)]
         workspace: String,

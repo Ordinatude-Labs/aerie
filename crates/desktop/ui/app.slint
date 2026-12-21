@@ -1184,6 +1184,8 @@ component Wizard inherits Rectangle {
     // Every answer the wizard collects, owned by the window so Rust reads one place.
     in-out property <string> name;
     in-out property <string> owner;
+    // The desktop first run is passwordless. The property stays bound to the window so existing
+    // bindings and tests keep compiling, and it is never rendered or required.
     in-out property <string> account-password;
     in-out property <string> provider-mode;
     in-out property <string> base-url;
@@ -1231,7 +1233,7 @@ component Wizard inherits Rectangle {
     // Slint strings have `is-empty` and `character-count`, not `length` and `trim`, so "filled" is a
     // helper of its own and a field of spaces is not an answer.
     property <bool> name-valid: !name.is-empty && name.character-count <= 64;
-    property <bool> owner-valid: !owner.is-empty && !account-password.is-empty && account-password.character-count >= 10;
+    property <bool> owner-valid: !owner.is-empty;
     property <bool> models-valid: provider-mode == "none"
         || (!base-url.is-empty
             && (base-url.starts-with("https://") || base-url.starts-with("http://127.0.0.1")
@@ -1380,17 +1382,8 @@ component Wizard inherits Rectangle {
                                 font-size: 12px;
                                 wrap: word-wrap;
                             }
-                            Text { text: "Password"; color: AerieTheme.text-secondary; font-size: 13px; }
-                            LineEdit {
-                                text <=> root.account-password;
-                                min-height: field-height;
-                                input-type: password;
-                                placeholder-text: "at least ten characters";
-                            }
                             Text {
-                                text: !root.account-password.is-empty && root.account-password.character-count < 10
-                                    ? "\{10 - root.account-password.character-count} more characters needed."
-                                    : "The hub hashes it and never shows it again.";
+                                text: "This installation holds its key in the platform key store, so the desktop first run asks for no password.";
                                 color: AerieTheme.text-secondary;
                                 font-size: 12px;
                                 wrap: word-wrap;
@@ -2762,7 +2755,7 @@ export component AppWindow inherits Window {
     ];
     in-out property <[string]> wizard-helpers: [
         "This hub has no owner yet. Seven short steps; nothing here needs the internet, and the optional steps can be skipped.",
-        "This is the owner of the installation. The password is hashed by the hub and never shown again.",
+        "This is the owner of the installation. The platform key store holds its key, so no password is asked for here.",
         "The answer sets the bots that exist and the surfaces the window draws. It is a template: nothing is locked in, and Settings changes it later.",
         "Chat is stored on this machine either way. Without a provider nothing answers.",
         "Aerie can read a network Tailscale has already made and paste you the key that joins one. It cannot create a network, and it cannot join this machine to one for you.",

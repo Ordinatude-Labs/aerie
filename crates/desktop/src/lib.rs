@@ -1050,7 +1050,8 @@ fn setup_form(window: &AppWindow, packs: &[(&'static str, String)]) -> hub::Setu
     hub::SetupForm {
         name: window.get_setup_name().to_string(),
         owner: window.get_setup_owner().to_string(),
-        password: window.get_setup_password().to_string(),
+        // The local first run is passwordless: the platform key store holds the installation key.
+        password: String::new(),
         // The "no provider" answer is an empty base URL, which is the hub's own way of saying it
         // answers no model request.
         base_url: if window.get_setup_provider_mode() == "none" {

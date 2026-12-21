@@ -70,7 +70,7 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
             &SetupForm {
                 name: "Aerie".to_owned(),
                 owner: "owner".to_owned(),
-                password: "a long enough password".to_owned(),
+                password: String::new(),
                 base_url,
                 api_key: "sk-test".to_owned(),
                 models: "test-model".to_owned(),

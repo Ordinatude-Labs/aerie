@@ -108,7 +108,7 @@ modal and not a page because there is nothing behind it yet: no owner, no provid
 | Step | What it asks | Skippable |
 |---|---|---|
 | 1 | The installation's name | No |
-| 2 | The owner account and its password (ten characters or more) | No |
+| 2 | The owner account name (no password: the platform key store holds the installation key) | No |
 | 3 | How you work — Solo, Small team, Release squad, or Custom | **Yes** |
 | 4 | Where models come from — base URL, key, models, with `Fetch models` — **or** no provider at all | **Yes** |
 | 5 | The network: a Tailscale credential, a join code, or neither | **Yes** |
@@ -141,8 +141,8 @@ it — `Fetch models`, `Show me the command`. Escape does not dismiss the wizard
 button: a dismissal on a fresh install would be a window with no owner and no way back.
 
 Enter advances a step when it is valid; every field is validated before `Next` enables, so a person
-learns about a short password or a base URL missing its scheme before the hub refuses it. A refusal
-from the hub is shown verbatim on the step that caused it, and the wizard stays where it is.
+learns about an empty account name or a base URL missing its scheme before the hub refuses it. A
+refusal from the hub is shown verbatim on the step that caused it, and the wizard stays where it is.
 
 The hub prints a one-time token at startup and the window mints it from the data directory. The
 route refuses a `POST` without it, which is what narrows "whoever can open the port" to "whoever is
@@ -305,12 +305,17 @@ An account is a **GUID with a label on it**, and the label is what the window sh
 |---|---|
 | The identity | `users.id`, a UUIDv4, made when the account is created. Every membership, grant, and audit row names this, never a name |
 | The label | `users.username`, chosen once and unique across the installation: letters, digits, `.`, `-`, `_` |
-| The password | Hashed at creation; the hub never stores or prints it |
+| The password | Hashed at creation for terminal-created accounts; the desktop first run creates its owner without one, and the hub never prints a password |
 
-Accounts are created at the hub's terminal — `aerie-hub store init --owner <name> --password-stdin`
-for the owner, and `aerie-hub user add <name> --password-stdin` for anybody else. There is no
-self-service sign-up and no login page, because every window at present hosts its own hub
-(ADR 0030); a username is therefore a local label and not a claim about who somebody is.
+The desktop wizard creates the first owner from the account name alone: there is no password field,
+and the stored account cannot authenticate with a password. The installation's key is held by the
+platform key store (ADR 0033), and there is no password-login route.
+
+Accounts can also be created at the hub's terminal — `aerie-hub store init --owner <name>
+--password-stdin` for the owner, and `aerie-hub user add <name> --password-stdin` for anybody else.
+There is no self-service sign-up and no login page, because every window at present hosts its own
+hub (ADR 0030); a username is therefore a local label and not a claim about who somebody is. The
+account and API-key boundary for the CLI and remote clients is unchanged.
 
 **Joining a team does not use the name.** Two people who have never seen each other's account name
 still join one team:

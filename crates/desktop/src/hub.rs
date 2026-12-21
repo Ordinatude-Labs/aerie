@@ -573,7 +573,9 @@ pub async fn complete_setup(address: &str, token: &str, form: &SetupForm) -> Res
     let body = serde_json::json!({
         "name": form.name,
         "owner": form.owner,
-        "password": form.password,
+        // The desktop first run does not ask for a password: the platform key store holds the
+        // installation key. The route and the store create a passwordless owner.
+        "password": "",
         "provider": form.provider(),
         "profile": form.profile,
         "pack": form.pack,
@@ -1404,7 +1406,8 @@ pub struct SetupForm {
     pub name: String,
     /// The owner account.
     pub owner: String,
-    /// The owner's password.
+    /// The owner's password. The desktop first run is passwordless and ignores this value; it is
+    /// kept for callers that still fill the form.
     pub password: String,
     /// The model endpoint, or empty for a hub that answers no model requests.
     pub base_url: String,
