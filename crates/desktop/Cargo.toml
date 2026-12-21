@@ -69,6 +69,11 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "p
 # nothing else: no image format, no files on disk, no system library (ADR 0040).
 qrcode = { version = "0.14", default-features = false }
 
+# Copy on a transcript message reads and writes the desktop clipboard. Arboard is already in the
+# build through Slint's winit backend; this names it directly without the image feature, so the
+# text actions add no new clipboard stack.
+arboard = { version = "3", default-features = false }
+
 # A notification and a tray icon are the two ways the window reaches a person who is not looking
 # at it. Both speak the desktop's own session bus: no GTK, no libappindicator, and nothing that
 # needs a system library at build time, which is the same constraint the window itself is under

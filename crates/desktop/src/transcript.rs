@@ -35,7 +35,8 @@ pub struct Row {
     pub header: bool,
     /// The group this row belongs to or toggles.
     pub group: i32,
-    /// The message this step came from, so a click can name it.
+    /// The source message index in the history: the message a said row came from, the call a step
+    /// came from, or `-1` for a group header.
     pub index: i32,
 }
 
@@ -132,7 +133,7 @@ pub fn rows_named(
                 step: false,
                 header: false,
                 group: -1,
-                index: -1,
+                index: as_index(index),
             });
             index += 1;
             continue;
@@ -282,6 +283,14 @@ mod tests {
         assert!(drawn[0].mine);
         assert_eq!(drawn[1].role, "Aerie");
         assert!(!drawn[1].mine);
+        assert_eq!(
+            drawn[0].index, 0,
+            "a said row keeps its source message index"
+        );
+        assert_eq!(
+            drawn[1].index, 1,
+            "a said row keeps its source message index"
+        );
         assert!(drawn.iter().all(|row| !row.header && !row.step));
     }
 
@@ -329,8 +338,10 @@ mod tests {
             drawn[3].text,
             "write_file \u{b7} refused \u{b7} summary.txt"
         );
+        assert_eq!(drawn[0].index, -1, "a group header names no message");
         assert_eq!(drawn[3].index, 2, "a step can name its own message");
         assert_eq!(drawn[4].text, "done");
+        assert_eq!(drawn[4].index, 3, "the answer names its source message");
     }
 
     #[test]
