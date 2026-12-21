@@ -12,7 +12,9 @@
 //! It skips — with a sentence, not a failure — when this host has no `aerie-agent` beside the test
 //! binary, because the gate builds it and a bare `cargo test -p aerie-desktop` may not have.
 
-#![cfg(not(any(target_os = "android", target_os = "ios")))]
+// The admin channel is a Unix socket, so a host without one cannot dispatch the tool call this
+// test proves. The window and the hub still run there; the machine refuses jobs by design.
+#![cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
