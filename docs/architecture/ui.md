@@ -30,8 +30,11 @@ The window has three columns, but only one of them is the product:
 
 1. **Bots** — the personas, and the filter for the conversation. A bot is a row, not a page.
 2. **Conversation** — always present. Chat is not a destination. A thread can be started, returned
-   to, and stopped here.
+   to, and stopped here. A conversation belongs to a bot by default; a project is optional
+   attribution, not a gate to chat.
 3. **Context** — what the selected bot or run touches: files, secrets, messages, the live trace.
+   Bot-to-bot traffic is reviewed in the filtered **Messages** view rather than a second direct
+   thread surface.
 
 Below about 1024 logical pixels the context column folds into a drawer and the bot column becomes a
 picker in the top bar. The conversation never becomes the narrowest thing on the screen.

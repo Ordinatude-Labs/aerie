@@ -319,14 +319,20 @@ controls; it is that the conversation never feels empty: the run status, tool ro
 composer context answer “what is happening?” at a glance. Aerie's advantage is trust: it can show
 the consequence of an action, which a single “Allow all” toggle cannot.
 
-## Open questions
+The work packages that raise these scores are in the
+[usability improvement plan](usability-improvement-plan.md).
 
-- Does a conversation belong to a bot or to a project? The UI currently implies bot; the plan's
-  project context is absent from the composer.
-- The first capture showed **New bot** and the solo “One planner” sentence together; a clean solo
-  profile does not. Confirm the toggle binding before changing the column. The finding was withdrawn
-  from the P1 table rather than kept as a reproduced defect.
-- Is a password at first run still the right gate for a single-owner local app now that the platform
-  key store exists? At minimum, the wizard should explain what the password protects.
-- Does the human need a direct bot-to-bot thread, or only a filtered view of the squad thread? The
-  envelope supports both; the default should be the narrower one.
+## Resolved questions
+
+- **A conversation belongs to a bot by default.** Project association is optional attribution for
+  people who use projects; a person who does not organize work into projects is not asked to create
+  one before they can talk to a bot.
+- **The “New bot” capture was a withdrawn finding.** The first capture showed **New bot** and the
+  solo “One planner” sentence together; a clean solo profile does not. The finding was withdrawn
+  from the P1 table rather than kept as a reproduced defect, and no column change is needed.
+- **A password is not required at first run on the local desktop.** The platform key store holds
+  the installation key, so the local wizard creates the owner without a password gate. The
+  separate account and API-key boundary remains for the command line and remote clients.
+- **A filtered view of a bot thread is enough.** A person does not need a separate direct
+  bot-to-bot thread surface. Clicking a conversation or message tied to a bot thread opens that
+  thread in **Context → Messages**, where the exchange can be reviewed read-only for transparency.
