@@ -294,9 +294,19 @@ pub async fn bot_workspace(
     std::fs::create_dir_all(&chosen)
         .map_err(|e| AerieError::Storage(format!("create {}: {e}", chosen.display())))?;
     // The check runs on the resolved path, and the resolved path is what is stored, so a link cannot
-    // be resolved differently on a second start.
-    let stored = chosen.strip_prefix(&root).unwrap_or(&chosen);
-    aerie_store::bots::set_workspace(pool, &bot.name, &stored.display().to_string()).await?;
+    // be resolved differently on a second start. The stored name is portable: forward slashes
+    // between directories, as the validator requires, rather than the host's separator.
+    let stored = chosen
+        .strip_prefix(&root)
+        .unwrap_or(&chosen)
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    aerie_store::bots::set_workspace(pool, &bot.name, &stored).await?;
     bots(pool, Some(data_dir), None).await
 }
 
