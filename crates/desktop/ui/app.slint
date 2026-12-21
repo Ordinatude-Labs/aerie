@@ -688,12 +688,27 @@ component SetupOption inherits Rectangle {
     in property <string> title;
     in property <string> detail;
     in property <bool> selected;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: option-focus.has-focus;
     callback chosen();
+
+    accessible-role: radio-button;
+    accessible-label: root.title;
+    accessible-description: root.detail;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => {
+        if (root.enabled) { root.chosen(); }
+    }
+    forward-focus: option-focus;
+
     min-height: 56px;
     border-radius: 8px;
     border-width: 1px;
     border-color: selected ? #5b9dff : #2a3441;
     background: selected ? #1d2a3c : #1b1f26;
+    opacity: root.enabled ? 1 : 0.55;
     HorizontalLayout {
         padding: 12px;
         spacing: 10px;
@@ -723,7 +738,35 @@ component SetupOption inherits Rectangle {
             Text { text: root.detail; color: #9aa4b2; font-size: 12px; wrap: word-wrap; }
         }
     }
-    TouchArea { clicked => { root.chosen(); } }
+    TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            option-focus.focus();
+            root.chosen();
+        }
+    }
+    option-focus := FocusScope {
+        x: 0;
+        width: 0; // Do not react on clicks
+        enabled <=> root.enabled;
+
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.chosen();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if option-focus.has-focus && root.enabled : Rectangle {
+        x: -2px;
+        y: -2px;
+        width: root.width + 4px;
+        height: root.height + 4px;
+        border-radius: 10px;
+        border-width: 2px;
+        border-color: AerieTheme.focus-ring;
+    }
 }
 
 // One row of the bots column. Drawn once, because the squads toggle shows either the whole list or
@@ -1155,7 +1198,20 @@ component Wizard inherits Rectangle {
 
     background: #00000080;
 
+    // The modal swallows pointer input outside the card. The shell and footer are hidden while the
+    // wizard is open, and the top bar's controls are gone too; this also stops a click on the dim
+    // area from reaching anything that might be added behind it later.
+    TouchArea {
+        clicked => {}
+    }
+
     FocusScope {
+        // The card is a trap, not a stop: the surrounding scope is not in the Tab order itself,
+        // so every Tab lands on a visible control inside the card, and the native focus chain wraps
+        // at the ends because nothing outside the card is focusable while it is open.
+        focus-on-tab-navigation: false;
+        focus-on-click: false;
+
         // Escape is swallowed: there is nothing behind this card on a fresh install, so a dismissal
         // would be a window with no owner and no way back.
         key-pressed(event) => {
@@ -2615,7 +2671,7 @@ export component AppWindow inherits Window {
                 spacing: 8px;
                 alignment: start;
 
-                Rectangle {
+                if !root.wizard-open : Rectangle {
                     width: root.touch-target;
                     height: root.touch-target;
                     border-radius: 6px;
@@ -2628,7 +2684,6 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                     }
                     menu-area := TouchArea {
-                        enabled: !root.wizard-open;
                         clicked => { root.settings-toggle(); }
                     }
                 }
@@ -2730,11 +2785,10 @@ export component AppWindow inherits Window {
 
                 // The picker is the bot list in the phone layout, so the squads toggle governs it
                 // the same way it governs the column: off is one planner, and no list to pick from.
-                if compact && !root.settings-open && !root.manage-open && root.squads-on : ComboBox {
+                if compact && !root.wizard-open && !root.settings-open && !root.manage-open && root.squads-on : ComboBox {
                     model: root.bot-names;
                     current-index <=> root.bot-index;
                     width: 180px;
-                    enabled: !root.wizard-open;
                     selected(value) => { root.bot-chosen(root.bot-index); }
                 }
             }
