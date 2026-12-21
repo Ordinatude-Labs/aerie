@@ -1306,11 +1306,14 @@ where
         u64::from(context.heartbeat_interval_secs) * u64::from(MISSED_HEARTBEATS),
     );
     let outcome = session_loop(socket, &context, &handle, quiet, &mut closed).await;
-    context.registry.detach(&handle)?;
+    let owned = context.registry.detach(&handle)?;
     // A capture is a fact about a live session, so the banner goes when the session does. An
     // agent that dies mid-capture must not leave the interface saying that a machine is reading
-    // somebody's screen.
-    crate::captures::forget(&machine_id.to_string());
+    // somebody's screen. An evicted session does not own the slot any more, so its cleanup must
+    // not forget what the session that replaced it has already reported.
+    if owned {
+        crate::captures::forget(&machine_id.to_string());
+    }
     tracing::info!(machine_id = %machine_id, epoch = handle.epoch, "agent session closed");
     start_event(&context, "machine.offline", &machine_id);
     outcome
