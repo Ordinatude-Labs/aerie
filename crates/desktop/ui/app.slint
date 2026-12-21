@@ -802,7 +802,7 @@ component SetupOption inherits Rectangle {
     }
     forward-focus: option-focus;
 
-    min-height: 56px;
+    min-height: 80px;
     border-radius: 8px;
     border-width: 1px;
     border-color: selected ? AerieTheme.selected-border : AerieTheme.border;
@@ -1381,7 +1381,7 @@ component Wizard inherits Rectangle {
 
         card := Rectangle {
             width: min(parent.width - (compact ? 24px : 64px), 640px);
-            height: min(parent.height - (compact ? 24px : 64px), 620px);
+            height: min(parent.height - (compact ? 24px : 64px), (step == 0 || step == 1) ? 360px : (step == 2 || step == 3 || step == 6) ? 620px : 540px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 12px;
@@ -1479,7 +1479,7 @@ component Wizard inherits Rectangle {
                                 wrap: word-wrap;
                             }
                             Text {
-                                text: "This installation holds its key in the platform key store, so the desktop first run asks for no password.";
+                                text: "This installation holds its key locally, so the desktop first run asks for no password.";
                                 color: AerieTheme.text-secondary;
                                 font-size: 12px;
                                 wrap: word-wrap;
@@ -2932,7 +2932,7 @@ export component AppWindow inherits Window {
     ];
     in-out property <[string]> wizard-helpers: [
         "This hub has no owner yet. Seven short steps; nothing here needs the internet, and the optional steps can be skipped.",
-        "This is the owner of the installation. The platform key store holds its key, so no password is asked for here.",
+        "This is the owner of the installation. The installation key is held locally, so no password is asked for here.",
         "The answer sets the bots that exist and the surfaces the window draws. It is a template: nothing is locked in, and Settings changes it later.",
         "Chat is stored on this machine either way. Without a provider nothing answers.",
         "Aerie can read a network Tailscale has already made and paste you the key that joins one. It cannot create a network, and it cannot join this machine to one for you.",
@@ -2993,15 +2993,18 @@ export component AppWindow inherits Window {
         // The top bar: the menu, the installation's name, the window controls, and — on a phone,
         // where the bot column is folded away — which bot answers.
         Rectangle {
+            width: root.width;
             height: compact ? 56px : 52px;
+            horizontal-stretch: 1;
             background: AerieTheme.surface-1;
             // Drag area for the client-side title bar. Plain clicks fall through to the controls.
             if root.window-controls : WindowMoveArea { enabled: true; }
             HorizontalLayout {
+                width: parent.width;
+                height: parent.height;
                 padding-left: AerieTheme.space-3;
                 padding-right: AerieTheme.space-2;
                 spacing: AerieTheme.space-2;
-                alignment: start;
 
                 if !root.wizard-open : Rectangle {
                     width: root.touch-target;
@@ -3048,6 +3051,7 @@ export component AppWindow inherits Window {
                 // action so the states have one consistent target.
                 if !root.wizard-open : Rectangle {
                     height: compact ? 40px : 32px;
+                    horizontal-stretch: 0;
                     border-radius: 16px;
                     background: AerieTheme.surface-2;
                     border-width: 1px;
@@ -6108,6 +6112,49 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    // The sticky settings bar: it sits outside the scroll so unsaved state and the
+                    // way out stay visible however long the section is.
+                    Rectangle {
+                        height: root.touch-target;
+                        border-radius: 8px;
+                        background: root.settings-dirty ? AerieTheme.selected-fill : AerieTheme.surface-1;
+                        border-width: 1px;
+                        border-color: root.settings-dirty ? AerieTheme.selected-border : AerieTheme.border;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 4px;
+                            spacing: 8px;
+                            alignment: center;
+                            Text {
+                                text: root.settings-dirty ? "Unsaved changes" : "No unsaved changes";
+                                color: root.settings-dirty ? #f5b74e : AerieTheme.text-secondary;
+                                font-size: 12px;
+                                font-weight: root.settings-dirty ? 600 : 400;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Rectangle {
+                                width: 88px;
+                                height: root.touch-target - 8px;
+                                border-radius: 6px;
+                                background: settings-bar-close.has-hover ? AerieTheme.surface-2 : transparent;
+                                Text {
+                                    text: "Close";
+                                    color: AerieTheme.text-primary;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                settings-bar-close := TouchArea {
+                                    clicked => { root.settings-toggle(); }
+                                    accessible-role: button;
+                                    accessible-label: root.settings-dirty
+                                        ? "Close settings with unsaved changes"
+                                        : "Close settings";
+                                }
+                            }
+                        }
+                    }
                 }
                 Rectangle { horizontal-stretch: 1; }
             }
@@ -6194,6 +6241,8 @@ export component AppWindow inherits Window {
         }
 
         if !root.settings-open && !root.wizard-open && !root.hub-open && !root.manage-open : HorizontalLayout {
+            width: root.width;
+            vertical-stretch: 1;
             // The bots. A conversation is held with one, so this is the navigation.
             if !compact : Rectangle {
                 width: 232px;
@@ -6255,6 +6304,7 @@ export component AppWindow inherits Window {
 
             // The conversation. Always here, whatever else is open: chat is not a page.
             VerticalLayout {
+                horizontal-stretch: 1;
                 padding: compact ? 12px : 20px;
                 spacing: 10px;
 
@@ -6610,7 +6660,8 @@ export component AppWindow inherits Window {
 
                 ScrollView {
                     // The transcript takes what is left of the column after the composer.
-                    height: max(200px, root.height - (compact ? 330px : 330px));
+                    vertical-stretch: 1;
+                    min-height: 160px;
                     VerticalLayout {
                         alignment: start;
                         spacing: 8px;
@@ -7338,7 +7389,7 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        if root.chat-model-reason != "" : Text {
+                        if root.chat-model-reason != "" && root.chat-rows.length > 0 : Text {
                             text: root.chat-model-reason;
                             color: AerieTheme.text-secondary;
                             font-size: 12px;
@@ -7431,7 +7482,7 @@ export component AppWindow inherits Window {
                         // typed instead. Hidden when the dialog works: two ways to do one thing is a
                         // question nobody asked.
                         if !root.picker-available : LineEdit {
-                            min-height: root.field-height;
+                            height: root.field-height;
                             placeholder-text: "no file dialog here — type a path and press Enter";
                             accepted(text) => {
                                 root.chat-attach-path(text);
@@ -7460,7 +7511,7 @@ export component AppWindow inherits Window {
             // messages, and everything else about the bot are different questions; one stack made
             // a person scroll past four subjects to reach the fifth.
             if !compact : Rectangle {
-                width: 280px;
+                width: 300px;
                 background: AerieTheme.surface-1;
                 VerticalLayout {
                     padding: 10px;
@@ -7473,25 +7524,25 @@ export component AppWindow inherits Window {
                             selected: root.context-tab == 0;
                             chosen => { root.context-tab = 0; }
                         }
-                        ContextTab {
+                        if root.files-rows.length > 0 || root.context-tab == 1 : ContextTab {
                             label: "Files";
                             count: root.files-rows.length;
                             selected: root.context-tab == 1;
                             chosen => { root.context-tab = 1; }
                         }
-                        ContextTab {
+                        if root.secrets-rows.length > 0 || root.context-tab == 2 : ContextTab {
                             label: "Secrets";
                             count: root.secrets-rows.length;
                             selected: root.context-tab == 2;
                             chosen => { root.context-tab = 2; }
                         }
-                        ContextTab {
+                        if root.message-count > 0 || root.context-tab == 3 : ContextTab {
                             label: "Messages";
                             count: root.message-attention;
                             selected: root.context-tab == 3;
                             chosen => { root.context-tab = 3; }
                         }
-                        ContextTab {
+                        if root.subtask-rows.length > 0 || root.context-tab == 4 : ContextTab {
                             label: "Subtasks";
                             count: root.subtask-rows.length;
                             selected: root.context-tab == 4;
@@ -9210,49 +9261,6 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // The sticky settings bar: it sits outside the scroll so unsaved state and the
-                    // way out stay visible however long the section is.
-                    Rectangle {
-                        height: root.touch-target;
-                        border-radius: 8px;
-                        background: root.settings-dirty ? AerieTheme.selected-fill : AerieTheme.surface-1;
-                        border-width: 1px;
-                        border-color: root.settings-dirty ? AerieTheme.selected-border : AerieTheme.border;
-                        HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 4px;
-                            spacing: 8px;
-                            alignment: center;
-                            Text {
-                                text: root.settings-dirty ? "Unsaved changes" : "No unsaved changes";
-                                color: root.settings-dirty ? #f5b74e : AerieTheme.text-secondary;
-                                font-size: 12px;
-                                font-weight: root.settings-dirty ? 600 : 400;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            Rectangle {
-                                width: 88px;
-                                height: root.touch-target - 8px;
-                                border-radius: 6px;
-                                background: settings-bar-close.has-hover ? AerieTheme.surface-2 : transparent;
-                                Text {
-                                    text: "Close";
-                                    color: AerieTheme.text-primary;
-                                    font-size: 13px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                                settings-bar-close := TouchArea {
-                                    clicked => { root.settings-toggle(); }
-                                    accessible-role: button;
-                                    accessible-label: root.settings-dirty
-                                        ? "Close settings with unsaved changes"
-                                        : "Close settings";
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }

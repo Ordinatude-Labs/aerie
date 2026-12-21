@@ -424,12 +424,24 @@ pub fn init_logging() {
 /// one. The size has to be set before the window is shown, because Slint only keeps an explicit
 /// size when the window is created with it.
 pub fn window_size() -> Option<(f32, f32)> {
-    if std::env::var("AERIE_UI_PREVIEW").as_deref() == Ok("phone") {
-        Some(PHONE_PREVIEW_SIZE)
-    } else if cfg!(any(target_os = "android", target_os = "ios")) {
-        None
+    match std::env::var("AERIE_UI_PREVIEW").ok().as_deref() {
+        Some("phone") => Some(PHONE_PREVIEW_SIZE),
+        Some(size) => parse_preview_size(size),
+        None if cfg!(any(target_os = "android", target_os = "ios")) => None,
+        None => Some(DESKTOP_SIZE),
+    }
+}
+
+/// Parses a preview size such as `720x800`, so the walkthrough can prove the compact and wide
+/// layouts without a window manager. A malformed size falls back to the desktop size.
+fn parse_preview_size(text: &str) -> Option<(f32, f32)> {
+    let (width, height) = text.trim().split_once('x')?;
+    let width: f32 = width.trim().parse().ok()?;
+    let height: f32 = height.trim().parse().ok()?;
+    if (320.0..=4096.0).contains(&width) && (320.0..=4096.0).contains(&height) {
+        Some((width, height))
     } else {
-        Some(DESKTOP_SIZE)
+        None
     }
 }
 
@@ -15062,6 +15074,15 @@ mod manage_tests {
         assert_eq!(fmt_money(99_999), "$0.10");
         assert_eq!(fmt_money(420_000), "$0.42");
         assert_eq!(fmt_money(1_234_567), "$1.23");
+    }
+
+    #[test]
+    fn preview_sizes_parse_with_bounds() {
+        assert_eq!(parse_preview_size("720x800"), Some((720.0, 800.0)));
+        assert_eq!(parse_preview_size("1440x900"), Some((1440.0, 900.0)));
+        assert_eq!(parse_preview_size("bad"), None);
+        assert_eq!(parse_preview_size("100x800"), None);
+        assert_eq!(parse_preview_size("720x"), None);
     }
 
     #[test]

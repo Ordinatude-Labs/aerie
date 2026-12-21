@@ -59,7 +59,8 @@ Progress on `feat/time-settings`: Settings → Models has a preset-card connecti
 `settings-provider-advanced` disclosure, and explicit loopback wording. The first-run Models step
 shows preset cards and a visible **Continue without a model** action. The empty conversation and
 post-setup flow show a starter prompt with model/cost context when connected, or one **Connect a
-model** action when not. A full Xvfb walkthrough and screenshots remain open.
+model** action when not. The Xvfb walkthrough at 1180x800, 720x800, and 1440x900 was run on
+21 December 2026; see the walkthrough record at the end of this document.
 
 ### Work packages
 
@@ -203,7 +204,7 @@ handoff capsule, and `AppWindow.reduced-motion` stops the timer and zeroes the d
 reaches the hub view). New `AerieTheme` radius, spacing, motion, and semantic colour tokens are
 applied to the touched shell, composer, overview, Messages, and Manage Team surfaces; static guards
 cover the icons, chrome, reduced motion, tokens, and 12 px/AA rules. The 720 px and 1440 px
-screenshots and review comparison remain open.
+walkthrough screenshots were captured on 21 December 2026 and the defects they exposed were fixed.
 
 ### Work packages
 
@@ -235,3 +236,33 @@ Re-run the desktop usability review with the same rubric and a fresh build under
 
 Do not change the rubric to improve a score. Keep the trust and explainability score as a
 regression gate: a convenience feature that hides a gate does not ship.
+
+## Walkthrough record — 21 December 2026
+
+- **Build:** `target/debug/aerie-desktop` after PR #1455, with the walkthrough fixes below.
+- **Environment:** Xvfb `:99`, fresh profile under `HOME=/tmp/opencode/aerie-walk3` and the existing
+  completed profile for the main-screen checks. Sizes: 1180x800 default, 720x800 compact via
+  `AERIE_UI_PREVIEW=720x800`, and 1440x900 via `AERIE_UI_PREVIEW=1440x900`.
+- **Walked:** first-run name, passwordless owner, Solo profile, Models presets and visible
+  Continue without a model, local defaults, summary Edit rows, Finish; empty conversation; Settings
+  Models in desktop and compact layouts; main shell at all three sizes.
+- **Findings fixed during the walkthrough:**
+  - Option cards clipped two-line descriptions and overlapped the next control; the option height
+    was raised and the simple wizard steps use a shorter card while profile/models/summary keep
+    their full height.
+  - The sticky Settings bar was rendered in the main right rail while Settings was closed; it now
+    lives in the Settings content column only.
+  - Context tabs truncated their labels in the right rail; empty tabs are hidden and the rail is
+    300 px wide.
+  - The composer's bottom controls were clipped at 800 px; the transcript now stretches to the
+    remaining height.
+  - The custom title bar controls sat mid-bar and the computer chip expanded; the bar spans the
+    window and the chip keeps its preferred width.
+  - Owner-step copy named the platform key store even on a file-key fallback; it now says the key
+    is held locally.
+  - The no-file-dialog path field stretched vertically in compact layout; it now keeps the field
+    height.
+- **Not exercised in this walkthrough:** a live provider call with a real key (the profile has no
+  model connected), so streaming and replay were verified by the automated streaming test rather
+  than a screenshot. The Xvfb session has no desktop portal, so the fallback attach-path field is
+  visible; a real desktop with a portal hides it.
