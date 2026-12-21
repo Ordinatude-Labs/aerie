@@ -48,7 +48,8 @@ pub fn detail(message_count: i64, updated_at: i64, now: i64) -> String {
 }
 
 /// How long ago a Unix time was, in the shortest useful words.
-fn ago(updated_at: i64, now: i64) -> String {
+#[must_use]
+pub fn ago(updated_at: i64, now: i64) -> String {
     let seconds = now.saturating_sub(updated_at).max(0);
     if seconds < 60 {
         return "just now".to_owned();

@@ -47,12 +47,19 @@ These branches are in progress now. Land them before the score-focused waves.
 | Mailbox read/delivered state | Landed | `mailbox_messages` stores delivery/read timestamps; bot reads mark delivered; the window marks human threads read; Messages shows real unread/undelivered/needs-decision counts |
 | Transcript sender/thread metadata and Open bot thread | Landed | Stored messages carry sender/thread; clicking a bot-thread item opens that filtered thread in Context → Messages for read-only review |
 | Passwordless local first run | Landed | The desktop wizard asks for no password; the local owner is created without a password gate; CLI/remote auth is unchanged |
-| Token-level streaming and replay | Landed | Provider deltas become live model events; the run panel shows them; a finished run has a read-only replay. The window replays the last finished run in place; `GET /window/trace?run=<run_id>` reads stored events and a run-history picker plus event retention remain follow-ups |
+| Token-level streaming and replay | Landed | Provider deltas become live model events on the tool loop and the simple non-tool desktop path (plain JSON providers emit none); the run panel shows them; a finished run has a read-only replay. The window replays the last finished run and older runs chosen from the run-history picker; `GET /window/trace?run=<run_id>` reads stored events, `GET /window/trace/runs?limit=...` lists them, and the minute sweep prunes old or excess run events while protecting active and recent runs |
 | Per-person/team roles and broadcast scope | Landed | The Manage Team view lists real teams, members, roles, and per-person spend; Settings selects the broadcast scope and the optional ffmpeg broadcast is documented and verified. Team CSV export remains a follow-up |
 
 ## Wave 1 — time to first useful message
 
 Target: move from **4 to 7**.
+
+Progress on `feat/time-settings`: Settings → Models has a preset-card connection form with
+**Fetch models** displaying and persisting chat models and prices, raw fields behind the
+`settings-provider-advanced` disclosure, and explicit loopback wording. The first-run Models step
+shows preset cards and a visible **Continue without a model** action. The empty conversation and
+post-setup flow show a starter prompt with model/cost context when connected, or one **Connect a
+model** action when not. A full Xvfb walkthrough and screenshots remain open.
 
 ### Work packages
 
@@ -124,6 +131,13 @@ step through later. The trace and transcript agree on the same run.
 
 Target: move from **3 to 7**.
 
+Progress on `feat/time-settings`: Settings navigation is grouped as **Models**, **Work**, **Teams**,
+**Security**, and **Advanced** with a real group/field search and jump. The provider connection card
+leads Models, with raw provider fields behind **Advanced** and route-not-connected placeholders
+removed. The 680 px column, Close control, sticky dirty bar, accessibility labels, and 12 px minimum
+typography remain guarded by static tests. Remembering the last section across restarts and the full
+team and role surface remain follow-ups.
+
 ### Work packages
 
 1. **Goal-based sections.** Group Settings as **Models**, **Work**, **Teams**, **Security**, and
@@ -148,6 +162,15 @@ subjects or reading command-line vocabulary. Every visible control saves or stat
 
 Target: move from **3 to 5–6**.
 
+Progress on `feat/polish-collab`: Bot rows, Context **Overview**, and Manage Team show squad and role
+as words where the hub already supplies them (including the squad supervisor label); the Context
+overview keeps the reminder that a role is a label, not a permission. Context → **Messages** carries
+a factual read-only review line with real message, handoff, and decision counts, shows sender role
+and origin on rows, keeps long-thread fold/expand, and gives the newest live handoff capsule
+restrained motion. Approval cards now lead with **Approval needed** and show the requester's role and
+grant scope; their answers stay neutral and human-owned. No separate direct bot-to-bot surface was
+added. The `reduced-motion` property is exposed but not yet persisted.
+
 ### Work packages
 
 1. **Filtered thread review.** Finish the Wave 0 link from conversation and message rows to the
@@ -170,6 +193,17 @@ exchange without using the command line.
 ## Wave 6 — visual polish
 
 Target: move from **4 to 7**.
+
+Progress on `feat/polish-collab`: The desktop window uses a client-side title bar (`Window.no-frame`,
+`WindowMoveArea`, resizable border) with the robot lockup and accessible minimize, maximize/restore,
+and close controls; mobile keeps the platform frame. Shell and composer controls use the shared
+vector set in `ui/icons.slint` instead of text glyphs, with accessible labels and 44 px targets. A
+live phase animates only the streaming/live indicator, the current trace node, and the newest live
+handoff capsule, and `AppWindow.reduced-motion` stops the timer and zeroes the durations (it also
+reaches the hub view). New `AerieTheme` radius, spacing, motion, and semantic colour tokens are
+applied to the touched shell, composer, overview, Messages, and Manage Team surfaces; static guards
+cover the icons, chrome, reduced motion, tokens, and 12 px/AA rules. The 720 px and 1440 px
+screenshots and review comparison remain open.
 
 ### Work packages
 

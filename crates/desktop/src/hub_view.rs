@@ -557,6 +557,7 @@ mod tests {
             content: content.to_owned(),
             sender: String::new(),
             thread_id: String::new(),
+            created_at: 0,
         }
     }
 

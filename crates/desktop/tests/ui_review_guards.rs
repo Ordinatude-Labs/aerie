@@ -9,12 +9,14 @@ const APP: &str = include_str!("../ui/app.slint");
 const HUB: &str = include_str!("../ui/hub.slint");
 const MANAGE: &str = include_str!("../ui/manage.slint");
 const THEME: &str = include_str!("../ui/theme.slint");
+const ICONS: &str = include_str!("../ui/icons.slint");
 
-const UI_FILES: [(&str, &str); 4] = [
+const UI_FILES: [(&str, &str); 5] = [
     ("crates/desktop/ui/app.slint", APP),
     ("crates/desktop/ui/hub.slint", HUB),
     ("crates/desktop/ui/manage.slint", MANAGE),
     ("crates/desktop/ui/theme.slint", THEME),
+    ("crates/desktop/ui/icons.slint", ICONS),
 ];
 
 #[test]
@@ -225,6 +227,280 @@ fn custom_touch_areas_have_accessible_role_or_label() {
         "custom TouchAreas without an accessible role or label:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn settings_navigation_is_goal_based_and_searchable() {
+    let code = without_comments(APP);
+    for group in ["Models", "Work", "Teams", "Security", "Advanced"] {
+        assert!(
+            code.contains(&format!("\"{group}\"")),
+            "settings navigation is missing the {group} goal group"
+        );
+    }
+    assert!(
+        code.contains("property <string> settings-search:"),
+        "app.slint has no Settings search property"
+    );
+    assert!(
+        code.contains("callback settings-search-changed(query: string)"),
+        "app.slint has no real Settings search callback"
+    );
+    assert!(
+        code.contains("settings-search-results"),
+        "app.slint does not draw real Settings search results"
+    );
+    assert!(
+        code.contains("settings-section-notes"),
+        "app.slint has no Settings group notes"
+    );
+}
+
+#[test]
+fn provider_advanced_disclosure_hides_raw_provider_fields() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("property <bool> settings-provider-advanced:"),
+        "app.slint has no settings-provider-advanced disclosure property"
+    );
+    let marker = "if root.settings-provider-advanced : VerticalLayout {";
+    let pos = code
+        .find(marker)
+        .expect("the provider raw fields are not behind the Advanced disclosure");
+    let open = pos + marker.len() - 1;
+    let pairs = brace_pairs(&code);
+    let close = pairs
+        .iter()
+        .find_map(|&(left, right)| (left == open).then_some(right))
+        .expect("the Advanced disclosure block has no closing brace");
+    let body = &code[open..=close];
+    for field in [
+        "Models (comma separated)",
+        "Reasoning dialect",
+        "Extra headers",
+        "Enabled",
+    ] {
+        assert!(
+            body.contains(field),
+            "{field} is not inside the Advanced provider disclosure"
+        );
+    }
+}
+
+#[test]
+fn settings_removes_route_placeholders_and_keeps_chrome() {
+    let code = without_comments(APP);
+    assert!(
+        !code.contains("route is not connected"),
+        "Settings still draws a route-not-connected placeholder"
+    );
+    assert!(code.contains("680px"), "the 680px content cap was lost");
+    assert!(code.contains("\"Close\""), "the Close control was lost");
+    assert!(
+        code.contains("Unsaved changes"),
+        "the sticky dirty bar was lost"
+    );
+    assert!(
+        code.contains("settings-close"),
+        "the settings close control was lost"
+    );
+}
+
+#[test]
+fn first_run_models_step_offers_preset_cards_and_visible_continue_without_model() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("for preset[idx] in root.preset-rows : SetupOption"),
+        "the first-run Models step does not draw preset cards"
+    );
+    let continue_pos = code
+        .find("text: \"Continue without a model\"")
+        .expect("Continue without a model is missing from the wizard");
+    let invalid_pos = code
+        .find("if root.provider-mode != \"none\" && !root.models-valid")
+        .expect("the models validation line is missing");
+    assert!(
+        continue_pos < invalid_pos,
+        "Continue without a model is only offered after a failed Next"
+    );
+    assert!(
+        code.contains("needs no internet") && code.contains("may have no API key"),
+        "local loopback provider wording is missing from the wizard or Settings"
+    );
+}
+
+#[test]
+fn empty_conversation_offers_model_starter_or_one_connect_action() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("property <bool> chat-model-ready:"),
+        "the empty conversation has no real connected-model state"
+    );
+    assert!(
+        code.contains("Send your first question"),
+        "the empty conversation does not offer a first-question cue"
+    );
+    assert!(
+        code.contains("Model and cost:") || code.contains("Model and cost"),
+        "the empty conversation does not show model/cost context"
+    );
+    let connect = code
+        .rfind("text: \"Connect a model\"")
+        .expect("the empty conversation has no Connect a model action");
+    let settings_models = code[connect..]
+        .find("root.settings-section = 0")
+        .expect("Connect a model does not open Settings -> Models");
+    assert!(settings_models < 600, "Connect a model must jump to Models");
+}
+
+#[test]
+fn main_shell_uses_the_shared_icon_set_instead_of_text_glyph_controls() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("from \"icons.slint\""),
+        "app.slint does not import the shared icon set"
+    );
+    for glyph in ["☰", "■", "↑", "×", "✓", "▸", "←", "‹"] {
+        assert!(
+            !code.contains(&format!("\"{glyph}")),
+            "app.slint still draws the text glyph control {glyph:?}; use Icon from icons.slint"
+        );
+    }
+    for kind in [
+        "menu",
+        "attach",
+        "shield",
+        "send",
+        "stop",
+        "close",
+        "copy",
+        "history",
+        "plus",
+        "chevron-down",
+        "chevron-up",
+        "chevron-right",
+        "check",
+        "minimize",
+        "maximize",
+        "restore",
+        "arrow-left",
+    ] {
+        assert!(
+            ICONS.contains(&format!("\"{kind}\"")),
+            "icons.slint has no {kind} vector"
+        );
+    }
+    assert!(
+        code.contains("accessible-label: \"Attach files\"")
+            && code.contains("accessible-label: \"Send message\"")
+            && code.contains("accessible-label: \"Stop reply\"")
+            && code.contains("accessible-label: \"Copy message\"")
+            && code.contains("accessible-label: \"Conversation history\""),
+        "an icon control lost its accessible label"
+    );
+}
+
+#[test]
+fn window_chrome_is_a_custom_title_bar_with_labelled_controls() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("no-frame: root.window-controls"),
+        "the window does not use client-side decoration"
+    );
+    assert!(
+        code.contains("WindowMoveArea"),
+        "the custom title bar has no WindowMoveArea drag region"
+    );
+    assert!(
+        code.contains("resize-border-width:"),
+        "the frameless window would not stay resizable"
+    );
+    for label in [
+        "Minimize window",
+        "Maximize window",
+        "Restore window",
+        "Close window",
+    ] {
+        assert!(
+            code.contains(&format!("\"{label}\"")),
+            "the custom title bar has no accessible {label} control"
+        );
+    }
+}
+
+#[test]
+fn reduced_motion_property_guards_every_live_animation() {
+    let code = without_comments(APP);
+    assert!(
+        code.contains("in-out property <bool> reduced-motion:"),
+        "app.slint has no reduced-motion property"
+    );
+    assert!(
+        code.contains("root.hub-motion && !root.reduced-motion"),
+        "the hub view does not respect reduced motion"
+    );
+    let animations = code.matches("animate ").count();
+    let guarded = code.matches("root.reduced-motion ? 0ms").count();
+    assert!(animations > 0, "the live indicator has no animation");
+    assert_eq!(
+        animations, guarded,
+        "every animation must fall to 0ms when reduced motion is set"
+    );
+    assert!(
+        code.contains("running: (root.chat-busy || root.trace-live) && !root.reduced-motion"),
+        "the live motion timer is not stopped by reduced motion"
+    );
+}
+
+#[test]
+fn theme_carries_the_one_radius_spacing_and_surface_scale() {
+    for token in [
+        "radius-chip",
+        "radius-control",
+        "radius-card",
+        "radius-window",
+        "space-1",
+        "space-2",
+        "space-3",
+        "space-4",
+        "space-6",
+        "motion-quick",
+        "motion-live",
+        "accent-text",
+        "accent-strong",
+        "human",
+        "success",
+        "danger",
+    ] {
+        assert!(
+            THEME.contains(token),
+            "theme.slint is missing the {token} token"
+        );
+    }
+    let app = without_comments(APP);
+    assert!(
+        app.contains("AerieTheme.radius-card") && app.contains("AerieTheme.space-3"),
+        "the main surfaces do not use the shared radius and spacing tokens"
+    );
+}
+
+#[test]
+fn bot_collaboration_words_survive_in_the_ui() {
+    let code = without_comments(APP);
+    for phrase in [
+        "Squad · ",
+        "Role · ",
+        "Read-only review",
+        "Approval needed",
+        "handoff · ",
+        "Needs decision",
+        "A reply below is sent as you",
+    ] {
+        assert!(
+            code.contains(phrase),
+            "the bot collaboration UI lost the word phrase {phrase:?}"
+        );
+    }
 }
 
 /// Parses literal `font-size: <n>px` values on one line.

@@ -83,6 +83,8 @@ export struct ManageCostRow {
 export struct ManageTeamRow {
     name: string,
     role: string,
+    // The squad this bot belongs to, as words, or empty when squads are off.
+    squad: string,
     detail: string,
     tag: string,
 }
@@ -905,7 +907,14 @@ export component ManageView inherits Rectangle {
                                 alignment: center;
                                 horizontal-stretch: 1;
                                 Text { text: person.name; color: AerieTheme.text-primary; font-size: 12px; font-weight: 700; overflow: elide; }
-                                Text { text: person.role + " · " + person.detail; color: AerieTheme.text-muted; font-size: 12px; overflow: elide; }
+                                Text {
+                                    text: person.role
+                                        + (person.squad != "" ? " · squad " + person.squad : "")
+                                        + " · " + person.detail;
+                                    color: AerieTheme.text-muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
                             }
                             Rectangle {
                                 border-width: 1px;

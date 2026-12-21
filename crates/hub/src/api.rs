@@ -3377,6 +3377,12 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
             "the window reads the hub from the machine it runs on",
         );
     }
+    // The run-history read is the one two-segment window surface. It is matched before the segment
+    // rule below so `/window/trace` keeps its own single-segment behavior and every other slash
+    // path stays refused.
+    if name == "trace/runs" {
+        return window_trace_runs(state, target).await;
+    }
     // A name is one segment. A path with a slash is not a surface, and letting it through would let
     // the prefix reach a route it was not meant to name.
     if name.is_empty() || name.contains('/') {
@@ -3793,6 +3799,41 @@ async fn window_trace<A: Api>(state: &A, target: &str) -> Response {
         },
     };
     json_response(200, &trace.since(since))
+}
+
+/// The default number of stored runs the run-history read returns.
+const RUN_HISTORY_DEFAULT: i64 = 20;
+
+/// The most stored runs one run-history read may return.
+const RUN_HISTORY_MAX: i64 = 100;
+
+/// Lists recent persisted runs, grouped by `run_id`, newest first.
+///
+/// This is the durable read behind the window's run-history picker. It reads `run_events` rows only
+/// and never runs a tool or asks an approval; the live feed and one-run replay keep their own
+/// routes under `/window/trace`.
+async fn window_trace_runs<A: Api>(state: &A, target: &str) -> Response {
+    let query = path_query(target);
+    let limit = match query_value(query, "limit") {
+        None => RUN_HISTORY_DEFAULT,
+        Some(value) => match value.parse::<i64>() {
+            Ok(count) if count > 0 => count.min(RUN_HISTORY_MAX),
+            _ => return error_response(ApiErrorCode::InvalidRequest, "limit is not a count"),
+        },
+    };
+    if let Some(trace) = state.trace() {
+        trace.flush().await;
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub keeps no stored runs");
+    };
+    match aerie_store::run_events::recent_runs(pool, limit).await {
+        Ok(runs) => json_response(200, &serde_json::json!({ "runs": runs })),
+        Err(error) => {
+            tracing::error!(%error, "the run-history read failed");
+            error_response(ApiErrorCode::Internal, "the read failed")
+        }
+    }
 }
 
 fn replay_event(record: aerie_store::run_events::Record) -> Option<crate::trace::Event> {
@@ -6156,7 +6197,10 @@ async fn pass_through<A: Api>(
         .await
         {
             Some(response) => (response, false),
-            None => (forward(&destination, body).await, true),
+            None => (
+                forward(state, &destination, body, bot.as_deref()).await,
+                true,
+            ),
         };
         if was_forwarded
             && matches!(reply.status, 401 | 403 | 429)
@@ -7931,7 +7975,12 @@ fn set_reasoning(body: &[u8], level: &str, dialect: aerie_llm::ReasoningDialect)
 /// A client that asked for `stream: true` receives the provider's bytes as they arrive, so the first
 /// token reaches the client when the provider made it. Every other request is buffered and answered
 /// at once.
-async fn forward(destination: &Destination, body: &[u8]) -> Response {
+async fn forward<A: Api>(
+    state: &A,
+    destination: &Destination,
+    body: &[u8],
+    actor: Option<&str>,
+) -> Response {
     let url = format!(
         "{}/chat/completions",
         destination.base_url.trim_end_matches('/')
@@ -7959,6 +8008,16 @@ async fn forward(destination: &Destination, body: &[u8]) -> Response {
     if streaming {
         return forward_stream(&url, &authorization, body).await;
     }
+    // The window's plain chat turn has no tool loop when no machine is connected. It still gets
+    // real streaming through the existing client when the hub keeps a trace: the provider is asked
+    // for SSE, each content delta is written to the trace, and the client still receives the same
+    // JSON completion. A provider that ignores the stream flag answers plain JSON and emits no
+    // deltas, so nothing is invented.
+    if let (Some(actor), Some(trace)) = (actor, state.trace())
+        && let Some((config, messages, model)) = simple_trace_request(destination, body)
+    {
+        return forward_traced(trace, state.cancels(), actor, &config, &messages, &model).await;
+    }
     match crate::poll::post_raw(&url, &[("Authorization", &authorization)], body).await {
         Ok((status, answer)) => Response {
             status,
@@ -7972,6 +8031,109 @@ async fn forward(destination: &Destination, body: &[u8]) -> Response {
             tracing::warn!(%error, "a pass-through request failed");
             error_response(ApiErrorCode::Internal, "the provider could not be reached")
         }
+    }
+}
+
+/// Builds the provider configuration for a simple window chat when the body can be represented
+/// without dropping any client fields.
+///
+/// Only the desktop's plain `model` + `messages` shape takes this path. A pass-through client that
+/// sends extra parameters such as temperature or tools keeps the raw byte-for-byte forward, so this
+/// streaming slice changes no existing pass-through contract.
+fn simple_trace_request(
+    destination: &Destination,
+    body: &[u8],
+) -> Option<(aerie_llm::Config, Vec<aerie_llm::ChatMessage>, String)> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    if object.keys().any(|key| key != "model" && key != "messages") {
+        return None;
+    }
+    let model = destination
+        .model
+        .clone()
+        .or_else(|| requested_model(body))
+        .filter(|model| !model.is_empty() && model != crate::route::AUTO)?;
+    let messages = messages_of(body)?;
+    let config = aerie_llm::Config {
+        base_url: destination.base_url.clone(),
+        api_key: aerie_llm::SecretKey::new(destination.key.clone()),
+        model: model.clone(),
+        reasoning_effort: destination.reasoning_effort.clone(),
+        reasoning_dialect: destination.reasoning_dialect,
+        tools: Vec::new(),
+        headers: Vec::new(),
+    };
+    config.validate().ok()?;
+    Some((config, messages, model))
+}
+
+/// Runs one simple, non-tool window turn through the streaming provider client and records its
+/// live events in the trace.
+async fn forward_traced(
+    trace: &crate::trace::TraceLog,
+    cancels: Option<&crate::cancel::Cancels>,
+    actor: &str,
+    config: &aerie_llm::Config,
+    messages: &[aerie_llm::ChatMessage],
+    model: &str,
+) -> Response {
+    let run = trace.start_run(actor);
+    let cancel = cancels.map(|_| crate::cancel::Cancel::new());
+    if let (Some(cancels), Some(cancel)) = (cancels, cancel.as_ref()) {
+        cancels.register(&run, cancel.clone());
+    }
+    trace.model_asked(&run, actor);
+    let mut on_delta = |delta: &str| trace.model_delta(&run, actor, delta);
+    let result = match cancel.as_ref() {
+        Some(cancel) => {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(AerieError::Cancelled(
+                    "the turn was stopped while the model was answering".to_owned(),
+                )),
+                result = aerie_llm::client::complete_streaming(
+                    config,
+                    messages,
+                    &mut on_delta,
+                ) => result,
+            }
+        }
+        None => aerie_llm::client::complete_streaming(config, messages, &mut on_delta).await,
+    };
+    if let (Some(cancels), Some(_)) = (cancels, cancel.as_ref()) {
+        cancels.finish(&run);
+    }
+    match result {
+        Ok((reply, usage)) => {
+            trace.finish_run(&run, actor);
+            json_response(200, &completion(model, reply, usage))
+        }
+        Err(error) if crate::cancel::is_cancelled(&error) => {
+            trace.cancel_run(&run, actor);
+            error_response(ApiErrorCode::Cancelled, error.message())
+        }
+        Err(error) => {
+            trace.fail_run(&run, actor);
+            provider_failure_response(&error)
+        }
+    }
+}
+
+/// Maps a provider client failure to the API error shape while keeping a status the key pool can
+/// recognise for quarantine and retry.
+fn provider_failure_response(error: &AerieError) -> Response {
+    let message = error.message();
+    match aerie_llm::http_status(error) {
+        Some(401) => error_response(ApiErrorCode::InvalidApiKey, message),
+        Some(403) => error_response(ApiErrorCode::PolicyDenied, message),
+        Some(404) => error_response(ApiErrorCode::NotFound, message),
+        Some(413) => error_response(ApiErrorCode::PayloadTooLarge, message),
+        Some(429) => error_response(ApiErrorCode::RateLimitExceeded, message),
+        Some(status) if (400..500).contains(&status) => {
+            error_response(ApiErrorCode::InvalidRequest, message)
+        }
+        _ => error_response(ApiErrorCode::Internal, message),
     }
 }
 
@@ -11357,6 +11519,163 @@ mod tests {
         let (status, body) = send(address, &head("GET", "/window/trace?run=", None, 0), b"").await;
         assert_eq!(status, 400, "{body}");
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_window_lists_recent_stored_runs_newest_first_with_a_limit() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let trace = crate::trace::TraceLog::persistent(store.pool().clone());
+        let first = trace.start_run("bot-a");
+        trace.model_asked(&first, "bot-a");
+        trace.finish_run(&first, "bot-a");
+        let second = trace.start_run("bot-b");
+        trace.model_asked(&second, "bot-b");
+        trace.fail_run(&second, "bot-b");
+        trace.flush().await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = Fake::with_reply("unused");
+        state.pool = Some(store.pool().clone());
+        state.trace = Some(trace);
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
+
+        let (status, body) = send(address, &head("GET", "/window/trace/runs", None, 0), b"").await;
+        assert_eq!(status, 200, "{body}");
+        let runs = body["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2, "{body}");
+        assert_eq!(runs[0]["run_id"], second);
+        assert_eq!(runs[0]["actor"], "bot-b");
+        assert_eq!(runs[0]["state"], "failed");
+        assert_eq!(runs[0]["event_count"], 3);
+        assert!(runs[0]["first_ts"].as_i64().unwrap() <= runs[0]["last_ts"].as_i64().unwrap());
+        assert_eq!(runs[1]["run_id"], first);
+        assert_eq!(runs[1]["state"], "done");
+        assert_eq!(runs[1]["event_count"], 3);
+
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/trace/runs?limit=1", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let limited = body["runs"].as_array().unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0]["run_id"], second);
+
+        let (status, body) = send(
+            address,
+            &head("GET", "/window/trace/runs?limit=bad", None, 0),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_simple_window_path_streams_provider_deltas_into_the_trace() {
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let (mut stream, _) = provider.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(end) = head_end(&buffer) {
+                    let length = content_length(&buffer[..end]).unwrap_or(0);
+                    if buffer.len() >= end + length {
+                        break;
+                    }
+                }
+            }
+            *recorded.lock().unwrap() = String::from_utf8_lossy(&buffer).into_owned();
+            let events = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+                events.len()
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let trace = crate::trace::TraceLog::with_capacity(32);
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: "unused".to_owned(),
+            pool: None,
+            endpoint: None,
+            limit: None,
+            forward: Some((
+                format!("http://{provider_address}"),
+                "the-hub-provider-key".to_owned(),
+            )),
+            usage: aerie_llm::TokenUsage::default(),
+            project: None,
+            loopback: false,
+            trace: Some(trace.clone()),
+            cancels: None,
+        });
+        tokio::spawn(serve_listener(
+            listener,
+            state,
+            None,
+            Arc::new(Options {
+                pass_through: true,
+                ..Options::default()
+            }),
+        ));
+
+        let body = br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
+        let request = format!(
+            "POST {CHAT_PATH} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {GOOD_TOKEN}\r\n\
+             Content-Type: application/json\r\nx-aerie-bot: Builder\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut full = request.into_bytes();
+        full.extend_from_slice(body);
+        let (status, _, answer) = raw(address, std::str::from_utf8(&full).unwrap()).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&answer));
+        let parsed: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(parsed["choices"][0]["message"]["content"], "Hello");
+        let provider_request = seen.lock().unwrap().clone();
+        assert!(
+            provider_request.contains(r#""stream":true"#),
+            "the simple path did not ask the provider to stream: {provider_request}"
+        );
+        let events = trace.since(0).events;
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "run.started",
+                "model.asked",
+                "model.delta",
+                "model.delta",
+                "run.finished"
+            ]
+        );
+        assert!(events.iter().all(|event| event.actor == "Builder"));
+        assert_eq!(events[2].text, "Hel");
+        assert_eq!(events[3].text, "lo");
     }
 
     #[tokio::test]

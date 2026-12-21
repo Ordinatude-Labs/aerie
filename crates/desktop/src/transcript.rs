@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::hub::ChatMessage;
+use crate::hub::{ChatMessage, StoredMessage};
 
 /// The role a call's message carries. Not `user` and not `assistant`: it is what the assistant did,
 /// and the send path strips it before a prompt goes out because the model already has the result.
@@ -20,11 +20,52 @@ pub const CALL_ROLE: &str = "tool";
 /// How much of an action a collapsed step shows before it is cut with an ellipsis.
 const CLIP: usize = 72;
 
+/// One renderable block of a said message.
+///
+/// The parser produces these from Markdown-shaped text. They are plain text values for the native
+/// surface: no block ever carries HTML, a script URL, or a markup tree, so a model reply cannot
+/// become anything but readable text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Block {
+    /// Paragraph or plain line text, with inline Markdown reduced to readable words.
+    Text(String),
+    /// A list item, already carrying a readable bullet or number.
+    List(String),
+    /// A quoted line, already carrying a readable quote bar.
+    Quote(String),
+    /// A fenced code block and its optional language tag.
+    Code {
+        /// The language named after the opening fence, or empty when none was named.
+        language: String,
+        /// The code as it was written, without the fence lines.
+        code: String,
+    },
+}
+
+impl Block {
+    /// The text a row copy or a plain fallback shows for this block.
+    #[must_use]
+    pub fn rendered_text(&self) -> &str {
+        match self {
+            Self::Text(text) | Self::List(text) | Self::Quote(text) => text,
+            Self::Code { code, .. } => code,
+        }
+    }
+
+    /// True when this block is a fenced code block.
+    #[must_use]
+    pub const fn is_code(&self) -> bool {
+        matches!(self, Self::Code { .. })
+    }
+}
+
 /// One row of the transcript, as the surface draws it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
     /// The label above the words: "You", the bot's name, or nothing for a step.
     pub role: String,
+    /// The role recorded for the bot speaker, or empty when it is not known.
+    pub role_detail: String,
     /// What the row says. For a step this is one line, and for an open step two.
     pub text: String,
     /// The person's own message, which is drawn on the other side of the column.
@@ -42,6 +83,36 @@ pub struct Row {
     pub sender: String,
     /// The mailbox thread recorded on the source message, or empty when it has none.
     pub thread_id: String,
+    /// The source message timestamp in Unix seconds, or `0` when the row has none.
+    pub created_at: i64,
+    /// The source message time formatted as a short local clock, or empty when none is stored.
+    pub time: String,
+    /// The renderable blocks of a said message; empty for a step or group header.
+    pub blocks: Vec<Block>,
+}
+
+/// One match found in a transcript or a stored conversation, with a bounded excerpt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchMatch {
+    /// The message index in the searched list.
+    pub index: usize,
+    /// The source index of the user turn that owns the match.
+    pub turn_index: usize,
+    /// The readable speaker label for the match.
+    pub role: String,
+    /// A short excerpt around the match, with ellipses when the text was clipped.
+    pub excerpt: String,
+}
+
+/// One user turn in the compact conversation outline.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutlineEntry {
+    /// The source message index of the user turn.
+    pub index: usize,
+    /// A one-line preview of the question.
+    pub label: String,
+    /// The turn's local clock time, or empty when no timestamp is stored.
+    pub time: String,
 }
 
 /// A call as it is stored in the conversation.
@@ -53,6 +124,518 @@ pub struct Step {
     pub action: String,
     /// `allowed` or `refused`.
     pub decision: String,
+}
+
+/// Turns one message body into safe renderable blocks.
+///
+/// The parser understands paragraphs and plain lines, fenced code blocks with an optional language,
+/// list and quote lines, and headings. Inline Markdown is reduced to readable text: emphasis markers
+/// are removed, inline code keeps its content without the backticks, and a link becomes
+/// `label (url)`. HTML is never interpreted: a tag stays literal text in the block.
+#[must_use]
+pub fn parse(content: &str) -> Vec<Block> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut blocks = Vec::new();
+    let mut text: Vec<String> = Vec::new();
+    let mut quote: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim_start();
+        if let Some((fence, fence_len, info)) = fence_open(trimmed) {
+            flush_text(&mut blocks, &mut text);
+            flush_quote(&mut blocks, &mut quote);
+            let language = info.trim().to_owned();
+            let mut code_lines = Vec::new();
+            index += 1;
+            while index < lines.len() {
+                let candidate = lines[index].trim_start();
+                if is_fence_close(candidate, fence, fence_len) {
+                    index += 1;
+                    break;
+                }
+                code_lines.push(lines[index]);
+                index += 1;
+            }
+            blocks.push(Block::Code {
+                language,
+                code: code_lines.join("\n"),
+            });
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush_text(&mut blocks, &mut text);
+            flush_quote(&mut blocks, &mut quote);
+            index += 1;
+            continue;
+        }
+        if trimmed.starts_with('>') {
+            flush_text(&mut blocks, &mut text);
+            let quoted = trimmed.trim_start_matches('>');
+            let quoted = quoted.strip_prefix(' ').unwrap_or(quoted);
+            quote.push(format!("\u{2502} {}", reduce_inline(quoted.trim_end())));
+            index += 1;
+            continue;
+        }
+        flush_quote(&mut blocks, &mut quote);
+        if let Some(item) = list_item(trimmed) {
+            flush_text(&mut blocks, &mut text);
+            blocks.push(Block::List(reduce_inline(&item)));
+            index += 1;
+            continue;
+        }
+        if let Some(heading) = heading(trimmed) {
+            flush_text(&mut blocks, &mut text);
+            blocks.push(Block::Text(reduce_inline(heading)));
+            index += 1;
+            continue;
+        }
+        text.push(reduce_inline(line.trim_end()));
+        index += 1;
+    }
+    flush_text(&mut blocks, &mut text);
+    flush_quote(&mut blocks, &mut quote);
+    blocks
+}
+
+/// The plain fallback text for a message's blocks, used where one string is needed.
+#[must_use]
+pub fn rendered_text(blocks: &[Block]) -> String {
+    blocks
+        .iter()
+        .map(Block::rendered_text)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Opens a fenced code block: three or more backticks or tildes at the start of a trimmed line.
+fn fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
+    let fence = trimmed.chars().next()?;
+    if fence != '`' && fence != '~' {
+        return None;
+    }
+    let run = trimmed.chars().take_while(|ch| *ch == fence).count();
+    if run < 3 {
+        return None;
+    }
+    let info = trimmed.get(run..).unwrap_or_default();
+    Some((fence, run, info))
+}
+
+/// True when a line closes a fence opened with `fence` repeated at least `len` times.
+fn is_fence_close(trimmed: &str, fence: char, len: usize) -> bool {
+    let run = trimmed.chars().take_while(|ch| *ch == fence).count();
+    run >= len && trimmed.get(run..).unwrap_or_default().trim().is_empty()
+}
+
+fn flush_text(blocks: &mut Vec<Block>, text: &mut Vec<String>) {
+    if text.is_empty() {
+        return;
+    }
+    let joined = text.join("\n").trim().to_owned();
+    text.clear();
+    if !joined.is_empty() {
+        blocks.push(Block::Text(joined));
+    }
+}
+
+fn flush_quote(blocks: &mut Vec<Block>, quote: &mut Vec<String>) {
+    if quote.is_empty() {
+        return;
+    }
+    blocks.push(Block::Quote(quote.join("\n")));
+    quote.clear();
+}
+
+/// Reads a Markdown list line into its readable form; a numbered list stays numbered.
+fn list_item(trimmed: &str) -> Option<String> {
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            let rest = rest.trim_start();
+            return Some(if rest.is_empty() {
+                "\u{2022}".to_owned()
+            } else {
+                format!("\u{2022} {rest}")
+            });
+        }
+    }
+    let digits = trimmed.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = trimmed.get(digits..).unwrap_or_default();
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return Some(format!(
+                "{}. {}",
+                &trimmed[..digits],
+                rest[2..].trim_start()
+            ));
+        }
+    }
+    None
+}
+
+/// Reads a Markdown ATX heading into its readable text.
+fn heading(trimmed: &str) -> Option<&str> {
+    let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed.get(hashes..)?;
+    let rest = rest.strip_prefix(' ')?;
+    Some(rest.trim())
+}
+
+/// Reduces inline Markdown to readable text, never interpreting HTML.
+fn reduce_inline(text: &str) -> String {
+    reduce_inline_depth(text, 0)
+}
+
+fn reduce_inline_depth(text: &str, depth: usize) -> String {
+    if depth > 8 {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                if i + 1 < chars.len() && chars[i + 1].is_ascii_punctuation() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    out.push('\\');
+                    i += 1;
+                }
+            }
+            '`' => {
+                let run = count_run(&chars, i, '`');
+                if let Some(close) = find_run(&chars, i + run, '`', run) {
+                    let inner: String = chars[i + run..close].iter().collect();
+                    out.push_str(&inner);
+                    i = close + run;
+                } else {
+                    for _ in 0..run {
+                        out.push('`');
+                    }
+                    i += run;
+                }
+            }
+            '!' | '[' => {
+                if let Some((label, url, next)) = link_at(&chars, i, depth) {
+                    if label.is_empty() {
+                        out.push_str(&url);
+                    } else if url.is_empty() || label == url {
+                        out.push_str(&label);
+                    } else {
+                        out.push_str(&label);
+                        out.push_str(" (");
+                        out.push_str(&url);
+                        out.push(')');
+                    }
+                    i = next;
+                } else {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '*' | '_' | '~' => {
+                if let Some((inner, next)) = emphasis_at(&chars, i, depth) {
+                    out.push_str(&inner);
+                    i = next;
+                } else {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn count_run(chars: &[char], start: usize, marker: char) -> usize {
+    chars[start..]
+        .iter()
+        .take_while(|ch| **ch == marker)
+        .count()
+}
+
+fn find_run(chars: &[char], from: usize, marker: char, len: usize) -> Option<usize> {
+    let mut i = from;
+    while i + len <= chars.len() {
+        if chars[i] == marker && count_run(chars, i, marker) >= len {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn link_at(chars: &[char], start: usize, depth: usize) -> Option<(String, String, usize)> {
+    let open = if chars.get(start) == Some(&'!') {
+        if chars.get(start + 1) == Some(&'[') {
+            start + 1
+        } else {
+            return None;
+        }
+    } else if chars.get(start) == Some(&'[') {
+        start
+    } else {
+        return None;
+    };
+    let mut label_end = open + 1;
+    let mut bracket = 0usize;
+    while label_end < chars.len() {
+        match chars[label_end] {
+            '\\' => label_end += 2,
+            '[' => {
+                bracket += 1;
+                label_end += 1;
+            }
+            ']' if bracket > 0 => {
+                bracket -= 1;
+                label_end += 1;
+            }
+            ']' => break,
+            _ => label_end += 1,
+        }
+    }
+    if chars.get(label_end) != Some(&']') || chars.get(label_end + 1) != Some(&'(') {
+        return None;
+    }
+    let url_start = label_end + 2;
+    let mut url_end = url_start;
+    let mut paren = 0usize;
+    while url_end < chars.len() {
+        match chars[url_end] {
+            '\\' => url_end += 2,
+            '(' => {
+                paren += 1;
+                url_end += 1;
+            }
+            ')' if paren > 0 => {
+                paren -= 1;
+                url_end += 1;
+            }
+            ')' => break,
+            _ => url_end += 1,
+        }
+    }
+    if chars.get(url_end) != Some(&')') {
+        return None;
+    }
+    let label_raw: String = chars[open + 1..label_end].iter().collect();
+    let url_raw: String = chars[url_start..url_end].iter().collect();
+    let url = url_raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .to_owned();
+    Some((reduce_inline_depth(&label_raw, depth + 1), url, url_end + 1))
+}
+
+fn emphasis_at(chars: &[char], start: usize, depth: usize) -> Option<(String, usize)> {
+    let marker = chars[start];
+    let len = if marker == '~' {
+        if chars.get(start + 1) == Some(&'~') {
+            2
+        } else {
+            return None;
+        }
+    } else if chars.get(start + 1) == Some(&marker) {
+        2
+    } else {
+        1
+    };
+    if marker == '_' && len == 1 {
+        let before = start.checked_sub(1).and_then(|i| chars.get(i)).copied();
+        if before.is_some_and(|ch| ch.is_alphanumeric()) {
+            return None;
+        }
+    }
+    if chars.get(start + len).is_none_or(|ch| ch.is_whitespace()) {
+        return None;
+    }
+    let mut i = start + len;
+    while i + len <= chars.len() {
+        if chars[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        let matches_marker = chars[i..i + len].iter().all(|ch| *ch == marker);
+        if matches_marker {
+            let before = chars.get(i - 1).copied();
+            let after = chars.get(i + len).copied();
+            let closing_ok = !before.is_some_and(char::is_whitespace)
+                && !(marker == '_' && len == 1 && after.is_some_and(|ch| ch.is_alphanumeric()));
+            if closing_ok {
+                let inner: String = chars[start + len..i].iter().collect();
+                return Some((reduce_inline_depth(&inner, depth + 1), i + len));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Formats a Unix timestamp as a short local clock, or empty when the row has no timestamp.
+///
+/// A row stored before timestamps existed has zero and draws no invented time.
+#[must_use]
+pub fn clock(created_at: i64) -> String {
+    if created_at <= 0 {
+        return String::new();
+    }
+    chrono::DateTime::from_timestamp(created_at, 0).map_or_else(String::new, |stamp| {
+        stamp
+            .with_timezone(&chrono::Local)
+            .format("%H:%M")
+            .to_string()
+    })
+}
+
+/// Searches the current transcript for a case-insensitive query.
+#[must_use]
+pub fn search_messages(messages: &[ChatMessage], query: &str) -> Vec<SearchMatch> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut turn_index = 0usize;
+    for (index, message) in messages.iter().enumerate() {
+        if message.role == "user" {
+            turn_index = index;
+        }
+        if message.role != "user" && message.role != "assistant" {
+            continue;
+        }
+        if let Some(excerpt) = excerpt(&message.content, &needle) {
+            let role = if message.role == "user" {
+                "You".to_owned()
+            } else if message.sender.trim().is_empty() {
+                "Assistant".to_owned()
+            } else {
+                message.sender.trim().to_owned()
+            };
+            matches.push(SearchMatch {
+                index,
+                turn_index: if message.role == "user" {
+                    index
+                } else {
+                    turn_index
+                },
+                role,
+                excerpt,
+            });
+        }
+    }
+    matches
+}
+
+/// Searches one stored conversation's messages for a case-insensitive query.
+#[must_use]
+pub fn search_stored(messages: &[StoredMessage], query: &str) -> Vec<SearchMatch> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut turn_index = 0usize;
+    for (index, message) in messages.iter().enumerate() {
+        if message.role == "user" {
+            turn_index = index;
+        }
+        if message.role != "user" && message.role != "assistant" {
+            continue;
+        }
+        if let Some(excerpt) = excerpt(&message.content, &needle) {
+            let role = if message.role == "user" {
+                "You".to_owned()
+            } else if message.sender.trim().is_empty() {
+                "Assistant".to_owned()
+            } else {
+                message.sender.trim().to_owned()
+            };
+            matches.push(SearchMatch {
+                index,
+                turn_index: if message.role == "user" {
+                    index
+                } else {
+                    turn_index
+                },
+                role,
+                excerpt,
+            });
+        }
+    }
+    matches
+}
+
+/// A bounded excerpt around the first case-insensitive occurrence of `needle`.
+fn excerpt(content: &str, needle: &str) -> Option<String> {
+    let lowered = content.to_lowercase();
+    let byte = lowered.find(needle)?;
+    let chars: Vec<char> = content.chars().collect();
+    let at = lowered[..byte].chars().count().min(chars.len());
+    let needle_len = needle.chars().count();
+    let start = at.saturating_sub(24);
+    let end = (at + needle_len + 48).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('\u{2026}');
+    }
+    for ch in &chars[start..end] {
+        out.push(if *ch == '\n' || *ch == '\r' { ' ' } else { *ch });
+    }
+    if end < chars.len() {
+        out.push('\u{2026}');
+    }
+    Some(out)
+}
+
+/// Builds the compact outline of the person's turns.
+#[must_use]
+pub fn outline(messages: &[ChatMessage]) -> Vec<OutlineEntry> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role == "user")
+        .map(|(index, message)| {
+            let blocks = parse(&message.content);
+            let plain = rendered_text(&blocks);
+            let joined = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            OutlineEntry {
+                index,
+                label: if joined.is_empty() {
+                    "(empty)".to_owned()
+                } else {
+                    clip(&joined)
+                },
+                time: clock(message.created_at),
+            }
+        })
+        .collect()
+}
+
+/// The half-open source-message range of the user turn starting at `start`.
+///
+/// The range runs from the question through the calls and reply that follow it, stopping before the
+/// next user question. `None` means `start` is not a user turn in this history.
+#[must_use]
+pub fn turn_range(messages: &[ChatMessage], start: usize) -> Option<(usize, usize)> {
+    let message = messages.get(start)?;
+    if message.role != "user" {
+        return None;
+    }
+    let end = messages[start + 1..]
+        .iter()
+        .position(|later| later.role == "user")
+        .map_or(messages.len(), |offset| start + 1 + offset);
+    Some((start, end))
 }
 
 /// Where the newest answer starts: the first call or reply after the last question.
@@ -123,6 +706,18 @@ pub fn rows_named(
     open_groups: &BTreeSet<usize>,
     open_steps: &BTreeSet<usize>,
 ) -> Vec<Row> {
+    rows_identified(messages, assistant, "", open_groups, open_steps)
+}
+
+/// Draws the history with the selected bot's role where it is known.
+#[must_use]
+pub fn rows_identified(
+    messages: &[ChatMessage],
+    assistant: &str,
+    assistant_role: &str,
+    open_groups: &BTreeSet<usize>,
+    open_steps: &BTreeSet<usize>,
+) -> Vec<Row> {
     let mut rows = Vec::with_capacity(messages.len());
     let mut group: i32 = -1;
     let mut index = 0;
@@ -130,16 +725,26 @@ pub fn rows_named(
         let message = &messages[index];
         if message.role != CALL_ROLE {
             let mine = message.role == "user";
+            let sender = message.sender.trim();
             let label = if mine {
                 "You"
-            } else if message.sender.trim().is_empty() {
+            } else if sender.is_empty() {
                 assistant
             } else {
-                message.sender.trim()
+                sender
             };
+            let role_detail = if mine {
+                String::new()
+            } else if sender.is_empty() || sender == assistant {
+                assistant_role.to_owned()
+            } else {
+                String::new()
+            };
+            let blocks = parse(&message.content);
             rows.push(Row {
                 role: label.to_owned(),
-                text: message.content.clone(),
+                role_detail,
+                text: rendered_text(&blocks),
                 mine,
                 step: false,
                 header: false,
@@ -147,6 +752,9 @@ pub fn rows_named(
                 index: as_index(index),
                 sender: message.sender.clone(),
                 thread_id: message.thread_id.clone(),
+                created_at: message.created_at,
+                time: clock(message.created_at),
+                blocks,
             });
             index += 1;
             continue;
@@ -165,6 +773,7 @@ pub fn rows_named(
         let open = usize::try_from(group).is_ok_and(|index| open_groups.contains(&index));
         rows.push(Row {
             role: String::new(),
+            role_detail: String::new(),
             text: header_text(&steps, open),
             mine: false,
             step: false,
@@ -173,12 +782,16 @@ pub fn rows_named(
             index: -1,
             sender: String::new(),
             thread_id: String::new(),
+            created_at: 0,
+            time: String::new(),
+            blocks: Vec::new(),
         });
         if open {
             for (at, step) in steps {
                 let whole = open_steps.contains(&at);
                 rows.push(Row {
                     role: String::new(),
+                    role_detail: String::new(),
                     text: step_text(&step, whole),
                     mine: false,
                     step: true,
@@ -187,6 +800,9 @@ pub fn rows_named(
                     index: as_index(at),
                     sender: String::new(),
                     thread_id: String::new(),
+                    created_at: 0,
+                    time: String::new(),
+                    blocks: Vec::new(),
                 });
             }
         }
@@ -271,6 +887,7 @@ mod tests {
             content: content.to_owned(),
             sender: String::new(),
             thread_id: String::new(),
+            created_at: 0,
         }
     }
 
@@ -492,6 +1109,7 @@ mod tests {
             content: "the artefact is clean".to_owned(),
             sender: "Reviewer".to_owned(),
             thread_id: "thread-7".to_owned(),
+            created_at: 0,
         };
         let drawn = rows_named(&[message], "Aerie", &none(), &none());
         assert_eq!(drawn[0].role, "Reviewer", "the sender names the row");
@@ -526,5 +1144,188 @@ mod tests {
         let waiting = [said("user", "what failed?")];
         assert_eq!(last_answer_start(&waiting), 1);
         assert_eq!(last_answer_start(&[]), 0);
+    }
+    #[test]
+    fn a_message_parses_into_safe_blocks_and_never_interprets_html() {
+        let blocks = parse(concat!(
+            "Intro with **bold**, *italic*, `inline`, and [docs](https://example.com/a).\n\n",
+            "```rust\n",
+            "fn main() {\n",
+            "    let raw = \"**not emphasis**\";\n",
+            "}\n",
+            "```\n\n",
+            "<script>alert(1)</script> stays literal\n\n",
+            "- one\n* two\n1. three\n\n",
+            "> quoted\n> more\n\n",
+            "# Heading",
+        ));
+        assert_eq!(
+            blocks[0],
+            Block::Text(
+                "Intro with bold, italic, inline, and docs (https://example.com/a).".to_owned()
+            )
+        );
+        assert_eq!(
+            blocks[1],
+            Block::Code {
+                language: "rust".to_owned(),
+                code: "fn main() {\n    let raw = \"**not emphasis**\";\n}".to_owned(),
+            }
+        );
+        assert_eq!(
+            blocks[2],
+            Block::Text("<script>alert(1)</script> stays literal".to_owned()),
+            "HTML is text, never markup"
+        );
+        assert_eq!(blocks[3], Block::List("\u{2022} one".to_owned()));
+        assert_eq!(blocks[4], Block::List("\u{2022} two".to_owned()));
+        assert_eq!(blocks[5], Block::List("1. three".to_owned()));
+        assert_eq!(
+            blocks[6],
+            Block::Quote("\u{2502} quoted\n\u{2502} more".to_owned())
+        );
+        assert_eq!(blocks[7], Block::Text("Heading".to_owned()));
+    }
+
+    #[test]
+    fn an_unclosed_fence_keeps_its_code_rather_than_dropping_work() {
+        let blocks = parse("before\n~~~\nplain `code` **raw**");
+        assert_eq!(blocks[0], Block::Text("before".to_owned()));
+        assert_eq!(
+            blocks[1],
+            Block::Code {
+                language: String::new(),
+                code: "plain `code` **raw**".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn snake_case_and_escaped_markers_stay_readable() {
+        assert_eq!(
+            parse("snake_case_name"),
+            vec![Block::Text("snake_case_name".to_owned())]
+        );
+        assert_eq!(
+            parse("\\*not emphasis\\*"),
+            vec![Block::Text("*not emphasis*".to_owned())]
+        );
+        assert_eq!(
+            parse("a \u{2022} b"),
+            vec![Block::Text("a \u{2022} b".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_row_carries_its_timestamp_identity_and_blocks() {
+        let mut message = said("assistant", "**done**\n\n```sh\nls\n```");
+        message.created_at = 1_700_000_000;
+        let drawn = rows_identified(&[message], "Aerie", "Planner", &none(), &none());
+        assert_eq!(drawn.len(), 1);
+        assert_eq!(drawn[0].role, "Aerie");
+        assert_eq!(drawn[0].role_detail, "Planner");
+        assert_eq!(drawn[0].created_at, 1_700_000_000);
+        assert_eq!(drawn[0].time.len(), 5, "a local HH:MM clock");
+        assert!(drawn[0].time.contains(':'));
+        assert_eq!(
+            drawn[0].blocks.len(),
+            2,
+            "text then code: {:#?}",
+            drawn[0].blocks
+        );
+        assert_eq!(drawn[0].blocks[0], Block::Text("done".to_owned()));
+        assert!(drawn[0].blocks[1].is_code());
+
+        let old = said("assistant", "older row");
+        let drawn = rows_named(&[old], "Aerie", &none(), &none());
+        assert_eq!(drawn[0].created_at, 0);
+        assert_eq!(drawn[0].time, "", "an old row gets no invented time");
+    }
+
+    #[test]
+    fn a_transcript_search_finds_matches_in_real_turns_and_skips_tool_metadata() {
+        let mut answer = said("assistant", "The widget is ready.");
+        answer.sender = "Reviewer".to_owned();
+        let history = [
+            said("user", "First question?"),
+            step("run", "widget --check", "allowed"),
+            answer,
+            said("user", "Second question?"),
+            said("assistant", "Another WIDGET appeared."),
+        ];
+        let matches = search_messages(&history, "widget");
+        assert_eq!(matches.len(), 2, "{matches:#?}");
+        assert_eq!(matches[0].index, 2);
+        assert_eq!(matches[0].turn_index, 0);
+        assert_eq!(matches[0].role, "Reviewer");
+        assert!(
+            matches[0].excerpt.contains("widget"),
+            "{}",
+            matches[0].excerpt
+        );
+        assert_eq!(matches[1].index, 4);
+        assert_eq!(matches[1].turn_index, 3);
+        assert!(search_messages(&history, "  ").is_empty());
+        assert!(search_messages(&history, "absent").is_empty());
+    }
+
+    #[test]
+    fn a_stored_conversation_search_uses_its_messages_and_sender() {
+        let messages = [
+            StoredMessage {
+                role: "user".to_owned(),
+                content: "Find the release notes".to_owned(),
+                sender: String::new(),
+                thread_id: String::new(),
+                created_at: 10,
+            },
+            StoredMessage {
+                role: "assistant".to_owned(),
+                content: "The notes mention the widget.".to_owned(),
+                sender: "Planner".to_owned(),
+                thread_id: "t-1".to_owned(),
+                created_at: 11,
+            },
+        ];
+        let hits = search_stored(&messages, "widget");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].index, 1);
+        assert_eq!(hits[0].turn_index, 0);
+        assert_eq!(hits[0].role, "Planner");
+        assert!(hits[0].excerpt.contains("widget"));
+    }
+
+    #[test]
+    fn the_outline_lists_user_turns_and_their_time() {
+        let mut first = said("user", "First question about release notes");
+        first.created_at = 1_700_000_000;
+        let history = [
+            first,
+            said("assistant", "answer"),
+            said("user", "Second question"),
+        ];
+        let entries = outline(&history);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].index, 0);
+        assert_eq!(entries[0].label, "First question about release notes");
+        assert_eq!(entries[0].time.len(), 5);
+        assert_eq!(entries[1].index, 2);
+        assert_eq!(entries[1].label, "Second question");
+        assert_eq!(entries[1].time, "");
+    }
+
+    #[test]
+    fn a_turn_range_runs_from_the_question_to_the_next_question() {
+        let history = [
+            said("user", "one"),
+            said("assistant", "a"),
+            said("user", "two"),
+            step("run", "ls", "allowed"),
+            said("assistant", "b"),
+        ];
+        assert_eq!(turn_range(&history, 0), Some((0, 2)));
+        assert_eq!(turn_range(&history, 2), Some((2, 5)));
+        assert_eq!(turn_range(&history, 1), None);
+        assert_eq!(turn_range(&history, 99), None);
     }
 }

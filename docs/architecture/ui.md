@@ -78,10 +78,26 @@ would enable it. There is no selection by background alone.
 A message has a sender, a time, and a body. Human messages are on the right; bot messages are on the
 left with the bot's avatar and role. Tool work is a compact line, not a bubble: “3 steps · 1 refused”.
 A handoff is a capsule between the two ends, with both names and the task. An approval is a card with
-the exact action, the risk class, and the two answers.
+the exact action, the risk class, and the two answers. Rich message text is parsed in Rust into
+plain paragraphs, list/quote lines, and inset monospaced code blocks with a **Copy** action; inline
+Markdown is reduced to readable text and HTML is never interpreted. A row with no stored timestamp
+draws no time.
 
 A message bubble has a 12 px radius, one 3 px corner toward the speaker, and a body of 15 px. The
 edge is the bot's hue; the fill is the surface. No message fills the whole column.
+
+### The chrome and the icon set
+
+The desktop window uses client-side decoration (`Window.no-frame`) with a `WindowMoveArea` drag
+region, a resizable 6 px border, and accessible minimize, maximize/restore, and close controls in
+the same top bar as the robot lockup. Mobile hides those controls and keeps the platform frame.
+The Slint/Winit path does not add a system title-bar menu or native window snapping; those remain
+with the window manager.
+
+Shell and composer controls draw from one shared vector set in `crates/desktop/ui/icons.slint`:
+menu, attach, permission shield, send arrow, stop square, close, copy, history, plus,
+expand/collapse chevrons, check, and window controls. No control depends on a text glyph, and every
+icon control keeps its accessible label and 44 px target.
 
 ### The composer
 
@@ -94,22 +110,44 @@ and has an accessible label.
 
 Tabs with counts: **Overview**, **Files**, **Secrets**, **Messages**. Empty is one line and one
 action. The computer state is a chip in the top bar. Operational paths, the key method, and the audit
-detail live in a status popover or in Settings, not in the footer.
+detail live in a status popover or in Settings, not in the footer. **Overview** names the selected
+bot's squad and role as words, with the reminder that a role is a label and grants, budgets, and
+approvals decide what runs. In **Messages**, a long active thread folds into “N messages between A
+and B” with an **Expand** control; expanding shows the existing read-only bubbles and reply
+composer, and **Open bot thread** opens the filtered thread expanded. The thread header states its
+read-only review line with real message, handoff, and decision counts; each row names the sender,
+role where known, and origin, and a handoff capsule names both ends and the task. An approval card is
+still human-owned and names the requesting bot, role, action, and grant scope. The conversation
+header keeps **History** and **+ New** and adds a Rust-backed conversation search and a compact
+outline of the person's turns that filters the transcript without inventing matches.
 
 ### The wizard
 
 Seven screens: name, owner, how you work, models, network, team, summary. A segmented progress bar
 and “Step N of 7” in the head. The body is content-height up to 620 px, with the footer below it and
 a bottom pad so the last row is never clipped. The primary action is the accent; Skip is a text
-action; Back is secondary. The model step can proceed without a provider through an explicit action,
-not a hidden skip. The summary uses human labels and offers Edit on each row.
+action; Back is secondary. The model step shows provider presets as readable choice cards rather than
+small chips, and **Continue without a model** is always visible while a provider is chosen instead of
+appearing only after a failed Next. A loopback provider says it needs no internet and may have no
+API key. The summary uses human labels and offers Edit on each row.
+
+### The empty conversation
+
+The empty conversation uses the real model state, not a guessed task. When a model can answer it
+shows **Send your first question**, one clear starter prompt, and the current model and cost context.
+When no model is connected it shows the reason and one **Connect a model** action that opens
+Settings → Models; it does not offer a starter task that would fail. After first-run setup with a
+model, the window leaves a starter question in the composer and says to send it, but never sends a
+call automatically.
 
 ## Bot-to-bot communication
 
 The envelope in §7.26 is the source. The UI does not invent a message shape.
 
 - **Thread:** human right, bots left, handoff capsule centred, approval card amber.
-- **Identity:** sender, role, recipient, time, kind, and origin are text. Colour reinforces.
+- **Identity:** sender, role, recipient, time, kind, and origin are text. Colour reinforces. Bot rows,
+  Context overview, and Manage Team also show squad and role as words where the hub already supplies
+  them; a role remains a label, not a permission.
 - **Tool work:** compact activity lines; open one to read the full action.
 - **Origin:** the hub stamps `human`, `bot`, `system`, or `trigger`; a body that claims to be human
   still says `bot`.
@@ -137,8 +175,11 @@ The hub exposes `/window/trace?since=<id>` with `run.started`, `model.asked`, `m
 event carries the clipped tool action and no tool result text; a `model.delta` carries the bounded,
 redacted content delta of a streamed answer. The provider client asks for OpenAI-compatible SSE
 when the loop has a trace sink, emits each content delta as it arrives, and accumulates tool-call
-deltas by index into the same assistant shape. A provider that answers plain JSON instead falls back
-to the non-streaming parse and emits no invented deltas.
+deltas by index into the same assistant shape. The desktop's simple non-tool turn (no connected
+machine, and a plain `model` + `messages` body) uses the same streaming client: the hub writes its
+deltas to the trace and still returns the JSON completion, so the window sees live text there too.
+A provider that answers plain JSON instead falls back to the non-streaming parse and emits no
+invented deltas. A pass-through body with extra fields still forwards unchanged.
 
 The desktop polls `/window/trace` while a turn runs and applies `model.delta` to the live
 run/answer line in the RUN panel; tool rows keep the same tool, decision, risk, and state words as
@@ -146,13 +187,19 @@ the audit-backed trace. `/window/audit` remains the fallback when the typed endp
 Every hub event is also persisted to the `run_events` table through an asynchronous single writer,
 so the ring buffer can move on or the hub can restart without losing a run. `GET
 /window/trace?run=<run_id>` reads one run's stored rows oldest first and never re-runs a tool or
-re-asks an approval. A finished run has a read-only **Replay** control in the RUN panel that steps
-through the event list with Prev/Next without sending any write to the hub.
+re-asks an approval. `GET /window/trace/runs?limit=<n>` lists recent persisted runs grouped by
+`run_id` with actor, first/last time, state, and event count, newest first. A finished run has a
+read-only **Replay** control in the RUN panel that steps through the event list with Prev/Next
+without sending any write to the hub. The RUN area also has a **Run history** picker: choosing an
+older stored run fetches its rows with `/window/trace?run=<run_id>` and uses the same read-only
+Prev/Next/Close replay controls; it never invents a step or executes anything.
 
-Honest limits: the persisted event table has no retention/pruning job yet; the RUN panel's Replay
-steps through the last finished run's list in the window, and opening an arbitrary older run from a
-run-history picker is not built (the hub route still returns its stored rows by id); a stopped run
-stops at the next loop boundary rather than killing a tool call already running.
+The hub's minute sweep (`deferred::run`) prunes stored run events: finished runs older than 30 days
+are removed as whole runs, the table is capped at 20,000 rows by deleting the oldest non-protected
+runs, and a run whose last state is `running` or whose last event is inside the last hour is kept
+for current replay. Honest limits: a stopped run still stops at the next loop boundary rather than
+killing a tool call already running; the simple non-tool streaming slice covers the local window's
+plain model/messages request, not a pass-through request with extra provider fields.
 
 ## Hub view
 
@@ -184,9 +231,28 @@ The dashboard never writes, approves, or returns a secret. A person's spend is a
 a team role grants more. Every chart has a text value and a table alternative; the view is not a
 second console for starting work.
 
+## Settings
+
+Settings has five goal-based groups: **Models**, **Work**, **Teams**, **Security**, and **Advanced**.
+**Models** holds the provider connection card, **Fetch models** with the discovered chat models and
+prices, the provider key pool, and the model roles. **Work** holds the profile, surfaces, domain
+packs, memory, deferred work, connectors, and glossary. **Teams** holds the Tailscale network, teams,
+roles and bindings, provider grants, requests, reviews, peers, and audit export. **Security** holds
+the checklist, standing grants, budgets, project/tool narrowing, and squad pools. **Advanced** holds
+the installation identity, manager dashboard, and live broadcast.
+
+The provider connection card shows presets as choice cards, then name, base URL, and API key. Raw
+model lists, reasoning dialect, extra headers, and the enabled switch live behind the
+`settings-provider-advanced` disclosure. **Fetch models** persists and displays the chat-capable
+models with their prices through the existing discovery and price store. A loopback provider is
+labelled as local: no internet and no key required. Settings search is a real filter over groups and
+fields; choosing a result jumps to its group. Settings keeps the 680 px content cap, named Close,
+sticky dirty bar, accessible labels, and 12 px minimum text, and does not draw a panel whose route is
+not available.
+
 ## Key pool
 
-Settings → Providers keeps the provider form and a **Key pool** card. The first build shows
+Settings → Models keeps the provider connection card and a **Key pool** card. The first build shows
 healthy, disabled, quarantined, at-cap, and rate-limited keys, today's tokens and month cost against
 each cap, and the key that will answer next. A **Manage keys** drawer holds the actions: enable,
 disable, clear, test, remove (two-step), edit caps, set a rolling rate, pause with a reason, and add.
@@ -219,16 +285,25 @@ if every key is unavailable, a request is refused rather than silently falling b
 - Focus is visible on every surface, including the composer and the rail.
 - Contrast is 4.5:1 for body text and 3:1 for large text; an urgent message also carries the word
   “urgent”.
-- A reduced-motion setting stops the pulse, the travel dot, and the streaming caret.
+- `AppWindow.reduced-motion` stops the live pulse timer, zeroes the guarded transition durations,
+  and reaches the hub view as `motion: hub-motion && !reduced-motion`. Motion is limited to the live
+  streaming indicator, the current trace node, and the newest handoff capsule while work is live;
+  finished rows and decorative chrome stay still. The property is exposed for a host or a later
+  persisted setting; it is not stored across restarts yet.
 - Keyboard: Tab reaches every control; Enter sends; Shift+Enter is a new line; Escape closes a
   drawer, not the wizard.
 
 ## Implementation notes
 
-- The window is Slint. The tokens above should become one `global Palette` or a small include, not
-  a literal on every rectangle.
+- The window is Slint. `crates/desktop/ui/theme.slint` holds the colour, radius, spacing, and motion
+  tokens; `crates/desktop/ui/icons.slint` holds the shared vector icon set. The main surfaces use
+  those tokens rather than copying literals.
 - `crates/desktop/src/transcript.rs` owns the folding and the row labels. A second bot must not need
   a second transcript renderer.
 - The hub's `/window/trace` feed is the source for the live trace, and `run_events` is its durable
   replay copy; `/window/audit` remains the fallback when the typed feed is unavailable.
 - The UI writes nothing new for a visual change. A settings drawer reuses the existing callbacks.
+- Client-side decoration is the Slint 1.18 + winit path: `no-frame`, `WindowMoveArea`, `minimized`,
+  `maximized`, and `close()`. Mobile keeps its platform frame (`window-controls: false`). No native
+  system menu, snap layout, or window-manager-specific title-bar behaviour is added by the custom
+  bar.

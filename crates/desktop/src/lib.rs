@@ -344,9 +344,12 @@ struct Workspace {
     trace_run: String,
     /// The event list of the last run, stored here for the read-only replay control.
     trace_events: Vec<hub::TraceEvent>,
+    /// The events the Replay controls are stepping through: a copy of the last run's list or the
+    /// stored events of an older run chosen from the run-history picker.
+    trace_replay_events: Vec<hub::TraceEvent>,
     /// The answer text streamed so far for the live run/answer line.
     trace_live_answer: String,
-    /// The replay cursor into `trace_events`, or `None` when replay is not open.
+    /// The replay cursor into `trace_replay_events`, or `None` when replay is not open.
     trace_replay: Option<usize>,
     /// True while the typed trace feed is available; false uses the audit fallback.
     trace_from_events: bool,
@@ -383,6 +386,14 @@ struct Workspace {
     mailbox: Vec<hub::MessageInfo>,
     /// The thread the Messages tab is showing. Empty means the newest thread.
     mailbox_thread: String,
+    /// Whether the active long mailbox thread is expanded in place. Short threads stay open.
+    mailbox_expanded: bool,
+    /// The thread the expansion flag belongs to, so changing threads starts from the real default.
+    mailbox_expanded_thread: String,
+    /// The user turn the transcript is filtered to, or `None` for the whole conversation.
+    chat_filter: Option<usize>,
+    /// The last conversation-search request, so an older answer cannot overwrite a newer one.
+    search_generation: i64,
 }
 
 /// The size of the desktop window.
@@ -425,6 +436,9 @@ pub fn window_size() -> Option<(f32, f32)> {
 /// Creates the window and runs it until the person closes it.
 pub fn run() -> Result<(), slint::PlatformError> {
     let window = AppWindow::new()?;
+    // Mobile platforms own the frame; the desktop draws its own title bar.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    window.set_window_controls(false);
     if let Some((width, height)) = window_size() {
         window.set_window_width(width);
         window.set_window_height(height);
@@ -817,6 +831,8 @@ fn wire_setup(
         .map(|preset| slint::SharedString::from(preset.name))
         .collect();
     window.set_setup_presets(slint::ModelRc::new(slint::VecModel::from(presets)));
+    let preset_rows = store_preset_rows();
+    window.set_setup_preset_rows(slint::ModelRc::new(slint::VecModel::from(preset_rows)));
 
     let packs = aerie_hub::packs::built_in_choices();
     let pack_names: Vec<slint::SharedString> =
@@ -1024,7 +1040,7 @@ fn setup_discover_models(
     window.set_wizard_hint("Asking the endpoint for its models…".into());
     let address = slot.lock().expect("the address lock").address.clone();
     std::thread::spawn(move || {
-        let answer = block_on(hub::discover_models(
+        let answer = block_on(hub::discover_catalog(
             &address,
             "",
             base_url.as_str(),
@@ -1036,9 +1052,15 @@ fn setup_discover_models(
             };
             window.set_wizard_busy(false);
             match answer {
-                Ok(models) => {
-                    window.set_setup_models(models.join(", ").into());
-                    window.set_wizard_hint(format!("Found {} models.", models.len()).into());
+                Ok(discovered) => {
+                    window.set_setup_models(discovered.models.join(", ").into());
+                    window.set_wizard_hint(
+                        format!(
+                            "Found {} chat models. Prices are stored when setup finishes.",
+                            discovered.models.len()
+                        )
+                        .into(),
+                    );
                     window.set_wizard_message(slint::SharedString::default());
                 }
                 Err(error) => {
@@ -1207,6 +1229,7 @@ fn setup_finish(
     };
     let form = setup_form(&window, packs);
     let answers = setup_answers(&window);
+    let has_model = !form.base_url.trim().is_empty();
     window.set_wizard_busy(true);
     window.set_wizard_hint("The hub is writing the owner and the settings.".into());
     let dir = data_dir.to_path_buf();
@@ -1247,6 +1270,20 @@ fn setup_finish(
                     // the line under it, where the person lands.
                     window.set_setup_message(notes.join("; ").into());
                     window.set_wizard_open(false);
+                    // A first answer is one click away: leave a starter question in the composer
+                    // when a model was connected and say so. Nothing is sent automatically.
+                    if has_model {
+                        window.set_chat_prompt("What can you help me do right now?".into());
+                        window.set_chat_first_cue(
+                            "Model connected. Send your first question, or edit it below.".into(),
+                        );
+                    } else {
+                        window.set_chat_prompt(slint::SharedString::default());
+                        window.set_chat_first_cue(
+                            "No model is connected yet. Connect one in Settings → Models when you are ready."
+                                .into(),
+                        );
+                    }
                     refresh(&window, &slot, &dir, &workspace_after);
                 }
                 Err(error) => {
@@ -1584,6 +1621,7 @@ fn restore_recent(window: &AppWindow, address: &str, workspace: &Arc<Mutex<Works
                     content: message.content.clone(),
                     sender: message.sender.clone(),
                     thread_id: message.thread_id.clone(),
+                    created_at: message.created_at,
                 })
             })
             .collect();
@@ -1648,6 +1686,7 @@ fn open_conversation(
                                     content: message.content.clone(),
                                     sender: message.sender.clone(),
                                     thread_id: message.thread_id.clone(),
+                                    created_at: message.created_at,
                                 })
                             })
                             .collect();
@@ -1657,6 +1696,7 @@ fn open_conversation(
                         state.open_groups.clear();
                         state.open_steps.clear();
                         state.shown.clear();
+                        state.chat_filter = None;
                     }
                     window.set_chat_history_open(false);
                     window.set_chat_message(slint::SharedString::default());
@@ -1685,9 +1725,14 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
     wire_chat_chat_stop(window, slot, workspace);
     wire_chat_chat_retry(window, slot, workspace);
     wire_chat_chat_copy(window, workspace);
+    wire_chat_chat_copy_code(window, workspace);
     wire_chat_chat_quote(window, workspace);
     wire_chat_chat_open_thread(window, slot, workspace);
+    wire_chat_chat_search(window, slot, workspace);
+    wire_chat_chat_search_chosen(window, slot, workspace);
+    wire_chat_chat_outline(window, workspace);
     wire_chat_chat_trace_replay(window, workspace);
+    wire_chat_chat_trace_history(window, slot, workspace);
 }
 
 /// Wires the read-only replay controls for the last finished run.
@@ -1708,6 +1753,7 @@ fn wire_chat_chat_trace_replay(window: &AppWindow, workspace: &Arc<Mutex<Workspa
                 if state.trace_running || state.trace_events.is_empty() {
                     return;
                 }
+                state.trace_replay_events = state.trace_events.clone();
                 state.trace_replay = Some(0);
             }
             paint_trace(&window, &workspace);
@@ -1740,7 +1786,7 @@ fn wire_chat_chat_trace_replay(window: &AppWindow, workspace: &Arc<Mutex<Workspa
             };
             {
                 let mut state = workspace.lock().expect("the workspace lock");
-                let last = state.trace_events.len().saturating_sub(1);
+                let last = state.trace_replay_events.len().saturating_sub(1);
                 if let Some(cursor) = state.trace_replay.as_mut() {
                     *cursor = (*cursor + 1).min(last);
                 } else {
@@ -1757,8 +1803,166 @@ fn wire_chat_chat_trace_replay(window: &AppWindow, workspace: &Arc<Mutex<Workspa
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            workspace.lock().expect("the workspace lock").trace_replay = None;
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.trace_replay = None;
+                state.trace_replay_events.clear();
+            }
             paint_trace(&window, &workspace);
+        }
+    });
+}
+
+/// One stored run in the Context RUN history picker.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn trace_run_row(run: &hub::TraceRun, now: i64) -> TraceRunRow {
+    let actor = if run.actor.is_empty() {
+        run.run_id.as_str()
+    } else {
+        run.actor.as_str()
+    };
+    let state = if run.state.is_empty() {
+        "stored"
+    } else {
+        run.state.as_str()
+    };
+    let count = run.event_count.max(0);
+    let noun = if count == 1 { "event" } else { "events" };
+    TraceRunRow {
+        id: run.run_id.clone().into(),
+        title: format!("{actor} · {state}").into(),
+        detail: format!("{count} {noun} · {}", conversation::ago(run.last_ts, now)).into(),
+    }
+}
+
+/// Wires the stored-run picker in the Context RUN area.
+///
+/// Opening it lists recent persisted runs. Choosing one reads its stored events with
+/// `/window/trace?run=` and hands them to the same read-only Prev/Next/Close replay controls; no
+/// tool is run and no approval is asked again.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_trace_history(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_trace_history_toggle({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let open = !window.get_trace_history_open();
+            window.set_trace_history_open(open);
+            if !open {
+                return;
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                window.set_trace_history_rows(slint::ModelRc::new(slint::VecModel::from(Vec::<
+                    TraceRunRow,
+                >::new(
+                ))));
+                window.set_trace_history_message("The hub is not ready yet.".into());
+                return;
+            }
+            window.set_trace_history_message("Loading recent runs…".into());
+            let weak = window.as_weak();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::trace_runs(&address, 20));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(runs) => {
+                            let now = aerie_core::now_unix();
+                            let rows: Vec<TraceRunRow> =
+                                runs.iter().map(|run| trace_run_row(run, now)).collect();
+                            window.set_trace_history_rows(slint::ModelRc::new(
+                                slint::VecModel::from(rows),
+                            ));
+                            window.set_trace_history_message(if runs.is_empty() {
+                                "No stored runs yet. A finished turn is kept here for replay."
+                                    .into()
+                            } else {
+                                slint::SharedString::default()
+                            });
+                        }
+                        Err(error) => {
+                            window.set_trace_history_rows(slint::ModelRc::new(
+                                slint::VecModel::from(Vec::<TraceRunRow>::new()),
+                            ));
+                            window.set_trace_history_message(error.message().into());
+                        }
+                    }
+                });
+            });
+        }
+    });
+    window.on_trace_history_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |id| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let id = id.to_string();
+            if id.is_empty() {
+                return;
+            }
+            if workspace.lock().expect("the workspace lock").trace_running {
+                window.set_trace_history_message(
+                    "A run is still in progress; stop it before replaying an older run.".into(),
+                );
+                return;
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                window.set_trace_history_message("The hub is not ready yet.".into());
+                return;
+            }
+            window.set_trace_history_message("Loading the stored run…".into());
+            let weak = window.as_weak();
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::trace_run(&address, &id));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(events) if !events.is_empty() => {
+                            let applied = {
+                                let mut state = workspace.lock().expect("the workspace lock");
+                                if state.trace_running {
+                                    false
+                                } else {
+                                    state.trace_replay_events = events;
+                                    state.trace_replay = Some(0);
+                                    true
+                                }
+                            };
+                            if applied {
+                                window.set_trace_history_open(false);
+                                window.set_trace_history_message(slint::SharedString::default());
+                                paint_trace(&window, &workspace);
+                            } else {
+                                window.set_trace_history_message(
+                                    "A run started while loading; close the live run first.".into(),
+                                );
+                            }
+                        }
+                        Ok(_) => window
+                            .set_trace_history_message("No stored events for that run.".into()),
+                        Err(error) => {
+                            window.set_trace_history_message(error.message().into());
+                        }
+                    }
+                });
+            });
         }
     });
 }
@@ -1775,6 +1979,264 @@ fn chat_message_text(workspace: &Arc<Mutex<Workspace>>, index: i32) -> Option<St
     let history = current_history(&state, &bot)?;
     let message = history.get(index)?;
     (message.role != transcript::CALL_ROLE).then(|| message.content.clone())
+}
+
+/// The code of one fenced block in a said message, by source message and block ordinal.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn chat_code_text(workspace: &Arc<Mutex<Workspace>>, index: i32, block: i32) -> Option<String> {
+    let index = usize::try_from(index).ok()?;
+    let block = usize::try_from(block).ok()?;
+    let state = workspace.lock().expect("the workspace lock");
+    let bot = conversation_name(&state);
+    let history = current_history(&state, &bot)?;
+    let message = history.get(index)?;
+    if message.role == transcript::CALL_ROLE {
+        return None;
+    }
+    match transcript::parse(&message.content).into_iter().nth(block)? {
+        transcript::Block::Code { code, .. } => Some(code),
+        _ => None,
+    }
+}
+
+/// Wires Copy on a fenced code block: copy the code without its fence or language line.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_copy_code(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_chat_copy_code({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |index, block| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(text) = chat_code_text(&workspace, index, block) else {
+                return;
+            };
+            match copy_to_clipboard(&text) {
+                Ok(()) => window.set_chat_action_message("Copied code.".into()),
+                Err(error) => {
+                    window.set_chat_action_message(format!("Could not copy: {error}").into());
+                }
+            }
+        }
+    });
+}
+
+/// Searches the current transcript and the bot's stored conversations through Rust.
+///
+/// The current transcript is searched locally; stored conversations are read one by one from the
+/// hub and only real matching rows are shown with an excerpt. A generation counter stops an older
+/// search answer from replacing a newer query.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_search(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_chat_search_requested({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |query| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let query = query.trim().to_owned();
+            if query.is_empty() {
+                window.set_chat_search_rows(slint::ModelRc::new(slint::VecModel::from(Vec::<
+                    ChatSearchRow,
+                >::new(
+                ))));
+                window.set_chat_search_message(slint::SharedString::default());
+                return;
+            }
+            let (address, bot, history, current_id, generation) = {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.search_generation += 1;
+                let generation = state.search_generation;
+                let bot = conversation_name(&state);
+                let key = history_key(&state, &bot);
+                let history = state.histories.get(&key).cloned().unwrap_or_default();
+                let current_id = state.current.get(&bot).cloned().filter(|id| !id.is_empty());
+                let address = slot.lock().expect("the address lock").address.clone();
+                (address, bot, history, current_id, generation)
+            };
+            window.set_chat_search_message("Searching…".into());
+            let weak = weak.clone();
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let mut rows: Vec<ChatSearchRow> = Vec::new();
+                let mut message = String::new();
+                for hit in transcript::search_messages(&history, &query)
+                    .into_iter()
+                    .take(20)
+                {
+                    rows.push(ChatSearchRow {
+                        title: "This conversation".into(),
+                        detail: format!("{} · current", hit.role).into(),
+                        excerpt: hit.excerpt.into(),
+                        conversation: String::new().into(),
+                        index: i32::try_from(hit.turn_index).unwrap_or(i32::MAX),
+                    });
+                }
+                if !address.is_empty() {
+                    match block_on(hub::conversations(&address, &bot)) {
+                        Ok(summaries) => {
+                            let mut stored = 0usize;
+                            for summary in summaries.iter().take(20) {
+                                if current_id.as_deref() == Some(summary.id.as_str()) {
+                                    continue;
+                                }
+                                let subject = conversation::subject(&summary.title);
+                                let title = if subject.is_empty() {
+                                    "Untitled".to_owned()
+                                } else {
+                                    subject.to_owned()
+                                };
+                                match block_on(hub::conversation(&address, &summary.id)) {
+                                    Ok(stored_conversation) => {
+                                        let hits = transcript::search_stored(
+                                            &stored_conversation.messages,
+                                            &query,
+                                        );
+                                        if hits.is_empty() {
+                                            if stored < 20
+                                                && title
+                                                    .to_lowercase()
+                                                    .contains(&query.to_lowercase())
+                                            {
+                                                rows.push(ChatSearchRow {
+                                                    title: title.into(),
+                                                    detail: "Stored conversation · title".into(),
+                                                    excerpt: conversation::detail(
+                                                        summary.message_count,
+                                                        summary.updated_at,
+                                                        aerie_core::now_unix(),
+                                                    )
+                                                    .into(),
+                                                    conversation: summary.id.clone().into(),
+                                                    index: -1,
+                                                });
+                                                stored += 1;
+                                            }
+                                        } else {
+                                            for hit in hits.into_iter().take(3) {
+                                                if stored >= 20 {
+                                                    break;
+                                                }
+                                                rows.push(ChatSearchRow {
+                                                    title: title.clone().into(),
+                                                    detail: format!("{} · stored", hit.role).into(),
+                                                    excerpt: hit.excerpt.into(),
+                                                    conversation: summary.id.clone().into(),
+                                                    index: -1,
+                                                });
+                                                stored += 1;
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        if message.is_empty() {
+                                            message = error.message().to_owned();
+                                        }
+                                    }
+                                }
+                                if stored >= 20 {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(error) => message = error.message().to_owned(),
+                    }
+                }
+                if rows.is_empty() && message.is_empty() {
+                    message = format!("No matches for \"{query}\".");
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    if workspace
+                        .lock()
+                        .expect("the workspace lock")
+                        .search_generation
+                        != generation
+                    {
+                        return;
+                    }
+                    window.set_chat_search_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+                    window.set_chat_search_message(message.into());
+                });
+            });
+        }
+    });
+}
+
+/// Opens one search result: a stored conversation, or the matching turn in the current transcript.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_search_chosen(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_chat_search_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |conversation, index| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let id = conversation.to_string();
+            if !id.is_empty() {
+                let bot = {
+                    let state = workspace.lock().expect("the workspace lock");
+                    conversation_name(&state)
+                };
+                open_conversation(&window, &slot, &workspace, bot, id);
+                return;
+            }
+            if let Ok(index) = usize::try_from(index) {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.chat_filter = Some(index);
+            }
+            paint_chat(&window, &workspace);
+        }
+    });
+}
+
+/// Connects the user-turn outline and its Show all control to the transcript filter.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_outline(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_chat_outline_chosen({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |index| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if let Ok(index) = usize::try_from(index) {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.chat_filter = if state.chat_filter == Some(index) {
+                    None
+                } else {
+                    Some(index)
+                };
+            }
+            paint_chat(&window, &workspace);
+        }
+    });
+    window.on_chat_filter_clear({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            workspace.lock().expect("the workspace lock").chat_filter = None;
+            paint_chat(&window, &workspace);
+        }
+    });
 }
 
 /// Puts text on the desktop clipboard, reporting a failure rather than panicking without one.
@@ -1866,6 +2328,8 @@ fn wire_chat_chat_open_thread(
             {
                 let mut state = workspace.lock().expect("the workspace lock");
                 state.mailbox_thread = thread.clone();
+                state.mailbox_expanded_thread = thread.clone();
+                state.mailbox_expanded = true;
             }
             window.set_context_tab(3);
             window.invoke_bot_chosen(i32::try_from(index).unwrap_or(0));
@@ -1880,7 +2344,9 @@ fn wire_chat_chat_open_thread(
                 if present {
                     drop(state);
                     let mut state = workspace.lock().expect("the workspace lock");
-                    state.mailbox_thread = thread;
+                    state.mailbox_thread = thread.clone();
+                    state.mailbox_expanded_thread = thread;
+                    state.mailbox_expanded = true;
                     drop(state);
                     paint_messages(&window, &workspace);
                     mark_active_thread_read(&window, &slot, &workspace);
@@ -1971,6 +2437,7 @@ fn wire_chat_chat_new(
                                 state.open_groups.clear();
                                 state.open_steps.clear();
                                 state.shown.clear();
+                                state.chat_filter = None;
                             }
                             window.set_chat_history_open(false);
                             window.set_chat_message(slint::SharedString::default());
@@ -2381,6 +2848,7 @@ fn send_chat(
                 content: shown.clone(),
                 sender: String::new(),
                 thread_id: String::new(),
+                created_at: aerie_core::now_unix(),
             });
     }
     begin_chat_turn(
@@ -2443,6 +2911,7 @@ fn begin_chat_turn(window: &AppWindow, turn: ChatTurn) {
         state.trace_since = since;
         state.trace_run.clear();
         state.trace_events.clear();
+        state.trace_replay_events.clear();
         state.trace_live_answer.clear();
         state.trace_replay = None;
         state.trace_from_events = from_events;
@@ -2532,6 +3001,7 @@ fn run_chat_turn(turn: ChatTurn) {
                 content: instructions.clone(),
                 sender: String::new(),
                 thread_id: String::new(),
+                created_at: 0,
             },
         );
     }
@@ -2713,6 +3183,7 @@ fn record_finished_turn(
                     }),
                     sender: String::new(),
                     thread_id: String::new(),
+                    created_at: 0,
                 });
             }
             history.push(hub::ChatMessage {
@@ -2720,6 +3191,7 @@ fn record_finished_turn(
                 content: reply.content.clone(),
                 sender: bot.to_owned(),
                 thread_id: thread_id.to_owned(),
+                created_at: aerie_core::now_unix(),
             });
         }
         // A refusal is not a turn: the question leaves the transcript so the conversation is not
@@ -2739,6 +3211,7 @@ fn finish_trace(workspace: &Arc<Mutex<Workspace>>, bot: &str, end: TurnEnd) {
     let mut state = workspace.lock().expect("the workspace lock");
     state.trace_running = false;
     state.trace_replay = None;
+    state.trace_replay_events.clear();
     let live_answer = state.trace_live_answer.clone();
     let (detail, state_word) = match end {
         TurnEnd::Replied => (
@@ -2932,6 +3405,7 @@ async fn queued_turn(
             content: body.to_owned(),
             sender: String::new(),
             thread_id: String::new(),
+            created_at: aerie_core::now_unix(),
         });
         history.clone()
     };
@@ -3000,6 +3474,7 @@ fn apply_queued_reply(
                         }),
                         sender: String::new(),
                         thread_id: String::new(),
+                        created_at: 0,
                     });
                 }
                 history.push(hub::ChatMessage {
@@ -3007,6 +3482,7 @@ fn apply_queued_reply(
                     content: reply.content,
                     sender: bot.to_owned(),
                     thread_id: thread_id.to_owned(),
+                    created_at: aerie_core::now_unix(),
                 });
             }
             paint_chat(window, workspace);
@@ -3115,6 +3591,7 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         state.open_groups.clear();
         state.open_steps.clear();
         state.shown = key.clone();
+        state.chat_filter = None;
     }
     let title = state
         .current
@@ -3131,38 +3608,170 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             }
         });
     let bot_names: Vec<String> = state.bots.iter().map(|bot| bot.name.clone()).collect();
+    let bot_roles: Vec<(String, String)> = state
+        .bots
+        .iter()
+        .map(|bot| (bot.name.clone(), bot.role.clone()))
+        .collect();
+    let assistant_role = state
+        .bots
+        .get(state.selected)
+        .map(|bot| bot.role.clone())
+        .unwrap_or_default();
     let mailbox = state.mailbox.clone();
-    let rows: Vec<ChatRow> = state
-        .histories
-        .get(&key)
-        .map(|history| {
-            transcript::rows_named(history, &bot, &state.open_groups, &state.open_steps)
+    let history = state.histories.get(&key).cloned().unwrap_or_default();
+    let outline_entries = transcript::outline(&history);
+    if let Some(start) = state.chat_filter
+        && transcript::turn_range(&history, start).is_none()
+    {
+        state.chat_filter = None;
+    }
+    let filter = state.chat_filter;
+    let filter_label = filter
+        .and_then(|start| {
+            outline_entries
+                .iter()
+                .find(|entry| entry.index == start)
+                .map(|entry| entry.label.clone())
+        })
+        .unwrap_or_default();
+    let outline_rows: Vec<ChatOutlineRow> = outline_entries
+        .iter()
+        .map(|entry| ChatOutlineRow {
+            label: entry.label.clone().into(),
+            time: entry.time.clone().into(),
+            index: i32::try_from(entry.index).unwrap_or(i32::MAX),
+            selected: filter == Some(entry.index),
+        })
+        .collect();
+    let drawn = if history.is_empty() {
+        Vec::new()
+    } else {
+        transcript::rows_identified(
+            &history,
+            &bot,
+            &assistant_role,
+            &state.open_groups,
+            &state.open_steps,
+        )
+    };
+    let drawn =
+        if let Some((start, end)) = filter.and_then(|at| transcript::turn_range(&history, at)) {
+            // A folded call group has no step rows to carry its own index, so include a header when any
+            // call in its run lies inside the selected turn.
+            let mut groups_in_turn = std::collections::BTreeSet::new();
+            let mut group: i32 = -1;
+            let mut at = 0;
+            while at < history.len() {
+                if history[at].role == transcript::CALL_ROLE {
+                    group += 1;
+                    let run_end = history[at..]
+                        .iter()
+                        .position(|message| message.role != transcript::CALL_ROLE)
+                        .map_or(history.len(), |offset| at + offset);
+                    if at < end && run_end > start {
+                        groups_in_turn.insert(group);
+                    }
+                    at = run_end;
+                } else {
+                    at += 1;
+                }
+            }
+            let start_i = i32::try_from(start).unwrap_or(i32::MAX);
+            let end_i = i32::try_from(end).unwrap_or(i32::MAX);
+            drawn
                 .into_iter()
-                .map(|row| {
-                    let open_thread = !row.mine
-                        && open_bot_thread_target(
-                            &row.sender,
-                            &row.thread_id,
-                            &bot_names,
-                            &mailbox,
-                        )
-                        .is_some();
-                    ChatRow {
-                        role: row.role.into(),
-                        text: row.text.into(),
-                        mine: row.mine,
-                        step: row.step,
-                        header: row.header,
-                        group: row.group,
-                        index: row.index,
-                        sender: row.sender.into(),
-                        thread: row.thread_id.into(),
-                        open_thread,
+                .filter(|row| {
+                    if row.header {
+                        groups_in_turn.contains(&row.group)
+                    } else {
+                        row.index >= start_i && row.index < end_i
                     }
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        } else {
+            drawn
+        };
+    let mut rows: Vec<ChatRow> = Vec::new();
+    for row in drawn {
+        let transcript::Row {
+            role,
+            role_detail,
+            text,
+            mine,
+            step,
+            header,
+            group,
+            index,
+            sender,
+            thread_id,
+            created_at: _,
+            time,
+            blocks,
+        } = row;
+        let detail = if mine {
+            String::new()
+        } else {
+            bot_roles
+                .iter()
+                .find(|(name, _)| name == &role)
+                .map(|(_, role)| role.clone())
+                .filter(|role| !role.is_empty())
+                .unwrap_or(role_detail)
+        };
+        let open_thread =
+            !mine && open_bot_thread_target(&sender, &thread_id, &bot_names, &mailbox).is_some();
+        if step || header || blocks.is_empty() {
+            rows.push(ChatRow {
+                role: role.into(),
+                role_detail: detail.into(),
+                text: text.into(),
+                mine,
+                step,
+                header,
+                group,
+                index,
+                sender: sender.into(),
+                thread: thread_id.into(),
+                open_thread,
+                time: time.into(),
+                code: false,
+                language: String::new().into(),
+                block: -1,
+                first: true,
+                last: !(step || header),
+            });
+            continue;
+        }
+        let last = blocks.len() - 1;
+        for (at, block) in blocks.iter().enumerate() {
+            let (block_text, code, language) = match block {
+                transcript::Block::Code { language, code } => {
+                    (code.clone(), true, language.clone())
+                }
+                other => (other.rendered_text().to_owned(), false, String::new()),
+            };
+            rows.push(ChatRow {
+                role: role.clone().into(),
+                role_detail: detail.clone().into(),
+                text: block_text.into(),
+                mine,
+                step,
+                header,
+                group,
+                index,
+                sender: sender.clone().into(),
+                thread: thread_id.clone().into(),
+                open_thread,
+                time: time.clone().into(),
+                code,
+                language: language.into(),
+                block: i32::try_from(at).unwrap_or(-1),
+                first: at == 0,
+                last: at == last,
+            });
+        }
+    }
     // Retry is offered only where it is a replacement: an idle turn, no sentence in the composer's
     // message slot, and a transcript that ends on an answer to a question this window still holds.
     // A stopped turn ends on its question, and a failed one has already put it back in the box.
@@ -3178,6 +3787,13 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_chat_title(title.into());
     window.set_chat_retry_available(retry);
     window.set_chat_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_chat_outline_rows(slint::ModelRc::new(slint::VecModel::from(outline_rows)));
+    window.set_chat_filter_index(
+        filter
+            .and_then(|index| i32::try_from(index).ok())
+            .unwrap_or(-1),
+    );
+    window.set_chat_filter_label(filter_label.into());
     // A new transcript row is a new terminal line if the map is open.
     if window.get_hub_open() {
         paint_hub(window, workspace);
@@ -3191,19 +3807,19 @@ fn paint_trace(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         let state = workspace.lock().expect("the workspace lock");
         let replay_active = state.trace_replay.is_some();
         let steps: Vec<TraceStep> = if let Some(cursor) = state.trace_replay {
-            replay_steps(&state.trace_events, cursor)
+            replay_steps(&state.trace_replay_events, cursor)
         } else {
             state.trace.clone()
         };
         let rows: Vec<TraceRow> = steps.iter().map(trace_row).collect();
         let replay_label = state.trace_replay.map_or_else(String::new, |cursor| {
-            if state.trace_events.is_empty() {
+            if state.trace_replay_events.is_empty() {
                 "Replay".to_owned()
             } else {
                 format!(
                     "Replay · {} of {}",
-                    cursor.min(state.trace_events.len() - 1) + 1,
-                    state.trace_events.len()
+                    cursor.min(state.trace_replay_events.len() - 1) + 1,
+                    state.trace_replay_events.len()
                 )
             }
         });
@@ -5018,12 +5634,14 @@ fn wire_workspace_settings_toggle(
         let slot = Arc::clone(slot);
         let teams_cache = Arc::clone(teams_cache);
         let providers_cache = Arc::clone(providers);
+        let workspace = Arc::clone(workspace);
         move || {
             toggle_settings(
                 weak.clone(),
                 Arc::clone(&slot),
                 Arc::clone(&providers_cache),
                 Arc::clone(&teams_cache),
+                Arc::clone(&workspace),
             );
         }
     });
@@ -5035,6 +5653,7 @@ fn toggle_settings(
     slot: Arc<Mutex<Embedded>>,
     providers_cache: Arc<Mutex<Vec<hub::ProviderInfo>>>,
     teams_cache: Arc<Mutex<Vec<hub::TeamInfo>>>,
+    workspace: Arc<Mutex<Workspace>>,
 ) {
     let Some(window) = weak.upgrade() else {
         return;
@@ -5043,8 +5662,10 @@ fn toggle_settings(
     window.set_settings_open(open);
     if !open {
         // A switch changed while Settings was open is reflected as soon as the page closes, so the
-        // Manage entry appears without a restart.
+        // Manage entry appears without a restart. A provider saved there also changes the model
+        // picker and the empty conversation, so those are read again too.
         load_management(&window, &slot);
+        refresh_selected(&window, &slot, &workspace);
         return;
     }
     window.set_manage_open(false);
@@ -5216,7 +5837,9 @@ fn apply_settings_reads(
         Ok(list) => paint_providers(window, providers_cache, list),
         Err(error) => window.set_settings_message(error.message().into()),
     }
-    if let Ok((_, roles, max_latency)) = &reads.meta {
+    if let Ok((presets, roles, max_latency)) = &reads.meta {
+        let preset_rows = hub_preset_rows(presets);
+        window.set_settings_presets(slint::ModelRc::new(slint::VecModel::from(preset_rows)));
         paint_roles(window, roles);
         paint_latency(window, max_latency.as_deref());
     }
@@ -6129,15 +6752,7 @@ fn wire_workspace_privilege_answer(
                 answer.as_str(),
             )) {
                 Ok(rows) => {
-                    let selected = {
-                        let state = workspace.lock().expect("the workspace lock");
-                        state
-                            .bots
-                            .get(state.selected)
-                            .map(|bot| bot.name.clone())
-                            .unwrap_or_default()
-                    };
-                    paint_privileges(&window, &rows, &selected);
+                    paint_privileges(&window, &rows, &workspace);
                     window.set_privilege_message(
                         match answer.as_str() {
                             "allow-once" => "Allowed, once.",
@@ -8699,7 +9314,57 @@ fn load_project_fit(window: &AppWindow, address: &str) {
     }
 }
 
-fn paint_privileges(window: &AppWindow, rows: &[hub::PrivilegeInfo], selected: &str) {
+/// The role label for one bot: the selected squad's role wins when it has one, otherwise the
+/// installation's bot role. Empty means the installation knows no role for it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn role_for_bot(state: &Workspace, name: &str) -> String {
+    if let Some(member) = state
+        .squad
+        .members
+        .iter()
+        .find(|member| member.name == name)
+        && !member.role.is_empty()
+    {
+        return member.role.clone();
+    }
+    state
+        .bots
+        .iter()
+        .find(|bot| bot.name == name)
+        .map(|bot| bot.role.clone())
+        .unwrap_or_default()
+}
+
+/// True when the selected squad marks this bot as its supervisor.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn supervisor_for_bot(state: &Workspace, name: &str) -> bool {
+    state
+        .squad
+        .members
+        .iter()
+        .any(|member| member.name == name && member.supervisor)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_privileges(
+    window: &AppWindow,
+    rows: &[hub::PrivilegeInfo],
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let (selected, roles) = {
+        let state = workspace.lock().expect("the workspace lock");
+        let selected = state
+            .bots
+            .get(state.selected)
+            .map(|bot| bot.name.clone())
+            .unwrap_or_default();
+        let roles: Vec<(String, String)> = state
+            .bots
+            .iter()
+            .map(|bot| (bot.name.clone(), role_for_bot(&state, &bot.name)))
+            .collect();
+        (selected, roles)
+    };
     let mut ordered: Vec<&hub::PrivilegeInfo> =
         rows.iter().filter(|row| row.subject == selected).collect();
     ordered.extend(rows.iter().filter(|row| row.subject != selected));
@@ -8708,6 +9373,12 @@ fn paint_privileges(window: &AppWindow, rows: &[hub::PrivilegeInfo], selected: &
         .map(|row| PrivilegeRow {
             id: row.id.clone().into(),
             subject: row.subject.clone().into(),
+            role: roles
+                .iter()
+                .find(|(name, _)| name == &row.subject)
+                .map(|(_, role)| role.clone())
+                .unwrap_or_default()
+                .into(),
             tool: row.tool.clone().into(),
             action: row.action.clone().into(),
             scope: row.scope.clone().into(),
@@ -8739,19 +9410,11 @@ fn paint_grants(window: &AppWindow, rows: &[hub::GrantInfo]) {
 /// up while the composer is still waiting.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn load_privileges(window: &AppWindow, address: &str, workspace: &Arc<Mutex<Workspace>>) {
-    let selected = {
-        let state = workspace.lock().expect("the workspace lock");
-        state
-            .bots
-            .get(state.selected)
-            .map(|bot| bot.name.clone())
-            .unwrap_or_default()
-    };
     match block_on(hub::privileges(address)) {
-        Ok(rows) => paint_privileges(window, &rows, &selected),
+        Ok(rows) => paint_privileges(window, &rows, workspace),
         // A hub that cannot be asked is not an error worth a sentence every half second: the card is
         // simply absent, and the next tick tries again.
-        Err(_) => paint_privileges(window, &[], &selected),
+        Err(_) => paint_privileges(window, &[], workspace),
     }
 }
 
@@ -8835,6 +9498,11 @@ fn paint_marks(window: &AppWindow) {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let state = workspace.lock().expect("the workspace lock");
+    let squad_name = if state.profile.squads && state.squad.on {
+        state.squad.name.clone()
+    } else {
+        String::new()
+    };
     let rows: Vec<BotRow> = state
         .bots
         .iter()
@@ -8848,6 +9516,9 @@ fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 bot.model.clone()
             }
             .into(),
+            role: role_for_bot(&state, &bot.name).into(),
+            squad: squad_name.clone().into(),
+            supervisor: supervisor_for_bot(&state, &bot.name),
             icon: icon::bot(&bot.color),
             color: icon::colour_of(&bot.color).into(),
         })
@@ -8867,11 +9538,30 @@ fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .bots
         .get(state.selected)
         .is_some_and(hub::BotInfo::is_full);
+    let selected_name = state
+        .bots
+        .get(state.selected)
+        .map(|bot| bot.name.clone())
+        .unwrap_or_default();
+    let bot_role = if selected_name.is_empty() {
+        String::new()
+    } else {
+        role_for_bot(&state, &selected_name)
+    };
+    let bot_squad = if selected_name.is_empty() {
+        String::new()
+    } else {
+        squad_name
+    };
+    let bot_supervisor = !selected_name.is_empty() && supervisor_for_bot(&state, &selected_name);
     drop(state);
     window.set_bots(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_bot_names(slint::ModelRc::new(slint::VecModel::from(names)));
     window.set_bot_index(index);
     window.set_bot_model(model.into());
+    window.set_bot_role(bot_role.into());
+    window.set_bot_squad(bot_squad.into());
+    window.set_bot_supervisor(bot_supervisor);
     paint_permissions(window, full);
     // An open map is a projection of this list. Repainting it here keeps a bot added or renamed in
     // the conversation visible in the map without waiting for the two-second data tick.
@@ -9839,10 +10529,28 @@ fn wire_threads(
             };
             {
                 let mut state = workspace.lock().expect("the workspace lock");
-                state.mailbox_thread = id.to_string();
+                let next = id.to_string();
+                if state.mailbox_thread != next {
+                    state.mailbox_expanded_thread.clear();
+                }
+                state.mailbox_thread = next;
             }
             paint_messages(&window, &workspace);
             mark_active_thread_read(&window, &slot, &workspace);
+        }
+    });
+    window.on_message_thread_toggle({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.mailbox_expanded = !state.mailbox_expanded;
+            }
+            paint_messages(&window, &workspace);
         }
     });
     window.on_message_open_bot({
@@ -9979,6 +10687,37 @@ fn thread_bot(participants: &[String], bots: &[String], selected: &str) -> Strin
         .unwrap_or_default()
 }
 
+/// The read-only review line for one mailbox thread, counting only rows that exist.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn thread_review_line(group: &thread::Thread) -> String {
+    let count = group.messages.len();
+    let noun = if count == 1 { "message" } else { "messages" };
+    let handoffs = group
+        .messages
+        .iter()
+        .filter(|message| message.kind == "handoff")
+        .count();
+    let decisions = group
+        .messages
+        .iter()
+        .filter(|message| thread::needs_decision(message))
+        .count();
+    let mut line = format!("Read-only review · {count} {noun}");
+    if handoffs > 0 {
+        let word = if handoffs == 1 { "handoff" } else { "handoffs" };
+        line.push_str(&format!(" · {handoffs} {word}"));
+    }
+    if decisions > 0 {
+        let phrase = if decisions == 1 {
+            "1 needs decision".to_owned()
+        } else {
+            format!("{decisions} need decision")
+        };
+        line.push_str(&format!(" · {phrase}"));
+    }
+    line
+}
+
 /// Draws the messages addressed to the selected bot.
 ///
 /// A thread is the mailbox grouped by `thread_id`, newest conversation first. Inside a thread the
@@ -9987,7 +10726,7 @@ fn thread_bot(participants: &[String], bots: &[String], selected: &str) -> Strin
 /// rather than only a colour.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
-    let (messages, selected_bot, chosen, bot_names) = {
+    let (messages, selected_bot, chosen, bot_names, roles, was_expanded, expanded_thread) = {
         let state = workspace.lock().expect("the workspace lock");
         let selected = state
             .bots
@@ -9995,11 +10734,19 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             .map(|bot| bot.name.clone())
             .unwrap_or_default();
         let names: Vec<String> = state.bots.iter().map(|bot| bot.name.clone()).collect();
+        let roles: Vec<(String, String)> = state
+            .bots
+            .iter()
+            .map(|bot| (bot.name.clone(), role_for_bot(&state, &bot.name)))
+            .collect();
         (
             state.mailbox.clone(),
             selected,
             state.mailbox_thread.clone(),
             names,
+            roles,
+            state.mailbox_expanded,
+            state.mailbox_expanded_thread.clone(),
         )
     };
     let now = aerie_core::now_unix();
@@ -10017,16 +10764,36 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             .map(|group| group.id.clone())
             .unwrap_or_default()
     };
-    let rows: Vec<MessageRow> = groups
-        .iter()
-        .find(|group| group.id == active)
+    let active_group = groups.iter().find(|group| group.id == active);
+    let thread_long = active_group.is_some_and(thread::Thread::is_long);
+    let thread_summary = active_group
+        .map(thread::Thread::summary_line)
+        .unwrap_or_default();
+    let thread_expanded = if thread_long {
+        if expanded_thread == active {
+            was_expanded
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+    let rows: Vec<MessageRow> = active_group
         .map(|group| {
+            let newest = group.messages.len().saturating_sub(1);
             group
                 .messages
                 .iter()
-                .map(|message| MessageRow {
+                .enumerate()
+                .map(|(index, message)| MessageRow {
                     thread: message.thread_id.clone().into(),
                     from: message.from.clone().into(),
+                    role: roles
+                        .iter()
+                        .find(|(name, _)| name == &message.from)
+                        .map(|(_, role)| role.clone())
+                        .unwrap_or_default()
+                        .into(),
                     to: if message.to == aerie_store::mailbox::HUMAN {
                         "you".to_owned()
                     } else {
@@ -10042,10 +10809,12 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                     handoff: message.kind == "handoff",
                     decision: thread::needs_decision(message),
                     urgent: message.is_urgent(),
+                    newest: index == newest,
                 })
                 .collect()
         })
         .unwrap_or_default();
+    let thread_review = active_group.map(thread_review_line).unwrap_or_default();
     let threads: Vec<MessageThread> = groups
         .iter()
         .map(|group| MessageThread {
@@ -10066,7 +10835,9 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .collect();
     {
         let mut state = workspace.lock().expect("the workspace lock");
-        state.mailbox_thread = active;
+        state.mailbox_thread = active.clone();
+        state.mailbox_expanded = thread_expanded;
+        state.mailbox_expanded_thread = active;
     }
     let all_messages: Vec<&hub::MessageInfo> = groups
         .iter()
@@ -10095,6 +10866,10 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .count();
     window.set_message_threads(slint::ModelRc::new(slint::VecModel::from(threads)));
     window.set_message_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_message_thread_long(thread_long);
+    window.set_message_thread_expanded(thread_expanded);
+    window.set_message_thread_summary(thread_summary.into());
+    window.set_message_thread_review(thread_review.into());
     window.set_message_count(i32::try_from(total).unwrap_or(0));
     window.set_message_decisions(i32::try_from(decisions).unwrap_or(0));
     window.set_message_unread(i32::try_from(unread).unwrap_or(0));
@@ -10340,6 +11115,8 @@ fn refresh_selected(
                 .as_ref()
                 .and_then(|bot| offered.iter().position(|model| model == &bot.model))
                 .unwrap_or(0);
+            let model_ready =
+                offered.len() > 1 || fit.as_ref().is_some_and(|fit| fit.chosen.is_some());
             {
                 let mut state = workspace.lock().expect("the workspace lock");
                 state.models = offered;
@@ -10347,9 +11124,13 @@ fn refresh_selected(
             }
             window.set_chat_models(slint::ModelRc::new(slint::VecModel::from(labels)));
             window.set_chat_model(i32::try_from(index).unwrap_or(0));
+            window.set_chat_model_ready(model_ready);
             paint_fit(window, workspace);
         }
-        Err(error) => window.set_chat_file_message(error.message().into()),
+        Err(error) => {
+            window.set_chat_model_ready(false);
+            window.set_chat_file_message(error.message().into());
+        }
     }
 
     match block_on(hub::vault(
@@ -10618,6 +11399,358 @@ fn paint_packs(window: &AppWindow, packs: &hub::Packs) {
     window.set_pack_installed(slint::ModelRc::new(slint::VecModel::from(installed)));
 }
 
+/// One preset as a readable card: local loopback choices say they need no internet or key.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn provider_preset_row(name: &str, base_url: &str, needs_key: bool) -> ProviderPresetRow {
+    let local = aerie_store::routing::is_loopback(base_url);
+    let detail = if base_url.is_empty() {
+        "Your own endpoint. A loopback URL runs locally with no internet and no key.".to_owned()
+    } else if local {
+        format!("Local · {base_url} · no internet and no key needed")
+    } else if needs_key {
+        format!("{base_url} · needs an API key")
+    } else {
+        format!("{base_url} · no key needed")
+    };
+    ProviderPresetRow {
+        name: name.into(),
+        detail: detail.into(),
+        base_url: base_url.into(),
+        needs_key,
+    }
+}
+
+/// The store's own presets, in card order for the wizard and Settings.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn store_preset_rows() -> Vec<ProviderPresetRow> {
+    aerie_store::providers::PRESETS
+        .iter()
+        .map(|preset| provider_preset_row(preset.name, preset.base_url, preset.needs_key))
+        .collect()
+}
+
+/// The hub's presets, in card order for the Settings provider card.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn hub_preset_rows(presets: &[hub::ProviderPreset]) -> Vec<ProviderPresetRow> {
+    presets
+        .iter()
+        .map(|preset| provider_preset_row(&preset.name, &preset.base_url, preset.needs_key))
+        .collect()
+}
+
+/// One model's price in words, never inventing a zero for an unpriced model.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn model_price_text(
+    input: Option<i64>,
+    output: Option<i64>,
+    free: bool,
+    discount: i64,
+    local: bool,
+) -> String {
+    if free {
+        return "free".to_owned();
+    }
+    match (input, output) {
+        (Some(input), Some(output)) => {
+            let mut parts = vec![
+                format!("{} in", per_million(input)),
+                format!("{} out", per_million(output)),
+            ];
+            if discount > 0 {
+                parts.push(format!("{discount}% off"));
+            }
+            parts.join(" · ")
+        }
+        _ if local => "local · no API cost".to_owned(),
+        _ => "price not published".to_owned(),
+    }
+}
+
+/// The discovered chat models as selectable rows with their prices.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn discovered_model_rows(
+    discovered: &hub::DiscoveredModels,
+    base_url: &str,
+    selected: &str,
+) -> Vec<ProviderModelRow> {
+    let local = aerie_store::routing::is_loopback(base_url);
+    let selected = selected.trim();
+    discovered
+        .models
+        .iter()
+        .map(|name| {
+            let detail = discovered.details.iter().find(|detail| detail.id == *name);
+            let price = detail.map_or_else(
+                || model_price_text(None, None, false, 0, local),
+                |detail| {
+                    model_price_text(
+                        detail.input_micros_per_million,
+                        detail.output_micros_per_million,
+                        detail.free,
+                        detail.discount_percent,
+                        local,
+                    )
+                },
+            );
+            let detail = match detail {
+                Some(detail) if !detail.capabilities.is_empty() => {
+                    format!("{price} · {}", detail.capabilities.join(", "))
+                }
+                _ => price,
+            };
+            ProviderModelRow {
+                name: name.clone().into(),
+                detail: detail.into(),
+                selected: selected == name.as_str(),
+            }
+        })
+        .collect()
+}
+
+/// The saved provider's models as rows, using the stored prices when discovery has seen them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn saved_model_rows(provider: &hub::ProviderInfo) -> Vec<ProviderModelRow> {
+    let local = aerie_store::routing::is_loopback(&provider.base_url);
+    provider
+        .models
+        .iter()
+        .map(|model| {
+            let price = provider.prices.iter().find(|price| price.model == *model);
+            let detail = price.map_or_else(
+                || model_price_text(None, None, false, 0, local),
+                |price| {
+                    model_price_text(
+                        Some(price.input_micros_per_million),
+                        Some(price.output_micros_per_million),
+                        price.free,
+                        price.discount_percent,
+                        local,
+                    )
+                },
+            );
+            ProviderModelRow {
+                name: model.clone().into(),
+                detail: detail.into(),
+                selected: provider.models.len() == 1,
+            }
+        })
+        .collect()
+}
+
+/// The Settings search index: each group's fields, searched as real text.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const SETTINGS_SEARCH_FIELDS: [(&str, usize, &str, &str); 30] = [
+    (
+        "Models",
+        0,
+        "Provider connection",
+        "Preset, provider name, base URL, API key, save and reload",
+    ),
+    (
+        "Models",
+        0,
+        "Fetch models and prices",
+        "See discovered chat models and their prices",
+    ),
+    (
+        "Models",
+        0,
+        "Advanced provider settings",
+        "Raw model list, reasoning dialect, extra headers, enabled",
+    ),
+    (
+        "Models",
+        0,
+        "Key pool",
+        "Manage provider keys, caps, and rate limits",
+    ),
+    (
+        "Models",
+        0,
+        "Model roles",
+        "Planner, worker, and utility provider/model choices",
+    ),
+    (
+        "Work",
+        1,
+        "How you work",
+        "Profile and the surfaces the window draws",
+    ),
+    (
+        "Work",
+        1,
+        "Surfaces",
+        "Squads, board, routines, workspace, lab, and integrations",
+    ),
+    (
+        "Work",
+        1,
+        "Memory",
+        "Facts, preferences, procedures, decisions, and lessons",
+    ),
+    (
+        "Work",
+        1,
+        "Deferred queue",
+        "Paid work window and promoted light work",
+    ),
+    (
+        "Work",
+        1,
+        "Connectors",
+        "Allowed host, deny list, and assignment",
+    ),
+    (
+        "Work",
+        1,
+        "Domain packs",
+        "Install, approve, enable, and disable packs",
+    ),
+    (
+        "Work",
+        1,
+        "Glossary",
+        "Plain-language meanings for the words this window uses",
+    ),
+    (
+        "Teams",
+        2,
+        "Tailscale network",
+        "OAuth client, tailnet DNS, join code, and machines",
+    ),
+    (
+        "Teams",
+        2,
+        "Your teams",
+        "Create a team, members, invitations, and node sharing",
+    ),
+    (
+        "Teams",
+        2,
+        "Roles and bindings",
+        "Bind a team role to a member and revoke it",
+    ),
+    (
+        "Teams",
+        2,
+        "Provider grants",
+        "Share provider access with a team or member",
+    ),
+    ("Teams", 2, "Access requests", "Answer a request for access"),
+    (
+        "Teams",
+        2,
+        "Reviews",
+        "Assignments waiting for this account",
+    ),
+    (
+        "Teams",
+        2,
+        "Peer requests",
+        "Ask a peer for a provider token",
+    ),
+    ("Teams", 2, "Audit export", "Export the team audit file"),
+    (
+        "Security",
+        3,
+        "Security checklist",
+        "Checklist, fleet facts, and standing grants",
+    ),
+    (
+        "Security",
+        3,
+        "Standing grants",
+        "Revoke a grant that outlives one call",
+    ),
+    (
+        "Security",
+        3,
+        "A bot's budget",
+        "Daily tokens and monthly cost caps",
+    ),
+    (
+        "Security",
+        3,
+        "Projects and tools",
+        "Narrow a bot's projects and tools",
+    ),
+    (
+        "Security",
+        3,
+        "A squad's pool",
+        "Shared squad token and cost ceiling",
+    ),
+    (
+        "Advanced",
+        4,
+        "Management",
+        "Manager dashboard and live broadcast, both off by default",
+    ),
+    (
+        "Advanced",
+        4,
+        "Manager dashboard",
+        "Enable the read-only management view",
+    ),
+    (
+        "Advanced",
+        4,
+        "Live broadcast",
+        "Share the hub screen with a TV and rotate the token",
+    ),
+    (
+        "Advanced",
+        4,
+        "Installation",
+        "Installation name, hub address, and master key",
+    ),
+    (
+        "Advanced",
+        4,
+        "Rename",
+        "Change the name this hub answers to",
+    ),
+];
+
+/// Filters the Settings groups and fields by a real substring query.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn settings_search(query: &str) -> Vec<SettingsSearchResult> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut results: Vec<SettingsSearchResult> = Vec::new();
+    for (group, section, title, detail) in SETTINGS_SEARCH_FIELDS {
+        let haystack = format!("{group} {title} {detail}").to_lowercase();
+        if haystack.contains(&query) {
+            results.push(SettingsSearchResult {
+                section: i32::try_from(section).unwrap_or(0),
+                title: format!("{group} · {title}").into(),
+                detail: detail.into(),
+            });
+        }
+    }
+    // Goal-group labels and notes are searchable too, so a broad word like "security" returns the
+    // group even when no field label repeats it.
+    for (index, label) in ["Models", "Work", "Teams", "Security", "Advanced"]
+        .iter()
+        .enumerate()
+    {
+        if label.to_lowercase().contains(&query)
+            && !results
+                .iter()
+                .any(|result| result.section == i32::try_from(index).unwrap_or(0))
+        {
+            results.push(SettingsSearchResult {
+                section: i32::try_from(index).unwrap_or(0),
+                title: (*label).to_owned().into(),
+                detail: "Open this Settings group".into(),
+            });
+        }
+    }
+    results
+}
+
 /// Draws the three model roles into their fields, as `provider/model` or empty.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_roles(window: &AppWindow, roles: &[hub::RoleInfo]) {
@@ -10860,6 +11993,10 @@ fn fill_provider_form(window: &AppWindow, provider: &hub::ProviderInfo) {
     window.set_settings_api_key("".into());
     // The header values are sealed too, so the field starts empty; empty keeps what is stored.
     window.set_settings_headers("".into());
+    // The saved provider's chat models and stored prices travel with the form, so opening Settings
+    // shows what was fetched rather than an empty list beside a configured row.
+    let rows = saved_model_rows(provider);
+    window.set_settings_discovered_models(slint::ModelRc::new(slint::VecModel::from(rows)));
     // The baseline is the form Rust just wrote: edits are measured against this, not against an
     // assumed value.
     window.set_settings_name_baseline(name.into());
@@ -10872,6 +12009,8 @@ fn fill_provider_form(window: &AppWindow, provider: &hub::ProviderInfo) {
     window.set_settings_message(
         if provider.has_key {
             "In use. A key is stored: leave the field empty to keep it, or type a new one."
+        } else if aerie_store::routing::is_loopback(&provider.base_url) {
+            "In use as a local loopback provider: no internet and no key are required."
         } else {
             "In use, with no key stored for it."
         }
@@ -10891,6 +12030,8 @@ fn wire_settings(
     providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
 ) {
     wire_settings_provider_chosen(window, slot, providers);
+    wire_settings_settings_preset(window);
+    wire_settings_search(window);
     wire_settings_provider_save(window, slot, providers);
     wire_settings_roles_save(window, slot, providers);
     wire_settings_pack_action(window, slot, providers);
@@ -10947,6 +12088,56 @@ fn wire_settings_provider_chosen(
     });
 }
 
+/// Fills the provider card from one preset; writes nothing, like the wizard's preset cards.
+fn wire_settings_settings_preset(window: &AppWindow) {
+    window.on_settings_preset({
+        let weak = window.as_weak();
+        move |name| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(preset) = aerie_store::providers::preset(name.as_str()) else {
+                return;
+            };
+            window.set_settings_name(preset.name.into());
+            window.set_settings_base_url(preset.base_url.into());
+            window.set_settings_reasoning(preset.reasoning.as_str().into());
+            window.set_settings_models(slint::SharedString::default());
+            window.set_settings_discovered_models(slint::ModelRc::new(slint::VecModel::from(
+                Vec::<ProviderModelRow>::new(),
+            )));
+            if !preset.needs_key {
+                window.set_settings_api_key(slint::SharedString::default());
+            }
+            window.set_settings_message(
+                if aerie_store::routing::is_loopback(preset.base_url) {
+                    format!(
+                        "{} selected: local loopback, no internet and no key needed. Fetch models when ready.",
+                        preset.name
+                    )
+                } else {
+                    format!("{} selected. Paste the API key, then Fetch models.", preset.name)
+                }
+                .into(),
+            );
+        }
+    });
+}
+
+/// Filters the Settings groups and fields as a person types.
+fn wire_settings_search(window: &AppWindow) {
+    window.on_settings_search_changed({
+        let weak = window.as_weak();
+        move |query| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let results = settings_search(query.as_str());
+            window.set_settings_search_results(slint::ModelRc::new(slint::VecModel::from(results)));
+        }
+    });
+}
+
 #[allow(unused_variables)]
 fn wire_settings_provider_save(
     window: &AppWindow,
@@ -10978,12 +12169,35 @@ fn wire_settings_provider_save(
                 if outcome.is_ok() {
                     // Store the endpoint's published prices and capabilities after the save,
                     // without delaying the settings answer. A refused discovery leaves the saved
-                    // provider intact.
+                    // provider intact. The rows are then drawn on the window too, so a first-time
+                    // provider keeps the models and prices Fetch models or the save discovered.
                     let address = address.clone();
                     let name = name.to_string();
                     let base_url = base_url.to_string();
+                    let weak_after = weak.clone();
                     std::thread::spawn(move || {
-                        let _ = block_on(hub::discover_models(&address, &name, &base_url, ""));
+                        let Ok(discovered) =
+                            block_on(hub::discover_catalog(&address, &name, &base_url, ""))
+                        else {
+                            return;
+                        };
+                        let endpoint = base_url.clone();
+                        let joined = discovered.models.join(", ");
+                        let rows = discovered_model_rows(&discovered, &endpoint, &joined);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(window) = weak_after.upgrade() else {
+                                return;
+                            };
+                            if window.get_settings_name().as_str() != name.as_str() {
+                                return;
+                            }
+                            window.set_settings_discovered_models(slint::ModelRc::new(
+                                slint::VecModel::from(rows),
+                            ));
+                            if !joined.is_empty() {
+                                window.set_settings_models(joined.into());
+                            }
+                        });
                     });
                 }
                 let _ = slint::invoke_from_event_loop(move || {
@@ -11139,21 +12353,31 @@ fn wire_settings_settings_discover(
             let address = slot.lock().expect("the address lock").address.clone();
             let weak = weak.clone();
             std::thread::spawn(move || {
-                let answer = block_on(hub::discover_models(
+                let answer = block_on(hub::discover_catalog(
                     &address,
                     name.as_str(),
                     base_url.as_str(),
                     api_key.as_str(),
                 ));
+                let endpoint = base_url.to_string();
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = weak.upgrade() else {
                         return;
                     };
                     match answer {
-                        Ok(models) => {
-                            window.set_settings_models(models.join(", ").into());
+                        Ok(discovered) => {
+                            let joined = discovered.models.join(", ");
+                            window.set_settings_models(joined.clone().into());
+                            let rows = discovered_model_rows(&discovered, &endpoint, &joined);
+                            window.set_settings_discovered_models(slint::ModelRc::new(
+                                slint::VecModel::from(rows),
+                            ));
                             window.set_settings_message(
-                                format!("{} models found.", models.len()).into(),
+                                format!(
+                                    "{} chat models found. Prices are stored with the provider.",
+                                    discovered.models.len()
+                                )
+                                .into(),
                             );
                         }
                         Err(error) => window.set_settings_message(error.message().into()),
@@ -12309,19 +13533,34 @@ fn manage_run_row(run: &hub::UsageRun, bots: &[hub::BotInfo], now: i64) -> Manag
 /// Draws the Team view. The installation card lists the owner and the installation's agents; no
 /// member is invented. The team cards below are built by [`manage_team_cards`] from the hub's read.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo]) {
+fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo], squad: &hub::SquadInfo) {
+    let squad_name = if squad.on && !squad.id.is_empty() {
+        squad.name.clone()
+    } else {
+        String::new()
+    };
     let mut rows = vec![ManageTeamRow {
         name: "This installation's owner".into(),
         role: "owner".into(),
+        squad: "".into(),
         detail: "this installation · all agents".into(),
         tag: "owner".into(),
     }];
     for bot in bots {
-        let role = if bot.role.is_empty() {
-            "bot".to_owned()
-        } else {
-            bot.role.clone()
-        };
+        let squad_member = squad.members.iter().find(|member| member.name == bot.name);
+        let mut role = squad_member
+            .map(|member| member.role.clone())
+            .filter(|role| !role.is_empty())
+            .unwrap_or_else(|| {
+                if bot.role.is_empty() {
+                    "bot".to_owned()
+                } else {
+                    bot.role.clone()
+                }
+            });
+        if squad_member.is_some_and(|member| member.supervisor) {
+            role.push_str(" · supervisor");
+        }
         let model = if bot.model.is_empty() {
             "the router chooses".to_owned()
         } else {
@@ -12337,6 +13576,12 @@ fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo]) {
         rows.push(ManageTeamRow {
             name: bot.name.clone().into(),
             role: role.into(),
+            squad: if squad_member.is_some() {
+                squad_name.clone()
+            } else {
+                String::new()
+            }
+            .into(),
             detail: format!("{model} · {state}").into(),
             tag: "agent".into(),
         });
@@ -12546,12 +13791,13 @@ fn load_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<
     window.set_manage_message(slint::SharedString::default());
     let range = manage_range_key(window.get_manage_range().as_str()).to_owned();
     let group = manage_cost_group(window.get_manage_cost_group()).to_owned();
-    let bots = {
-        // Only the bot list is needed: the screen never reads a conversation or a prompt.
+    let (bots, squad) = {
+        // Only the bot list and the selected squad's labels are needed: the screen never reads a
+        // conversation or a prompt.
         let state = workspace.lock().expect("the workspace lock");
-        state.bots.clone()
+        (state.bots.clone(), state.squad.clone())
     };
-    spawn_manage_read(window.as_weak(), address, range, group, bots);
+    spawn_manage_read(window.as_weak(), address, range, group, bots, squad);
 }
 
 /// Reads the three ledger views on a thread, then applies them on the window's thread.
@@ -12561,6 +13807,7 @@ fn spawn_manage_read(
     range: String,
     group: String,
     bots: Vec<hub::BotInfo>,
+    squad: hub::SquadInfo,
 ) {
     std::thread::spawn(move || {
         let overview = block_on(hub::usage_overview(&address, &range));
@@ -12569,7 +13816,9 @@ fn spawn_manage_read(
         let team = block_on(hub::usage_team(&address, &range));
         let now = aerie_core::now_unix();
         let _ = slint::invoke_from_event_loop(move || {
-            apply_manage_read(&weak, overview, costs, runs, team, &bots, &range, now);
+            apply_manage_read(
+                &weak, overview, costs, runs, team, &bots, &squad, &range, now,
+            );
         });
     });
 }
@@ -12582,6 +13831,7 @@ fn apply_manage_read(
     runs: std::result::Result<hub::UsageRuns, aerie_core::AerieError>,
     team: std::result::Result<hub::UsageTeamRead, aerie_core::AerieError>,
     bots: &[hub::BotInfo],
+    squad: &hub::SquadInfo,
     range: &str,
     now: i64,
 ) {
@@ -12591,7 +13841,7 @@ fn apply_manage_read(
     apply_manage_overview(&window, overview, bots, now);
     apply_manage_costs(&window, costs, range, bots);
     apply_manage_runs(&window, runs, bots, now);
-    apply_manage_team(&window, team, bots, now);
+    apply_manage_team(&window, team, bots, squad, now);
     window.set_manage_as_of(format!("read-only · updated {} UTC", utc_clock(now)).into());
 }
 
@@ -12660,9 +13910,10 @@ fn apply_manage_team(
     window: &AppWindow,
     team: std::result::Result<hub::UsageTeamRead, aerie_core::AerieError>,
     bots: &[hub::BotInfo],
+    squad: &hub::SquadInfo,
     now: i64,
 ) {
-    paint_manage_team(window, bots);
+    paint_manage_team(window, bots, squad);
     match team {
         Ok(team) => paint_manage_teams(window, &team, now),
         Err(error) => {
@@ -14317,6 +15568,42 @@ mod conversation_tests {
     }
 
     #[test]
+    fn a_stored_run_row_names_the_actor_state_and_count_and_replays_read_only() {
+        let run = hub::TraceRun {
+            run_id: "run-old".to_owned(),
+            actor: "Builder".to_owned(),
+            first_ts: 100,
+            last_ts: 160,
+            state: "done".to_owned(),
+            event_count: 4,
+        };
+        let row = trace_run_row(&run, 220);
+        assert_eq!(row.id, "run-old");
+        assert!(row.title.contains("Builder"), "{}", row.title);
+        assert!(row.title.contains("done"), "{}", row.title);
+        assert!(row.detail.contains("4 events"), "{}", row.detail);
+        assert!(row.detail.contains("1m ago"), "{}", row.detail);
+
+        // A chosen stored run supplies the replay event list; the last session run's list stays
+        // untouched so closing replay returns to it.
+        let mut state = Workspace::default();
+        state.trace_events = vec![streamed_event(8, "run.started", "running")];
+        state.trace_replay_events = vec![
+            streamed_event(1, "run.started", "running"),
+            streamed_event(2, "run.finished", "done"),
+        ];
+        state.trace_replay = Some(1);
+        let steps = replay_steps(&state.trace_replay_events, 1);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].detail, "run started");
+        assert_eq!(steps[1].state, "done");
+        state.trace_replay = None;
+        state.trace_replay_events.clear();
+        assert_eq!(state.trace_events.len(), 1);
+        assert_eq!(state.trace_events[0].id, 8);
+    }
+
+    #[test]
     fn a_hub_bot_metric_is_context_cost_and_elapsed() {
         let mut node = hub_view::NodeData {
             kind: "bot".to_owned(),
@@ -14407,6 +15694,91 @@ mod usability_tests {
     }
 
     #[test]
+    fn squad_and_bot_roles_are_words_and_follow_the_selected_squad() {
+        let mut workspace = Workspace::default();
+        workspace.bots = vec![
+            hub::BotInfo {
+                name: "Coordinator".to_owned(),
+                role: "coordinator".to_owned(),
+                ..hub::BotInfo::default()
+            },
+            hub::BotInfo {
+                name: "Verifier".to_owned(),
+                role: "reviewer".to_owned(),
+                ..hub::BotInfo::default()
+            },
+        ];
+        workspace.squad.on = true;
+        workspace.squad.name = "Release squad".to_owned();
+        workspace.squad.members = vec![
+            hub::SquadMember {
+                name: "Coordinator".to_owned(),
+                role: "coordinator".to_owned(),
+                supervisor: true,
+                ..hub::SquadMember::default()
+            },
+            hub::SquadMember {
+                name: "Verifier".to_owned(),
+                role: "auditor".to_owned(),
+                supervisor: false,
+                ..hub::SquadMember::default()
+            },
+        ];
+        assert_eq!(role_for_bot(&workspace, "Coordinator"), "coordinator");
+        assert_eq!(
+            role_for_bot(&workspace, "Verifier"),
+            "auditor",
+            "the selected squad's role label wins"
+        );
+        assert_eq!(role_for_bot(&workspace, "Missing"), "");
+        assert!(supervisor_for_bot(&workspace, "Coordinator"));
+        assert!(!supervisor_for_bot(&workspace, "Verifier"));
+    }
+
+    #[test]
+    fn a_thread_review_line_counts_real_messages_handoffs_and_decisions() {
+        let mut rows = vec![
+            hub::MessageInfo {
+                message_id: "m-1".to_owned(),
+                thread_id: "t-1".to_owned(),
+                from: "Planner".to_owned(),
+                to: "Builder".to_owned(),
+                kind: "handoff".to_owned(),
+                origin: "bot".to_owned(),
+                body: "take the build".to_owned(),
+                created_at: 1,
+                ..hub::MessageInfo::default()
+            },
+            hub::MessageInfo {
+                message_id: "m-2".to_owned(),
+                thread_id: "t-1".to_owned(),
+                from: "Builder".to_owned(),
+                to: aerie_store::mailbox::HUMAN.to_owned(),
+                kind: "escalation".to_owned(),
+                origin: "bot".to_owned(),
+                body: "which branch?".to_owned(),
+                created_at: 2,
+                ..hub::MessageInfo::default()
+            },
+        ];
+        let group = thread::groups(&rows).remove(0);
+        assert_eq!(
+            thread_review_line(&group),
+            "Read-only review · 2 messages · 1 handoff · 1 needs decision"
+        );
+        rows.truncate(1);
+        let folded = thread::groups(&rows).remove(0);
+        assert_eq!(
+            thread_review_line(&folded),
+            "Read-only review · 1 message · 1 handoff"
+        );
+        let mut plain = rows;
+        plain[0].kind = "inform".to_owned();
+        let quiet = thread::groups(&plain).remove(0);
+        assert_eq!(thread_review_line(&quiet), "Read-only review · 1 message");
+    }
+
+    #[test]
     fn a_transcript_open_thread_needs_a_real_bot_and_mailbox_thread() {
         let bots = vec!["Aerie".to_owned(), "Reviewer".to_owned()];
         let mailbox = vec![hub::MessageInfo {
@@ -14473,6 +15845,7 @@ mod usability_tests {
                     content: "hello".to_owned(),
                     sender: String::new(),
                     thread_id: String::new(),
+                    created_at: 0,
                 },
                 hub::ChatMessage {
                     role: transcript::CALL_ROLE,
@@ -14483,12 +15856,14 @@ mod usability_tests {
                     }),
                     sender: String::new(),
                     thread_id: String::new(),
+                    created_at: 0,
                 },
                 hub::ChatMessage {
                     role: "assistant",
                     content: "hi".to_owned(),
                     sender: "Aerie".to_owned(),
                     thread_id: String::new(),
+                    created_at: 0,
                 },
             ],
         );
@@ -14497,5 +15872,103 @@ mod usability_tests {
         assert_eq!(chat_message_text(&workspace, 2).as_deref(), Some("hi"));
         assert!(chat_message_text(&workspace, 1).is_none());
         assert!(chat_message_text(&workspace, -1).is_none());
+    }
+
+    #[test]
+    fn settings_search_filters_real_fields_and_jumps_to_the_group() {
+        assert!(settings_search("   ").is_empty());
+        assert!(settings_search("no such setting").is_empty());
+
+        let provider = settings_search("fetch models");
+        assert!(!provider.is_empty());
+        assert!(provider.iter().all(|result| result.section == 0));
+        assert!(
+            provider[0].title.contains("Models"),
+            "the result names the goal group: {:?}",
+            provider[0].title
+        );
+
+        let budget = settings_search("budget");
+        assert!(!budget.is_empty());
+        assert!(
+            budget.iter().any(|result| result.section == 3),
+            "budget belongs to Security: {budget:?}"
+        );
+        let teams = settings_search("tailscale");
+        assert!(teams.iter().any(|result| result.section == 2));
+        let advanced = settings_search("broadcast");
+        assert!(advanced.iter().any(|result| result.section == 4));
+    }
+
+    #[test]
+    fn provider_cards_and_prices_speak_local_and_never_invent_zero() {
+        let local = provider_preset_row("Ollama", "http://127.0.0.1:11434/v1", false);
+        assert!(local.detail.contains("no internet"), "{}", local.detail);
+        assert!(local.detail.contains("no key"), "{}", local.detail);
+        let remote = provider_preset_row("OpenAI", "https://api.openai.com/v1", true);
+        assert!(
+            remote.detail.contains("needs an API key"),
+            "{}",
+            remote.detail
+        );
+
+        assert_eq!(
+            model_price_text(None, None, false, 0, false),
+            "price not published"
+        );
+        assert_eq!(
+            model_price_text(None, None, false, 0, true),
+            "local · no API cost"
+        );
+        assert_eq!(model_price_text(Some(0), Some(0), true, 0, false), "free");
+        let priced = model_price_text(Some(60_000), Some(360_000), false, 10, false);
+        assert!(priced.contains("$0.06/M"), "{priced}");
+        assert!(priced.contains("$0.36/M"), "{priced}");
+        assert!(priced.contains("10% off"), "{priced}");
+    }
+
+    #[test]
+    fn discovered_and_saved_models_are_selectable_rows_with_prices() {
+        let discovered = hub::DiscoveredModels {
+            models: vec!["qwen4-35b".to_owned(), "plain".to_owned()],
+            details: vec![
+                hub::DiscoveredModelInfo {
+                    id: "qwen4-35b".to_owned(),
+                    input_micros_per_million: Some(60_000),
+                    output_micros_per_million: Some(360_000),
+                    discount_percent: 0,
+                    free: false,
+                    capabilities: vec!["tools".to_owned()],
+                },
+                hub::DiscoveredModelInfo {
+                    id: "plain".to_owned(),
+                    ..hub::DiscoveredModelInfo::default()
+                },
+            ],
+        };
+        let rows = discovered_model_rows(&discovered, "https://example.test/v1", "qwen4-35b");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].selected);
+        assert!(rows[0].detail.contains("$0.06/M"), "{}", rows[0].detail);
+        assert!(rows[0].detail.contains("tools"), "{}", rows[0].detail);
+        assert_eq!(rows[1].detail.as_str(), "price not published");
+
+        let provider = hub::ProviderInfo {
+            name: "local".to_owned(),
+            base_url: "http://127.0.0.1:8000/v1".to_owned(),
+            models: vec!["small".to_owned()],
+            prices: vec![hub::ModelPriceInfo {
+                model: "small".to_owned(),
+                input_micros_per_million: 0,
+                output_micros_per_million: 0,
+                discount_percent: 0,
+                free: true,
+            }],
+            ..hub::ProviderInfo::default()
+        };
+        let saved = saved_model_rows(&provider);
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].selected, "the single saved model is the default");
+        assert_eq!(saved[0].detail.as_str(), "free");
     }
 }

@@ -641,6 +641,9 @@ pub struct ChatMessage {
     pub sender: String,
     /// The mailbox thread this turn belongs to, or empty when it has none. Never sent to the model.
     pub thread_id: String,
+    /// When the turn was stored or sent, in Unix seconds, or `0` for a row with no timestamp.
+    /// Never sent to the model.
+    pub created_at: i64,
 }
 
 /// Sends the conversation so far and returns the reply.
@@ -1035,8 +1038,9 @@ pub async fn window_view(address: &str, surface: &str) -> Result<serde_json::Val
     setup_state(address).await?;
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("{}{surface}", aerie_hub::api::WINDOW_PATH_PREFIX);
-    // A surface name is one segment; anything else is not a surface the hub serves.
-    if surface.is_empty() || surface.contains('/') {
+    // A surface name is one segment, except the run-history read `/window/trace/runs`.
+    let trace_runs = surface == "trace/runs" || surface.starts_with("trace/runs?");
+    if surface.is_empty() || (surface.contains('/') && !trace_runs) {
         return Err(aerie_core::AerieError::Invalid(format!(
             "{surface} is not a hub surface"
         )));
@@ -1265,6 +1269,8 @@ pub struct StoredMessage {
     pub sender: String,
     /// The mailbox thread the turn belongs to, or empty when it has none.
     pub thread_id: String,
+    /// When the hub stored the turn, in Unix seconds, or `0` when the route did not send one.
+    pub created_at: i64,
 }
 
 /// One conversation with its messages, as the history route answers.
@@ -1651,6 +1657,50 @@ pub async fn discover_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<Vec<String>> {
+    Ok(discover_catalog(address, name, base_url, api_key)
+        .await?
+        .models)
+}
+
+/// One discovered chat model, with the price and capabilities the endpoint published.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct DiscoveredModelInfo {
+    /// The model identifier.
+    pub id: String,
+    /// Input price per million tokens in millionths of a dollar, or `None` when unpublished.
+    pub input_micros_per_million: Option<i64>,
+    /// Output price per million tokens in millionths of a dollar, or `None` when unpublished.
+    pub output_micros_per_million: Option<i64>,
+    /// A discount in whole percent.
+    pub discount_percent: i64,
+    /// True when the endpoint marked the model free.
+    pub free: bool,
+    /// The capability words the endpoint marked true.
+    pub capabilities: Vec<String>,
+}
+
+/// The chat models and metadata one discovery answered with.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct DiscoveredModels {
+    /// The chat-capable model identifiers.
+    pub models: Vec<String>,
+    /// The per-model metadata, parallel to the ids but tolerant of an older hub answer.
+    pub details: Vec<DiscoveredModelInfo>,
+}
+
+/// Asks the hub which chat models an endpoint serves, with their published prices and capabilities.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the status and the path.
+pub async fn discover_catalog(
+    address: &str,
+    name: &str,
+    base_url: &str,
+    api_key: &str,
+) -> Result<DiscoveredModels> {
     let body = serde_json::json!({
         "name": name,
         "base_url": base_url,
@@ -1673,14 +1723,16 @@ pub async fn discover_models(
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the model list: {e}")))?;
-    Ok(parsed["models"]
+    let models = parsed["models"]
         .as_array()
         .map(|rows| {
             rows.iter()
                 .filter_map(|model| model.as_str().map(str::to_owned))
                 .collect()
         })
-        .unwrap_or_default())
+        .unwrap_or_default();
+    let details = serde_json::from_value(parsed["details"].clone()).unwrap_or_default();
+    Ok(DiscoveredModels { models, details })
 }
 
 /// One model provider, as the settings surface shows it.
@@ -1706,8 +1758,25 @@ pub struct ProviderInfo {
     pub has_key: bool,
     /// The names of the extra headers the provider carries. No value is ever read here.
     pub headers: Vec<String>,
+    /// The prices stored for this provider's models, when discovery has seen them.
+    pub prices: Vec<ModelPriceInfo>,
     /// True for the one this installation answers with, so a window opening afresh can show it.
     pub active: bool,
+}
+
+/// One stored price, flattened to the units the window formats.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ModelPriceInfo {
+    /// The model the price belongs to.
+    pub model: String,
+    /// Input price per million tokens in millionths of a dollar.
+    pub input_micros_per_million: i64,
+    /// Output price per million tokens in millionths of a dollar.
+    pub output_micros_per_million: i64,
+    /// A discount in whole percent.
+    pub discount_percent: i64,
+    /// True when the price row says the model costs nothing.
+    pub free: bool,
 }
 
 /// Saves how one bot answers a privilege request, and returns the mode the hub stored.
@@ -2043,6 +2112,27 @@ fn providers_in(body: &serde_json::Value) -> Vec<ProviderInfo> {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    prices: row["prices"]
+                        .as_array()
+                        .map(|prices| {
+                            prices
+                                .iter()
+                                .filter_map(|price| {
+                                    Some(ModelPriceInfo {
+                                        model: price["model"].as_str()?.to_owned(),
+                                        input_micros_per_million: price["input_micros_per_million"]
+                                            .as_i64()?,
+                                        output_micros_per_million:
+                                            price["output_micros_per_million"].as_i64()?,
+                                        discount_percent: price["discount_percent"]
+                                            .as_i64()
+                                            .unwrap_or(0),
+                                        free: price["free"].as_bool().unwrap_or(false),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     active: row["active"].as_bool().unwrap_or(false),
                 })
                 .collect()
@@ -2139,6 +2229,7 @@ mod tests {
             content: text.to_owned(),
             sender: String::new(),
             thread_id: String::new(),
+            created_at: 0,
         }
     }
 
@@ -2207,6 +2298,28 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_message_keeps_its_timestamp_or_reports_no_time() {
+        let stamped: StoredMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": "ready",
+            "sender": "Reviewer",
+            "thread_id": "t-1",
+            "created_at": 1700000000,
+        }))
+        .expect("a stored message");
+        assert_eq!(stamped.created_at, 1_700_000_000);
+        assert_eq!(stamped.sender, "Reviewer");
+        assert_eq!(stamped.thread_id, "t-1");
+
+        let old: StoredMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": "old row",
+        }))
+        .expect("an old stored message");
+        assert_eq!(old.created_at, 0, "a missing timestamp is not invented");
+    }
+
+    #[test]
     fn a_message_row_reads_the_hubs_delivery_and_read_state() {
         let unread = message_info(&serde_json::json!({
             "message_id": "m-1",
@@ -2259,6 +2372,7 @@ mod tests {
                 content: "earlier".to_owned(),
                 sender: String::new(),
                 thread_id: String::new(),
+                created_at: 0,
             },
             user("what does this do?"),
         ];
@@ -3982,6 +4096,24 @@ pub struct TracePage {
     pub truncated: bool,
 }
 
+/// One stored run in the window's run-history picker.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct TraceRun {
+    /// The run identifier.
+    pub run_id: String,
+    /// The bot or actor that ran it.
+    pub actor: String,
+    /// Unix seconds of the first stored event.
+    pub first_ts: i64,
+    /// Unix seconds of the last stored event.
+    pub last_ts: i64,
+    /// The state word of the last stored event.
+    pub state: String,
+    /// How many stored events the run holds.
+    pub event_count: i64,
+}
+
 fn trace_event(row: &serde_json::Value) -> TraceEvent {
     TraceEvent {
         id: row["id"].as_u64().unwrap_or_else(|| {
@@ -4041,6 +4173,26 @@ pub async fn trace(address: &str, since: u64) -> Result<TracePage> {
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the run trace: {e}")))?;
     Ok(trace_page(&parsed))
+}
+
+/// Lists the hub's recent stored runs, newest first, for the run-history picker.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn trace_runs(address: &str, limit: usize) -> Result<Vec<TraceRun>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/trace/runs?limit={}", limit.clamp(1, 100));
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the run history: {e}")))?;
+    serde_json::from_value(parsed["runs"].clone())
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the run history rows: {e}")))
 }
 
 /// Reads one finished run's stored events, oldest first, without changing anything.
