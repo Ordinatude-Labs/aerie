@@ -294,6 +294,7 @@ impl SecretSource {
 /// as soon as it does, so a child that outlives the job holds the only copy.
 #[derive(Default)]
 struct SecretDescriptors {
+    #[cfg(unix)]
     readers: Vec<rustix::fd::OwnedFd>,
 }
 
@@ -310,6 +311,7 @@ impl SecretDescriptors {
     ///
     /// Returns [`AerieError::Invalid`] for a value larger than [`Self::MAX`], and
     /// [`AerieError::Storage`] when the pipe cannot be created or written.
+    #[cfg(unix)]
     fn write(&mut self, value: &str) -> Result<i32> {
         use std::io::Write as _;
         use std::os::fd::AsRawFd as _;
@@ -333,6 +335,19 @@ impl SecretDescriptors {
         self.readers.push(reader);
         Ok(number)
     }
+
+    /// Refuses a descriptor secret where inherited descriptors are not built.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Config`] naming the missing scope.
+    #[cfg(not(unix))]
+    fn write(&mut self, _value: &str) -> Result<i32> {
+        let _ = &self;
+        Err(AerieError::Config(
+            "descriptor-scoped secrets are not built for this platform".to_owned(),
+        ))
+    }
 }
 
 /// The `0600` files that hold the file-scoped secrets of one job.
@@ -346,6 +361,7 @@ struct SecretFiles {
 
 impl SecretFiles {
     /// Writes one value and returns the path the child will read.
+    #[cfg(unix)]
     fn write(&mut self, data_dir: &std::path::Path, value: &str) -> Result<std::path::PathBuf> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -367,6 +383,19 @@ impl SecretFiles {
             .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
         self.paths.push(path.clone());
         Ok(path)
+    }
+
+    /// Refuses a file secret where private file modes are not built.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Config`] naming the missing scope.
+    #[cfg(not(unix))]
+    fn write(&mut self, _data_dir: &std::path::Path, _value: &str) -> Result<std::path::PathBuf> {
+        let _ = &self;
+        Err(AerieError::Config(
+            "file-scoped secrets are not built for this platform".to_owned(),
+        ))
     }
 }
 
@@ -2099,16 +2128,8 @@ mod tests {
         );
     }
 
-    /// A job that daemonises leaves a process the group kill cannot reach.
-    ///
-    /// This is the whole path: the runner starts a job, the job calls `setsid`,
-    /// the job ends, and the survivor is killed and recorded. The daemon is
-    /// found afterwards by its command line rather than by a file it writes,
-    /// because a process that is killed may never get to write one — the marker
-    /// is a unique path in its argument vector, and a scan of `/proc` can tell
-    /// whether anything still runs it.
-    #[cfg(target_os = "linux")]
     /// A declaration of one secret, for the injection tests.
+    #[cfg(unix)]
     fn declared(scope: &str, field: &str) -> aerie_protocol::messages::JobSecret {
         aerie_protocol::messages::JobSecret {
             reference: "secret://vault/db#password".to_owned(),
@@ -2147,6 +2168,7 @@ mod tests {
         text
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_stdin_secret_reaches_the_child_and_no_other_place() {
         let (store, dir, machine) = fixture().await;
@@ -2207,6 +2229,7 @@ mod tests {
         store.close().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_file_secret_is_private_and_removed_when_the_job_ends() {
         let (store, dir, machine) = fixture().await;
@@ -2274,6 +2297,7 @@ mod tests {
         store.close().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_descriptor_secret_reaches_the_child_and_no_other_place() {
         let (store, dir, machine) = fixture().await;
@@ -2342,6 +2366,7 @@ mod tests {
         store.close().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn two_descriptor_secrets_arrive_on_two_descriptors() {
         let (store, dir, machine) = fixture().await;
@@ -2396,6 +2421,7 @@ mod tests {
         store.close().await;
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_descriptor_variable_must_be_a_name() {
         let mut descriptors = SecretDescriptors::default();
@@ -2411,6 +2437,7 @@ mod tests {
         assert!(error.to_string().contains("file scope"), "{error}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_second_stdin_secret_is_refused() {
         let (store, dir, machine) = fixture().await;

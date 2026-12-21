@@ -42,6 +42,7 @@ mod landlock_sandbox;
 mod nft;
 #[cfg(unix)]
 mod persist;
+#[cfg(unix)]
 mod persist_approval;
 mod pinned;
 mod redact_value;

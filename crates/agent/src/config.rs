@@ -290,9 +290,12 @@ fn default_persist_interval() -> u64 {
     5
 }
 
+/// How many replaced baselines one path keeps unless the config says otherwise.
+pub const DEFAULT_PERSIST_HISTORY_KEEP: u64 = 10;
+
 /// The default number of replaced baselines one path keeps.
 fn default_persist_history_keep() -> u64 {
-    crate::persist::DEFAULT_HISTORY_KEEP
+    DEFAULT_PERSIST_HISTORY_KEEP
 }
 
 impl Default for PersistConfig {
