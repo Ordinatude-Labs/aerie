@@ -1095,6 +1095,18 @@ fn setup_finish(
             let address = slot.lock().expect("the address lock").address.clone();
             let token = hub::first_run_token(&dir, "the application").await?;
             hub::complete_setup(&address, &token, &form).await?;
+            if !form.base_url.trim().is_empty() {
+                // Persist the pricing and capability metadata for the provider that was just
+                // written. A failure is ignored: setup has already succeeded, and the chat models
+                // remain usable without prices.
+                let _ = hub::discover_models(
+                    &address,
+                    "default",
+                    form.base_url.trim(),
+                    form.api_key.trim(),
+                )
+                .await;
+            }
             // The hub exists now, so everything after this is a change a person could also make in
             // Settings. Each refusal is collected rather than thrown away: a network that could not
             // be recorded must not undo an owner.
@@ -10092,6 +10104,17 @@ fn wire_settings_provider_save(
                     enabled,
                     headers.as_str(),
                 ));
+                if outcome.is_ok() {
+                    // Store the endpoint's published prices and capabilities after the save,
+                    // without delaying the settings answer. A refused discovery leaves the saved
+                    // provider intact.
+                    let address = address.clone();
+                    let name = name.to_string();
+                    let base_url = base_url.to_string();
+                    std::thread::spawn(move || {
+                        let _ = block_on(hub::discover_models(&address, &name, &base_url, ""));
+                    });
+                }
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = weak.upgrade() else {
                         return;

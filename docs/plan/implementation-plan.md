@@ -4612,6 +4612,7 @@ notification channel, and where fuzzing runs — are decided in
 | 396 | The shipped reasoning catalog was never committed: `.gitignore`'s `data/` rule hid `crates/hub/data/model_reasoning.json`, so a clean clone failed to compile the hub at `include_str!`. | The catalog is tracked through an un-ignore rule for that one path and holds the families and levels the design names, with `gpt-5.6` narrowed to `none` when a call offers tools. `cargo check -p aerie-hub --lib` builds from a clean checkout. §7.49.348. | 7.49.348 |
 | 397 | The hub library did not compile on Windows: `forward_pty_event` took a `tokio::net::unix` writer without the `#[cfg(unix)]` its only caller has, because the terminal refactor split the function out and left the gate behind. | The function is gated with its caller, so `cargo check -p aerie-hub --lib` completes on Windows while the Unix admin terminal keeps the same code. | 7.49.2 |
 | 398 | The Windows build had drifted from the tree: on the Windows host `beast`, `aerie-agent` failed to compile with 19 errors from Unix-only persistence, descriptor and file secret paths, and `/proc` tests; hub tests used Unix admin sockets and raw `sqlite://C:\...` URLs; and `which` could not find `podman.exe`. | Unix-only paths and tests are gated with reasons, `which` tries `PATHEXT`, SQLite test URLs go through `aerie_store::pool::sqlite_url`, a bot's workspace is stored with `/` on every platform, and `relative_path` refuses a rooted `/...` path on Windows. `cargo build --workspace --bins` and the workspace suite pass on Windows 11 (build 26300, `x86_64-pc-windows-msvc`), and `aerie-desktop.exe` opens the first-run window. | 7.31, 7.49.295 |
+| 399 | Model discovery treated every model an endpoint listed as a chat model and ignored published prices, so NeuralWatt's decision models were routable and the router chose `bison-1`, which refused `/v1/chat/completions` with a 400. | `provider::discover_catalog_at` reads `metadata.capabilities.task`, `architecture.output_modalities`, and `metadata.limits.max_output_tokens`, excludes models that are not chat-capable, and parses `metadata.pricing` into reported `model_prices` rows; `provider_config::models` stores prices and discovered capabilities, and `provider_config::refresh_remote` synchronizes saved remote providers at startup so existing rows lose decision models and gain prices. §7.49.349. | 7.49.349 |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
@@ -12347,6 +12348,44 @@ The conversation is named by the client and the hub has no other name for it: th
 
 
 
+
+#### 7.49.349 A decision model is not a chat model
+
+Model discovery returned every identifier an endpoint listed. NeuralWatt lists decision models beside
+its chat models, and those models answer on `POST /v1/systemone` rather than chat completions. The
+router also saw every model as unpriced, so its tie-break chose `bison-1` by name and the first
+message failed with a 400 that named a decision model.
+
+**Discovery filters what cannot chat.** `provider::discover_catalog_at` reads a row's
+`metadata.capabilities.task` when it is present and keeps only `chat` or `text-generation`.
+It also drops a row whose `architecture.output_modalities` names output types without `text`, and
+one whose `metadata.limits.max_output_tokens` is zero. A row with no metadata stays: an ordinary
+OpenAI-compatible endpoint sends only an identifier, and that shape must remain routable. The
+non-chat identifiers are returned beside the chat models so a refresh can remove them from a saved
+provider.
+
+**Published prices become reported prices.** `provider::discover_catalog_at` reads
+`metadata.pricing.input_per_million` and `output_per_million` when `currency` is USD and
+`pricing_tbd` is false. The values convert to millionths of a dollar per million tokens, with a
+source and `Confidence::Reported`. Both rates at zero set the free flag. A missing price, another
+currency, or a price marked to be determined leaves the model unpriced rather than guessing.
+
+**The store receives the metadata.** `provider_config::models` writes discovered reasoning,
+prices, and true capability words. An existing `model_traits` row is kept, so an operator claim is
+not replaced by discovery.
+
+**Existing rows are repaired.** `provider_config::refresh_remote` runs beside the API listener when
+a hub starts. It skips loopback providers, refreshes each enabled remote provider from its model
+list, stores the metadata, and removes the models the endpoint marks as not chat-capable when at
+least one model remains. The desktop saves and completes the first run by asking the discovery
+route once when the provider exists, so the new metadata is stored without a restart.
+
+**What the tests prove.** `decision_models_are_not_chat_models_and_plain_rows_are_kept` and
+`a_published_price_is_read_in_micros_and_an_unknown_one_is_skipped` prove the parser.
+`discovery_excludes_decision_models_and_stores_prices_and_capabilities` proves the discovery route
+drops the decision model and writes the price and capabilities.
+`refreshing_a_saved_provider_removes_decision_models_and_stores_its_prices` proves a saved row with
+the old model list is repaired.
 
 #### 7.49.348 A model's reasoning level is clamped from data in the provider
 

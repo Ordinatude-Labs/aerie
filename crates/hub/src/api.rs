@@ -1212,6 +1212,15 @@ pub async fn serve_bound(
     // The provider path has no pool of its own, so the listener installs the
     // audit pool once here.
     crate::provider::set_audit_pool(store.pool().clone());
+    // A saved remote provider can be a row written before discovery filtered task models or before
+    // prices were stored. Refreshing beside the listener repairs it without delaying startup, and
+    // a failure is logged by the refresh itself.
+    if let Some(data_dir) = options.data_dir.clone() {
+        let pool = store.pool().clone();
+        tokio::spawn(async move {
+            crate::provider_config::refresh_remote(&pool, &data_dir).await;
+        });
+    }
     let mut hub = Hub::new(
         store.pool().clone(),
         config,

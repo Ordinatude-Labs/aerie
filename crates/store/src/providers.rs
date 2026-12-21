@@ -571,6 +571,37 @@ pub async fn sealed_credential_of(pool: &AnyPool, provider_id: &str) -> Result<O
     Ok(sealed.filter(|value| !value.trim().is_empty()))
 }
 
+/// Replaces the list of models one provider serves, by identifier.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the list is empty and [`AerieError::NotFound`] when no
+/// provider has that identifier.
+pub async fn set_models(pool: &AnyPool, provider_id: &str, models: &[String]) -> Result<()> {
+    if models.is_empty() {
+        return Err(AerieError::Invalid(
+            "a provider serves at least one model".to_owned(),
+        ));
+    }
+    let models_json = serde_json::to_string(models)
+        .map_err(|e| AerieError::Invalid(format!("the models are not a list: {e}")))?;
+    let changed = sqlx::query(
+        "UPDATE model_providers SET allowed_models_json = $1, updated_at = $2 WHERE id = $3",
+    )
+    .bind(&models_json)
+    .bind(now_unix())
+    .bind(provider_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "a provider with the identifier {provider_id:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Sets whether one provider is enabled.
 ///
 /// A provider is disabled rather than deleted: a grant and a call history point at
