@@ -1672,6 +1672,11 @@ export component AppWindow inherits Window {
     in-out property <string> routine-scope: "";
     in-out property <string> routine-write-scope: "";
     in-out property <string> routine-every: "";
+    // A cron expression and its IANA time zone instead of an interval; the empty zone means UTC.
+    in-out property <string> routine-cron: "";
+    in-out property <string> routine-timezone: "";
+    // The routine the form is editing, or empty for add mode.
+    in-out property <string> routine-editing: "";
     in-out property <string> routine-budget: "";
     // The reasoning effort each model call asks for, or empty for the provider's default.
     in-out property <string> routine-reasoning-effort: "";
@@ -1707,6 +1712,8 @@ export component AppWindow inherits Window {
     // the same hub calls the command line makes.
     callback routine-toggle(name: string, active: bool);
     callback routine-run(name: string);
+    callback routine-edit(name: string);
+    callback routine-cancel();
     callback routine-add(
         name: string,
         bot: string,
@@ -1714,6 +1721,22 @@ export component AppWindow inherits Window {
         scope: string,
         write-scope: string,
         every: string,
+        cron: string,
+        timezone: string,
+        budget: string,
+        reasoning-effort: string,
+        deliver: string,
+        catch-up: bool,
+    );
+    callback routine-update(
+        name: string,
+        bot: string,
+        prompt: string,
+        scope: string,
+        write-scope: string,
+        every: string,
+        cron: string,
+        timezone: string,
         budget: string,
         reasoning-effort: string,
         deliver: string,
@@ -2052,9 +2075,11 @@ export component AppWindow inherits Window {
     in-out property <string> squad-bot: "";
     in-out property <[string]> squad-roles: [];
     in-out property <int> squad-role: 0;
+    in-out property <string> squad-role-name: "";
     callback squad-chosen(index: int);
     callback squad-add(name: string);
     callback squad-set-role(name: string, role: string);
+    callback squad-create-role(name: string);
     callback squad-supervisor(name: string);
     callback squad-remove(name: string);
     // A new squad's name. Creating one is the way a person gets a squad object at all; the cap and a
@@ -6519,6 +6544,18 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.squad-role-name;
+                                            placeholder-text: "a new role's name";
+                                            horizontal-stretch: 1;
+                                        }
+                                        Button {
+                                            text: "Create role";
+                                            clicked => { root.squad-create-role(root.squad-role-name); }
+                                        }
+                                    }
                                     if root.squad-message != "" : Text {
                                         text: root.squad-message;
                                         color: #a3adbb;
@@ -7173,6 +7210,10 @@ export component AppWindow inherits Window {
                                                     overflow: elide;
                                                 }
                                             }
+                                            Button {
+                                                text: "Edit";
+                                                clicked => { root.routine-edit(routine.name); }
+                                            }
                                             Rectangle {
                                                 width: 68px;
                                                 height: 28px;
@@ -7240,6 +7281,21 @@ export component AppWindow inherits Window {
                                             placeholder-text: "minutes";
                                         }
                                     }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.routine-cron;
+                                            min-height: root.field-height;
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "or cron (e.g. 0 9 * * *)";
+                                        }
+                                        LineEdit {
+                                            text <=> root.routine-timezone;
+                                            min-height: root.field-height;
+                                            width: 150px;
+                                            placeholder-text: "timezone (UTC)";
+                                        }
+                                    }
                                     LineEdit {
                                         text <=> root.routine-prompt;
                                         min-height: root.field-height;
@@ -7288,12 +7344,12 @@ export component AppWindow inherits Window {
                                             checked: root.routine-catch-up;
                                             toggled => { root.routine-catch-up = catch-up-box.checked; }
                                         }
-                                        PrimaryButton {
+                                        if root.routine-editing == "" : PrimaryButton {
                                             text: "Add routine";
                                             enabled: root.routine-name != ""
                                                 && root.routine-bot != ""
                                                 && root.routine-prompt != ""
-                                                && root.routine-every != ""
+                                                && (root.routine-every != "" || root.routine-cron != "")
                                                 && root.routine-budget != "";
                                             clicked => {
                                                 root.routine-add(
@@ -7303,12 +7359,42 @@ export component AppWindow inherits Window {
                                                     root.routine-scope,
                                                     root.routine-write-scope,
                                                     root.routine-every,
+                                                    root.routine-cron,
+                                                    root.routine-timezone,
                                                     root.routine-budget,
                                                     root.routine-reasoning-effort,
                                                     root.routine-deliver,
                                                     root.routine-catch-up,
                                                 );
                                             }
+                                        }
+                                        if root.routine-editing != "" : PrimaryButton {
+                                            text: "Save routine";
+                                            enabled: root.routine-name != ""
+                                                && root.routine-bot != ""
+                                                && root.routine-prompt != ""
+                                                && (root.routine-every != "" || root.routine-cron != "")
+                                                && root.routine-budget != "";
+                                            clicked => {
+                                                root.routine-update(
+                                                    root.routine-editing,
+                                                    root.routine-bot,
+                                                    root.routine-prompt,
+                                                    root.routine-scope,
+                                                    root.routine-write-scope,
+                                                    root.routine-every,
+                                                    root.routine-cron,
+                                                    root.routine-timezone,
+                                                    root.routine-budget,
+                                                    root.routine-reasoning-effort,
+                                                    root.routine-deliver,
+                                                    root.routine-catch-up,
+                                                );
+                                            }
+                                        }
+                                        if root.routine-editing != "" : Button {
+                                            text: "Cancel";
+                                            clicked => { root.routine-cancel(); }
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                     }

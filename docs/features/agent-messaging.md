@@ -4,8 +4,8 @@ Status: partly built. The mailbox exists — direct messages, a role broadcast i
 squad, a human relay, and a supervisor-mediated relay, with the `origin` stamped by the hub, the §7.26
 routing limits (hops, loop window, per-thread rate, inbox depth), and 90-day retention. The desktop
 thread groups by `thread_id` and the hub map draws recent traffic. Groups and cross-squad direct
-messages exist; cross-squad broadcast, an automatic supervisor turn, and a direct bot-to-bot frame
-across processes are not built
+messages exist; cross-squad role/group broadcast under a grant is built, while an automatic
+supervisor turn and a direct bot-to-bot frame across processes are not built
 ([ADR 0028](../decisions/0028-phase-7-track-dropped.md), resumed by
 [ADR 0047](../decisions/0047-phase-7-is-resumed.md)).
 
@@ -49,9 +49,8 @@ before a second bot can speak in it. That is finding UX-02 in the
 
 ## What is not built
 
-- A cross-process bot-to-bot frame, a group thread, cross-squad broadcast, and an automatic
-  supervisor turn. A supervisor routes a queued request during its own ordinary model turn with
-  `route_message`.
+- A cross-process bot-to-bot frame, a group thread, and an automatic supervisor turn. A supervisor
+  routes a queued request during its own ordinary model turn with `route_message`.
 - A reply control exists and posts the human relay. It does not yet spawn a bot turn; the message
   waits in the bot's mailbox for the bot's own next read.
 - Attachment, secret, and approval actions in the thread.

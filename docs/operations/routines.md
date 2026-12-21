@@ -88,8 +88,12 @@ row the panel and `aerie-hub routine pause|resume` move.
 
 The command line takes `--missed-run skip|run_once|catch_up`. The window's add form carries the
 same catch-up switch, and `POST /routines` with `action: "add"` takes the missed-run policy, scope,
-and declared write scope. Cron expressions and a time zone still come from `aerie-hub routine add`
-or the assistant's `routine_create` tool; the window form schedules an interval in minutes.
+and declared write scope. The form also takes either an interval in minutes or a cron expression
+with an IANA time zone (empty means UTC), matching the command line and `routine_create`. Each row
+has an **Edit** control that prefills the form from the routine's stored fields and timing; **Save
+routine** sends `action: "edit"` (and the form can switch between an interval and cron), while
+**Cancel** clears editing. `routines::update` writes the routine and its schedule timing in one
+transaction, keeping the name, owner, state, failure count, and any command-line window.
 
 ## Reasoning effort and delivery
 
@@ -147,10 +151,6 @@ delete, and the person asked for one run rather than a replay.
 
 ## What this slice does not build
 
-- **No edit form or cron/time-zone control in the window.** A routine is created with the panel's
-  add form or `aerie-hub routine add`; the panel pauses, resumes, and runs it. The add form now
-  offers scope, declared write scope, reasoning effort, delivery, and catch-up, but not cron,
-  time zone, or editing an existing routine; those stay on the command line.
 - **No `run` or `run_host` in a read-only routine.** A command is read-only or not per command, and this
   build has no way to show that a particular argv writes. A routine that declares a write is offered
   both through the ordinary catalogue and gate; a read-only routine refuses them with the sentence

@@ -770,6 +770,43 @@ pub async fn broadcast(
     base: &New<'_>,
     recipients: &[String],
 ) -> Result<Vec<Message>> {
+    let recipients: Vec<BroadcastRecipient> = recipients
+        .iter()
+        .map(|name| BroadcastRecipient {
+            name: name.clone(),
+            grant_id: base.grant_id.to_owned(),
+        })
+        .collect();
+    broadcast_with(pool, base, &recipients).await
+}
+
+/// One recipient of a broadcast and the grant that lets this copy cross squads.
+///
+/// A same-squad recipient carries an empty grant. A recipient in another squad carries the live
+/// directional grant from the sender's squad to that recipient's squad; [`send`] checks it again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BroadcastRecipient {
+    /// The recipient bot's name.
+    pub name: String,
+    /// The grant identifier for this recipient's squad crossing, or empty for the same squad.
+    pub grant_id: String,
+}
+
+/// Sends one idempotent copy to each recipient, with each recipient's own crossing grant.
+///
+/// The validation and per-copy rules are the same as [`broadcast`]: recipients are non-empty,
+/// unique, and exclude the sender, derived identifiers stay within [`MAX_ID`], and each copy goes
+/// through [`send`] so routing limits, grants, and the `mailbox.cross_squad` audit row still apply.
+///
+/// # Errors
+///
+/// The same as [`broadcast`], plus whatever [`send`] refuses for a recipient whose crossing grant is
+/// missing, revoked, or points the wrong way.
+pub async fn broadcast_with(
+    pool: &AnyPool,
+    base: &New<'_>,
+    recipients: &[BroadcastRecipient],
+) -> Result<Vec<Message>> {
     validate(base)?;
     if recipients.is_empty() {
         return Err(AerieError::Invalid(
@@ -778,19 +815,20 @@ pub async fn broadcast(
     }
     let mut seen = std::collections::HashSet::new();
     for recipient in recipients {
-        if recipient.trim().is_empty() {
+        let name = recipient.name.trim();
+        if name.is_empty() {
             return Err(AerieError::Invalid(
                 "a broadcast recipient is empty".to_owned(),
             ));
         }
-        if recipient == base.from {
+        if name == base.from {
             return Err(AerieError::Invalid(
                 "a broadcast cannot include its own sender".to_owned(),
             ));
         }
-        if !seen.insert(recipient.as_str()) {
+        if !seen.insert(name) {
             return Err(AerieError::Invalid(format!(
-                "{recipient:?} is named twice in one broadcast"
+                "{name:?} is named twice in one broadcast"
             )));
         }
     }
@@ -817,7 +855,7 @@ pub async fn broadcast(
             message_id: &id,
             thread_id: base.thread_id,
             from: base.from,
-            to: recipient,
+            to: &recipient.name,
             kind: base.kind,
             priority: base.priority,
             reply_to: base.reply_to,
@@ -829,7 +867,7 @@ pub async fn broadcast(
             body: base.body,
             attachments: base.attachments,
             via: base.via,
-            grant_id: base.grant_id,
+            grant_id: &recipient.grant_id,
             relay_request: base.relay_request,
             relay_target: base.relay_target,
         };
@@ -1538,5 +1576,69 @@ mod tests {
         let row = send(store.pool(), &with_files).await.unwrap();
         assert_eq!(row.attachments, files);
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_gives_each_crossing_recipient_its_own_grant() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let bootstrap = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let owner = bootstrap.user_id.to_string();
+        let alpha = crate::squads::add(store.pool(), &owner, "alpha")
+            .await
+            .unwrap();
+        let beta = crate::squads::add(store.pool(), &owner, "beta")
+            .await
+            .unwrap();
+        for (name, squad) in [
+            ("Sender", &alpha),
+            ("Alpha One", &alpha),
+            ("Beta One", &beta),
+        ] {
+            crate::bots::add(store.pool(), name, "", "").await.unwrap();
+            crate::membership::join(store.pool(), squad, name)
+                .await
+                .unwrap();
+        }
+        let grant = crate::mailbox_grants::create(store.pool(), &alpha, &beta, &owner)
+            .await
+            .unwrap();
+        let mut base = message("m-cross", "unused", "please review");
+        base.from = "Sender";
+        let recipients = vec![
+            BroadcastRecipient {
+                name: "Alpha One".to_owned(),
+                grant_id: String::new(),
+            },
+            BroadcastRecipient {
+                name: "Beta One".to_owned(),
+                grant_id: grant.id.clone(),
+            },
+        ];
+        let sent = broadcast_with(store.pool(), &base, &recipients)
+            .await
+            .unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].grant_id, "");
+        assert_eq!(sent[1].grant_id, grant.id);
+        // The crossing audit row exists only for the copy that crossed squads.
+        let audits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = $1")
+            .bind(crate::mailbox_grants::CROSS_SQUAD_ACTION)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(audits, 1);
+        // A crossing recipient without its grant is refused by the store's own check.
+        let refused = broadcast_with(
+            store.pool(),
+            &base,
+            &[BroadcastRecipient {
+                name: "Beta One".to_owned(),
+                grant_id: String::new(),
+            }],
+        )
+        .await;
+        assert!(refused.is_err());
     }
 }
