@@ -2010,7 +2010,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            error.message().contains("pause, resume, run-now, or add"),
+            error.message().contains("pause, resume, run-now, add, or edit"),
             "{}",
             error.message()
         );
