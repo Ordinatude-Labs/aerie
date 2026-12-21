@@ -2972,7 +2972,10 @@ mod integration {
             ))))
             .await
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Generous because the suite runs this beside hundreds of other tests, and a debug
+        // build on a loaded Windows host can take longer than five seconds to schedule the
+        // session task that reads the frame.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while std::time::Instant::now() < deadline
             && !crate::captures::list(now)
                 .iter()
@@ -2980,18 +2983,27 @@ mod integration {
         {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let active = crate::captures::list(now);
+        let active: Vec<_> = crate::captures::list(now)
+            .into_iter()
+            .filter(|capture| capture.machine == machine)
+            .collect();
         assert_eq!(active.len(), 1, "{active:?}");
         assert_eq!(active[0].machine, machine);
         assert_eq!(active[0].kind, "screen");
 
         drop(socket);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline && !crate::captures::list(now).is_empty() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline
+            && crate::captures::list(now)
+                .iter()
+                .any(|capture| capture.machine == machine)
+        {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(
-            crate::captures::list(now).is_empty(),
+            !crate::captures::list(now)
+                .iter()
+                .any(|capture| capture.machine == machine),
             "a capture outlived the session that reported it"
         );
 
