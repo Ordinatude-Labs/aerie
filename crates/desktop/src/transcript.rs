@@ -38,6 +38,10 @@ pub struct Row {
     /// The source message index in the history: the message a said row came from, the call a step
     /// came from, or `-1` for a group header.
     pub index: i32,
+    /// The sender recorded on the source message, or empty when the row has none.
+    pub sender: String,
+    /// The mailbox thread recorded on the source message, or empty when it has none.
+    pub thread_id: String,
 }
 
 /// A call as it is stored in the conversation.
@@ -126,14 +130,23 @@ pub fn rows_named(
         let message = &messages[index];
         if message.role != CALL_ROLE {
             let mine = message.role == "user";
+            let label = if mine {
+                "You"
+            } else if message.sender.trim().is_empty() {
+                assistant
+            } else {
+                message.sender.trim()
+            };
             rows.push(Row {
-                role: if mine { "You" } else { assistant }.to_owned(),
+                role: label.to_owned(),
                 text: message.content.clone(),
                 mine,
                 step: false,
                 header: false,
                 group: -1,
                 index: as_index(index),
+                sender: message.sender.clone(),
+                thread_id: message.thread_id.clone(),
             });
             index += 1;
             continue;
@@ -158,6 +171,8 @@ pub fn rows_named(
             header: true,
             group,
             index: -1,
+            sender: String::new(),
+            thread_id: String::new(),
         });
         if open {
             for (at, step) in steps {
@@ -170,6 +185,8 @@ pub fn rows_named(
                     header: false,
                     group,
                     index: as_index(at),
+                    sender: String::new(),
+                    thread_id: String::new(),
                 });
             }
         }
@@ -252,6 +269,8 @@ mod tests {
         ChatMessage {
             role,
             content: content.to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
         }
     }
 
@@ -464,6 +483,27 @@ mod tests {
         let history = [said("assistant", "the artefact is clean")];
         let drawn = rows_named(&history, "Reviewer", &none(), &none());
         assert_eq!(drawn[0].role, "Reviewer");
+    }
+
+    #[test]
+    fn a_row_keeps_the_sender_and_thread_metadata_from_its_message() {
+        let message = ChatMessage {
+            role: "assistant",
+            content: "the artefact is clean".to_owned(),
+            sender: "Reviewer".to_owned(),
+            thread_id: "thread-7".to_owned(),
+        };
+        let drawn = rows_named(&[message], "Aerie", &none(), &none());
+        assert_eq!(drawn[0].role, "Reviewer", "the sender names the row");
+        assert_eq!(drawn[0].sender, "Reviewer");
+        assert_eq!(drawn[0].thread_id, "thread-7");
+        let legacy = rows_named(&[said("assistant", "hi")], "Aerie", &none(), &none());
+        assert!(legacy[0].sender.is_empty());
+        assert!(legacy[0].thread_id.is_empty());
+        assert_eq!(
+            legacy[0].role, "Aerie",
+            "an older row still uses the selected bot"
+        );
     }
 
     #[test]

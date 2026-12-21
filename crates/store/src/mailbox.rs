@@ -93,7 +93,7 @@ pub const HUMAN: &str = "human";
 /// with `ColumnNotFound` the first time that read ran. One constant, used by every statement.
 pub const COLUMNS: &str = "message_id, thread_id, sender, recipient, kind, priority, reply_to, \
      correlation_id, origin, deadline, ttl, visibility, body, attachments, created_at, expires_at, \
-     hops, via, grant_id, relay_request, relay_target";
+     hops, via, grant_id, relay_request, relay_target, delivered_at, read_at";
 
 /// What a message asks of its recipient.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -301,6 +301,10 @@ pub struct Message {
     pub relay_request: bool,
     /// The target the sender proposed for a relay request, or empty otherwise.
     pub relay_target: String,
+    /// When the message was delivered to its recipient, or `None` while it is still waiting.
+    pub delivered_at: Option<i64>,
+    /// When the recipient read the message, or `None` while it is unread.
+    pub read_at: Option<i64>,
 }
 
 impl Message {
@@ -659,6 +663,7 @@ pub async fn send(pool: &AnyPool, new: &New<'_>) -> Result<Message> {
     // because a read will not deliver them.
     let waiting: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM mailbox_messages WHERE recipient = $1 \
+           AND delivered_at IS NULL \
            AND (expires_at IS NULL OR expires_at > $2)",
     )
     .bind(new.to)
@@ -973,6 +978,81 @@ pub async fn read(pool: &AnyPool, recipient: &str, limit: i64) -> Result<Vec<Mes
     rows.into_iter().map(|row| from_row(&row)).collect()
 }
 
+/// Reads waiting messages for one recipient and marks the returned rows delivered and read.
+///
+/// This is the bot's ordinary mailbox read: the rows returned are the ones whose delivery and read
+/// state is recorded, in one transaction, so a message that was already delivered is not returned a
+/// second time. [`read`] stays the read-only variant used by the window's views.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query or update fails.
+pub async fn deliver(pool: &AnyPool, recipient: &str, limit: i64) -> Result<Vec<Message>> {
+    let now = now_unix();
+    let mut transaction = pool.begin().await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM mailbox_messages \
+         WHERE recipient = $1 AND delivered_at IS NULL \
+           AND (expires_at IS NULL OR expires_at > $2) \
+         ORDER BY created_at DESC, message_id DESC LIMIT $3"
+    )))
+    .bind(recipient)
+    .bind(now)
+    .bind(limit.max(1))
+    .fetch_all(&mut *transaction)
+    .await?;
+    let mut messages = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut message = from_row(row)?;
+        sqlx::query(
+            "UPDATE mailbox_messages \
+             SET delivered_at = COALESCE(delivered_at, $2), \
+                 read_at = COALESCE(read_at, $2) \
+             WHERE message_id = $1",
+        )
+        .bind(&message.message_id)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?;
+        if message.delivered_at.is_none() {
+            message.delivered_at = Some(now);
+        }
+        if message.read_at.is_none() {
+            message.read_at = Some(now);
+        }
+        messages.push(message);
+    }
+    transaction.commit().await?;
+    Ok(messages)
+}
+
+/// Marks every message addressed to `recipient` in one thread delivered and read.
+///
+/// The person's window uses this when a mailbox thread is opened. Only rows whose recipient is that
+/// mailbox are touched, so a bot-to-bot or human-to-bot message in the same thread keeps its own
+/// delivery state. Returns how many rows were marked.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub async fn mark_thread_read(pool: &AnyPool, thread_id: &str, recipient: &str) -> Result<u64> {
+    let now = now_unix();
+    let updated = sqlx::query(
+        "UPDATE mailbox_messages \
+         SET delivered_at = COALESCE(delivered_at, $3), \
+             read_at = COALESCE(read_at, $3) \
+         WHERE thread_id = $1 AND recipient = $2 \
+           AND (delivered_at IS NULL OR read_at IS NULL)",
+    )
+    .bind(thread_id)
+    .bind(recipient)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(updated)
+}
+
 /// Reads the messages received since `since`, newest first, across every mailbox.
 ///
 /// This is the window's map and thread read: it answers "what traffic is recent" without naming a
@@ -1128,6 +1208,8 @@ fn from_row(row: &sqlx::any::AnyRow) -> Result<Message> {
         grant_id: row.try_get("grant_id")?,
         relay_request: row.try_get::<i64, _>("relay_request")? != 0,
         relay_target: row.try_get("relay_target")?,
+        delivered_at: row.try_get("delivered_at")?,
+        read_at: row.try_get("read_at")?,
     })
 }
 
@@ -1401,6 +1483,86 @@ mod tests {
         // And the prune is a write, separate from the read.
         assert_eq!(expire(store.pool(), now_unix()).await.unwrap(), 1);
         assert_eq!(thread(store.pool(), "thread-1").await.unwrap().len(), 2);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_read_is_read_only_and_deliver_marks_the_rows_it_returns() {
+        let store = crate::Store::open_memory().await.unwrap();
+        send(store.pool(), &message("m-1", "Builder", "first"))
+            .await
+            .unwrap();
+        send(store.pool(), &message("m-2", "Builder", "second"))
+            .await
+            .unwrap();
+        send(store.pool(), &message("m-3", "Builder", "third"))
+            .await
+            .unwrap();
+
+        // The read-only mailbox read sees the rows without changing their delivery state.
+        let plain = read(store.pool(), "Builder", 10).await.unwrap();
+        assert_eq!(plain.len(), 3);
+        assert!(
+            plain
+                .iter()
+                .all(|row| row.delivered_at.is_none() && row.read_at.is_none())
+        );
+        assert!(
+            read(store.pool(), "Builder", 10)
+                .await
+                .unwrap()
+                .iter()
+                .all(|row| row.delivered_at.is_none() && row.read_at.is_none()),
+            "mailbox::read stayed read-only"
+        );
+
+        // Delivery returns the newest two and records both timestamps on only those rows.
+        let delivered = deliver(store.pool(), "Builder", 2).await.unwrap();
+        assert_eq!(delivered.len(), 2);
+        assert!(
+            delivered
+                .iter()
+                .all(|row| row.delivered_at.is_some() && row.read_at.is_some())
+        );
+        assert_eq!(delivered[0].message_id, "m-3");
+        assert_eq!(delivered[1].message_id, "m-2");
+        let oldest = fetch(store.pool(), "m-1").await.unwrap().unwrap();
+        assert!(oldest.delivered_at.is_none(), "the unreturned row waits");
+        assert!(oldest.read_at.is_none());
+        assert!(
+            fetch(store.pool(), "m-3")
+                .await
+                .unwrap()
+                .unwrap()
+                .delivered_at
+                .is_some()
+        );
+
+        // A second delivery takes the one still waiting, and a third has nothing left.
+        let next = deliver(store.pool(), "Builder", 2).await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].message_id, "m-1");
+        assert!(
+            deliver(store.pool(), "Builder", 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A thread read marks only the recipient's rows and keeps an earlier timestamp.
+        send(store.pool(), &message("m-human", "human", "for the person"))
+            .await
+            .unwrap();
+        let marked = mark_thread_read(store.pool(), "thread-1", HUMAN)
+            .await
+            .unwrap();
+        assert_eq!(marked, 1);
+        let human = fetch(store.pool(), "m-human").await.unwrap().unwrap();
+        assert!(human.delivered_at.is_some() && human.read_at.is_some());
+        let again = mark_thread_read(store.pool(), "thread-1", HUMAN)
+            .await
+            .unwrap();
+        assert_eq!(again, 0, "an already-read row is not rewritten");
         store.close().await;
     }
 

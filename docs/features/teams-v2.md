@@ -8,6 +8,15 @@ until a binding names a member and a scope. A binding can now be made on the tea
 shared project by name, or on one enrolled machine; the hub resolves the project to its identifier,
 so a rename does not move the permission, and the page shows the project's name rather than an id.
 
+The Manage → Team tab now reads the real store: each team card lists its members and status, roles,
+scoped bindings, invitations with state, and the range's spend. Per-person spend follows the same
+role/binding split: the installation owner, a bound `team_owner` on the team scope, or an active
+member with a role carrying `usage.read` bound on that team may read it; everyone else sees the
+aggregate range total and no individual spend. Migration 0177 adds `usage.read` to the seeded
+`team_owner` role without granting anything until a binding exists. The route is
+`GET /window/team?range=1h|24h|7d`, loopback only and behind the management-dashboard switch, and it
+never returns an invitation token or hash.
+
 Provider grants have their window surface too: Settings → Teams lists the owner's grants with the
 provider, the team or member, the models and purposes, the caps and the days left, and the usage the
 next cap check will read; a form makes a grant, and a button revokes one. The route is loopback and

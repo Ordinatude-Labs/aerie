@@ -286,10 +286,16 @@ pub async fn verify(pool: &AnyPool, peer: SocketAddr, body: &[u8]) -> HttpAnswer
         );
     };
     match aerie_store::management::verify_token(pool, &request.token).await {
-        Ok(valid) => HttpAnswer {
-            status: 200,
-            body: serde_json::json!({"valid": valid}),
-        },
+        Ok(valid) => {
+            let scope = match aerie_store::management::read(pool).await {
+                Ok(settings) => settings.broadcast_scope.as_str(),
+                Err(error) => return store_refusal(&error),
+            };
+            HttpAnswer {
+                status: 200,
+                body: serde_json::json!({"valid": valid, "scope": scope}),
+            }
+        }
         Err(error) => store_refusal(&error),
     }
 }
@@ -542,6 +548,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_verified_scope_reflects_the_stored_broadcast_scope() {
+        let _guard = broadcast_lock().await;
+        let store = store_with_owner().await;
+        let enabled = send(
+            &store,
+            "POST",
+            r#"{"action":"broadcast-on","scope":"public"}"#,
+            LOOPBACK,
+        )
+        .await;
+        let token = enabled.body["broadcast_token"]
+            .as_str()
+            .expect("a token")
+            .to_owned();
+        let body = serde_json::to_vec(&serde_json::json!({"token": token})).unwrap();
+        let answer = verify(store.pool(), peer(LOOPBACK), &body).await;
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body["valid"], true);
+        assert_eq!(answer.body["scope"], "public");
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn a_broadcast_process_checks_a_token_on_loopback_only() {
         let _guard = broadcast_lock().await;
         let store = store_with_owner().await;
@@ -554,9 +583,11 @@ mod tests {
         let answer = verify(store.pool(), peer(LOOPBACK), &body).await;
         assert_eq!(answer.status, 200);
         assert_eq!(answer.body["valid"], true);
+        assert_eq!(answer.body["scope"], "lan");
         let wrong = serde_json::to_vec(&serde_json::json!({"token": "wrong"})).unwrap();
         let answer = verify(store.pool(), peer(LOOPBACK), &wrong).await;
         assert_eq!(answer.body["valid"], false);
+        assert_eq!(answer.body["scope"], "lan");
         let remote = verify(store.pool(), peer(REMOTE), &body).await;
         assert_eq!(remote.status, 403);
         store.close().await;

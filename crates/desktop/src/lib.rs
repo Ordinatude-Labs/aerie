@@ -76,19 +76,43 @@ struct Embedded {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Clone, Debug)]
 struct TraceStep {
-    /// The audit row's identifier. Zero for the rows the window adds itself (the prompt and the
-    /// answer), because those are not audit rows.
+    /// The trace event or audit row identifier. Zero for the rows the window adds itself (the
+    /// prompt and the answer), because those are not hub rows.
     id: i64,
     label: String,
     detail: String,
     state: String,
 }
 
+/// The label and detail a finished tool row carries, shared by the audit fallback and the run trace.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn tool_trace_step(id: i64, tool: &str, decision: &str, risk: &str) -> TraceStep {
+    let detail = if risk.is_empty() {
+        decision.to_owned()
+    } else {
+        format!("{decision} · {risk}")
+    };
+    TraceStep {
+        id,
+        label: if tool.is_empty() {
+            "tool".to_owned()
+        } else {
+            tool.to_owned()
+        },
+        detail,
+        state: if decision == "refused" {
+            "refused".to_owned()
+        } else {
+            "done".to_owned()
+        },
+    }
+}
+
 /// Turns one audit row into a trace step, or `None` when it is not a tool call.
 ///
 /// The trace draws only what the hub recorded. The risk and decision are kept as words so a refused
-/// call is legible without colour, and the label falls back to the action when the tool name is
-/// missing rather than drawing an empty row.
+/// call is legible without colour, and the label falls back to the tool placeholder when the tool
+/// name is missing rather than drawing an empty row.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn trace_step(event: &hub::AuditEvent) -> Option<TraceStep> {
     if event.action != "tool.call" {
@@ -100,21 +124,94 @@ fn trace_step(event: &hub::AuditEvent) -> Option<TraceStep> {
         .unwrap_or("tool");
     let decision = event.detail["decision"].as_str().unwrap_or_default();
     let risk = event.detail["risk"].as_str().unwrap_or_default();
-    let detail = if risk.is_empty() {
-        decision.to_owned()
+    Some(tool_trace_step(event.id, tool, decision, risk))
+}
+
+/// Turns one typed run event into a trace row.
+///
+/// Tool events use the same words and colours the audit-backed trace used. A `model.delta` keeps
+/// the bounded text the hub emitted; nothing is invented for an event without text.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn trace_step_from_event(event: &hub::TraceEvent) -> Option<TraceStep> {
+    let id = i64::try_from(event.id).unwrap_or(i64::MAX);
+    let actor = if event.actor.is_empty() {
+        "Aerie".to_owned()
     } else {
-        format!("{decision} · {risk}")
+        event.actor.clone()
     };
-    Some(TraceStep {
-        id: event.id,
-        label: tool.to_owned(),
-        detail,
-        state: if decision == "refused" {
-            "refused".to_owned()
-        } else {
-            "done".to_owned()
-        },
-    })
+    let state = if event.state == "running" || event.state.is_empty() {
+        "live".to_owned()
+    } else {
+        event.state.clone()
+    };
+    match event.kind.as_str() {
+        "run.started" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: "run started".to_owned(),
+            state,
+        }),
+        "model.asked" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: "asking the model".to_owned(),
+            state,
+        }),
+        "model.delta" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: event.text.clone(),
+            state,
+        }),
+        "tool.started" => Some(TraceStep {
+            id,
+            label: if event.tool.is_empty() {
+                "tool".to_owned()
+            } else {
+                event.tool.clone()
+            },
+            detail: event.action.clone(),
+            state: "live".to_owned(),
+        }),
+        "tool.finished" => Some(tool_trace_step(
+            id,
+            &event.tool,
+            &event.decision,
+            &event.risk,
+        )),
+        "run.finished" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: "reply received".to_owned(),
+            state: "done".to_owned(),
+        }),
+        "run.failed" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: "the reply did not arrive".to_owned(),
+            state: "failed".to_owned(),
+        }),
+        "run.cancelled" => Some(TraceStep {
+            id,
+            label: actor,
+            detail: "stopped by you".to_owned(),
+            state: "cancelled".to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+/// The replay rows up to `cursor`: the stored event list stepped through one event at a time.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn replay_steps(events: &[hub::TraceEvent], cursor: usize) -> Vec<TraceStep> {
+    let Some(last) = events.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    events
+        .iter()
+        .take(cursor.min(last) + 1)
+        .filter_map(trace_step_from_event)
+        .collect()
 }
 
 /// What the hub view remembers between opens: which mode it is in, where the camera points, and
@@ -234,12 +331,25 @@ struct Workspace {
     /// The conversation those two sets belong to. Switching bots forgets them, because a group index
     /// means a different run of calls in a different conversation.
     shown: String,
-    /// The last run, drawn from the hub's audit rows. `trace_running` is the poller's switch; the
+    /// The last run, drawn from the hub's run events. `trace_running` is the poller's switch; the
     /// baseline is the highest row that existed before the prompt, so an older call is never shown
     /// as part of this turn.
     trace: Vec<TraceStep>,
     trace_running: bool,
+    /// The audit row baseline used only when `/window/trace` is unavailable.
     trace_baseline: i64,
+    /// The highest typed trace event id already applied.
+    trace_since: u64,
+    /// The run the poller is following, so another run's events are not mixed in.
+    trace_run: String,
+    /// The event list of the last run, stored here for the read-only replay control.
+    trace_events: Vec<hub::TraceEvent>,
+    /// The answer text streamed so far for the live run/answer line.
+    trace_live_answer: String,
+    /// The replay cursor into `trace_events`, or `None` when replay is not open.
+    trace_replay: Option<usize>,
+    /// True while the typed trace feed is available; false uses the audit fallback.
+    trace_from_events: bool,
     trace_message: String,
     /// The manager's usage read for the hub map, when the dashboard is enabled. `None` means the
     /// cost overlay is off or the read failed; the map still draws.
@@ -1050,7 +1160,8 @@ fn setup_form(window: &AppWindow, packs: &[(&'static str, String)]) -> hub::Setu
     hub::SetupForm {
         name: window.get_setup_name().to_string(),
         owner: window.get_setup_owner().to_string(),
-        password: window.get_setup_password().to_string(),
+        // The local first run is passwordless: the platform key store holds the installation key.
+        password: String::new(),
         // The "no provider" answer is an empty base URL, which is the hub's own way of saying it
         // answers no model request.
         base_url: if window.get_setup_provider_mode() == "none" {
@@ -1471,6 +1582,8 @@ fn restore_recent(window: &AppWindow, address: &str, workspace: &Arc<Mutex<Works
                 Some(hub::ChatMessage {
                     role,
                     content: message.content.clone(),
+                    sender: message.sender.clone(),
+                    thread_id: message.thread_id.clone(),
                 })
             })
             .collect();
@@ -1533,6 +1646,8 @@ fn open_conversation(
                                 Some(hub::ChatMessage {
                                     role,
                                     content: message.content.clone(),
+                                    sender: message.sender.clone(),
+                                    thread_id: message.thread_id.clone(),
                                 })
                             })
                             .collect();
@@ -1571,6 +1686,81 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
     wire_chat_chat_retry(window, slot, workspace);
     wire_chat_chat_copy(window, workspace);
     wire_chat_chat_quote(window, workspace);
+    wire_chat_chat_open_thread(window, slot, workspace);
+    wire_chat_chat_trace_replay(window, workspace);
+}
+
+/// Wires the read-only replay controls for the last finished run.
+///
+/// Replay steps only through the event list the window already holds. It sends nothing to the hub
+/// and changes no tool or approval state.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_trace_replay(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_trace_replay_start({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                if state.trace_running || state.trace_events.is_empty() {
+                    return;
+                }
+                state.trace_replay = Some(0);
+            }
+            paint_trace(&window, &workspace);
+        }
+    });
+    window.on_trace_replay_prev({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                if let Some(cursor) = state.trace_replay.as_mut() {
+                    *cursor = cursor.saturating_sub(1);
+                } else {
+                    return;
+                }
+            }
+            paint_trace(&window, &workspace);
+        }
+    });
+    window.on_trace_replay_next({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                let last = state.trace_events.len().saturating_sub(1);
+                if let Some(cursor) = state.trace_replay.as_mut() {
+                    *cursor = (*cursor + 1).min(last);
+                } else {
+                    return;
+                }
+            }
+            paint_trace(&window, &workspace);
+        }
+    });
+    window.on_trace_replay_close({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            workspace.lock().expect("the workspace lock").trace_replay = None;
+            paint_trace(&window, &workspace);
+        }
+    });
 }
 
 /// The words of one said message in the current transcript, by source message index.
@@ -1634,6 +1824,68 @@ fn wire_chat_chat_quote(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             };
             window.set_chat_prompt(text.into());
             window.set_chat_action_message("Quoted in the composer.".into());
+        }
+    });
+}
+
+/// Wires "Open bot thread" on a transcript row: select its sender and show that mailbox thread.
+///
+/// The row only offers the action when its sender and thread map to a real loaded thread. The
+/// callback selects the bot, opens Context -> Messages, and asks that thread to be the active one;
+/// the existing mailbox view remains the read surface.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_open_thread(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_chat_open_bot_thread({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |sender, thread| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let sender = sender.to_string();
+            let thread = thread.to_string();
+            let index = {
+                let state = workspace.lock().expect("the workspace lock");
+                let bots: Vec<String> = state.bots.iter().map(|bot| bot.name.clone()).collect();
+                if open_bot_thread_target(&sender, &thread, &bots, &state.mailbox).is_none() {
+                    return;
+                }
+                state
+                    .bots
+                    .iter()
+                    .position(|candidate| candidate.name == sender)
+            };
+            let Some(index) = index else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.mailbox_thread = thread.clone();
+            }
+            window.set_context_tab(3);
+            window.invoke_bot_chosen(i32::try_from(index).unwrap_or(0));
+            // If the bot switch restored a different active thread, choose the requested one again
+            // when it is present in the freshly loaded filtered view.
+            {
+                let state = workspace.lock().expect("the workspace lock");
+                let present = state
+                    .mailbox
+                    .iter()
+                    .any(|message| message.thread_id == thread);
+                if present {
+                    drop(state);
+                    let mut state = workspace.lock().expect("the workspace lock");
+                    state.mailbox_thread = thread;
+                    drop(state);
+                    paint_messages(&window, &workspace);
+                    mark_active_thread_read(&window, &slot, &workspace);
+                }
+            }
         }
     });
 }
@@ -1899,9 +2151,10 @@ fn retry_chat(
         conversation_name(&state)
     };
     let address = slot.lock().expect("the address lock").address.clone();
-    let (key, request, stored, model, instructions) = {
+    let (key, request, stored, model, instructions, thread_id) = {
         let state = workspace.lock().expect("the workspace lock");
         let key = history_key(&state, &bot);
+        let thread_id = mailbox_thread_for_bot(&state, &bot);
         let answered = state.histories.get(&key).is_some_and(|history| {
             history
                 .last()
@@ -1925,7 +2178,7 @@ fn retry_chat(
             .get(state.selected)
             .map(|bot| bot.instructions.trim().to_owned())
             .filter(|instructions| !instructions.is_empty());
-        (key, request, stored, model, instructions)
+        (key, request, stored, model, instructions, thread_id)
     };
     begin_chat_turn(
         &window,
@@ -1947,6 +2200,7 @@ fn retry_chat(
             text: request.text,
             key,
             instructions,
+            thread_id,
             retry: true,
         },
     );
@@ -2075,7 +2329,7 @@ fn send_chat(
     }
     // What the message carries, read once so a change made during the send cannot split the question
     // from the files it was asked about.
-    let (files, model, instructions) = {
+    let (files, model, instructions, thread_id) = {
         let state = workspace.lock().expect("the workspace lock");
         let bot = state.bots.get(state.selected);
         let model = window
@@ -2087,7 +2341,8 @@ fn send_chat(
         let instructions = bot
             .map(|bot| bot.instructions.trim().to_owned())
             .filter(|instructions| !instructions.is_empty());
-        (state.files.clone(), model, instructions)
+        let thread_id = mailbox_thread_for_bot(&state, &bot_name);
+        (state.files.clone(), model, instructions, thread_id)
     };
     let shown = if files.is_empty() {
         text.clone()
@@ -2124,6 +2379,8 @@ fn send_chat(
             .push(hub::ChatMessage {
                 role: "user",
                 content: shown.clone(),
+                sender: String::new(),
+                thread_id: String::new(),
             });
     }
     begin_chat_turn(
@@ -2142,6 +2399,7 @@ fn send_chat(
             text,
             key,
             instructions,
+            thread_id,
             retry: false,
         },
     );
@@ -2163,18 +2421,31 @@ fn begin_chat_turn(window: &AppWindow, turn: ChatTurn) {
     >::new())));
     window.set_chat_file_message(slint::SharedString::default());
 
-    // Establish the trace before the request leaves. The audit row identifier is monotonic, so the
-    // highest row already present is the line between "before this turn" and "part of it". A failed
-    // read leaves a baseline of zero; the trace is then only the prompt and the answer, never a
-    // guess.
-    let baseline = block_on(hub::audit(&turn.address))
+    // Establish the trace before the request leaves. Event ids are monotonic, so the highest id
+    // already present is the line between "before this turn" and "part of it". If the typed feed
+    // is unavailable, the audit row baseline is the fallback; a failed read leaves zero, so the
+    // trace is then only the prompt and the answer, never a guess.
+    let (from_events, since) = match block_on(hub::trace(&turn.address, 0)) {
+        Ok(page) => (
+            true,
+            page.events.iter().map(|event| event.id).max().unwrap_or(0),
+        ),
+        Err(_) => (false, 0),
+    };
+    let audit_baseline = block_on(hub::audit(&turn.address))
         .map(|events| events.iter().map(|event| event.id).max().unwrap_or(0))
         .unwrap_or(0);
     {
         let mut state = turn.workspace.lock().expect("the workspace lock");
         state.trace.clear();
         state.trace_running = true;
-        state.trace_baseline = baseline;
+        state.trace_baseline = audit_baseline;
+        state.trace_since = since;
+        state.trace_run.clear();
+        state.trace_events.clear();
+        state.trace_live_answer.clear();
+        state.trace_replay = None;
+        state.trace_from_events = from_events;
         state.trace_message.clear();
         state.trace.push(TraceStep {
             id: 0,
@@ -2209,6 +2480,8 @@ struct ChatTurn {
     text: String,
     key: String,
     instructions: Option<String>,
+    /// The mailbox thread this turn belongs to, or empty when there is none.
+    thread_id: String,
     /// Ask again and replace the answer this transcript ends on, instead of adding a turn.
     retry: bool,
 }
@@ -2257,6 +2530,8 @@ fn run_chat_turn(turn: ChatTurn) {
             hub::ChatMessage {
                 role: "system",
                 content: instructions.clone(),
+                sender: String::new(),
+                thread_id: String::new(),
             },
         );
     }
@@ -2286,14 +2561,22 @@ fn run_chat_turn(turn: ChatTurn) {
         if turn.retry {
             // The stored answer takes the new one's place. A conversation whose answer the hub no
             // longer has is appended to rather than left without the reply the person can see.
-            let replaced = block_on(hub::replace_last_answer(&turn.address, id, &reply.content))
-                .unwrap_or(false);
+            let replaced = block_on(hub::replace_last_answer_with(
+                &turn.address,
+                id,
+                &reply.content,
+                &turn.bot,
+                &turn.thread_id,
+            ))
+            .unwrap_or(false);
             if !replaced
-                && let Err(error) = block_on(hub::append_turn(
+                && let Err(error) = block_on(hub::append_turn_with(
                     &turn.address,
                     id,
                     "assistant",
                     &reply.content,
+                    &turn.bot,
+                    &turn.thread_id,
                 ))
             {
                 tracing::warn!(%error, "cannot store the reply");
@@ -2302,11 +2585,13 @@ fn run_chat_turn(turn: ChatTurn) {
             block_on(hub::append_turn(&turn.address, id, "user", &turn.shown))
         {
             tracing::warn!(%error, "cannot store the question");
-        } else if let Err(error) = block_on(hub::append_turn(
+        } else if let Err(error) = block_on(hub::append_turn_with(
             &turn.address,
             id,
             "assistant",
             &reply.content,
+            &turn.bot,
+            &turn.thread_id,
         )) {
             tracing::warn!(%error, "cannot store the reply");
         }
@@ -2327,8 +2612,19 @@ fn apply_chat_turn(
     outcome: std::result::Result<hub::Reply, aerie_core::AerieError>,
 ) {
     let end = turn_end(&outcome);
-    record_finished_turn(&turn.workspace, &turn.key, turn.retry, end, &outcome);
+    record_finished_turn(
+        &turn.workspace,
+        &turn.key,
+        &turn.bot,
+        &turn.thread_id,
+        turn.retry,
+        end,
+        &outcome,
+    );
     window.set_chat_busy(false);
+    // One final read closes the race between the hub writing `run.finished` and the poller
+    // stopping, so the stored event list can be replayed to the end.
+    let _ = poll_trace_data(&turn.address, &turn.workspace);
     finish_trace(&turn.workspace, &turn.bot, end);
     paint_trace(window, &turn.workspace);
     show_turn_end(window, &turn, end, &outcome);
@@ -2385,6 +2681,8 @@ fn apply_chat_turn(
 fn record_finished_turn(
     workspace: &Arc<Mutex<Workspace>>,
     key: &str,
+    bot: &str,
+    thread_id: &str,
     retry: bool,
     end: TurnEnd,
     outcome: &std::result::Result<hub::Reply, aerie_core::AerieError>,
@@ -2413,11 +2711,15 @@ fn record_finished_turn(
                         action: call.action.clone(),
                         decision: call.decision.clone(),
                     }),
+                    sender: String::new(),
+                    thread_id: String::new(),
                 });
             }
             history.push(hub::ChatMessage {
                 role: "assistant",
                 content: reply.content.clone(),
+                sender: bot.to_owned(),
+                thread_id: thread_id.to_owned(),
             });
         }
         // A refusal is not a turn: the question leaves the transcript so the conversation is not
@@ -2436,8 +2738,17 @@ fn record_finished_turn(
 fn finish_trace(workspace: &Arc<Mutex<Workspace>>, bot: &str, end: TurnEnd) {
     let mut state = workspace.lock().expect("the workspace lock");
     state.trace_running = false;
+    state.trace_replay = None;
+    let live_answer = state.trace_live_answer.clone();
     let (detail, state_word) = match end {
-        TurnEnd::Replied => ("reply received".to_owned(), "done"),
+        TurnEnd::Replied => (
+            if live_answer.is_empty() {
+                "reply received".to_owned()
+            } else {
+                live_answer
+            },
+            "done",
+        ),
         TurnEnd::Stopped => ("stopped by you".to_owned(), "cancelled"),
         TurnEnd::Failed => ("the reply did not arrive".to_owned(), "failed"),
     };
@@ -2449,7 +2760,9 @@ fn finish_trace(workspace: &Arc<Mutex<Workspace>>, bot: &str, end: TurnEnd) {
     {
         step.detail = detail;
         step.state = state_word.to_owned();
-    } else {
+    } else if !state.trace.last().is_some_and(|step| {
+        step.label != "You" && matches!(step.state.as_str(), "done" | "failed" | "cancelled")
+    }) {
         state.trace.push(TraceStep {
             id: 0,
             label: bot.to_owned(),
@@ -2572,6 +2885,10 @@ fn drain_queue(
         // The window does not claim the message itself: the hub's `next` marks it sent, so a window
         // that restarts mid-drain cannot read the same message twice.
         let _ = id;
+        let thread_id = {
+            let state = workspace.lock().expect("the workspace lock");
+            mailbox_thread_for_bot(&state, &bot)
+        };
         let started = block_on(queued_turn(
             &address,
             &workspace,
@@ -2579,14 +2896,21 @@ fn drain_queue(
             stored.as_deref(),
             &body,
         ));
-        store_queued_turn(&address, stored.as_deref(), &body, &started);
+        store_queued_turn(
+            &address,
+            stored.as_deref(),
+            &body,
+            &bot,
+            &thread_id,
+            &started,
+        );
         let key = conversation::key(&bot, stored.as_deref());
         let _ = slint::invoke_from_event_loop(move || {
             let Some(window) = weak.upgrade() else {
                 return;
             };
             window.set_chat_queued(i32::try_from(waiting.saturating_sub(1)).unwrap_or(0));
-            apply_queued_reply(&window, &workspace, key, started);
+            apply_queued_reply(&window, &workspace, key, &bot, &thread_id, started);
         });
     });
 }
@@ -2606,6 +2930,8 @@ async fn queued_turn(
         history.push(hub::ChatMessage {
             role: "user",
             content: body.to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
         });
         history.clone()
     };
@@ -2629,6 +2955,8 @@ fn store_queued_turn(
     address: &str,
     stored: Option<&str>,
     body: &str,
+    bot: &str,
+    thread_id: &str,
     started: &std::result::Result<hub::Reply, aerie_core::AerieError>,
 ) {
     let (Ok(reply), Some(id)) = (started, stored) else {
@@ -2636,8 +2964,14 @@ fn store_queued_turn(
     };
     if let Err(error) = block_on(hub::append_turn(address, id, "user", body)) {
         tracing::warn!(%error, "cannot store the queued question");
-    } else if let Err(error) = block_on(hub::append_turn(address, id, "assistant", &reply.content))
-    {
+    } else if let Err(error) = block_on(hub::append_turn_with(
+        address,
+        id,
+        "assistant",
+        &reply.content,
+        bot,
+        thread_id,
+    )) {
         tracing::warn!(%error, "cannot store the queued reply");
     }
 }
@@ -2647,6 +2981,8 @@ fn apply_queued_reply(
     window: &AppWindow,
     workspace: &Arc<Mutex<Workspace>>,
     key: String,
+    bot: &str,
+    thread_id: &str,
     started: std::result::Result<hub::Reply, aerie_core::AerieError>,
 ) {
     match started {
@@ -2662,11 +2998,15 @@ fn apply_queued_reply(
                             action: call.action.clone(),
                             decision: call.decision.clone(),
                         }),
+                        sender: String::new(),
+                        thread_id: String::new(),
                     });
                 }
                 history.push(hub::ChatMessage {
                     role: "assistant",
                     content: reply.content,
+                    sender: bot.to_owned(),
+                    thread_id: thread_id.to_owned(),
                 });
             }
             paint_chat(window, workspace);
@@ -2717,6 +3057,52 @@ fn conversation_name(state: &Workspace) -> String {
         .unwrap_or_else(|| "Aerie".to_owned())
 }
 
+/// The mailbox thread that involves `bot` in the window's current filtered view, or empty.
+///
+/// A turn is linked to a mailbox thread only when the thread is real and the bot is a participant;
+/// no disposition or identifier is invented for a conversation with no mailbox traffic.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn mailbox_thread_for_bot(state: &Workspace, bot: &str) -> String {
+    let thread = state.mailbox_thread.trim();
+    if thread.is_empty() || bot.trim().is_empty() {
+        return String::new();
+    }
+    let participates = state
+        .mailbox
+        .iter()
+        .any(|message| message.thread_id == thread && (message.from == bot || message.to == bot));
+    if participates {
+        thread.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// The bot and mailbox thread a transcript row can open, when both are real.
+///
+/// The sender must be a bot the window knows and the thread must exist in the loaded mailbox with
+/// that bot as a participant. An older row with empty metadata has no target and draws no action.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn open_bot_thread_target(
+    sender: &str,
+    thread_id: &str,
+    bots: &[String],
+    mailbox: &[hub::MessageInfo],
+) -> Option<(String, String)> {
+    let sender = sender.trim();
+    let thread_id = thread_id.trim();
+    if sender.is_empty() || thread_id.is_empty() {
+        return None;
+    }
+    if !bots.iter().any(|bot| bot == sender) {
+        return None;
+    }
+    let participates = mailbox.iter().any(|message| {
+        message.thread_id == thread_id && (message.from == sender || message.to == sender)
+    });
+    participates.then(|| (sender.to_owned(), thread_id.to_owned()))
+}
+
 /// Draws the conversation the selected bot is having.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
@@ -2744,20 +3130,35 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 bot.clone()
             }
         });
+    let bot_names: Vec<String> = state.bots.iter().map(|bot| bot.name.clone()).collect();
+    let mailbox = state.mailbox.clone();
     let rows: Vec<ChatRow> = state
         .histories
         .get(&key)
         .map(|history| {
             transcript::rows_named(history, &bot, &state.open_groups, &state.open_steps)
                 .into_iter()
-                .map(|row| ChatRow {
-                    role: row.role.into(),
-                    text: row.text.into(),
-                    mine: row.mine,
-                    step: row.step,
-                    header: row.header,
-                    group: row.group,
-                    index: row.index,
+                .map(|row| {
+                    let open_thread = !row.mine
+                        && open_bot_thread_target(
+                            &row.sender,
+                            &row.thread_id,
+                            &bot_names,
+                            &mailbox,
+                        )
+                        .is_some();
+                    ChatRow {
+                        role: row.role.into(),
+                        text: row.text.into(),
+                        mine: row.mine,
+                        step: row.step,
+                        header: row.header,
+                        group: row.group,
+                        index: row.index,
+                        sender: row.sender.into(),
+                        thread: row.thread_id.into(),
+                        open_thread,
+                    }
                 })
                 .collect()
         })
@@ -2783,32 +3184,60 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     }
 }
 
-/// Draws the last run from the workspace's trace steps.
+/// Draws the last run from the workspace's trace steps, or the replay cursor's slice.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_trace(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
-    let (rows, live, message) = {
+    let (rows, live, message, replay_available, replay_active, replay_label) = {
         let state = workspace.lock().expect("the workspace lock");
-        let rows: Vec<TraceRow> = state
-            .trace
-            .iter()
-            .map(|step| TraceRow {
-                label: step.label.clone().into(),
-                detail: step.detail.clone().into(),
-                state: step.state.clone().into(),
-            })
-            .collect();
-        (rows, state.trace_running, state.trace_message.clone())
+        let replay_active = state.trace_replay.is_some();
+        let steps: Vec<TraceStep> = if let Some(cursor) = state.trace_replay {
+            replay_steps(&state.trace_events, cursor)
+        } else {
+            state.trace.clone()
+        };
+        let rows: Vec<TraceRow> = steps.iter().map(trace_row).collect();
+        let replay_label = state.trace_replay.map_or_else(String::new, |cursor| {
+            if state.trace_events.is_empty() {
+                "Replay".to_owned()
+            } else {
+                format!(
+                    "Replay · {} of {}",
+                    cursor.min(state.trace_events.len() - 1) + 1,
+                    state.trace_events.len()
+                )
+            }
+        });
+        (
+            rows,
+            state.trace_running && !replay_active,
+            state.trace_message.clone(),
+            !state.trace_running && !state.trace_events.is_empty(),
+            replay_active,
+            replay_label,
+        )
     };
     window.set_trace_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_trace_live(live);
     window.set_trace_message(message.into());
+    window.set_trace_replay_available(replay_available);
+    window.set_trace_replay_active(replay_active);
+    window.set_trace_replay_label(replay_label.into());
 }
 
-/// Watches the hub's audit rows while a turn is in flight.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn trace_row(step: &TraceStep) -> TraceRow {
+    TraceRow {
+        label: step.label.clone().into(),
+        detail: step.detail.clone().into(),
+        state: step.state.clone().into(),
+    }
+}
+
+/// Watches the hub's run-event feed while a turn is in flight.
 ///
-/// The hub writes one `tool.call` row when a call finishes. Polling that read is the smallest way to
-/// make the trace true now: no new event protocol, no invented step, and a tool that has not happened
-/// cannot appear. The poller stops when the reply path clears `trace_running`.
+/// The feed carries `model.delta` as tokens arrive and the tool events as they happen, so a row
+/// only appears after the hub emitted it. When `/window/trace` is unavailable the poller falls
+/// back to the audit rows; it never invents progress.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn spawn_trace_poll(window: &AppWindow, address: String, workspace: Arc<Mutex<Workspace>>) {
     let weak = window.as_weak();
@@ -2825,12 +3254,9 @@ fn trace_running(workspace: &Arc<Mutex<Workspace>>) -> bool {
     workspace.lock().expect("the workspace lock").trace_running
 }
 
-/// One audit read, applied only when it added a step.
+/// One trace read, applied and painted only when it added or changed a step.
 fn poll_trace(weak: &slint::Weak<AppWindow>, address: &str, workspace: &Arc<Mutex<Workspace>>) {
-    let Ok(events) = block_on(hub::audit(address)) else {
-        return;
-    };
-    if !apply_trace_events(workspace, events) {
+    if !poll_trace_data(address, workspace) {
         return;
     }
     let weak = weak.clone();
@@ -2840,6 +3266,203 @@ fn poll_trace(weak: &slint::Weak<AppWindow>, address: &str, workspace: &Arc<Mute
             paint_trace(&window, &workspace);
         }
     });
+}
+
+/// Reads `/window/trace` (or the audit fallback) and records what arrived.
+fn poll_trace_data(address: &str, workspace: &Arc<Mutex<Workspace>>) -> bool {
+    let (from_events, since) = {
+        let state = workspace.lock().expect("the workspace lock");
+        (state.trace_from_events, state.trace_since)
+    };
+    if from_events {
+        match block_on(hub::trace(address, since)) {
+            Ok(page) => return apply_live_trace_page(workspace, page),
+            Err(_) => {
+                workspace
+                    .lock()
+                    .expect("the workspace lock")
+                    .trace_from_events = false;
+            }
+        }
+    }
+    let Ok(events) = block_on(hub::audit(address)) else {
+        return false;
+    };
+    apply_trace_events(workspace, events)
+}
+
+/// Adds the typed run events after the baseline and updates the live rows.
+fn apply_live_trace_page(workspace: &Arc<Mutex<Workspace>>, page: hub::TracePage) -> bool {
+    let mut changed = false;
+    let mut state = workspace.lock().expect("the workspace lock");
+    if state.trace_run.is_empty()
+        && let Some(run_id) = page.run_id.as_deref().filter(|run| !run.is_empty())
+    {
+        state.trace_run = run_id.to_owned();
+    }
+    for event in page.events {
+        if event.id > state.trace_since {
+            state.trace_since = event.id;
+        }
+        if state
+            .trace_events
+            .iter()
+            .any(|existing| existing.id == event.id)
+        {
+            continue;
+        }
+        if state.trace_run.is_empty() && !event.run_id.is_empty() {
+            state.trace_run = event.run_id.clone();
+        }
+        if !state.trace_run.is_empty() && event.run_id != state.trace_run {
+            continue;
+        }
+        state.trace_events.push(event.clone());
+        apply_live_trace_event(&mut state, &event);
+        changed = true;
+    }
+    changed
+}
+
+/// The longest live answer line kept for the RUN panel while tokens stream.
+const LIVE_ANSWER_CAP: usize = 4_000;
+
+fn cap_live_answer(text: &mut String) {
+    let count = text.chars().count();
+    if count <= LIVE_ANSWER_CAP {
+        return;
+    }
+    let skip = count - LIVE_ANSWER_CAP;
+    if let Some((index, _)) = text.char_indices().nth(skip) {
+        text.drain(..index);
+    }
+}
+
+/// Applies one typed event to the live trace rows for the RUN panel.
+fn apply_live_trace_event(state: &mut Workspace, event: &hub::TraceEvent) {
+    let id = i64::try_from(event.id).unwrap_or(i64::MAX);
+    let actor = if event.actor.is_empty() {
+        "Aerie".to_owned()
+    } else {
+        event.actor.clone()
+    };
+    match event.kind.as_str() {
+        "run.started" => {
+            if let Some(step) = state
+                .trace
+                .iter_mut()
+                .rev()
+                .find(|step| step.state == "live")
+            {
+                step.label = actor;
+                step.detail = "running".to_owned();
+            }
+        }
+        "model.asked" => {
+            state.trace_live_answer.clear();
+            if let Some(step) = state
+                .trace
+                .iter_mut()
+                .rev()
+                .find(|step| step.state == "live")
+            {
+                step.label = actor;
+                step.detail = "asking the model".to_owned();
+                step.state = "live".to_owned();
+            } else {
+                state.trace.push(TraceStep {
+                    id,
+                    label: actor,
+                    detail: "asking the model".to_owned(),
+                    state: "live".to_owned(),
+                });
+            }
+        }
+        "model.delta" => {
+            if event.text.is_empty() {
+                return;
+            }
+            state.trace_live_answer.push_str(&event.text);
+            cap_live_answer(&mut state.trace_live_answer);
+            let detail = state.trace_live_answer.clone();
+            if let Some(step) = state
+                .trace
+                .iter_mut()
+                .rev()
+                .find(|step| step.state == "live")
+            {
+                step.label = actor;
+                step.detail = detail;
+                step.state = "live".to_owned();
+            } else {
+                state.trace.push(TraceStep {
+                    id,
+                    label: actor,
+                    detail,
+                    state: "live".to_owned(),
+                });
+            }
+        }
+        "tool.started" => {
+            let label = if event.tool.is_empty() {
+                "tool".to_owned()
+            } else {
+                event.tool.clone()
+            };
+            let detail = if event.action.is_empty() {
+                "running".to_owned()
+            } else {
+                event.action.clone()
+            };
+            state.trace.push(TraceStep {
+                id,
+                label,
+                detail,
+                state: "live".to_owned(),
+            });
+        }
+        "tool.finished" => {
+            let label = if event.tool.is_empty() {
+                "tool".to_owned()
+            } else {
+                event.tool.clone()
+            };
+            let finished = tool_trace_step(id, &event.tool, &event.decision, &event.risk);
+            if let Some(step) = state.trace.iter_mut().rev().find(|step| {
+                step.state == "live"
+                    && step.label == label
+                    && (event.action.is_empty() || step.detail == event.action)
+            }) {
+                step.id = finished.id;
+                step.detail = finished.detail;
+                step.state = finished.state;
+            } else {
+                state.trace.push(finished);
+            }
+        }
+        "run.finished" => end_live_trace_step(state, &actor, "reply received", "done"),
+        "run.failed" => end_live_trace_step(state, &actor, "the reply did not arrive", "failed"),
+        "run.cancelled" => end_live_trace_step(state, &actor, "stopped by you", "cancelled"),
+        _ => {}
+    }
+}
+
+fn end_live_trace_step(state: &mut Workspace, actor: &str, fallback: &str, state_word: &str) {
+    let detail = if state_word == "done" && !state.trace_live_answer.is_empty() {
+        state.trace_live_answer.clone()
+    } else {
+        fallback.to_owned()
+    };
+    if let Some(step) = state
+        .trace
+        .iter_mut()
+        .rev()
+        .find(|step| step.state == "live")
+    {
+        step.label = actor.to_owned();
+        step.detail = detail;
+        step.state = state_word.to_owned();
+    }
 }
 
 /// Adds the audit rows the transcript has not drawn yet, and says whether it added any.
@@ -9208,6 +9831,7 @@ fn wire_threads(
 ) {
     window.on_message_thread_chosen({
         let weak = window.as_weak();
+        let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
         move |id| {
             let Some(window) = weak.upgrade() else {
@@ -9218,6 +9842,7 @@ fn wire_threads(
                 state.mailbox_thread = id.to_string();
             }
             paint_messages(&window, &workspace);
+            mark_active_thread_read(&window, &slot, &workspace);
         }
     });
     window.on_message_open_bot({
@@ -9443,26 +10068,96 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         let mut state = workspace.lock().expect("the workspace lock");
         state.mailbox_thread = active;
     }
-    let decisions = groups
+    let all_messages: Vec<&hub::MessageInfo> = groups
         .iter()
         .flat_map(|group| group.messages.iter())
+        .collect();
+    let total = all_messages.len();
+    let decisions = all_messages
+        .iter()
         .filter(|message| thread::needs_decision(message))
+        .count();
+    let unread = all_messages
+        .iter()
+        .filter(|message| message.is_unread_for_person())
+        .count();
+    let undelivered = all_messages
+        .iter()
+        .filter(|message| message.is_undelivered_for(&selected_bot))
+        .count();
+    let attention = all_messages
+        .iter()
+        .filter(|message| {
+            thread::needs_decision(message)
+                || message.is_unread_for_person()
+                || message.is_undelivered_for(&selected_bot)
+        })
         .count();
     window.set_message_threads(slint::ModelRc::new(slint::VecModel::from(threads)));
     window.set_message_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
-    window.set_message_count(
-        i32::try_from(
-            groups
-                .iter()
-                .map(|group| group.messages.len())
-                .sum::<usize>(),
-        )
-        .unwrap_or(0),
-    );
+    window.set_message_count(i32::try_from(total).unwrap_or(0));
     window.set_message_decisions(i32::try_from(decisions).unwrap_or(0));
+    window.set_message_unread(i32::try_from(unread).unwrap_or(0));
+    window.set_message_undelivered(i32::try_from(undelivered).unwrap_or(0));
+    window.set_message_attention(i32::try_from(attention).unwrap_or(0));
     window.set_messages_for(selected_bot.clone().into());
     window.set_message_reply_to(selected_bot.into());
     window.set_messages_message(slint::SharedString::default());
+}
+
+/// Marks the person's rows in the active mailbox thread read, when there are any waiting.
+///
+/// The route updates the hub's delivery/read timestamps; this only updates the local copy after the
+/// hub accepts it, so the badge never claims a state the store did not record. A hub that refuses
+/// leaves the badge alone and says so in the Messages panel.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn mark_active_thread_read(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let (bot, thread, needs) = {
+        let state = workspace.lock().expect("the workspace lock");
+        let bot = state
+            .bots
+            .get(state.selected)
+            .map(|bot| bot.name.clone())
+            .unwrap_or_default();
+        let thread = state.mailbox_thread.clone();
+        let needs = !thread.is_empty()
+            && state
+                .mailbox
+                .iter()
+                .any(|message| message.thread_id == thread && message.is_unread_for_person());
+        (bot, thread, needs)
+    };
+    if !needs {
+        return;
+    }
+    match block_on(hub::mark_thread_read(&address, &thread, &bot)) {
+        Ok(_) => {
+            let now = aerie_core::now_unix();
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                for message in &mut state.mailbox {
+                    if message.thread_id == thread && message.is_unread_for_person() {
+                        if message.delivered_at == 0 {
+                            message.delivered_at = now;
+                        }
+                        message.read_at = now;
+                    }
+                }
+            }
+            paint_messages(window, workspace);
+        }
+        Err(error) => window.set_messages_message(
+            format!("could not mark thread read: {}", error.message()).into(),
+        ),
+    }
 }
 
 /// Reads recent traffic and paints the Messages tab.
@@ -9502,6 +10197,10 @@ fn load_messages(
                 state.mailbox = relevant;
             }
             paint_messages(window, workspace);
+            // Opening the Messages view shows the active thread, so its human rows become read.
+            mark_active_thread_read(window, slot, workspace);
+            // A transcript link depends on the loaded mailbox rows, so draw it once they are here.
+            paint_chat(window, workspace);
         }
         // A hub that cannot be asked says so, rather than drawing an empty mailbox that looks like
         // one nobody has written to.
@@ -11607,7 +12306,8 @@ fn manage_run_row(run: &hub::UsageRun, bots: &[hub::BotInfo], now: i64) -> Manag
     }
 }
 
-/// Draws the Team view. V1 has one owner and the installation's agents; no member is invented.
+/// Draws the Team view. The installation card lists the owner and the installation's agents; no
+/// member is invented. The team cards below are built by [`manage_team_cards`] from the hub's read.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo]) {
     let mut rows = vec![ManageTeamRow {
@@ -11642,6 +12342,146 @@ fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo]) {
         });
     }
     window.set_manage_team(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// One member spend line: cost and calls, or "unpriced" when the model has no price.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_person_spend(spend: &hub::UsageTotals) -> String {
+    if spend.calls == 0 {
+        return "no calls in this range".to_owned();
+    }
+    let cost = manage_cost_text(spend.cost_micros, spend.unpriced_calls, spend.calls);
+    format!("{cost} · {} call(s)", spend.calls)
+}
+
+/// Builds the team cards from the hub's Team read. Per-person spend is shown only where the hub
+/// set `per_person` and supplied it on the member; otherwise the card says aggregate only.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_team_cards(read: &hub::UsageTeamRead, now: i64) -> Vec<ManageTeamCard> {
+    read.teams
+        .iter()
+        .map(|team| {
+            let members = if team.members.is_empty() {
+                "No member in this team.".to_owned()
+            } else {
+                team.members
+                    .iter()
+                    .map(|member| {
+                        let base = format!("{} · {}", member.name, member.status);
+                        if team.per_person {
+                            member.spend.as_ref().map_or(base.clone(), |spend| {
+                                format!("{base} · {}", manage_person_spend(spend))
+                            })
+                        } else {
+                            base
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let bindings = if team.bindings.is_empty() {
+                "No role is bound. A role grants nothing without a binding.".to_owned()
+            } else {
+                team.bindings
+                    .iter()
+                    .map(|binding| {
+                        format!(
+                            "{} · {} · {} {}",
+                            binding.member,
+                            binding.role,
+                            binding.scope_type,
+                            binding.scope_name
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let invitations = if team.invitations.is_empty() {
+                "No invitation.".to_owned()
+            } else {
+                team.invitations
+                    .iter()
+                    .map(|invitation| {
+                        let state = if invitation.accepted {
+                            "accepted"
+                        } else if invitation.revoked {
+                            "revoked"
+                        } else if invitation.expires_at > 0 && invitation.expires_at <= now {
+                            "expired"
+                        } else {
+                            "open"
+                        };
+                        let who = if invitation.email.is_empty() {
+                            "link".to_owned()
+                        } else {
+                            invitation.email.clone()
+                        };
+                        let left = if state == "open" {
+                            format!(
+                                " · {} left",
+                                invitation_when((invitation.expires_at - now).max(0))
+                            )
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{} · {} {} · {} · {state}{left}",
+                            invitation.role,
+                            invitation.scope_type,
+                            invitation.scope_name,
+                            who
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let note = if team.per_person {
+                "Per-person spend is visible for this team.".to_owned()
+            } else {
+                "Aggregate only: per-person spend needs the installation owner, a team owner, or a role with usage.read bound on this team.".to_owned()
+            };
+            let detail = format!(
+                "slug {} · {} member(s) · {} binding(s) · {} invitation(s)",
+                team.slug,
+                team.members.len(),
+                team.bindings.len(),
+                team.invitations.len()
+            );
+            ManageTeamCard {
+                id: team.id.clone().into(),
+                name: team.name.clone().into(),
+                detail: detail.into(),
+                note: note.into(),
+                members: members.into(),
+                bindings: bindings.into(),
+                invitations: invitations.into(),
+            }
+        })
+        .collect()
+}
+
+/// Draws the Team cards and the range aggregate note.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_manage_teams(window: &AppWindow, read: &hub::UsageTeamRead, now: i64) {
+    let totals = read.totals;
+    let summary = format!(
+        "This range: {} · {} call(s) · aggregate",
+        manage_cost_text(totals.cost_micros, totals.unpriced_calls, totals.calls),
+        totals.calls
+    );
+    window.set_manage_team_summary(summary.into());
+    window.set_manage_team_cards(slint::ModelRc::new(slint::VecModel::from(
+        manage_team_cards(read, now),
+    )));
+}
+
+/// Empties the team cards so a failed read leaves no stale members or spend on screen.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn clear_manage_teams(window: &AppWindow) {
+    window.set_manage_team_cards(slint::ModelRc::new(slint::VecModel::from(Vec::<
+        ManageTeamCard,
+    >::new())));
+    window.set_manage_team_summary(slint::SharedString::default());
 }
 
 /// Empties the Overview so a failed read does not leave yesterday's numbers on screen.
@@ -11726,19 +12566,21 @@ fn spawn_manage_read(
         let overview = block_on(hub::usage_overview(&address, &range));
         let costs = block_on(hub::usage_grouped(&address, &range, &group));
         let runs = block_on(hub::usage_runs(&address, &range));
+        let team = block_on(hub::usage_team(&address, &range));
         let now = aerie_core::now_unix();
         let _ = slint::invoke_from_event_loop(move || {
-            apply_manage_read(&weak, overview, costs, runs, &bots, &range, now);
+            apply_manage_read(&weak, overview, costs, runs, team, &bots, &range, now);
         });
     });
 }
 
-/// Puts the three reads on the screen, each keeping the last good view when it fails.
+/// Puts the four reads on the screen, each keeping the last good view when it fails.
 fn apply_manage_read(
     weak: &slint::Weak<AppWindow>,
     overview: std::result::Result<hub::UsageOverview, aerie_core::AerieError>,
     costs: std::result::Result<hub::UsageGrouped, aerie_core::AerieError>,
     runs: std::result::Result<hub::UsageRuns, aerie_core::AerieError>,
+    team: std::result::Result<hub::UsageTeamRead, aerie_core::AerieError>,
     bots: &[hub::BotInfo],
     range: &str,
     now: i64,
@@ -11749,7 +12591,7 @@ fn apply_manage_read(
     apply_manage_overview(&window, overview, bots, now);
     apply_manage_costs(&window, costs, range, bots);
     apply_manage_runs(&window, runs, bots, now);
-    paint_manage_team(&window, bots);
+    apply_manage_team(&window, team, bots, now);
     window.set_manage_as_of(format!("read-only · updated {} UTC", utc_clock(now)).into());
 }
 
@@ -11806,6 +12648,25 @@ fn apply_manage_runs(
                 ManageRunRow,
             >::new(
             ))));
+            if window.get_manage_message().is_empty() {
+                window.set_manage_message(error.message().into());
+            }
+        }
+    }
+}
+
+/// Draws the Team tab from the hub's read, or clears the team cards and keeps the installation rows.
+fn apply_manage_team(
+    window: &AppWindow,
+    team: std::result::Result<hub::UsageTeamRead, aerie_core::AerieError>,
+    bots: &[hub::BotInfo],
+    now: i64,
+) {
+    paint_manage_team(window, bots);
+    match team {
+        Ok(team) => paint_manage_teams(window, &team, now),
+        Err(error) => {
+            clear_manage_teams(window);
             if window.get_manage_message().is_empty() {
                 window.set_manage_message(error.message().into());
             }
@@ -11940,6 +12801,8 @@ fn paint_management(window: &AppWindow, state: &hub::ManagementState) {
     window.set_management_available(true);
     window.set_management_dashboard(state.dashboard_enabled);
     window.set_management_broadcast(state.broadcast_enabled);
+    window.set_management_broadcast_scope(state.broadcast_scope.clone().into());
+    window.set_management_broadcast_scope_index(i32::from(state.broadcast_scope == "public"));
     window.set_management_broadcast_token(state.broadcast_token.clone().into());
     window.set_management_broadcast_url(state.broadcast_url.clone().into());
     window.set_management_message(slint::SharedString::default());
@@ -11976,6 +12839,16 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         move |enabled| {
+            let scope = weak
+                .upgrade()
+                .map(|window| {
+                    if window.get_management_broadcast_scope().as_str() == "public" {
+                        "public"
+                    } else {
+                        "lan"
+                    }
+                })
+                .unwrap_or("lan");
             submit_management(
                 weak.clone(),
                 Arc::clone(&slot),
@@ -11984,9 +12857,36 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                 } else {
                     "broadcast-off"
                 },
-                enabled.then_some("lan"),
+                enabled.then_some(scope),
                 true,
             );
+        }
+    });
+    window.on_management_broadcast_scope_changed({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |scope| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let scope = if scope.as_str() == "public" {
+                "public"
+            } else {
+                "lan"
+            };
+            window.set_management_broadcast_scope(scope.into());
+            window.set_management_broadcast_scope_index(i32::from(scope == "public"));
+            // Off is a local choice that travels with the next enable. On is persisted now by the
+            // same broadcast-on action, which keeps the token and records the new scope.
+            if window.get_management_broadcast() {
+                submit_management(
+                    weak.clone(),
+                    Arc::clone(&slot),
+                    "broadcast-on",
+                    Some(scope),
+                    false,
+                );
+            }
         }
     });
     window.on_management_broadcast_rotate({
@@ -12025,10 +12925,15 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                                 .ffmpeg
                                 .as_deref()
                                 .and_then(|version| version.lines().next())
-                                .unwrap_or("no ffmpeg");
+                                .unwrap_or("no ffmpeg installed (optional)");
+                            let scope = if health.scope.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · scope {}", health.scope)
+                            };
                             window.set_management_broadcast_health(
                                 format!(
-                                    "{} bots · {} TV viewer(s) · {} · {}",
+                                    "{} bots · {} TV viewer(s) · {}{} · {}",
                                     health.bots,
                                     health.ts_viewers,
                                     if health.hls_running {
@@ -12036,6 +12941,7 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                                     } else {
                                         "HLS idle"
                                     },
+                                    scope,
                                     ffmpeg
                                 )
                                 .into(),
@@ -12987,6 +13893,90 @@ mod manage_tests {
         assert_eq!(fmt_elapsed(78), "1m 18s");
         assert_eq!(fmt_elapsed(7_440), "2h 04m");
     }
+
+    #[test]
+    fn team_cards_show_members_bindings_invitations_and_the_spend_gate() {
+        let totals = hub::UsageTotals {
+            calls: 2,
+            input_tokens: 200,
+            output_tokens: 20,
+            cost_micros: 100,
+            unpriced_calls: 0,
+        };
+        let team = |per_person: bool, spend: Option<hub::UsageTotals>| hub::UsageTeam {
+            id: "t1".to_owned(),
+            name: "Lab".to_owned(),
+            slug: "lab".to_owned(),
+            per_person,
+            members: vec![hub::UsageTeamMember {
+                name: "bob".to_owned(),
+                status: "active".to_owned(),
+                spend,
+            }],
+            roles: vec!["reviewer".to_owned()],
+            bindings: vec![hub::UsageTeamBinding {
+                member: "bob".to_owned(),
+                role: "team_owner".to_owned(),
+                scope_type: "team".to_owned(),
+                scope_id: "t1".to_owned(),
+                scope_name: "Lab".to_owned(),
+            }],
+            invitations: vec![hub::UsageTeamInvitation {
+                role: "reviewer".to_owned(),
+                scope_type: "team".to_owned(),
+                scope_id: "t1".to_owned(),
+                scope_name: "Lab".to_owned(),
+                email: String::new(),
+                expires_at: 1_000,
+                accepted: false,
+                revoked: false,
+            }],
+        };
+        let visible = manage_team_cards(
+            &hub::UsageTeamRead {
+                range: "24h".to_owned(),
+                from: 0,
+                to: 10,
+                totals,
+                teams: vec![team(true, Some(totals))],
+            },
+            500,
+        );
+        assert_eq!(visible.len(), 1);
+        assert!(
+            visible[0].members.contains("bob · active · $0.000100"),
+            "{}",
+            visible[0].members
+        );
+        assert!(
+            visible[0].members.contains("2 call(s)"),
+            "{}",
+            visible[0].members
+        );
+        assert!(visible[0].bindings.contains("bob · team_owner · team Lab"));
+        assert!(
+            visible[0]
+                .invitations
+                .contains("reviewer · team Lab · link · open · 8 minutes left")
+        );
+
+        let hidden = manage_team_cards(
+            &hub::UsageTeamRead {
+                range: "24h".to_owned(),
+                from: 0,
+                to: 10,
+                totals,
+                teams: vec![team(false, None)],
+            },
+            500,
+        );
+        assert!(!hidden[0].members.contains('$'), "{}", hidden[0].members);
+        assert!(
+            hidden[0].note.contains("Aggregate only"),
+            "{}",
+            hidden[0].note
+        );
+    }
 }
 
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
@@ -13227,6 +14217,105 @@ mod conversation_tests {
         assert!(trace_step(&hub::AuditEvent::default()).is_none());
     }
 
+    fn streamed_event(id: u64, kind: &str, state: &str) -> hub::TraceEvent {
+        hub::TraceEvent {
+            id,
+            run_id: "run-1".to_owned(),
+            kind: kind.to_owned(),
+            ts: 1,
+            actor: "Aerie".to_owned(),
+            state: state.to_owned(),
+            ..hub::TraceEvent::default()
+        }
+    }
+
+    #[test]
+    fn live_model_deltas_fill_the_answer_line_and_tools_match_the_audit_trace() {
+        let mut state = Workspace::default();
+        state.trace_running = true;
+        state.trace_from_events = true;
+        state.trace.push(TraceStep {
+            id: 0,
+            label: "You".to_owned(),
+            detail: "say hello".to_owned(),
+            state: "done".to_owned(),
+        });
+        state.trace.push(TraceStep {
+            id: 0,
+            label: "Aerie".to_owned(),
+            detail: "working".to_owned(),
+            state: "live".to_owned(),
+        });
+        let workspace = Arc::new(Mutex::new(state));
+        let mut tool_started = streamed_event(5, "tool.started", "running");
+        tool_started.tool = "read_file".to_owned();
+        tool_started.action = "notes.txt".to_owned();
+        let mut tool_finished = streamed_event(6, "tool.finished", "done");
+        tool_finished.tool = "read_file".to_owned();
+        tool_finished.action = "notes.txt".to_owned();
+        tool_finished.decision = "allowed".to_owned();
+        tool_finished.risk = "R0".to_owned();
+        let mut first = streamed_event(3, "model.delta", "running");
+        first.text = "Hel".to_owned();
+        let mut second = streamed_event(4, "model.delta", "running");
+        second.text = "lo".to_owned();
+        let page = hub::TracePage {
+            events: vec![
+                streamed_event(1, "run.started", "running"),
+                streamed_event(2, "model.asked", "running"),
+                first,
+                second,
+                tool_started,
+                tool_finished,
+                streamed_event(7, "run.finished", "done"),
+            ],
+            run_id: Some("run-1".to_owned()),
+            truncated: false,
+        };
+        assert!(apply_live_trace_page(&workspace, page));
+        let state = workspace.lock().expect("the workspace lock");
+        assert_eq!(state.trace_events.len(), 7);
+        assert_eq!(state.trace.len(), 3);
+        assert_eq!(state.trace[0].label, "You");
+        assert_eq!(state.trace[1].label, "Aerie");
+        assert_eq!(state.trace[1].detail, "Hello");
+        assert_eq!(state.trace[1].state, "done");
+        assert_eq!(state.trace[2].label, "read_file");
+        assert_eq!(state.trace[2].detail, "allowed · R0");
+        assert_eq!(state.trace[2].state, "done");
+
+        // The audit fallback and the typed trace draw a tool row the same way.
+        let audit = hub::AuditEvent {
+            id: 9,
+            action: "tool.call".to_owned(),
+            detail: serde_json::json!({
+                "tool": "run",
+                "decision": "refused",
+                "risk": "R1",
+            }),
+            ..hub::AuditEvent::default()
+        };
+        let from_audit = trace_step(&audit).expect("a tool call");
+        let mut from_trace = streamed_event(9, "tool.finished", "blocked");
+        from_trace.tool = "run".to_owned();
+        from_trace.decision = "refused".to_owned();
+        from_trace.risk = "R1".to_owned();
+        let from_trace = trace_step_from_event(&from_trace).expect("a tool event");
+        assert_eq!(from_audit.label, from_trace.label);
+        assert_eq!(from_audit.detail, from_trace.detail);
+        assert_eq!(from_audit.state, from_trace.state);
+
+        // Replay steps through the stored event list up to the cursor, with no network.
+        let steps = replay_steps(&state.trace_events, 3);
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].detail, "run started");
+        assert_eq!(steps[2].detail, "Hel");
+        let all = replay_steps(&state.trace_events, 99);
+        assert_eq!(all.len(), 7);
+        assert_eq!(all[4].label, "read_file");
+        assert_eq!(all[6].state, "done");
+    }
+
     #[test]
     fn a_hub_bot_metric_is_context_cost_and_elapsed() {
         let mut node = hub_view::NodeData {
@@ -13318,6 +14407,58 @@ mod usability_tests {
     }
 
     #[test]
+    fn a_transcript_open_thread_needs_a_real_bot_and_mailbox_thread() {
+        let bots = vec!["Aerie".to_owned(), "Reviewer".to_owned()];
+        let mailbox = vec![hub::MessageInfo {
+            message_id: "m-1".to_owned(),
+            thread_id: "thread-7".to_owned(),
+            from: "Reviewer".to_owned(),
+            to: "Builder".to_owned(),
+            kind: "request".to_owned(),
+            priority: "normal".to_owned(),
+            origin: "bot".to_owned(),
+            body: "look".to_owned(),
+            created_at: 1,
+            delivered_at: 0,
+            read_at: 0,
+        }];
+        assert_eq!(
+            open_bot_thread_target("Reviewer", "thread-7", &bots, &mailbox),
+            Some(("Reviewer".to_owned(), "thread-7".to_owned()))
+        );
+        assert_eq!(
+            open_bot_thread_target("", "thread-7", &bots, &mailbox),
+            None,
+            "an old row with no sender draws no action"
+        );
+        assert_eq!(
+            open_bot_thread_target("Reviewer", "", &bots, &mailbox),
+            None,
+            "an old row with no thread draws no action"
+        );
+        assert_eq!(
+            open_bot_thread_target("Stranger", "thread-7", &bots, &mailbox),
+            None,
+            "a sender that is not a window bot draws no action"
+        );
+        assert_eq!(
+            open_bot_thread_target("Aerie", "thread-7", &bots, &mailbox),
+            None,
+            "a thread the sender is not in draws no action"
+        );
+
+        let mut workspace = Workspace::default();
+        workspace.mailbox = mailbox;
+        workspace.mailbox_thread = "thread-7".to_owned();
+        assert_eq!(mailbox_thread_for_bot(&workspace, "Reviewer"), "thread-7");
+        assert_eq!(
+            mailbox_thread_for_bot(&workspace, "Other"),
+            "",
+            "a bot outside the active thread carries no thread id"
+        );
+    }
+
+    #[test]
     fn a_message_action_reads_the_said_message_and_refuses_tool_metadata() {
         let mut workspace = Workspace::default();
         workspace.bots.push(hub::BotInfo {
@@ -13330,6 +14471,8 @@ mod usability_tests {
                 hub::ChatMessage {
                     role: "user",
                     content: "hello".to_owned(),
+                    sender: String::new(),
+                    thread_id: String::new(),
                 },
                 hub::ChatMessage {
                     role: transcript::CALL_ROLE,
@@ -13338,10 +14481,14 @@ mod usability_tests {
                         action: "ls".to_owned(),
                         decision: "allowed".to_owned(),
                     }),
+                    sender: String::new(),
+                    thread_id: String::new(),
                 },
                 hub::ChatMessage {
                     role: "assistant",
                     content: "hi".to_owned(),
+                    sender: "Aerie".to_owned(),
+                    thread_id: String::new(),
                 },
             ],
         );

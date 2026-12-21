@@ -91,6 +91,8 @@ pub(crate) struct State {
     /// The token the hub currently accepts. It starts as the configured one and is replaced when
     /// the owner rotates it, so the process keeps serving without a restart.
     token: Mutex<String>,
+    /// The stored broadcast scope the hub reported on the last token check (`lan` or `public`).
+    scope: Mutex<String>,
     scene: Mutex<Scene>,
     pub(crate) ts: TsEncoder,
     pub(crate) hls: HlsEncoder,
@@ -119,6 +121,7 @@ impl State {
             config,
             hub,
             token,
+            scope: Mutex::new("lan".to_owned()),
             scene: Mutex::new(Scene::default()),
             ts: TsEncoder {
                 running: AtomicBool::new(false),
@@ -148,6 +151,25 @@ impl State {
         match self.token.lock() {
             Ok(mut current) => *current = token.to_owned(),
             Err(error) => *error.into_inner() = token.to_owned(),
+        }
+    }
+
+    /// The stored broadcast scope from the hub's last token check.
+    fn scope(&self) -> String {
+        match self.scope.lock() {
+            Ok(scope) => scope.clone(),
+            Err(error) => error.into_inner().clone(),
+        }
+    }
+
+    /// Records the scope a token check reported.
+    fn hold_scope(&self, scope: &str) {
+        if !matches!(scope, "lan" | "public") {
+            return;
+        }
+        match self.scope.lock() {
+            Ok(mut current) => *current = scope.to_owned(),
+            Err(error) => *error.into_inner() = scope.to_owned(),
         }
     }
 
@@ -206,9 +228,14 @@ impl State {
     async fn verify(&self, token: &str) -> Result<bool> {
         let body = serde_json::to_vec(&serde_json::json!({ "token": token }))
             .map_err(|error| AerieError::Storage(format!("the token body: {error}")))?;
-        self.post_json(VERIFY_PATH, &body)
-            .await
-            .map(|value| value.get("valid").and_then(Value::as_bool).unwrap_or(false))
+        let answer = self.post_json(VERIFY_PATH, &body).await?;
+        if let Some(scope) = answer.get("scope").and_then(Value::as_str) {
+            self.hold_scope(scope);
+        }
+        Ok(answer
+            .get("valid")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
     }
 
     async fn get_json(&self, path: &str) -> Result<Value> {
@@ -460,18 +487,7 @@ async fn route(state: &Arc<State>, request: &Request) -> Response {
             body: hdhr::xmltv(now_unix()).into_bytes(),
             content_type: "application/xml",
         },
-        "/health" => json(
-            200,
-            serde_json::json!({
-                "process": "aerie-broadcast",
-                "enabled": enabled,
-                "ffmpeg": state.ffmpeg.clone(),
-                "bots": state.snapshot().map(|scene| scene.bots.len()).unwrap_or(0),
-                "ts_viewers": state.ts.viewers.load(Ordering::SeqCst),
-                "hls_running": state.hls.running.load(Ordering::SeqCst),
-            })
-            .to_string(),
-        ),
+        "/health" => json(200, health_document(state, enabled).to_string()),
         "/" => Response::Text {
             status: 200,
             body: hdhr::player_page().into_bytes(),
@@ -482,6 +498,19 @@ async fn route(state: &Arc<State>, request: &Request) -> Response {
         path if path.starts_with("/hls/") && path.ends_with(".ts") => segment(state, request).await,
         _ => text(404, "no such broadcast path"),
     }
+}
+
+/// The `/health` document: process state, the stored scope, and the optional ffmpeg.
+fn health_document(state: &State, enabled: bool) -> Value {
+    serde_json::json!({
+        "process": "aerie-broadcast",
+        "enabled": enabled,
+        "scope": state.scope(),
+        "ffmpeg": state.ffmpeg.clone(),
+        "bots": state.snapshot().map(|scene| scene.bots.len()).unwrap_or(0),
+        "ts_viewers": state.ts.viewers.load(Ordering::SeqCst),
+        "hls_running": state.hls.running.load(Ordering::SeqCst),
+    })
 }
 
 async fn stream_ts(state: &Arc<State>, request: &Request) -> Response {
@@ -794,6 +823,24 @@ mod tests {
         assert_eq!(state.token(), "aerie-broadcast-old");
         state.hold("aerie-broadcast-new");
         assert_eq!(state.token(), "aerie-broadcast-new");
+    }
+
+    #[test]
+    fn the_health_document_reports_the_stored_scope_and_optional_ffmpeg() {
+        let state = State::new(
+            Config::new("aerie-broadcast-token"),
+            parse_hub("127.0.0.1:8787").unwrap(),
+        );
+        let health = health_document(&state, true);
+        assert_eq!(health["process"], "aerie-broadcast");
+        assert_eq!(health["enabled"], true);
+        assert_eq!(health["scope"], "lan");
+        assert!(health.as_object().unwrap().contains_key("ffmpeg"));
+        state.hold_scope("public");
+        assert_eq!(health_document(&state, true)["scope"], "public");
+        // An unknown value is not stored as typed.
+        state.hold_scope("internet");
+        assert_eq!(health_document(&state, true)["scope"], "public");
     }
 
     #[test]

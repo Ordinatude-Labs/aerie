@@ -573,7 +573,9 @@ pub async fn complete_setup(address: &str, token: &str, form: &SetupForm) -> Res
     let body = serde_json::json!({
         "name": form.name,
         "owner": form.owner,
-        "password": form.password,
+        // The desktop first run does not ask for a password: the platform key store holds the
+        // installation key. The route and the store create a passwordless owner.
+        "password": "",
         "provider": form.provider(),
         "profile": form.profile,
         "pack": form.pack,
@@ -635,6 +637,10 @@ pub struct ChatMessage {
     pub role: &'static str,
     /// What was said.
     pub content: String,
+    /// The bot that answered, or empty when the row has no recorded sender. Never sent to the model.
+    pub sender: String,
+    /// The mailbox thread this turn belongs to, or empty when it has none. Never sent to the model.
+    pub thread_id: String,
 }
 
 /// Sends the conversation so far and returns the reply.
@@ -1255,6 +1261,10 @@ pub struct StoredMessage {
     pub role: String,
     /// What was said.
     pub content: String,
+    /// The bot that answered, or empty for an older row.
+    pub sender: String,
+    /// The mailbox thread the turn belongs to, or empty when it has none.
+    pub thread_id: String,
 }
 
 /// One conversation with its messages, as the history route answers.
@@ -1356,7 +1366,26 @@ pub async fn conversation(address: &str, id: &str) -> Result<StoredConversation>
 ///
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn append_turn(address: &str, id: &str, role: &str, content: &str) -> Result<()> {
-    post_turn(address, id, false, role, content).await?;
+    append_turn_with(address, id, role, content, "", "").await
+}
+
+/// Appends one turn with the sender and mailbox thread metadata the window knows.
+///
+/// The metadata is stored beside the turn for the transcript; the chat request still sends only
+/// role and content to the model.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn append_turn_with(
+    address: &str,
+    id: &str,
+    role: &str,
+    content: &str,
+    sender: &str,
+    thread_id: &str,
+) -> Result<()> {
+    post_turn(address, id, false, role, content, sender, thread_id).await?;
     Ok(())
 }
 
@@ -1370,7 +1399,25 @@ pub async fn append_turn(address: &str, id: &str, role: &str, content: &str) -> 
 ///
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn replace_last_answer(address: &str, id: &str, content: &str) -> Result<bool> {
-    let answer = post_turn(address, id, true, "assistant", content).await?;
+    replace_last_answer_with(address, id, content, "", "").await
+}
+
+/// Replaces the newest stored answer and updates its sender/thread when supplied.
+///
+/// Empty metadata leaves the stored answer's existing sender and thread in place, which is what a
+/// retry needs when the turn did not carry a new identity.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn replace_last_answer_with(
+    address: &str,
+    id: &str,
+    content: &str,
+    sender: &str,
+    thread_id: &str,
+) -> Result<bool> {
+    let answer = post_turn(address, id, true, "assistant", content, sender, thread_id).await?;
     Ok(answer["replaced"].as_bool().unwrap_or(false))
 }
 
@@ -1381,10 +1428,18 @@ async fn post_turn(
     replace: bool,
     role: &str,
     content: &str,
+    sender: &str,
+    thread_id: &str,
 ) -> Result<serde_json::Value> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("{}{id}/messages", aerie_hub::conversations::ITEM_PREFIX);
-    let body = serde_json::json!({ "role": role, "content": content, "replace": replace });
+    let mut body = serde_json::json!({ "role": role, "content": content, "replace": replace });
+    if !sender.trim().is_empty() {
+        body["sender"] = serde_json::Value::String(sender.trim().to_owned());
+    }
+    if !thread_id.trim().is_empty() {
+        body["thread_id"] = serde_json::Value::String(thread_id.trim().to_owned());
+    }
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the turn: {e}")))?;
     let request = aerie_hub::http::post_request(&target, &path, &[], "application/json", &bytes)?;
@@ -1404,7 +1459,8 @@ pub struct SetupForm {
     pub name: String,
     /// The owner account.
     pub owner: String,
-    /// The owner's password.
+    /// The owner's password. The desktop first run is passwordless and ignores this value; it is
+    /// kept for callers that still fill the form.
     pub password: String,
     /// The model endpoint, or empty for a hub that answers no model requests.
     pub base_url: String,
@@ -2081,6 +2137,8 @@ mod tests {
         ChatMessage {
             role: "user",
             content: text.to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
         }
     }
 
@@ -2149,6 +2207,45 @@ mod tests {
     }
 
     #[test]
+    fn a_message_row_reads_the_hubs_delivery_and_read_state() {
+        let unread = message_info(&serde_json::json!({
+            "message_id": "m-1",
+            "thread_id": "t-1",
+            "from": "Aerie",
+            "to": "human",
+            "kind": "request",
+            "priority": "normal",
+            "origin": "bot",
+            "body": "hello",
+            "created_at": 10,
+            "delivered_at": null,
+            "read_at": null,
+        }));
+        assert_eq!(unread.delivered_at, 0);
+        assert_eq!(unread.read_at, 0);
+        assert!(unread.is_unread_for_person());
+        assert!(!unread.is_undelivered_for("Aerie"));
+
+        let delivered = message_info(&serde_json::json!({
+            "message_id": "m-2",
+            "thread_id": "t-1",
+            "from": "human",
+            "to": "Aerie",
+            "kind": "relay",
+            "priority": "normal",
+            "origin": "human",
+            "body": "hi",
+            "created_at": 20,
+            "delivered_at": 25,
+            "read_at": 26,
+        }));
+        assert_eq!(delivered.delivered_at, 25);
+        assert_eq!(delivered.read_at, 26);
+        assert!(!delivered.is_unread_for_person());
+        assert!(!delivered.is_undelivered_for("Aerie"));
+    }
+
+    #[test]
     fn a_conversation_with_no_files_is_unchanged() {
         let messages = vec![user("hello")];
         assert_eq!(compose(&messages, &[]), messages);
@@ -2160,6 +2257,8 @@ mod tests {
             ChatMessage {
                 role: "assistant",
                 content: "earlier".to_owned(),
+                sender: String::new(),
+                thread_id: String::new(),
             },
             user("what does this do?"),
         ];
@@ -3659,6 +3758,10 @@ pub struct MessageInfo {
     pub body: String,
     /// When the hub received it.
     pub created_at: i64,
+    /// When the hub delivered it, or `0` when it is still waiting.
+    pub delivered_at: i64,
+    /// When the recipient read it, or `0` when it is unread.
+    pub read_at: i64,
 }
 
 impl MessageInfo {
@@ -3672,6 +3775,18 @@ impl MessageInfo {
     #[must_use]
     pub fn is_urgent(&self) -> bool {
         matches!(self.priority.as_str(), "high" | "blocking")
+    }
+
+    /// True when the message is addressed to the person and has not been read yet.
+    #[must_use]
+    pub fn is_unread_for_person(&self) -> bool {
+        self.is_for_a_person() && self.read_at == 0
+    }
+
+    /// True when the message is addressed to `bot` and has not been delivered yet.
+    #[must_use]
+    pub fn is_undelivered_for(&self, bot: &str) -> bool {
+        !bot.is_empty() && self.to == bot && self.delivered_at == 0
     }
 }
 
@@ -3753,6 +3868,8 @@ fn message_info(row: &serde_json::Value) -> MessageInfo {
         origin: row["origin"].as_str().unwrap_or_default().to_owned(),
         body: row["body"].as_str().unwrap_or_default().to_owned(),
         created_at: row["created_at"].as_i64().unwrap_or(0),
+        delivered_at: row["delivered_at"].as_i64().unwrap_or(0),
+        read_at: row["read_at"].as_i64().unwrap_or(0),
     }
 }
 
@@ -3793,6 +3910,156 @@ pub async fn send_message(
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|error| aerie_core::AerieError::Storage(format!("the message: {error}")))?;
     Ok(message_info(&parsed["message"]))
+}
+
+/// Marks the person's messages in one mailbox thread delivered and read on the hub.
+///
+/// Returns how many rows the hub marked. The hub only touches rows addressed to `human` in that
+/// thread, so the bot-to-bot traffic in the same conversation keeps its own state.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn mark_thread_read(address: &str, thread_id: &str, bot: &str) -> Result<u64> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "thread_id": thread_id,
+        "bot": bot,
+    }))
+    .map_err(|error| aerie_core::AerieError::Storage(format!("the thread read: {error}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::MESSAGES_READ,
+        &[],
+        "application/json",
+        &payload,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|error| aerie_core::AerieError::Storage(format!("the thread read: {error}")))?;
+    Ok(parsed["marked"].as_u64().unwrap_or(0))
+}
+
+/// One event from the hub's live run trace or its stored replay.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TraceEvent {
+    /// The event's id in the live feed.
+    pub id: u64,
+    /// The run the event belongs to.
+    pub run_id: String,
+    /// The event kind, such as `model.delta` or `tool.finished`.
+    pub kind: String,
+    /// Unix seconds.
+    pub ts: i64,
+    /// The bot or actor that caused it.
+    pub actor: String,
+    /// The tool name on a tool event, or empty.
+    pub tool: String,
+    /// The clipped action on a tool event, or empty.
+    pub action: String,
+    /// `allowed` or `refused` on a finished tool, or empty.
+    pub decision: String,
+    /// The risk class on a tool event, or empty.
+    pub risk: String,
+    /// The state word, such as `running`, `done`, or `cancelled`.
+    pub state: String,
+    /// The bounded text of a `model.delta` event, or empty.
+    pub text: String,
+}
+
+/// The live trace page, including which run is current and whether the ring truncated.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TracePage {
+    /// Events oldest first.
+    pub events: Vec<TraceEvent>,
+    /// The run still in flight, when there is one.
+    pub run_id: Option<String>,
+    /// True when the ring dropped a gap the reader asked for.
+    pub truncated: bool,
+}
+
+fn trace_event(row: &serde_json::Value) -> TraceEvent {
+    TraceEvent {
+        id: row["id"].as_u64().unwrap_or_else(|| {
+            row["id"]
+                .as_i64()
+                .and_then(|value| u64::try_from(value).ok())
+                .unwrap_or(0)
+        }),
+        run_id: row["run_id"].as_str().unwrap_or_default().to_owned(),
+        kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+        ts: row["ts"].as_i64().unwrap_or(0),
+        actor: row["actor"].as_str().unwrap_or_default().to_owned(),
+        tool: row["tool"].as_str().unwrap_or_default().to_owned(),
+        action: row["action"].as_str().unwrap_or_default().to_owned(),
+        decision: row["decision"].as_str().unwrap_or_default().to_owned(),
+        risk: row["risk"].as_str().unwrap_or_default().to_owned(),
+        state: row["state"].as_str().unwrap_or_default().to_owned(),
+        text: row["text"]
+            .as_str()
+            .or_else(|| row["delta"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
+    }
+}
+
+fn trace_page(parsed: &serde_json::Value) -> TracePage {
+    TracePage {
+        events: parsed["events"]
+            .as_array()
+            .map(|rows| rows.iter().map(trace_event).collect())
+            .unwrap_or_default(),
+        run_id: parsed["run_id"]
+            .as_str()
+            .filter(|run| !run.is_empty())
+            .map(str::to_owned),
+        truncated: parsed["truncated"].as_bool().unwrap_or(false),
+    }
+}
+
+/// Reads the hub's live run-event feed after `since`.
+///
+/// This is the window's loopback read of `/window/trace`; it carries `model.delta` and tool events
+/// as they are emitted and invents no step of its own.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn trace(address: &str, since: u64) -> Result<TracePage> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/trace?since={since}");
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the run trace: {e}")))?;
+    Ok(trace_page(&parsed))
+}
+
+/// Reads one finished run's stored events, oldest first, without changing anything.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn trace_run(address: &str, run_id: &str) -> Result<Vec<TraceEvent>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/trace?run={}", encode_query(run_id));
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the run replay: {e}")))?;
+    Ok(trace_page(&parsed).events)
 }
 
 /// Reads the hub's recent audit rows for the run trace.
@@ -3985,6 +4252,89 @@ pub struct UsageGrouped {
     pub totals: UsageTotals,
     /// The grouped totals.
     pub groups: Vec<UsageGroup>,
+}
+
+/// One member of a team, with their spend only when the viewer may read it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageTeamMember {
+    /// The display name or username.
+    pub name: String,
+    /// `invited`, `active`, `suspended`, or `left`.
+    pub status: String,
+    /// The member's totals for the range, or `None` when per-person spend is not visible.
+    pub spend: Option<UsageTotals>,
+}
+
+/// One role binding on a team.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageTeamBinding {
+    /// The member's display name.
+    pub member: String,
+    /// The role name.
+    pub role: String,
+    /// `team`, `project`, or `machine`.
+    pub scope_type: String,
+    /// The scope's identifier.
+    pub scope_id: String,
+    /// The scope's name as a person reads it.
+    pub scope_name: String,
+}
+
+/// One invitation on a team. No token or hash is part of this shape.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageTeamInvitation {
+    /// The role the acceptance grants.
+    pub role: String,
+    /// `team`, `project`, or `machine`.
+    pub scope_type: String,
+    /// The scope's identifier.
+    pub scope_id: String,
+    /// The scope's name as a person reads it.
+    pub scope_name: String,
+    /// The account the invitation names, or empty for a link.
+    pub email: String,
+    /// When it stops working.
+    pub expires_at: i64,
+    /// True when somebody accepted it.
+    pub accepted: bool,
+    /// True when it was revoked.
+    pub revoked: bool,
+}
+
+/// One team on the manager dashboard's Team tab.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsageTeam {
+    /// The team identifier.
+    pub id: String,
+    /// The team name.
+    pub name: String,
+    /// The slug.
+    pub slug: String,
+    /// True when the viewer may see this team's per-person spend.
+    pub per_person: bool,
+    /// The members, with spend only when permitted.
+    pub members: Vec<UsageTeamMember>,
+    /// The role names the team can grant.
+    pub roles: Vec<String>,
+    /// The role bindings.
+    pub bindings: Vec<UsageTeamBinding>,
+    /// The invitations with their state.
+    pub invitations: Vec<UsageTeamInvitation>,
+}
+
+/// The manager dashboard's Team read.
+#[derive(Clone, Debug, Default)]
+pub struct UsageTeamRead {
+    /// The range the hub resolved.
+    pub range: String,
+    /// Start, inclusive.
+    pub from: i64,
+    /// End, exclusive.
+    pub to: i64,
+    /// The aggregate totals for the range.
+    pub totals: UsageTotals,
+    /// The teams.
+    pub teams: Vec<UsageTeam>,
 }
 
 fn usage_totals_of(value: &serde_json::Value) -> UsageTotals {
@@ -4475,6 +4825,144 @@ pub async fn usage_grouped(address: &str, range: &str, group: &str) -> Result<Us
         totals: usage_totals_of(&parsed["totals"]),
         groups: usage_groups_of(&parsed["groups"]),
     })
+}
+
+/// Reads the manager dashboard's Team view.
+///
+/// The route is behind the dashboard switch, like the other management reads. Per-person spend is
+/// present only where the hub decided the viewer may see it; a refused member row has no spend.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn usage_team(address: &str, range: &str) -> Result<UsageTeamRead> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/team?range={range}");
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the team read: {e}")))?;
+    Ok(usage_team_of(&parsed, range))
+}
+
+fn usage_team_of(parsed: &serde_json::Value, range: &str) -> UsageTeamRead {
+    UsageTeamRead {
+        range: parsed["range"].as_str().unwrap_or(range).to_owned(),
+        from: parsed["from"].as_i64().unwrap_or(0),
+        to: parsed["to"].as_i64().unwrap_or(0),
+        totals: usage_totals_of(&parsed["totals"]),
+        teams: parsed["teams"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| UsageTeam {
+                        id: row["id"].as_str().unwrap_or_default().to_owned(),
+                        name: row["name"].as_str().unwrap_or_default().to_owned(),
+                        slug: row["slug"].as_str().unwrap_or_default().to_owned(),
+                        per_person: row["per_person"].as_bool().unwrap_or(false),
+                        members: row["members"]
+                            .as_array()
+                            .map(|members| {
+                                members
+                                    .iter()
+                                    .map(|member| UsageTeamMember {
+                                        name: member["name"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        status: member["status"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        spend: member
+                                            .get("spend")
+                                            .filter(|value| value.is_object())
+                                            .map(usage_totals_of),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        roles: row["roles"]
+                            .as_array()
+                            .map(|roles| {
+                                roles
+                                    .iter()
+                                    .filter_map(|role| role.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        bindings: row["bindings"]
+                            .as_array()
+                            .map(|bindings| {
+                                bindings
+                                    .iter()
+                                    .map(|binding| UsageTeamBinding {
+                                        member: binding["member"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        role: binding["role"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_type: binding["scope_type"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_id: binding["scope_id"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_name: binding["scope_name"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        invitations: row["invitations"]
+                            .as_array()
+                            .map(|invitations| {
+                                invitations
+                                    .iter()
+                                    .map(|invitation| UsageTeamInvitation {
+                                        role: invitation["role"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_type: invitation["scope_type"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_id: invitation["scope_id"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        scope_name: invitation["scope_name"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        email: invitation["email"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                        expires_at: invitation["expires_at"].as_i64().unwrap_or(0),
+                                        accepted: invitation["accepted"].as_bool().unwrap_or(false),
+                                        revoked: invitation["revoked"].as_bool().unwrap_or(false),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 /// One key in a provider's pool, as the window reads it.
@@ -7251,6 +7739,8 @@ fn join_code_in(parsed: &serde_json::Value) -> Option<JoinCode> {
 pub struct BroadcastHealth {
     /// True while the hub still accepts the process's token.
     pub enabled: bool,
+    /// The stored broadcast scope the hub reported: `lan` or `public`.
+    pub scope: String,
     /// The ffmpeg version the process found, when it found one.
     pub ffmpeg: Option<String>,
     /// Bots in the last scene it polled.
@@ -7641,6 +8131,76 @@ mod provider_grant_tests {
         assert_eq!(cost_cap("2").unwrap(), Some(2_000_000));
         assert_eq!(cost_cap("0.25").unwrap(), Some(250_000));
         assert!(cost_cap("-1").is_err());
+    }
+
+    #[test]
+    fn team_read_keeps_spend_only_when_the_hub_supplied_it() {
+        let body = serde_json::json!({
+            "range": "24h",
+            "from": 1,
+            "to": 2,
+            "totals": {"calls": 3, "input_tokens": 10, "output_tokens": 5, "cost_micros": 100, "unpriced_calls": 0},
+            "teams": [{
+                "id": "t1",
+                "name": "Lab",
+                "slug": "lab",
+                "per_person": false,
+                "members": [{"name": "bob", "status": "active"}],
+                "roles": ["reviewer"],
+                "bindings": [{
+                    "member": "bob",
+                    "role": "reviewer",
+                    "scope_type": "team",
+                    "scope_id": "t1",
+                    "scope_name": "Lab"
+                }],
+                "invitations": [{
+                    "role": "reviewer",
+                    "scope_type": "team",
+                    "scope_id": "t1",
+                    "scope_name": "Lab",
+                    "email": "",
+                    "expires_at": 10,
+                    "accepted": false,
+                    "revoked": false
+                }]
+            }]
+        });
+        let read = usage_team_of(&body, "24h");
+        assert_eq!(read.totals.calls, 3);
+        assert!(!read.teams[0].per_person);
+        assert!(read.teams[0].members[0].spend.is_none());
+        assert_eq!(read.teams[0].bindings[0].scope_name, "Lab");
+        assert_eq!(read.teams[0].invitations[0].role, "reviewer");
+
+        let mut visible = body.clone();
+        visible["teams"][0]["per_person"] = serde_json::json!(true);
+        visible["teams"][0]["members"][0]["spend"] = serde_json::json!({
+            "calls": 1,
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cost_micros": 60,
+            "unpriced_calls": 0
+        });
+        let read = usage_team_of(&visible, "24h");
+        assert!(read.teams[0].per_person);
+        assert_eq!(read.teams[0].members[0].spend.unwrap().cost_micros, 60);
+    }
+
+    #[test]
+    fn management_reads_the_stored_broadcast_scope() {
+        let state = management_of(&serde_json::json!({
+            "dashboard_enabled": true,
+            "broadcast_enabled": true,
+            "broadcast_scope": "public",
+            "broadcast_token_present": true,
+            "change_rule": "rule",
+            "updated_at": 5,
+            "updated_by": "owner",
+            "broadcast_url": "http://192.168.1.5:7090"
+        }));
+        assert_eq!(state.broadcast_scope, "public");
+        assert_eq!(state.broadcast_url, "http://192.168.1.5:7090");
     }
 
     #[test]

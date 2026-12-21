@@ -74,6 +74,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [guardrails.md](quality/guardrails.md) | Registry, fixtures, retirement. |
 | [watch-system.md](quality/watch-system.md) | Detectors, severities, alerts, drills. |
 | [desktop-usability-review.md](quality/desktop-usability-review.md) | The desktop review, its findings, and the phased remediation plan. |
+| [usability-improvement-plan.md](quality/usability-improvement-plan.md) | The score-gap plan that turns the review findings into waves and acceptance checks. |
 
 ## Features
 

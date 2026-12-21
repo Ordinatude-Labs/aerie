@@ -1,7 +1,9 @@
 # Management dashboard and cost telemetry
 
 Status: partly built. Overview, Costs, Team, Runs, the range control, and the manager switches are in the
-window; member roles and CSV are not yet.
+window. The Team tab reads the store's real teams, members, role bindings, invitations, and the range's
+aggregate spend, and it shows per-person spend only where the viewer passes the hub's role/binding gate.
+CSV export is not yet built.
 
 The hub view answers "what is happening now?" The management dashboard answers "what did it cost, who
 is doing what, and is the work healthy?" It is a read-only surface for the owner, and later for a
@@ -124,7 +126,7 @@ A new **Manage** surface beside the Hub, Settings, and conversation.
 | Section | What it shows |
 |---|---|
 | **Overview** | Spend today/hour, active agents, running/queued tasks, approvals, failures, hourly chart, recent runs, needs-attention cards |
-| **Team** | Members and roles (v2), agents each may use, current task, spend for the range; single-owner v1 shows the owner and the installation's agents |
+| **Team** | Team cards with members and status, roles and scoped bindings, invitations, and the range's spend; per-person spend only when the viewer is the installation owner, a bound `team_owner`, or has a role carrying `usage.read` bound on that team; otherwise the card says aggregate only. The installation card keeps the owner and its agents. |
 | **Agents** | One row per bot: role, model, state, current task, context ring, tokens, cost, last tool, Open conversation |
 | **Costs** | Stacked hourly spend by agent/model/provider; daily budget bars; token in/out; unpriced calls; CSV export |
 | **Runs** | One row per run: task, agent, model, started, duration, tokens, cost, outcome; open trace/replay |
@@ -155,7 +157,7 @@ everyone by default.
 |---|---|---|---|
 | **Manager dashboard** | Off on a fresh installation | Owner, or a team administrator in v2 | Manage is hidden, `/window/overview` and `/window/usage` return not-found, and the hub cost overlay is hidden |
 | **Live broadcast** | Off | The same manager | No `aerie-broadcast` process, no HLS playlist, no HDHomeRun tuner endpoint, and the broadcast token is revoked |
-| **Broadcast scope** | LAN / tailnet only | Manager | Public exposure is a separate explicit choice, never a default |
+| **Broadcast scope** | LAN / tailnet only | Manager | Shown in Settings → Management as LAN / tailnet or Public, loaded from the stored management row, and sent with `broadcast-on` (including when changed while already on). Public exposure is a separate explicit choice, never a default. |
 | **Retention** | The installation's usage retention | Manager | How long the ledger and summaries are kept |
 
 Rules:
@@ -188,10 +190,18 @@ owner opens Settings → Management.
 - `GET /window/usage?range=…&group=agent|user|model|provider|hour` — grouped totals.
 - `GET /window/runs?range=…` — run rows with cost and outcome, grouped by `run_id`; a call with no
   run id is returned as its own `synthetic` row so the table can label it "single call".
-- `GET /window/team` — members, roles, agents; empty or owner-only until teams are built.
+- `GET /window/team?range=1h|24h|7d` — behind the same management-dashboard switch as the other
+  reads. It returns the range aggregate and each team's members (name, status), roles, role bindings
+  (member, role, scope type, scope name), and invitations (role, scope, email, expiry, accepted and
+  revoked state; never a token or token hash). Per-person spend is attached to a member only when
+  the viewer may read it; otherwise member rows carry no spend field and the desktop card shows the
+  aggregate-only note. No agents are invented as members.
 - All loopback reads, the same rule as the other window surfaces. No write route is added.
-- A team role decides whether a person may see another person's spend. The default is aggregate
-  only. No prompt, output, or secret is returned.
+- A team role decides whether a person may see another person's spend. The installation owner may;
+  otherwise the viewer needs an active membership and a bound grant on the team scope: a
+  `team_owner` binding, or a role carrying `usage.read` (seeded on `team_owner` by migration 0177)
+  bound to the team. A role with no binding, a project/machine-scope binding, a suspended membership,
+  and an expired binding all return aggregate only. No prompt, output, or secret is returned.
 - The broadcast uses the same aggregates and the same redaction.
 
 ## Privacy and boundaries

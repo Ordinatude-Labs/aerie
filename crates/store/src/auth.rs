@@ -9,6 +9,13 @@ use argon2::password_hash::{
     PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng,
 };
 
+/// The stored hash for an account that has no password.
+///
+/// It is deliberately not an Argon2 hash, so [`verify_password`] can never accept any password
+/// against it. The desktop first run holds its key in the platform key store and creates the owner
+/// without a password; the CLI paths still create accounts with a real hash.
+pub const PASSWORDLESS_HASH: &str = "!passwordless";
+
 /// Hashes a password with Argon2id and a random salt.
 ///
 /// # Errors
@@ -32,6 +39,9 @@ pub fn hash_password(password: &str) -> Result<String> {
 /// Returns `false` on a parse error, so a broken row cannot authenticate.
 #[must_use]
 pub fn verify_password(stored_hash: &str, password: &str) -> bool {
+    if stored_hash == PASSWORDLESS_HASH {
+        return false;
+    }
     let Ok(parsed) = PasswordHash::new(stored_hash) else {
         return false;
     };
@@ -67,5 +77,7 @@ mod tests {
     #[test]
     fn a_broken_hash_never_authenticates() {
         assert!(!verify_password("not-a-hash", "anything"));
+        assert!(!verify_password(PASSWORDLESS_HASH, ""));
+        assert!(!verify_password(PASSWORDLESS_HASH, "anything"));
     }
 }

@@ -104,4 +104,34 @@ fn the_wizard_card_is_the_only_thing_tab_can_reach() {
         "small_team",
         "Space chose the focused profile option"
     );
+
+    // The owner step asks only for the account name. With no password entered, the step still
+    // advances: the desktop first run is passwordless.
+    window.set_wizard_step(1);
+    window.set_setup_owner("".into());
+    window.set_setup_password("".into());
+    press(&window, Key::Tab);
+    press(&window, "o");
+    assert_eq!(
+        window.get_setup_owner(),
+        "o",
+        "the owner step's first field is the account name"
+    );
+    assert_eq!(
+        window.get_setup_password(),
+        "",
+        "the owner step never asks for or changes a password"
+    );
+    advanced.store(false, Ordering::SeqCst);
+    for _ in 0..3 {
+        press(&window, Key::Tab);
+        press(&window, Key::Space);
+        if advanced.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    assert!(
+        advanced.load(Ordering::SeqCst),
+        "the owner step advanced with only an account name"
+    );
 }

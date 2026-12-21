@@ -102,6 +102,7 @@ pub mod reviews;
 pub mod routines;
 pub mod routing;
 pub mod rules;
+pub mod run_events;
 pub mod schedules;
 pub mod secret_leases;
 pub mod secret_store;
@@ -125,7 +126,7 @@ pub mod vault;
 pub mod workflow;
 
 pub use audit::{AuditVerification, append_audit, verify_chain};
-pub use bootstrap::{Bootstrap, bootstrap_owner, current_owner};
+pub use bootstrap::{Bootstrap, bootstrap_owner, bootstrap_owner_without_password, current_owner};
 pub use bundles::{BundleStatus, record_policy_bundle, record_prompt_bundle, start_run};
 pub use keys::{ClassKeyring, KeyClass, KeyState};
 pub use master_key::{Availability, KeyMethod};

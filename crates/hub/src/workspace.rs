@@ -373,6 +373,13 @@ pub const MESSAGES: &str = "/messages";
 /// minute) and `limit`, and it never delivers, marks, or writes anything.
 pub const RECENT_MESSAGES: &str = "/messages/recent";
 
+/// The path where the person's window marks a mailbox thread read.
+///
+/// It takes `{ "thread_id": "...", "bot": "..." }` and marks the messages addressed to `human` in
+/// that thread as delivered and read. `bot` names the selected bot when one is chosen; it is checked
+/// against the stored bots rather than trusted as a permission.
+pub const MESSAGES_READ: &str = "/messages/read";
+
 /// The path that lists and changes the groups a squad may address.
 ///
 /// `GET ?squad=ID` lists that squad's groups and members. `POST` with an `action` creates or removes
@@ -518,6 +525,8 @@ fn message_json(message: &aerie_store::mailbox::Message) -> serde_json::Value {
         "hops": message.hops,
         "via": message.via,
         "grant_id": message.grant_id,
+        "delivered_at": message.delivered_at,
+        "read_at": message.read_at,
     })
 }
 
@@ -646,6 +655,58 @@ pub async fn recent_messages(pool: &AnyPool, query: &str) -> Result<Answer> {
         status: 200,
         body: serde_json::json!({
             "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
+        }),
+    })
+}
+
+/// One request from the window marking a mailbox thread read.
+#[derive(serde::Deserialize)]
+struct ReadThreadRequest {
+    /// The mailbox thread the person opened.
+    thread_id: String,
+    /// The bot selected in the window, when one is selected.
+    #[serde(default)]
+    bot: String,
+}
+
+/// Answers the thread-read route: marks the person's messages in one thread delivered and read.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the body is not a thread-read request or names an empty
+/// thread, [`AerieError::NotFound`] for a selected bot that does not exist, and
+/// [`AerieError::Storage`] when the update fails.
+pub async fn mark_thread_read(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
+    let Some(body) = body else {
+        return Err(AerieError::Invalid(
+            "a thread read needs a thread_id".to_owned(),
+        ));
+    };
+    let Ok(request) = serde_json::from_slice::<ReadThreadRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a thread read: it needs a thread_id".to_owned(),
+        ));
+    };
+    let thread_id = request.thread_id.trim();
+    if thread_id.is_empty() {
+        return Err(AerieError::Invalid(
+            "a thread read needs a thread_id".to_owned(),
+        ));
+    }
+    let bot = request.bot.trim();
+    if !bot.is_empty() {
+        aerie_store::bots::resolve(pool, bot).await?;
+    }
+    let marked =
+        aerie_store::mailbox::mark_thread_read(pool, thread_id, aerie_store::mailbox::HUMAN)
+            .await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "thread_id": thread_id,
+            "bot": bot,
+            "marked": marked,
+            "at": aerie_core::now_unix(),
         }),
     })
 }
@@ -2360,6 +2421,83 @@ mod tests {
             1,
             "the refusal added nothing"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn opening_a_thread_marks_only_the_humans_messages_read() {
+        let (store, _dir) = store().await;
+        let _ = bots(store.pool(), None, None).await.unwrap();
+        let send =
+            |id: &'static str, from: &'static str, to: &'static str, thread: &'static str| {
+                let pool = store.pool().clone();
+                async move {
+                    aerie_store::mailbox::send(
+                        &pool,
+                        &aerie_store::mailbox::New {
+                            message_id: id,
+                            thread_id: thread,
+                            from,
+                            to,
+                            kind: "request",
+                            priority: "normal",
+                            reply_to: None,
+                            correlation_id: None,
+                            origin: aerie_store::mailbox::Origin::Bot,
+                            deadline: None,
+                            ttl: None,
+                            visibility: "private",
+                            body: "x",
+                            attachments: &[],
+                            via: "",
+                            grant_id: "",
+                            relay_request: false,
+                            relay_target: "",
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+        send("m-human", "Aerie", "human", "thread-1").await;
+        send("m-bot", "human", "Aerie", "thread-1").await;
+        send("m-other", "Aerie", "human", "thread-2").await;
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "thread_id": "thread-1",
+            "bot": "Aerie",
+        }))
+        .unwrap();
+        let answer = mark_thread_read(store.pool(), Some(&body)).await.unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body["marked"], 1);
+        let read = aerie_store::mailbox::thread(store.pool(), "thread-1")
+            .await
+            .unwrap();
+        let human = read.iter().find(|row| row.message_id == "m-human").unwrap();
+        assert!(human.delivered_at.is_some(), "{human:?}");
+        assert!(human.read_at.is_some(), "{human:?}");
+        let bot = read.iter().find(|row| row.message_id == "m-bot").unwrap();
+        assert!(
+            bot.delivered_at.is_none(),
+            "a bot-addressed row is separate"
+        );
+        let other = aerie_store::mailbox::get(store.pool(), "m-other")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(other.read_at.is_none(), "another thread is untouched");
+
+        // The recent route lists the new state, so the window can draw a truthful badge.
+        let listed = recent_messages(store.pool(), "since=0").await.unwrap();
+        let human_json = listed.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["message_id"] == "m-human")
+            .unwrap();
+        assert!(human_json["read_at"].is_i64(), "{human_json}");
+        assert!(human_json["delivered_at"].is_i64(), "{human_json}");
         store.close().await;
     }
 

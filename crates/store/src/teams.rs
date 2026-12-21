@@ -28,6 +28,12 @@ use std::collections::BTreeSet;
 use aerie_core::{AerieError, Result, now_unix};
 use sqlx::{AnyPool, Row};
 
+/// The permission that lets a member read another person's per-person spend on a team.
+///
+/// Like every permission it comes from a role, and a role grants nothing until it is bound to an
+/// active member on a scope. The seeded `team_owner` role carries it after migration 0177.
+pub const USAGE_READ: &str = "usage.read";
+
 /// One team member.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Member {
@@ -832,6 +838,55 @@ pub async fn permissions(
     Ok(out)
 }
 
+/// Whether one account may read per-person spend for one team.
+///
+/// The installation owner manages the installation and may read its spend. Another person needs an
+/// active membership in the team and a bound grant on the team scope: either the `team_owner` role
+/// or a role carrying [`USAGE_READ`]. A role row on its own, a binding on another scope, a
+/// suspended membership, and an expired binding all return `false`. This is the same role/binding
+/// split the rest of the team layer uses; no query here reads a role without its binding.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a row cannot be read.
+pub async fn can_read_usage(pool: &AnyPool, team_id: &str, viewer_user_id: &str) -> Result<bool> {
+    if let Some(user) = crate::users::get_by_id(pool, viewer_user_id).await? {
+        if !user.disabled && user.role == crate::users::Role::Owner {
+            return Ok(true);
+        }
+    }
+    let member: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM team_members \
+         WHERE team_id = $1 AND user_id = $2 AND status = 'active'",
+    )
+    .bind(team_id)
+    .bind(viewer_user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((member_id,)) = member else {
+        return Ok(false);
+    };
+    let team_owners: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM role_bindings b \
+         JOIN roles r ON r.id = b.role_id \
+         JOIN team_members m ON m.id = b.member_id \
+         WHERE b.member_id = $1 AND b.team_id = $2 \
+         AND b.scope_type = 'team' AND b.scope_id = $2 \
+         AND r.name = 'team_owner' AND m.status = 'active' \
+         AND (b.expires_at IS NULL OR b.expires_at > $3)",
+    )
+    .bind(&member_id)
+    .bind(team_id)
+    .bind(now_unix())
+    .fetch_one(pool)
+    .await?;
+    if team_owners > 0 {
+        return Ok(true);
+    }
+    let permissions = permissions(pool, &member_id, "team", team_id).await?;
+    Ok(permissions.contains(USAGE_READ))
+}
+
 /// Shares one project with one team.
 ///
 /// A project that belongs to a team is the only kind that can carry a review
@@ -1030,6 +1085,93 @@ mod tests {
             .await
             .unwrap();
         assert!(permissions.contains("members.manage"), "{permissions:?}");
+        assert!(permissions.contains(USAGE_READ), "{permissions:?}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn per_person_spend_needs_an_owner_or_a_bound_role_on_the_team() {
+        let (store, alice, bob) = store_with_two_people().await;
+        let team = create(store.pool(), "Lab", "lab", &alice).await.unwrap();
+        let bob_member = add_member(store.pool(), &team, &bob, "active")
+            .await
+            .unwrap();
+        // The installation owner manages the installation and may read its spend.
+        assert!(can_read_usage(store.pool(), &team, &alice).await.unwrap());
+        // A member with a role row but no binding holds nothing.
+        assert!(!can_read_usage(store.pool(), &team, &bob).await.unwrap());
+
+        // A team_owner binding on the team scope grants it.
+        let owner_binding = bind(
+            store.pool(),
+            &team,
+            &bob_member,
+            "team_owner",
+            "team",
+            &team,
+            &alice,
+        )
+        .await
+        .unwrap();
+        assert!(can_read_usage(store.pool(), &team, &bob).await.unwrap());
+        unbind(store.pool(), &owner_binding).await.unwrap();
+        assert!(!can_read_usage(store.pool(), &team, &bob).await.unwrap());
+
+        // A role carrying the explicit permission still needs a binding on the team scope.
+        sqlx::query("UPDATE roles SET permissions_json = $1 WHERE id = 'role-reviewer'")
+            .bind(format!(r#"["evidence.read","review.sign","{USAGE_READ}"]"#))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(!can_read_usage(store.pool(), &team, &bob).await.unwrap());
+        let project_binding = bind(
+            store.pool(),
+            &team,
+            &bob_member,
+            "reviewer",
+            "project",
+            "p-1",
+            &alice,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !can_read_usage(store.pool(), &team, &bob).await.unwrap(),
+            "a binding on a project is not a binding on the team"
+        );
+        unbind(store.pool(), &project_binding).await.unwrap();
+        let team_binding = bind(
+            store.pool(),
+            &team,
+            &bob_member,
+            "reviewer",
+            "team",
+            &team,
+            &alice,
+        )
+        .await
+        .unwrap();
+        assert!(can_read_usage(store.pool(), &team, &bob).await.unwrap());
+
+        // A suspended membership holds nothing even while its binding remains.
+        sqlx::query("UPDATE team_members SET status = 'suspended' WHERE id = $1")
+            .bind(&bob_member)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(!can_read_usage(store.pool(), &team, &bob).await.unwrap());
+        sqlx::query("UPDATE team_members SET status = 'active' WHERE id = $1")
+            .bind(&bob_member)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE role_bindings SET expires_at = $1 WHERE id = $2")
+            .bind(now_unix() - 1)
+            .bind(&team_binding)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(!can_read_usage(store.pool(), &team, &bob).await.unwrap());
         store.close().await;
     }
 

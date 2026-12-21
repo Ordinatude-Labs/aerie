@@ -232,14 +232,14 @@ Landed:
   (`POST /window/conversations/<id>/messages` with `"replace": true`). A failed retry keeps the
   answer it was replacing, so the person never loses a reply to a second attempt.
 
-Not landed: token-level streaming, a read-only run replay, per-person/team roles, the optional ffmpeg
-broadcast, and message sender/thread metadata for an "open bot thread" action from a transcript row.
-The mailbox has no read or delivered state, so its badge counts messages rather than claiming an
-unread count. Persisted conversation history and New conversation landed; the history list draws the
-selected bot's stored conversations and restores the newest on open. Stop/cancel landed as
-cooperative cancellation at loop boundaries and an aborted in-flight provider call. The event feed
-is step-level and the usage ledger starts at its migration date; a tool call already running cannot
-be killed, only the next one prevented.
+Later slices landed token-level streaming, a read-only run replay, per-person/team roles, the
+optional ffmpeg broadcast scope, mailbox read/delivered state, and sender/thread metadata for the
+filtered **Open bot thread** flow. Persisted conversation history and New conversation landed; the
+history list draws the selected bot's stored conversations and restores the newest on open.
+Stop/cancel landed as cooperative cancellation at loop boundaries and an aborted in-flight provider
+call. The usage ledger starts at its migration date; a tool call already running cannot be killed,
+only the next one prevented. The remaining follow-ups are a run-history picker and event retention
+for stored run events, team CSV export, and streaming on the non-tool provider path.
 
 ## Wave 2
 
@@ -256,14 +256,15 @@ be killed, only the next one prevented.
 | Persisted conversations | Landed: New, History, restored latest, stored turns; tool steps remain transcript-only |
 | Retry an answer | Landed: Retry under an idle transcript that ends on an answer; re-asks the same words and attached file contents, replaces the answer in the transcript and in the stored conversation, and a failed retry keeps the answer it replaced |
 | Bot thread and map dots | Landed: thread grouped by `thread_id`, sender/recipient/kind/origin, handoff capsule; dots for the last 20 s |
-| Broadcast token UX | Backend and one-time message; scope control and ffmpeg stream remain |
+| Broadcast token UX | Landed: one-time token, rotation, scope selector, and optional external ffmpeg verification; no process starts at launch |
 | Settings drawer and Context tabs | Landed: section navigation, 680-pixel content column, Close and sticky unsaved-changes bar, Context tabs with counts, computer state chip in the top bar, Management switches wired to the hub |
-| Usability review remainder | Landed: summary Edit actions, Copy and Quote transcript actions, mailbox thread-to-bot link and needs-decision markers, friendly footer with status-details popover, visual tokens and 12px minimum contrast, 1024px compact breakpoint, and accessible labels on custom controls. Guarded by `crates/desktop/tests/ui_review_guards.rs`. Transcript sender metadata and mailbox read/delivered state remain not built. |
+| Usability review remainder | Landed: summary Edit actions, Copy and Quote transcript actions, mailbox thread-to-bot link and needs-decision markers, friendly footer with status-details popover, visual tokens and 12px minimum contrast, 1024px compact breakpoint, and accessible labels on custom controls. Guarded by `crates/desktop/tests/ui_review_guards.rs`. |
+| Mailbox state, transcript metadata, streaming, replay, passwordless first run, team roles, broadcast scope | Landed: real read/delivered mailbox counts and human mark-read; sender/thread metadata and filtered `Open bot thread`; passwordless local desktop first run; provider SSE token deltas with persisted run events and read-only replay; team/member/role cards with role-gated per-person spend; broadcast scope selector and verified optional ffmpeg path. Known follow-ups: run-history picker/event retention, team CSV export, and non-tool streaming path. |
 
-The event stream is step-level and in-memory; its one write path is the stop route, and a stop is
-cooperative rather than a kill. The usage ledger is the one meter;
-the hub, dashboard, and broadcast must read it rather than compute a second number. The broadcast
-remains optional and manager-enabled; it is not started by the desktop at launch.
+The event stream is typed, persisted to `run_events`, and replayable; a stop is cooperative rather
+than a kill. The usage ledger is the one meter; the hub, dashboard, and broadcast must read it rather
+than compute a second number. The broadcast remains optional and manager-enabled; it is not started
+by the desktop at launch.
 
 ## Bot-to-bot rendering contract
 
@@ -319,14 +320,20 @@ controls; it is that the conversation never feels empty: the run status, tool ro
 composer context answer “what is happening?” at a glance. Aerie's advantage is trust: it can show
 the consequence of an action, which a single “Allow all” toggle cannot.
 
-## Open questions
+The work packages that raise these scores are in the
+[usability improvement plan](usability-improvement-plan.md).
 
-- Does a conversation belong to a bot or to a project? The UI currently implies bot; the plan's
-  project context is absent from the composer.
-- The first capture showed **New bot** and the solo “One planner” sentence together; a clean solo
-  profile does not. Confirm the toggle binding before changing the column. The finding was withdrawn
-  from the P1 table rather than kept as a reproduced defect.
-- Is a password at first run still the right gate for a single-owner local app now that the platform
-  key store exists? At minimum, the wizard should explain what the password protects.
-- Does the human need a direct bot-to-bot thread, or only a filtered view of the squad thread? The
-  envelope supports both; the default should be the narrower one.
+## Resolved questions
+
+- **A conversation belongs to a bot by default.** Project association is optional attribution for
+  people who use projects; a person who does not organize work into projects is not asked to create
+  one before they can talk to a bot.
+- **The “New bot” capture was a withdrawn finding.** The first capture showed **New bot** and the
+  solo “One planner” sentence together; a clean solo profile does not. The finding was withdrawn
+  from the P1 table rather than kept as a reproduced defect, and no column change is needed.
+- **A password is not required at first run on the local desktop.** The platform key store holds
+  the installation key, so the local wizard creates the owner without a password gate. The
+  separate account and API-key boundary remains for the command line and remote clients.
+- **A filtered view of a bot thread is enough.** A person does not need a separate direct
+  bot-to-bot thread surface. Clicking a conversation or message tied to a bot thread opens that
+  thread in **Context → Messages**, where the exchange can be reviewed read-only for transparency.

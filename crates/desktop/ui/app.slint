@@ -32,6 +32,7 @@ import {
     ManageCostRow,
     ManageRunRow,
     ManageTeamRow,
+    ManageTeamCard,
 } from "manage.slint";
 
 // One message in the conversation as the window draws it. The role is the label ("You" or the bot's
@@ -62,6 +63,11 @@ export struct ChatRow {
     group: int,
     // The message a step came from, so a click on it can be named.
     index: int,
+    // The sender and mailbox thread recorded on the source message, empty when absent.
+    sender: string,
+    thread: string,
+    // True only when the sender and thread map to a real mailbox thread the window knows.
+    open_thread: bool,
 }
 
 // One stored conversation in the history panel: what it is called, and how much it holds.
@@ -1184,6 +1190,8 @@ component Wizard inherits Rectangle {
     // Every answer the wizard collects, owned by the window so Rust reads one place.
     in-out property <string> name;
     in-out property <string> owner;
+    // The desktop first run is passwordless. The property stays bound to the window so existing
+    // bindings and tests keep compiling, and it is never rendered or required.
     in-out property <string> account-password;
     in-out property <string> provider-mode;
     in-out property <string> base-url;
@@ -1231,7 +1239,7 @@ component Wizard inherits Rectangle {
     // Slint strings have `is-empty` and `character-count`, not `length` and `trim`, so "filled" is a
     // helper of its own and a field of spaces is not an answer.
     property <bool> name-valid: !name.is-empty && name.character-count <= 64;
-    property <bool> owner-valid: !owner.is-empty && !account-password.is-empty && account-password.character-count >= 10;
+    property <bool> owner-valid: !owner.is-empty;
     property <bool> models-valid: provider-mode == "none"
         || (!base-url.is-empty
             && (base-url.starts-with("https://") || base-url.starts-with("http://127.0.0.1")
@@ -1380,17 +1388,8 @@ component Wizard inherits Rectangle {
                                 font-size: 12px;
                                 wrap: word-wrap;
                             }
-                            Text { text: "Password"; color: AerieTheme.text-secondary; font-size: 13px; }
-                            LineEdit {
-                                text <=> root.account-password;
-                                min-height: field-height;
-                                input-type: password;
-                                placeholder-text: "at least ten characters";
-                            }
                             Text {
-                                text: !root.account-password.is-empty && root.account-password.character-count < 10
-                                    ? "\{10 - root.account-password.character-count} more characters needed."
-                                    : "The hub hashes it and never shows it again.";
+                                text: "This installation holds its key in the platform key store, so the desktop first run asks for no password.";
                                 color: AerieTheme.text-secondary;
                                 font-size: 12px;
                                 wrap: word-wrap;
@@ -1956,7 +1955,7 @@ export component AppWindow inherits Window {
     ];
     property <int> settings-section: 0;
     // The context panel's tab. View state, like the settings section: no hub call changes it.
-    property <int> context-tab: 0;
+    in-out property <int> context-tab: 0;
 
     // The hub view is the installation as a place: the bots, the machines, and the hub around it.
     // It is a read-only projection of data the window already holds, and it is the whole body while
@@ -2026,6 +2025,8 @@ export component AppWindow inherits Window {
     in-out property <string> manage-cost-total: "";
     in-out property <string> manage-cost-detail: "";
     in-out property <[ManageTeamRow]> manage-team: [];
+    in-out property <[ManageTeamCard]> manage-team-cards: [];
+    in-out property <string> manage-team-summary: "";
     in-out property <string> manage-as-of: "";
     in-out property <string> manage-message: "";
     callback manage-open-request();
@@ -2100,6 +2101,14 @@ export component AppWindow inherits Window {
     in-out property <[TraceRow]> trace-rows: [];
     in-out property <bool> trace-live: false;
     in-out property <string> trace-message: "";
+    // The read-only replay: step through the finished run's event list without changing the hub.
+    in-out property <bool> trace-replay-available: false;
+    in-out property <bool> trace-replay-active: false;
+    in-out property <string> trace-replay-label: "";
+    callback trace-replay-start();
+    callback trace-replay-prev();
+    callback trace-replay-next();
+    callback trace-replay-close();
     // How many messages are waiting behind the reply that is on its way.
     in-out property <int> chat-queued: 0;
     // What the conversation is estimated to cost in context tokens, and the model's window when the
@@ -2129,6 +2138,7 @@ export component AppWindow inherits Window {
     // composer. The index is the source message index from the transcript row.
     callback chat-copy(index: int);
     callback chat-quote(index: int);
+    callback chat-open-bot-thread(bot: string, thread: string);
     // Ask the last question again, in place of the answer the transcript ends on.
     callback chat-retry();
     // The same slot as Send while a reply is in flight: the one control a person reaches for next
@@ -2329,9 +2339,13 @@ export component AppWindow inherits Window {
     in-out property <[MessageRow]> message-rows: [];
     in-out property <[MessageThread]> message-threads: [];
     in-out property <int> message-count: 0;
-    // Count of the selected bot's visible messages flagged `decision` (an escalation), never a
-    // fabricated unread count: the hub has no unread or delivery state here.
+    // Counts from the hub's real delivery and read timestamps: unread rows addressed to the person
+    // and undelivered rows addressed to the selected bot. Decisions are the hub's escalation flag.
     in-out property <int> message-decisions: 0;
+    in-out property <int> message-unread: 0;
+    in-out property <int> message-undelivered: 0;
+    // Distinct messages that need attention (decision, unread, or undelivered) for the tab badge.
+    in-out property <int> message-attention: 0;
     in-out property <string> messages-for: "";
     in-out property <string> messages-message: "";
     // The reply composer. A reply goes to the bot whose mailbox is open, in the thread already on
@@ -2653,6 +2667,8 @@ export component AppWindow inherits Window {
     // the controls are shown disabled with one line saying why.
     in-out property <bool> management-dashboard: false;
     in-out property <bool> management-broadcast: false;
+    in-out property <string> management-broadcast-scope: "lan";
+    in-out property <int> management-broadcast-scope-index: 0;
     in-out property <bool> management-available: false;
     in-out property <string> management-message: "";
     // The TV token, present only in the answer to the enable that minted it. A read never
@@ -2666,6 +2682,7 @@ export component AppWindow inherits Window {
     // above. Disabling the broadcast revokes the TV token hub-side.
     callback management-dashboard-toggle(enabled: bool);
     callback management-broadcast-toggle(enabled: bool);
+    callback management-broadcast-scope-changed(scope: string);
     // Replace the TV token. A running broadcast process on this machine claims the new value from
     // the hub, so the stream keeps serving without a restart; every other holder of the old token
     // stops working.
@@ -2762,7 +2779,7 @@ export component AppWindow inherits Window {
     ];
     in-out property <[string]> wizard-helpers: [
         "This hub has no owner yet. Seven short steps; nothing here needs the internet, and the optional steps can be skipped.",
-        "This is the owner of the installation. The password is hashed by the hub and never shown again.",
+        "This is the owner of the installation. The platform key store holds its key, so no password is asked for here.",
         "The answer sets the bots that exist and the surfaces the window draws. It is a template: nothing is locked in, and Settings changes it later.",
         "Chat is stored on this machine either way. Without a provider nothing answers.",
         "Aerie can read a network Tailscale has already made and paste you the key that joins one. It cannot create a network, and it cannot join this machine to one for you.",
@@ -5559,6 +5576,42 @@ export component AppWindow inherits Window {
                                         enabled: root.management-available;
                                         chosen(next) => { root.management-broadcast-toggle(next); }
                                     }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "Broadcast scope";
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            width: 150px;
+                                        }
+                                        ComboBox {
+                                            model: ["LAN / tailnet", "Public"];
+                                            current-index <=> root.management-broadcast-scope-index;
+                                            width: 170px;
+                                            enabled: root.management-available;
+                                            selected(value) => {
+                                                root.management-broadcast-scope-changed(
+                                                    root.management-broadcast-scope-index == 1 ? "public" : "lan"
+                                                );
+                                            }
+                                            accessible-label: "Broadcast scope";
+                                        }
+                                        Text {
+                                            text: "LAN / tailnet is the default; Public is a separate explicit choice.";
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    Text {
+                                        text: "ffmpeg is optional and is not bundled. Turning the broadcast on starts no process; aerie-broadcast uses an ffmpeg you install and starts the encoder only when a viewer connects.";
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
                                     if root.management-broadcast && root.management-broadcast-token != "" : VerticalLayout {
                                         spacing: 4px;
                                         Text {
@@ -5688,6 +5741,8 @@ export component AppWindow inherits Window {
                 cost-total: root.manage-cost-total;
                 cost-detail: root.manage-cost-detail;
                 team: root.manage-team;
+                team-cards: root.manage-team-cards;
+                team-summary: root.manage-team-summary;
                 as-of: root.manage-as-of;
                 message: root.manage-message;
                 close => { root.manage-close(); }
@@ -6052,6 +6107,26 @@ export component AppWindow inherits Window {
                                             clicked => { root.chat-quote(row.index); }
                                             accessible-role: button;
                                             accessible-label: "Quote message";
+                                        }
+                                    }
+                                    if row.open_thread : Rectangle {
+                                        height: 28px;
+                                        border-radius: 5px;
+                                        background: thread-area.has-hover ? AerieTheme.surface-2 : transparent;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            Text {
+                                                text: "Open bot thread";
+                                                color: #8fb7e8;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        thread-area := TouchArea {
+                                            clicked => { root.chat-open-bot-thread(row.sender, row.thread); }
+                                            accessible-role: button;
+                                            accessible-label: "Open bot thread";
                                         }
                                     }
                                 }
@@ -6647,7 +6722,7 @@ export component AppWindow inherits Window {
                         }
                         ContextTab {
                             label: "Messages";
-                            count: root.message-count;
+                            count: root.message-attention;
                             selected: root.context-tab == 3;
                             chosen => { root.context-tab = 3; }
                         }
@@ -6682,14 +6757,14 @@ export component AppWindow inherits Window {
                                 }
 
                                 // The last run: what the hub recorded while the answer was being
-                                // made. It is drawn from audit rows, so it cannot show a step that
+                                // made. It is drawn from run events, so it cannot show a step that
                                 // did not happen.
-                                if root.trace-rows.length > 0 || root.trace-live : VerticalLayout {
+                                if root.trace-rows.length > 0 || root.trace-live || root.trace-replay-available : VerticalLayout {
                                     spacing: 6px;
                                     HorizontalLayout {
                                         spacing: 6px;
                                         Text {
-                                            text: "RUN";
+                                            text: root.trace-replay-active ? "REPLAY" : "RUN";
                                             color: AerieTheme.text-muted;
                                             font-size: 12px;
                                             font-weight: 600;
@@ -6733,6 +6808,100 @@ export component AppWindow inherits Window {
                                         color: AerieTheme.text-secondary;
                                         font-size: 12px;
                                         wrap: word-wrap;
+                                    }
+                                    if root.trace-replay-active : HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: root.trace-replay-label;
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Rectangle {
+                                            width: 56px;
+                                            height: 28px;
+                                            border-radius: 5px;
+                                            background: trace-prev-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-3;
+                                            Text {
+                                                text: "Prev";
+                                                color: AerieTheme.text-primary;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            trace-prev-area := TouchArea {
+                                                clicked => { root.trace-replay-prev(); }
+                                                accessible-role: button;
+                                                accessible-label: "Previous replay step";
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 56px;
+                                            height: 28px;
+                                            border-radius: 5px;
+                                            background: trace-next-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-3;
+                                            Text {
+                                                text: "Next";
+                                                color: AerieTheme.text-primary;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            trace-next-area := TouchArea {
+                                                clicked => { root.trace-replay-next(); }
+                                                accessible-role: button;
+                                                accessible-label: "Next replay step";
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 56px;
+                                            height: 28px;
+                                            border-radius: 5px;
+                                            background: trace-close-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-3;
+                                            Text {
+                                                text: "Close";
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            trace-close-area := TouchArea {
+                                                clicked => { root.trace-replay-close(); }
+                                                accessible-role: button;
+                                                accessible-label: "Close replay";
+                                            }
+                                        }
+                                    }
+                                    if !root.trace-replay-active && root.trace-replay-available : HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Rectangle {
+                                            width: 64px;
+                                            height: 28px;
+                                            border-radius: 5px;
+                                            background: trace-replay-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-3;
+                                            Text {
+                                                text: "Replay";
+                                                color: AerieTheme.text-primary;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            trace-replay-area := TouchArea {
+                                                clicked => { root.trace-replay-start(); }
+                                                accessible-role: button;
+                                                accessible-label: "Replay the finished run";
+                                            }
+                                        }
+                                        Text {
+                                            text: "Step through the stored events; no tool runs again.";
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
                                     }
                                 }
 
@@ -7784,6 +7953,22 @@ export component AppWindow inherits Window {
                                         ? "Needs decision: 1"
                                         : "Needs decision: \{root.message-decisions}";
                                     color: #f5b74e;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                }
+                                if root.message-unread > 0 : Text {
+                                    text: root.message-unread == 1
+                                        ? "Unread: 1"
+                                        : "Unread: \{root.message-unread}";
+                                    color: #8fb7e8;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                }
+                                if root.message-undelivered > 0 : Text {
+                                    text: root.message-undelivered == 1
+                                        ? "Undelivered: 1"
+                                        : "Undelivered: \{root.message-undelivered}";
+                                    color: AerieTheme.text-secondary;
                                     font-size: 12px;
                                     font-weight: 600;
                                 }

@@ -38,6 +38,10 @@ pub struct Message {
     pub content: String,
     /// When it was stored, in Unix seconds.
     pub created_at: i64,
+    /// The bot that answered, or empty for a row stored before sender metadata existed.
+    pub sender: String,
+    /// The mailbox thread this turn belongs to, or empty when it has none.
+    pub thread_id: String,
 }
 
 /// Creates a conversation for an owner and returns its identifier.
@@ -84,20 +88,45 @@ pub async fn append(
     content: &str,
     tokens: i64,
 ) -> Result<()> {
+    append_with(pool, conversation_id, role, content, tokens, "", "").await
+}
+
+/// Appends one message with the sender and mailbox thread it belongs to.
+///
+/// `sender` and `thread_id` are stored exactly as supplied; an empty value means the row has no
+/// recorded identity or thread, which is how every older turn is read. The chat prompt still uses
+/// [`history`], so these metadata fields never change what the model sees.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for any role other than `user` or `assistant`, and
+/// [`AerieError::Storage`] when the insert fails, for example when the conversation does not exist.
+pub async fn append_with(
+    pool: &AnyPool,
+    conversation_id: &str,
+    role: &str,
+    content: &str,
+    tokens: i64,
+    sender: &str,
+    thread_id: &str,
+) -> Result<()> {
     if role != "user" && role != "assistant" {
         return Err(AerieError::Invalid(format!(
             "a message role is user or assistant, not {role:?}"
         )));
     }
     sqlx::query(
-        "INSERT INTO messages (conversation_id, role, content, tokens, created_at) \
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO messages \
+         (conversation_id, role, content, tokens, created_at, sender, thread_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(conversation_id)
     .bind(role)
     .bind(content)
     .bind(tokens)
     .bind(now_unix())
+    .bind(sender)
+    .bind(thread_id)
     .execute(pool)
     .await?;
     Ok(())
@@ -124,11 +153,35 @@ pub async fn replace_last_answer(
     content: &str,
     tokens: i64,
 ) -> Result<bool> {
+    replace_last_answer_with(pool, conversation_id, content, tokens, None, None).await
+}
+
+/// Replaces the newest assistant reply and updates its metadata when new values are supplied.
+///
+/// A retry asks the same question again, so a replacement with no new sender or thread keeps the
+/// metadata the answer already had rather than clearing who spoke or which mailbox thread it came
+/// from. Returns `false` when there is no assistant reply to replace.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the content is empty and [`AerieError::Storage`] when the
+/// update fails.
+pub async fn replace_last_answer_with(
+    pool: &AnyPool,
+    conversation_id: &str,
+    content: &str,
+    tokens: i64,
+    sender: Option<&str>,
+    thread_id: Option<&str>,
+) -> Result<bool> {
     if content.trim().is_empty() {
         return Err(AerieError::Invalid("the message is empty".to_owned()));
     }
+    let sender = sender.filter(|value| !value.is_empty());
+    let thread_id = thread_id.filter(|value| !value.is_empty());
     let updated = sqlx::query(
-        "UPDATE messages SET content = $2, tokens = $3, created_at = $4 \
+        "UPDATE messages SET content = $2, tokens = $3, created_at = $4, \
+             sender = COALESCE($5, sender), thread_id = COALESCE($6, thread_id) \
          WHERE id = ( \
              SELECT id FROM messages WHERE conversation_id = $1 AND role = 'assistant' \
              ORDER BY created_at DESC, id DESC LIMIT 1 \
@@ -138,6 +191,8 @@ pub async fn replace_last_answer(
     .bind(content)
     .bind(tokens)
     .bind(now_unix())
+    .bind(sender)
+    .bind(thread_id)
     .execute(pool)
     .await?;
     Ok(updated.rows_affected() > 0)
@@ -173,6 +228,43 @@ pub async fn history(
         history.push((row.try_get("role")?, row.try_get("content")?));
     }
     Ok(history)
+}
+
+/// Returns the last `limit` messages with sender and thread metadata, oldest first.
+///
+/// This is the detailed history read; [`history`] stays the two-column shape the prompt builder
+/// uses, so existing prompt callers keep their unchanged input.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn history_detailed(
+    pool: &AnyPool,
+    conversation_id: &str,
+    limit: i64,
+) -> Result<Vec<Message>> {
+    let limit = limit.max(0);
+    let rows = sqlx::query(
+        "SELECT role, content, created_at, sender, thread_id FROM ( \
+             SELECT id, role, content, created_at, sender, thread_id FROM messages \
+             WHERE conversation_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 \
+         ) ORDER BY created_at ASC, id ASC",
+    )
+    .bind(conversation_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let mut messages = Vec::with_capacity(rows.len());
+    for row in rows {
+        messages.push(Message {
+            role: row.try_get("role")?,
+            content: row.try_get("content")?,
+            created_at: row.try_get("created_at")?,
+            sender: row.try_get("sender")?,
+            thread_id: row.try_get("thread_id")?,
+        });
+    }
+    Ok(messages)
 }
 
 /// Returns the owner's conversations, newest first, bounded by `limit`.
@@ -310,8 +402,8 @@ pub async fn messages(
     }
     let limit = limit.max(0);
     let rows = sqlx::query(
-        "SELECT role, content, created_at FROM ( \
-             SELECT id, role, content, created_at FROM messages \
+        "SELECT role, content, created_at, sender, thread_id FROM ( \
+             SELECT id, role, content, created_at, sender, thread_id FROM messages \
              WHERE conversation_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 \
          ) ORDER BY created_at ASC, id ASC",
     )
@@ -325,6 +417,8 @@ pub async fn messages(
             role: row.try_get("role")?,
             content: row.try_get("content")?,
             created_at: row.try_get("created_at")?,
+            sender: row.try_get("sender")?,
+            thread_id: row.try_get("thread_id")?,
         });
     }
     Ok(Some(messages))
@@ -414,6 +508,62 @@ mod tests {
                 ("assistant".to_owned(), "hi".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn sender_and_thread_round_trip_and_replace_preserves_them() {
+        let (store, owner) = store_with_owner().await;
+        let id = create(store.pool(), &owner, "Chat").await.unwrap();
+        append_with(store.pool(), &id, "user", "review the mailbox", 1, "", "")
+            .await
+            .unwrap();
+        append_with(
+            store.pool(),
+            &id,
+            "assistant",
+            "I read it",
+            2,
+            "Reviewer",
+            "thread-7",
+        )
+        .await
+        .unwrap();
+        let detailed = history_detailed(store.pool(), &id, 10).await.unwrap();
+        assert_eq!(detailed.len(), 2);
+        assert_eq!(detailed[1].sender, "Reviewer");
+        assert_eq!(detailed[1].thread_id, "thread-7");
+        assert!(detailed[0].sender.is_empty());
+        // Prompt history keeps the old role/content shape.
+        assert_eq!(
+            history(store.pool(), &id, 10).await.unwrap(),
+            vec![
+                ("user".to_owned(), "review the mailbox".to_owned()),
+                ("assistant".to_owned(), "I read it".to_owned()),
+            ]
+        );
+        // Replace without metadata keeps what the answer already had.
+        assert!(
+            replace_last_answer(store.pool(), &id, "I read it twice", 3)
+                .await
+                .unwrap()
+        );
+        let after = messages(store.pool(), &owner, &id, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after[1].content, "I read it twice");
+        assert_eq!(after[1].sender, "Reviewer");
+        assert_eq!(after[1].thread_id, "thread-7");
+        // New metadata can replace it, while empty values still preserve it.
+        assert!(
+            replace_last_answer_with(store.pool(), &id, "third", 4, Some("Builder"), Some(""),)
+                .await
+                .unwrap()
+        );
+        let after = history_detailed(store.pool(), &id, 10).await.unwrap();
+        assert_eq!(after[1].sender, "Builder");
+        assert_eq!(after[1].thread_id, "thread-7");
+        store.close().await;
     }
 
     #[tokio::test]

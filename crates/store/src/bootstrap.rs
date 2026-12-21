@@ -31,14 +31,46 @@ pub async fn bootstrap_owner(
     password: &str,
     workspace_name: &str,
 ) -> Result<Bootstrap> {
-    let username = username.trim();
-    if username.is_empty() {
+    if username.trim().is_empty() {
         return Err(AerieError::Invalid("empty username".to_owned()));
     }
     let password = password.to_owned();
     let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
         .await
         .map_err(|e| AerieError::Internal(format!("password task: {e}")))??;
+    create_owner(pool, username, &hash, workspace_name).await
+}
+
+/// Creates the owner and the default workspace once, with no password.
+///
+/// The desktop first run uses this path: the installation's key is in the platform key store, so
+/// there is no password to hash. The stored value is [`auth::PASSWORDLESS_HASH`], which
+/// [`auth::verify_password`] refuses for every password, including the empty string. CLI paths that
+/// create an account with a password still use [`bootstrap_owner`].
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when an owner already exists, and [`AerieError::Storage`] when
+/// the insert fails.
+pub async fn bootstrap_owner_without_password(
+    pool: &AnyPool,
+    username: &str,
+    workspace_name: &str,
+) -> Result<Bootstrap> {
+    create_owner(pool, username, auth::PASSWORDLESS_HASH, workspace_name).await
+}
+
+/// Writes the owner, workspace, and setup state with the hash the caller chose.
+async fn create_owner(
+    pool: &AnyPool,
+    username: &str,
+    hash: &str,
+    workspace_name: &str,
+) -> Result<Bootstrap> {
+    let username = username.trim();
+    if username.is_empty() {
+        return Err(AerieError::Invalid("empty username".to_owned()));
+    }
     let workspace_name = workspace_name.trim().to_owned();
     let workspace_name = if workspace_name.is_empty() {
         "Default".to_owned()
@@ -213,6 +245,25 @@ mod tests {
                 .await
                 .is_err()
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_passwordless_owner_cannot_authenticate_with_a_password() {
+        let store = Store::open_memory().await.unwrap();
+        bootstrap_owner_without_password(store.pool(), "owner", "Home")
+            .await
+            .unwrap();
+        let current = current_owner(store.pool()).await.unwrap();
+        assert!(!current.user_id.to_string().is_empty());
+        let stored: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+            .bind(current.user_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(stored, auth::PASSWORDLESS_HASH);
+        assert!(!auth::verify_password(&stored, ""));
+        assert!(!auth::verify_password(&stored, "a long password 1"));
         store.close().await;
     }
 }

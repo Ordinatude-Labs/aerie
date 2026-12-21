@@ -70,7 +70,7 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
             &SetupForm {
                 name: "Aerie".to_owned(),
                 owner: "owner".to_owned(),
-                password: "a long enough password".to_owned(),
+                password: String::new(),
                 base_url,
                 api_key: "sk-test".to_owned(),
                 models: "test-model".to_owned(),
@@ -111,6 +111,8 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
         &[ChatMessage {
             role: "user",
             content: "What is the word in hello.txt?".to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
         }],
         &[],
         None,
@@ -140,6 +142,8 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
     let history: Vec<ChatMessage> = std::iter::once(ChatMessage {
         role: "user",
         content: "What is the word in hello.txt?".to_owned(),
+        sender: String::new(),
+        thread_id: String::new(),
     })
     .chain(reply.calls.iter().map(|call| ChatMessage {
         role: aerie_desktop::transcript::CALL_ROLE,
@@ -148,10 +152,14 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
             action: call.action.clone(),
             decision: call.decision.clone(),
         }),
+        sender: String::new(),
+        thread_id: String::new(),
     }))
     .chain(std::iter::once(ChatMessage {
         role: "assistant",
         content: reply.content.clone(),
+        sender: String::new(),
+        thread_id: String::new(),
     }))
     .collect();
     let nothing = std::collections::BTreeSet::new();

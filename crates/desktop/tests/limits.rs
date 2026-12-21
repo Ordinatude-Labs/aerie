@@ -45,7 +45,7 @@ async fn started(scratch: &Scratch) -> hub::Running {
         &SetupForm {
             name: "Aerie".to_owned(),
             owner: "owner".to_owned(),
-            password: "a long enough password".to_owned(),
+            password: String::new(),
             base_url: "http://127.0.0.1:1/v1".to_owned(),
             api_key: "sk-test".to_owned(),
             models: "test-model".to_owned(),

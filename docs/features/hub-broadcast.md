@@ -1,6 +1,6 @@
 # Hub broadcast
 
-Status: first slice built. `aerie-broadcast` serves HDHomeRun discovery, one lineup channel, MPEG-TS for Plex, rewritten HLS playlists, and an XMLTV guide. It renders a fixed 2D map in software and starts ffmpeg only when a viewer connects. The Settings → Management card shows the TV token once and revokes it when the broadcast is turned off.
+Status: first slice built. `aerie-broadcast` serves HDHomeRun discovery, one lineup channel, MPEG-TS for Plex, rewritten HLS playlists, and an XMLTV guide. It renders a fixed 2D map in software and starts ffmpeg only when a viewer connects. The Settings → Management card shows the TV token once, revokes it when the broadcast is turned off, selects LAN / tailnet or Public scope, and says that ffmpeg is optional and no process starts at launch.
 
 The hub view is something a person opens. A **broadcast** is the same scene as a read-only live
 stream that Plex, a smart TV, a tablet, or a browser can subscribe to. It is a director's cut of the
@@ -14,16 +14,24 @@ aerie-broadcast --hub http://127.0.0.1:8787 --listen 0.0.0.0:7090
 ```
 
 The token comes from `AERIE_BROADCAST_TOKEN` (preferred) or `--token`. Enable the broadcast in
-Settings → Management first; the card shows the token once. The process refuses to start when the
-hub does not accept that token.
+Settings → Management first; the card shows the token once. Choose the broadcast scope there: LAN /
+tailnet is the default and Public is a separate explicit choice, loaded from the stored management
+row and sent when enabling (or when changed while enabled). Turning the broadcast on starts no
+process; this binary is optional. `aerie-broadcast` checks for an `ffmpeg` you install, reports its
+version, and refuses stream requests with a sentence when it is missing. The process refuses to start
+when the hub does not accept that token.
 
 - `GET /discover.json`, `/lineup.json`, `/lineup_status.json` — the HDHomeRun documents Plex reads.
-- `GET /auto/v1?token=...` — MPEG-TS, H.264 720p, one tuner.
-- `GET /hls/index.m3u8?token=...` — HLS; segment URLs are rewritten with the same token.
+- `GET /auto/v1?token=...` — MPEG-TS, H.264 720p, one tuner. Requires ffmpeg.
+- `GET /hls/index.m3u8?token=...` — HLS; segment URLs are rewritten with the same token. Requires ffmpeg.
 - `GET /xmltv.xml` — one 24/7 channel.
 - `GET /device.xml` — the UPnP device description SSDP points at.
 - `GET /` — a browser player page that asks for the token and plays the HLS URL natively.
-- `GET /health` — the process, ffmpeg version, viewer count, and whether the token is still valid.
+- `GET /health` — the process, the stored scope (`lan` or `public`), ffmpeg version or null, bot count, viewer count, and whether the token is still valid.
+
+The hub's loopback `POST /window/broadcast/verify` answers `valid` and the stored `scope`, so the
+broadcast's `/health` reflects the same scope the Settings card shows without a second management
+read. The hub's `/window/management` verify path is loopback only, like the token check itself.
 
 Every request checks the token against the hub, so turning the broadcast off revokes a running
 process without restarting it. Discovery, the lineup, and the guide also return not-found while the
