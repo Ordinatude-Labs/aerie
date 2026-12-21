@@ -193,7 +193,7 @@ whole review is closed.
 | Empty state and elapsed run line | Done |
 | Audit-backed run trace | Done (tool calls only; the event stream is Phase D) |
 | New conversation, history, Stop/retry | New conversation, history, Stop/cancel, and Retry landed |
-| Settings drawer, context tabs | Next |
+| Settings drawer, context tabs | Landed in Wave 2 |
 | Bot-to-bot thread, live trace, event stream | Phase D |
 
 Landed:
@@ -232,12 +232,14 @@ Landed:
   (`POST /window/conversations/<id>/messages` with `"replace": true`). A failed retry keeps the
   answer it was replacing, so the person never loses a reply to a second attempt.
 
-Not landed: a reply action in the bot thread, per-person/team roles, the optional ffmpeg
-broadcast, and the visual-token unification. Persisted conversation history and New conversation
-landed; the history list draws the selected bot's stored conversations and restores the newest on
-open. Stop/cancel landed as cooperative cancellation at loop boundaries and an aborted in-flight
-provider call. The event feed is step-level and the usage ledger starts at its migration date; a
-tool call already running cannot be killed, only the next one prevented.
+Not landed: token-level streaming, a read-only run replay, per-person/team roles, the optional ffmpeg
+broadcast, and message sender/thread metadata for an "open bot thread" action from a transcript row.
+The mailbox has no read or delivered state, so its badge counts messages rather than claiming an
+unread count. Persisted conversation history and New conversation landed; the history list draws the
+selected bot's stored conversations and restores the newest on open. Stop/cancel landed as
+cooperative cancellation at loop boundaries and an aborted in-flight provider call. The event feed
+is step-level and the usage ledger starts at its migration date; a tool call already running cannot
+be killed, only the next one prevented.
 
 ## Wave 2
 
@@ -255,8 +257,8 @@ tool call already running cannot be killed, only the next one prevented.
 | Retry an answer | Landed: Retry under an idle transcript that ends on an answer; re-asks the same words and attached file contents, replaces the answer in the transcript and in the stored conversation, and a failed retry keeps the answer it replaced |
 | Bot thread and map dots | Landed: thread grouped by `thread_id`, sender/recipient/kind/origin, handoff capsule; dots for the last 20 s |
 | Broadcast token UX | Backend and one-time message; scope control and ffmpeg stream remain |
-| Settings drawer and Context tabs | Landed: section navigation, Context tabs, Management switches wired to the hub |
-| Broadcast token UX | Backend and a one-time message; scope control and the ffmpeg stream remain |
+| Settings drawer and Context tabs | Landed: section navigation, 680-pixel content column, Close and sticky unsaved-changes bar, Context tabs with counts, computer state chip in the top bar, Management switches wired to the hub |
+| Usability review remainder | Landed: summary Edit actions, Copy and Quote transcript actions, mailbox thread-to-bot link and needs-decision markers, friendly footer with status-details popover, visual tokens and 12px minimum contrast, 1024px compact breakpoint, and accessible labels on custom controls. Guarded by `crates/desktop/tests/ui_review_guards.rs`. Transcript sender metadata and mailbox read/delivered state remain not built. |
 
 The event stream is step-level and in-memory; its one write path is the stop route, and a stop is
 cooperative rather than a kill. The usage ledger is the one meter;

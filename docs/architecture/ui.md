@@ -132,7 +132,7 @@ A run is one event list. The thread and the trace are two projections of it.
 The hub now exposes `/window/trace?since=<id>` with `tool.started` and `tool.finished` events, a
 clipped action, and no result text. The first desktop trace can use that instead of the audit poll;
 the audit-backed path remains the fallback when the event endpoint is unavailable. There is still no
-token-level stream and no cancel route, so the trace is step-level and read-only.
+token-level stream and no read-only replay route, so the trace is step-level and read-only.
 
 Until the hub emits events, the window must not pretend to be live; it can show the last completed
 steps, labelled as history.

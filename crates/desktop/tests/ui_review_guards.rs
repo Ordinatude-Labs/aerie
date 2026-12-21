@@ -156,6 +156,10 @@ fn footer_exposes_labelled_status_details_control() {
     if !code.contains("status-detail") {
         return;
     }
+    assert!(
+        code.contains("root.status-detail"),
+        "app.slint defines status-detail but does not draw it"
+    );
 
     let pairs = brace_pairs(&code);
     let pair_map: HashMap<usize, usize> = pairs.iter().copied().collect();
@@ -163,9 +167,6 @@ fn footer_exposes_labelled_status_details_control() {
     for kind in ["TouchArea", "Button", "PrimaryButton", "FocusScope"] {
         for block in blocks_of_kind(&code, kind, &pair_map) {
             let body = &code[block.open + 1..block.close];
-            if !body.contains("status-detail") {
-                continue;
-            }
             let labelled = body.lines().any(|line| {
                 let lower = line.to_ascii_lowercase();
                 let has_label =
