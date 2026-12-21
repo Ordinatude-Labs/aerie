@@ -66,13 +66,11 @@ draws no action rather than inventing one. (UX-02 in the
 - A reply control exists and posts the human relay. It does not yet spawn a bot turn; the message
   waits in the bot's mailbox for the bot's own next read.
 - Attachment, secret, and approval actions in the thread.
-- The live trace; it needs a hub event stream (review Phase D).
 - Per-thread quotas as UI state: the store enforces the hop cap, loop window, hourly rate, and inbox
   depth, and the window does not yet draw them or a stalled thread.
 
 ## Open items
 
-- Decide whether a squad thread is a first-class conversation or a filtered view of the human thread.
 - A transcript row tied to a mailbox thread opens the right rail's Context → Messages filtered
   view; a direct bot-to-bot thread surface is not built.
 - Fill the routing and delivery sections at the phase gate that implements squads.

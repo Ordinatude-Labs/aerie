@@ -44,11 +44,11 @@ These branches are in progress now. Land them before the score-focused waves.
 
 | Work package | State | Done when |
 |---|---|---|
-| Mailbox read/delivered state | In progress | `mailbox_messages` stores delivery/read timestamps; bot reads mark delivered; the window marks human threads read; Messages shows real unread/undelivered/needs-decision counts |
-| Transcript sender/thread metadata and Open bot thread | In progress | Stored messages carry sender/thread; clicking a bot-thread item opens that filtered thread in Context → Messages for read-only review |
-| Passwordless local first run | In progress | The desktop wizard asks for no password; the local owner is created without a password gate; CLI/remote auth is unchanged |
-| Token-level streaming and replay | Planned | Provider deltas become live model events; the run panel shows them; a finished run has a read-only replay |
-| Per-person/team roles and broadcast scope | Planned | The Manage Team view lists real teams, members, roles, and per-person spend; Settings selects the broadcast scope and the optional ffmpeg broadcast is documented and verified |
+| Mailbox read/delivered state | Landed | `mailbox_messages` stores delivery/read timestamps; bot reads mark delivered; the window marks human threads read; Messages shows real unread/undelivered/needs-decision counts |
+| Transcript sender/thread metadata and Open bot thread | Landed | Stored messages carry sender/thread; clicking a bot-thread item opens that filtered thread in Context → Messages for read-only review |
+| Passwordless local first run | Landed | The desktop wizard asks for no password; the local owner is created without a password gate; CLI/remote auth is unchanged |
+| Token-level streaming and replay | Landed | Provider deltas become live model events; the run panel shows them; a finished run has a read-only replay. The window replays the last finished run in place; `GET /window/trace?run=<run_id>` reads stored events and a run-history picker plus event retention remain follow-ups |
+| Per-person/team roles and broadcast scope | Landed | The Manage Team view lists real teams, members, roles, and per-person spend; Settings selects the broadcast scope and the optional ffmpeg broadcast is documented and verified. Team CSV export remains a follow-up |
 
 ## Wave 1 — time to first useful message
 
