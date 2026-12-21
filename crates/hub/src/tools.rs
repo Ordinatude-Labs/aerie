@@ -5472,6 +5472,29 @@ pub trait Asker {
         config: &aerie_llm::Config,
         messages: &[ChatMessage],
     ) -> Result<(Assistant, aerie_llm::TokenUsage)>;
+
+    /// True when this asker can send the provider request as a stream.
+    ///
+    /// A scripted asker leaves the default `false`, so the loop keeps taking its whole answer in
+    /// one step and writes no invented model deltas. The real provider asks for a stream and
+    /// falls back to plain JSON without fabricating deltas when the provider answers that way.
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+
+    /// Asks one question, reporting content deltas through `on_delta` as they arrive.
+    ///
+    /// The default calls [`ask`](Self::ask) and reports nothing, which is the honest behaviour for
+    /// an asker that does not stream.
+    async fn ask_streaming(
+        &self,
+        config: &aerie_llm::Config,
+        messages: &[ChatMessage],
+        on_delta: &(dyn Fn(&str) + Send + Sync),
+    ) -> Result<(Assistant, aerie_llm::TokenUsage)> {
+        let _ = on_delta;
+        self.ask(config, messages).await
+    }
 }
 
 /// The real asker: the OpenAI-compatible client.
@@ -5484,6 +5507,22 @@ impl Asker for Provider {
         messages: &[ChatMessage],
     ) -> Result<(Assistant, aerie_llm::TokenUsage)> {
         aerie_llm::client::complete_with_tool_calls(config, messages).await
+    }
+
+    fn supports_streaming(&self) -> bool {
+        true
+    }
+
+    async fn ask_streaming(
+        &self,
+        config: &aerie_llm::Config,
+        messages: &[ChatMessage],
+        on_delta: &(dyn Fn(&str) + Send + Sync),
+    ) -> Result<(Assistant, aerie_llm::TokenUsage)> {
+        aerie_llm::client::complete_streaming_with_tool_calls(config, messages, |delta| {
+            on_delta(delta);
+        })
+        .await
     }
 }
 
@@ -5639,7 +5678,9 @@ impl<E: Executor> Loop<'_, E> {
             if let (Some(trace), Some(run)) = (self.trace, run) {
                 trace.model_asked(run);
             }
-            let (assistant, usage) = self.ask_model(asker, &messages, turn.calls.len()).await?;
+            let (assistant, usage) = self
+                .ask_model(asker, &messages, turn.calls.len(), run)
+                .await?;
             turn.usage.input_tokens = turn.usage.input_tokens.saturating_add(usage.input_tokens);
             turn.usage.output_tokens = turn.usage.output_tokens.saturating_add(usage.output_tokens);
             // The assistant's own message is appended before its results: a provider that re-reads
@@ -5740,9 +5781,10 @@ impl<E: Executor> Loop<'_, E> {
         asker: &A,
         messages: &[ChatMessage],
         calls: usize,
+        run: Option<&str>,
     ) -> Result<(Assistant, aerie_llm::TokenUsage)> {
         let Some(cancel) = self.cancel.as_ref() else {
-            return asker.ask(self.config, messages).await;
+            return self.ask_once(asker, messages, run).await;
         };
         tokio::select! {
             biased;
@@ -5750,8 +5792,28 @@ impl<E: Executor> Loop<'_, E> {
                 "the turn was stopped while the model was answering; {calls} tool call(s) had \
                  already run and no further call was started"
             ))),
-            answer = asker.ask(self.config, messages) => answer,
+            answer = self.ask_once(asker, messages, run) => answer,
         }
+    }
+
+    /// Asks one question, streaming into the trace only when both the sink and asker support it.
+    ///
+    /// The final assistant and usage are the same as the non-streaming path. When the provider
+    /// answers plain JSON instead of SSE, the client emits no deltas, so the trace carries no
+    /// invented progress.
+    async fn ask_once<A: Asker>(
+        &self,
+        asker: &A,
+        messages: &[ChatMessage],
+        run: Option<&str>,
+    ) -> Result<(Assistant, aerie_llm::TokenUsage)> {
+        if asker.supports_streaming()
+            && let (Some(trace), Some(run)) = (self.trace, run)
+        {
+            let on_delta = |delta: &str| trace.model_delta(run, delta);
+            return asker.ask_streaming(self.config, messages, &on_delta).await;
+        }
+        asker.ask(self.config, messages).await
     }
 
     /// True when the window has asked this turn to stop.
@@ -6359,6 +6421,160 @@ mod tests {
             "{page:?}"
         );
         assert_eq!(page.run_id, None);
+    }
+
+    struct StreamingAsk {
+        deltas: Vec<&'static str>,
+        answer: Assistant,
+        usage: aerie_llm::TokenUsage,
+    }
+
+    impl Asker for StreamingAsk {
+        async fn ask(
+            &self,
+            _config: &aerie_llm::Config,
+            _messages: &[ChatMessage],
+        ) -> Result<(Assistant, aerie_llm::TokenUsage)> {
+            panic!("a streaming asker must use ask_streaming when a trace is present")
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        async fn ask_streaming(
+            &self,
+            _config: &aerie_llm::Config,
+            _messages: &[ChatMessage],
+            on_delta: &(dyn Fn(&str) + Send + Sync),
+        ) -> Result<(Assistant, aerie_llm::TokenUsage)> {
+            for delta in &self.deltas {
+                on_delta(delta);
+            }
+            Ok((self.answer.clone(), self.usage))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streaming_loop_records_model_deltas_and_keeps_the_answer_and_usage() {
+        let asker = StreamingAsk {
+            deltas: vec!["Hello", " ", "world"],
+            answer: Assistant {
+                content: "Hello world".to_owned(),
+                tool_calls: Vec::new(),
+            },
+            usage: aerie_llm::TokenUsage {
+                input_tokens: 9,
+                output_tokens: 11,
+            },
+        };
+        let trace = crate::trace::TraceLog::with_capacity(32);
+        let config: &'static aerie_llm::Config = Box::leak(Box::new(config()));
+        let loop_ = Loop {
+            config,
+            tools: Vec::new(),
+            executor: Table {
+                answer: Outcome::ran("unused"),
+                ran: Mutex::new(Vec::new()),
+            },
+            pool: None,
+            trace: Some(crate::trace::TraceSink::new(&trace, "bot-1")),
+            cancel: None,
+            cancels: None,
+            key_id: None,
+            gate: None,
+            project: None,
+        };
+        let turn = loop_
+            .run_with(
+                &asker,
+                vec![ChatMessage::User {
+                    content: "say hello".to_owned(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn.content, "Hello world");
+        assert_eq!(turn.usage.input_tokens, 9);
+        assert_eq!(turn.usage.output_tokens, 11);
+        let events = trace.since(0).events;
+        let kinds: Vec<crate::trace::EventKind> = events.iter().map(|event| event.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                crate::trace::EventKind::RunStarted,
+                crate::trace::EventKind::ModelAsked,
+                crate::trace::EventKind::ModelDelta,
+                crate::trace::EventKind::ModelDelta,
+                crate::trace::EventKind::ModelDelta,
+                crate::trace::EventKind::RunFinished,
+            ]
+        );
+        let text: String = events
+            .iter()
+            .filter(|event| event.kind == crate::trace::EventKind::ModelDelta)
+            .map(|event| event.text.as_str())
+            .collect();
+        assert_eq!(text, "Hello world");
+        assert!(
+            events
+                .iter()
+                .filter(|event| event.kind != crate::trace::EventKind::ModelDelta)
+                .all(|event| event.text.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_streaming_asker_that_answers_plain_json_writes_no_fake_deltas() {
+        let asker = StreamingAsk {
+            deltas: Vec::new(),
+            answer: Assistant {
+                content: "plain reply".to_owned(),
+                tool_calls: Vec::new(),
+            },
+            usage: aerie_llm::TokenUsage::default(),
+        };
+        let trace = crate::trace::TraceLog::with_capacity(16);
+        let config: &'static aerie_llm::Config = Box::leak(Box::new(config()));
+        let loop_ = Loop {
+            config,
+            tools: Vec::new(),
+            executor: Table {
+                answer: Outcome::ran("unused"),
+                ran: Mutex::new(Vec::new()),
+            },
+            pool: None,
+            trace: Some(crate::trace::TraceSink::new(&trace, "bot-1")),
+            cancel: None,
+            cancels: None,
+            key_id: None,
+            gate: None,
+            project: None,
+        };
+        let turn = loop_
+            .run_with(
+                &asker,
+                vec![ChatMessage::User {
+                    content: "plain".to_owned(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn.content, "plain reply");
+        let kinds: Vec<crate::trace::EventKind> = trace
+            .since(0)
+            .events
+            .iter()
+            .map(|event| event.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                crate::trace::EventKind::RunStarted,
+                crate::trace::EventKind::ModelAsked,
+                crate::trace::EventKind::RunFinished,
+            ]
+        );
     }
 
     #[tokio::test]

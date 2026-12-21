@@ -132,13 +132,27 @@ A run is one event list. The thread and the trace are two projections of it.
 - **Layout:** right column on wide windows; a bottom sheet or a horizontal step strip on a phone.
 - **Honesty:** no invented progress. If the hub has not emitted an event, the node is queued.
 
-The hub now exposes `/window/trace?since=<id>` with `tool.started` and `tool.finished` events, a
-clipped action, and no result text. The first desktop trace can use that instead of the audit poll;
-the audit-backed path remains the fallback when the event endpoint is unavailable. There is still no
-token-level stream and no read-only replay route, so the trace is step-level and read-only.
+The hub exposes `/window/trace?since=<id>` with `run.started`, `model.asked`, `model.delta`,
+`tool.started`, `tool.finished`, `run.finished`, `run.failed`, and `run.cancelled` events. Each
+event carries the clipped tool action and no tool result text; a `model.delta` carries the bounded,
+redacted content delta of a streamed answer. The provider client asks for OpenAI-compatible SSE
+when the loop has a trace sink, emits each content delta as it arrives, and accumulates tool-call
+deltas by index into the same assistant shape. A provider that answers plain JSON instead falls back
+to the non-streaming parse and emits no invented deltas.
 
-Until the hub emits events, the window must not pretend to be live; it can show the last completed
-steps, labelled as history.
+The desktop polls `/window/trace` while a turn runs and applies `model.delta` to the live
+run/answer line in the RUN panel; tool rows keep the same tool, decision, risk, and state words as
+the audit-backed trace. `/window/audit` remains the fallback when the typed endpoint is unavailable.
+Every hub event is also persisted to the `run_events` table through an asynchronous single writer,
+so the ring buffer can move on or the hub can restart without losing a run. `GET
+/window/trace?run=<run_id>` reads one run's stored rows oldest first and never re-runs a tool or
+re-asks an approval. A finished run has a read-only **Replay** control in the RUN panel that steps
+through the event list with Prev/Next without sending any write to the hub.
+
+Honest limits: the persisted event table has no retention/pruning job yet; the RUN panel's Replay
+steps through the last finished run's list in the window, and opening an arbitrary older run from a
+run-history picker is not built (the hub route still returns its stored rows by id); a stopped run
+stops at the next loop boundary rather than killing a tool call already running.
 
 ## Hub view
 
@@ -215,5 +229,6 @@ if every key is unavailable, a request is refused rather than silently falling b
   a literal on every rectangle.
 - `crates/desktop/src/transcript.rs` owns the folding and the row labels. A second bot must not need
   a second transcript renderer.
-- The hub's event stream is the prerequisite for the live trace; see the review's Phase D.
+- The hub's `/window/trace` feed is the source for the live trace, and `run_events` is its durable
+  replay copy; `/window/audit` remains the fallback when the typed feed is unavailable.
 - The UI writes nothing new for a visual change. A settings drawer reuses the existing callbacks.

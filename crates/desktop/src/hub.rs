@@ -3944,6 +3944,124 @@ pub async fn mark_thread_read(address: &str, thread_id: &str, bot: &str) -> Resu
     Ok(parsed["marked"].as_u64().unwrap_or(0))
 }
 
+/// One event from the hub's live run trace or its stored replay.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TraceEvent {
+    /// The event's id in the live feed.
+    pub id: u64,
+    /// The run the event belongs to.
+    pub run_id: String,
+    /// The event kind, such as `model.delta` or `tool.finished`.
+    pub kind: String,
+    /// Unix seconds.
+    pub ts: i64,
+    /// The bot or actor that caused it.
+    pub actor: String,
+    /// The tool name on a tool event, or empty.
+    pub tool: String,
+    /// The clipped action on a tool event, or empty.
+    pub action: String,
+    /// `allowed` or `refused` on a finished tool, or empty.
+    pub decision: String,
+    /// The risk class on a tool event, or empty.
+    pub risk: String,
+    /// The state word, such as `running`, `done`, or `cancelled`.
+    pub state: String,
+    /// The bounded text of a `model.delta` event, or empty.
+    pub text: String,
+}
+
+/// The live trace page, including which run is current and whether the ring truncated.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TracePage {
+    /// Events oldest first.
+    pub events: Vec<TraceEvent>,
+    /// The run still in flight, when there is one.
+    pub run_id: Option<String>,
+    /// True when the ring dropped a gap the reader asked for.
+    pub truncated: bool,
+}
+
+fn trace_event(row: &serde_json::Value) -> TraceEvent {
+    TraceEvent {
+        id: row["id"].as_u64().unwrap_or_else(|| {
+            row["id"]
+                .as_i64()
+                .and_then(|value| u64::try_from(value).ok())
+                .unwrap_or(0)
+        }),
+        run_id: row["run_id"].as_str().unwrap_or_default().to_owned(),
+        kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+        ts: row["ts"].as_i64().unwrap_or(0),
+        actor: row["actor"].as_str().unwrap_or_default().to_owned(),
+        tool: row["tool"].as_str().unwrap_or_default().to_owned(),
+        action: row["action"].as_str().unwrap_or_default().to_owned(),
+        decision: row["decision"].as_str().unwrap_or_default().to_owned(),
+        risk: row["risk"].as_str().unwrap_or_default().to_owned(),
+        state: row["state"].as_str().unwrap_or_default().to_owned(),
+        text: row["text"]
+            .as_str()
+            .or_else(|| row["delta"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
+    }
+}
+
+fn trace_page(parsed: &serde_json::Value) -> TracePage {
+    TracePage {
+        events: parsed["events"]
+            .as_array()
+            .map(|rows| rows.iter().map(trace_event).collect())
+            .unwrap_or_default(),
+        run_id: parsed["run_id"]
+            .as_str()
+            .filter(|run| !run.is_empty())
+            .map(str::to_owned),
+        truncated: parsed["truncated"].as_bool().unwrap_or(false),
+    }
+}
+
+/// Reads the hub's live run-event feed after `since`.
+///
+/// This is the window's loopback read of `/window/trace`; it carries `model.delta` and tool events
+/// as they are emitted and invents no step of its own.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn trace(address: &str, since: u64) -> Result<TracePage> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/trace?since={since}");
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the run trace: {e}")))?;
+    Ok(trace_page(&parsed))
+}
+
+/// Reads one finished run's stored events, oldest first, without changing anything.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn trace_run(address: &str, run_id: &str) -> Result<Vec<TraceEvent>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/window/trace?run={}", encode_query(run_id));
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the run replay: {e}")))?;
+    Ok(trace_page(&parsed).events)
+}
+
 /// Reads the hub's recent audit rows for the run trace.
 ///
 /// This is the window's existing loopback read: `/window/audit` is the admin read, and a loopback
