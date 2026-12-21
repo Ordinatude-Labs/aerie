@@ -555,6 +555,8 @@ mod tests {
         ChatMessage {
             role,
             content: content.to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
         }
     }
 
@@ -796,6 +798,8 @@ mod tests {
             },
             body: "this must not reach the map".to_owned(),
             created_at: at,
+            delivered_at: 0,
+            read_at: 0,
         }
     }
 

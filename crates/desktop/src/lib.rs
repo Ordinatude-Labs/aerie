@@ -1471,6 +1471,8 @@ fn restore_recent(window: &AppWindow, address: &str, workspace: &Arc<Mutex<Works
                 Some(hub::ChatMessage {
                     role,
                     content: message.content.clone(),
+                    sender: message.sender.clone(),
+                    thread_id: message.thread_id.clone(),
                 })
             })
             .collect();
@@ -1533,6 +1535,8 @@ fn open_conversation(
                                 Some(hub::ChatMessage {
                                     role,
                                     content: message.content.clone(),
+                                    sender: message.sender.clone(),
+                                    thread_id: message.thread_id.clone(),
                                 })
                             })
                             .collect();
@@ -1571,6 +1575,7 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
     wire_chat_chat_retry(window, slot, workspace);
     wire_chat_chat_copy(window, workspace);
     wire_chat_chat_quote(window, workspace);
+    wire_chat_chat_open_thread(window, slot, workspace);
 }
 
 /// The words of one said message in the current transcript, by source message index.
@@ -1634,6 +1639,68 @@ fn wire_chat_chat_quote(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             };
             window.set_chat_prompt(text.into());
             window.set_chat_action_message("Quoted in the composer.".into());
+        }
+    });
+}
+
+/// Wires "Open bot thread" on a transcript row: select its sender and show that mailbox thread.
+///
+/// The row only offers the action when its sender and thread map to a real loaded thread. The
+/// callback selects the bot, opens Context -> Messages, and asks that thread to be the active one;
+/// the existing mailbox view remains the read surface.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_open_thread(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_chat_open_bot_thread({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |sender, thread| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let sender = sender.to_string();
+            let thread = thread.to_string();
+            let index = {
+                let state = workspace.lock().expect("the workspace lock");
+                let bots: Vec<String> = state.bots.iter().map(|bot| bot.name.clone()).collect();
+                if open_bot_thread_target(&sender, &thread, &bots, &state.mailbox).is_none() {
+                    return;
+                }
+                state
+                    .bots
+                    .iter()
+                    .position(|candidate| candidate.name == sender)
+            };
+            let Some(index) = index else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.mailbox_thread = thread.clone();
+            }
+            window.set_context_tab(3);
+            window.invoke_bot_chosen(i32::try_from(index).unwrap_or(0));
+            // If the bot switch restored a different active thread, choose the requested one again
+            // when it is present in the freshly loaded filtered view.
+            {
+                let state = workspace.lock().expect("the workspace lock");
+                let present = state
+                    .mailbox
+                    .iter()
+                    .any(|message| message.thread_id == thread);
+                if present {
+                    drop(state);
+                    let mut state = workspace.lock().expect("the workspace lock");
+                    state.mailbox_thread = thread;
+                    drop(state);
+                    paint_messages(&window, &workspace);
+                    mark_active_thread_read(&window, &slot, &workspace);
+                }
+            }
         }
     });
 }
@@ -1899,9 +1966,10 @@ fn retry_chat(
         conversation_name(&state)
     };
     let address = slot.lock().expect("the address lock").address.clone();
-    let (key, request, stored, model, instructions) = {
+    let (key, request, stored, model, instructions, thread_id) = {
         let state = workspace.lock().expect("the workspace lock");
         let key = history_key(&state, &bot);
+        let thread_id = mailbox_thread_for_bot(&state, &bot);
         let answered = state.histories.get(&key).is_some_and(|history| {
             history
                 .last()
@@ -1925,7 +1993,7 @@ fn retry_chat(
             .get(state.selected)
             .map(|bot| bot.instructions.trim().to_owned())
             .filter(|instructions| !instructions.is_empty());
-        (key, request, stored, model, instructions)
+        (key, request, stored, model, instructions, thread_id)
     };
     begin_chat_turn(
         &window,
@@ -1947,6 +2015,7 @@ fn retry_chat(
             text: request.text,
             key,
             instructions,
+            thread_id,
             retry: true,
         },
     );
@@ -2075,7 +2144,7 @@ fn send_chat(
     }
     // What the message carries, read once so a change made during the send cannot split the question
     // from the files it was asked about.
-    let (files, model, instructions) = {
+    let (files, model, instructions, thread_id) = {
         let state = workspace.lock().expect("the workspace lock");
         let bot = state.bots.get(state.selected);
         let model = window
@@ -2087,7 +2156,8 @@ fn send_chat(
         let instructions = bot
             .map(|bot| bot.instructions.trim().to_owned())
             .filter(|instructions| !instructions.is_empty());
-        (state.files.clone(), model, instructions)
+        let thread_id = mailbox_thread_for_bot(&state, &bot_name);
+        (state.files.clone(), model, instructions, thread_id)
     };
     let shown = if files.is_empty() {
         text.clone()
@@ -2124,6 +2194,8 @@ fn send_chat(
             .push(hub::ChatMessage {
                 role: "user",
                 content: shown.clone(),
+                sender: String::new(),
+                thread_id: String::new(),
             });
     }
     begin_chat_turn(
@@ -2142,6 +2214,7 @@ fn send_chat(
             text,
             key,
             instructions,
+            thread_id,
             retry: false,
         },
     );
@@ -2209,6 +2282,8 @@ struct ChatTurn {
     text: String,
     key: String,
     instructions: Option<String>,
+    /// The mailbox thread this turn belongs to, or empty when there is none.
+    thread_id: String,
     /// Ask again and replace the answer this transcript ends on, instead of adding a turn.
     retry: bool,
 }
@@ -2257,6 +2332,8 @@ fn run_chat_turn(turn: ChatTurn) {
             hub::ChatMessage {
                 role: "system",
                 content: instructions.clone(),
+                sender: String::new(),
+                thread_id: String::new(),
             },
         );
     }
@@ -2286,14 +2363,22 @@ fn run_chat_turn(turn: ChatTurn) {
         if turn.retry {
             // The stored answer takes the new one's place. A conversation whose answer the hub no
             // longer has is appended to rather than left without the reply the person can see.
-            let replaced = block_on(hub::replace_last_answer(&turn.address, id, &reply.content))
-                .unwrap_or(false);
+            let replaced = block_on(hub::replace_last_answer_with(
+                &turn.address,
+                id,
+                &reply.content,
+                &turn.bot,
+                &turn.thread_id,
+            ))
+            .unwrap_or(false);
             if !replaced
-                && let Err(error) = block_on(hub::append_turn(
+                && let Err(error) = block_on(hub::append_turn_with(
                     &turn.address,
                     id,
                     "assistant",
                     &reply.content,
+                    &turn.bot,
+                    &turn.thread_id,
                 ))
             {
                 tracing::warn!(%error, "cannot store the reply");
@@ -2302,11 +2387,13 @@ fn run_chat_turn(turn: ChatTurn) {
             block_on(hub::append_turn(&turn.address, id, "user", &turn.shown))
         {
             tracing::warn!(%error, "cannot store the question");
-        } else if let Err(error) = block_on(hub::append_turn(
+        } else if let Err(error) = block_on(hub::append_turn_with(
             &turn.address,
             id,
             "assistant",
             &reply.content,
+            &turn.bot,
+            &turn.thread_id,
         )) {
             tracing::warn!(%error, "cannot store the reply");
         }
@@ -2327,7 +2414,15 @@ fn apply_chat_turn(
     outcome: std::result::Result<hub::Reply, aerie_core::AerieError>,
 ) {
     let end = turn_end(&outcome);
-    record_finished_turn(&turn.workspace, &turn.key, turn.retry, end, &outcome);
+    record_finished_turn(
+        &turn.workspace,
+        &turn.key,
+        &turn.bot,
+        &turn.thread_id,
+        turn.retry,
+        end,
+        &outcome,
+    );
     window.set_chat_busy(false);
     finish_trace(&turn.workspace, &turn.bot, end);
     paint_trace(window, &turn.workspace);
@@ -2385,6 +2480,8 @@ fn apply_chat_turn(
 fn record_finished_turn(
     workspace: &Arc<Mutex<Workspace>>,
     key: &str,
+    bot: &str,
+    thread_id: &str,
     retry: bool,
     end: TurnEnd,
     outcome: &std::result::Result<hub::Reply, aerie_core::AerieError>,
@@ -2413,11 +2510,15 @@ fn record_finished_turn(
                         action: call.action.clone(),
                         decision: call.decision.clone(),
                     }),
+                    sender: String::new(),
+                    thread_id: String::new(),
                 });
             }
             history.push(hub::ChatMessage {
                 role: "assistant",
                 content: reply.content.clone(),
+                sender: bot.to_owned(),
+                thread_id: thread_id.to_owned(),
             });
         }
         // A refusal is not a turn: the question leaves the transcript so the conversation is not
@@ -2572,6 +2673,10 @@ fn drain_queue(
         // The window does not claim the message itself: the hub's `next` marks it sent, so a window
         // that restarts mid-drain cannot read the same message twice.
         let _ = id;
+        let thread_id = {
+            let state = workspace.lock().expect("the workspace lock");
+            mailbox_thread_for_bot(&state, &bot)
+        };
         let started = block_on(queued_turn(
             &address,
             &workspace,
@@ -2579,14 +2684,21 @@ fn drain_queue(
             stored.as_deref(),
             &body,
         ));
-        store_queued_turn(&address, stored.as_deref(), &body, &started);
+        store_queued_turn(
+            &address,
+            stored.as_deref(),
+            &body,
+            &bot,
+            &thread_id,
+            &started,
+        );
         let key = conversation::key(&bot, stored.as_deref());
         let _ = slint::invoke_from_event_loop(move || {
             let Some(window) = weak.upgrade() else {
                 return;
             };
             window.set_chat_queued(i32::try_from(waiting.saturating_sub(1)).unwrap_or(0));
-            apply_queued_reply(&window, &workspace, key, started);
+            apply_queued_reply(&window, &workspace, key, &bot, &thread_id, started);
         });
     });
 }
@@ -2606,6 +2718,8 @@ async fn queued_turn(
         history.push(hub::ChatMessage {
             role: "user",
             content: body.to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
         });
         history.clone()
     };
@@ -2629,6 +2743,8 @@ fn store_queued_turn(
     address: &str,
     stored: Option<&str>,
     body: &str,
+    bot: &str,
+    thread_id: &str,
     started: &std::result::Result<hub::Reply, aerie_core::AerieError>,
 ) {
     let (Ok(reply), Some(id)) = (started, stored) else {
@@ -2636,8 +2752,14 @@ fn store_queued_turn(
     };
     if let Err(error) = block_on(hub::append_turn(address, id, "user", body)) {
         tracing::warn!(%error, "cannot store the queued question");
-    } else if let Err(error) = block_on(hub::append_turn(address, id, "assistant", &reply.content))
-    {
+    } else if let Err(error) = block_on(hub::append_turn_with(
+        address,
+        id,
+        "assistant",
+        &reply.content,
+        bot,
+        thread_id,
+    )) {
         tracing::warn!(%error, "cannot store the queued reply");
     }
 }
@@ -2647,6 +2769,8 @@ fn apply_queued_reply(
     window: &AppWindow,
     workspace: &Arc<Mutex<Workspace>>,
     key: String,
+    bot: &str,
+    thread_id: &str,
     started: std::result::Result<hub::Reply, aerie_core::AerieError>,
 ) {
     match started {
@@ -2662,11 +2786,15 @@ fn apply_queued_reply(
                             action: call.action.clone(),
                             decision: call.decision.clone(),
                         }),
+                        sender: String::new(),
+                        thread_id: String::new(),
                     });
                 }
                 history.push(hub::ChatMessage {
                     role: "assistant",
                     content: reply.content,
+                    sender: bot.to_owned(),
+                    thread_id: thread_id.to_owned(),
                 });
             }
             paint_chat(window, workspace);
@@ -2717,6 +2845,52 @@ fn conversation_name(state: &Workspace) -> String {
         .unwrap_or_else(|| "Aerie".to_owned())
 }
 
+/// The mailbox thread that involves `bot` in the window's current filtered view, or empty.
+///
+/// A turn is linked to a mailbox thread only when the thread is real and the bot is a participant;
+/// no disposition or identifier is invented for a conversation with no mailbox traffic.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn mailbox_thread_for_bot(state: &Workspace, bot: &str) -> String {
+    let thread = state.mailbox_thread.trim();
+    if thread.is_empty() || bot.trim().is_empty() {
+        return String::new();
+    }
+    let participates = state
+        .mailbox
+        .iter()
+        .any(|message| message.thread_id == thread && (message.from == bot || message.to == bot));
+    if participates {
+        thread.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// The bot and mailbox thread a transcript row can open, when both are real.
+///
+/// The sender must be a bot the window knows and the thread must exist in the loaded mailbox with
+/// that bot as a participant. An older row with empty metadata has no target and draws no action.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn open_bot_thread_target(
+    sender: &str,
+    thread_id: &str,
+    bots: &[String],
+    mailbox: &[hub::MessageInfo],
+) -> Option<(String, String)> {
+    let sender = sender.trim();
+    let thread_id = thread_id.trim();
+    if sender.is_empty() || thread_id.is_empty() {
+        return None;
+    }
+    if !bots.iter().any(|bot| bot == sender) {
+        return None;
+    }
+    let participates = mailbox.iter().any(|message| {
+        message.thread_id == thread_id && (message.from == sender || message.to == sender)
+    });
+    participates.then(|| (sender.to_owned(), thread_id.to_owned()))
+}
+
 /// Draws the conversation the selected bot is having.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
@@ -2744,20 +2918,35 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 bot.clone()
             }
         });
+    let bot_names: Vec<String> = state.bots.iter().map(|bot| bot.name.clone()).collect();
+    let mailbox = state.mailbox.clone();
     let rows: Vec<ChatRow> = state
         .histories
         .get(&key)
         .map(|history| {
             transcript::rows_named(history, &bot, &state.open_groups, &state.open_steps)
                 .into_iter()
-                .map(|row| ChatRow {
-                    role: row.role.into(),
-                    text: row.text.into(),
-                    mine: row.mine,
-                    step: row.step,
-                    header: row.header,
-                    group: row.group,
-                    index: row.index,
+                .map(|row| {
+                    let open_thread = !row.mine
+                        && open_bot_thread_target(
+                            &row.sender,
+                            &row.thread_id,
+                            &bot_names,
+                            &mailbox,
+                        )
+                        .is_some();
+                    ChatRow {
+                        role: row.role.into(),
+                        text: row.text.into(),
+                        mine: row.mine,
+                        step: row.step,
+                        header: row.header,
+                        group: row.group,
+                        index: row.index,
+                        sender: row.sender.into(),
+                        thread: row.thread_id.into(),
+                        open_thread,
+                    }
                 })
                 .collect()
         })
@@ -9208,6 +9397,7 @@ fn wire_threads(
 ) {
     window.on_message_thread_chosen({
         let weak = window.as_weak();
+        let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
         move |id| {
             let Some(window) = weak.upgrade() else {
@@ -9218,6 +9408,7 @@ fn wire_threads(
                 state.mailbox_thread = id.to_string();
             }
             paint_messages(&window, &workspace);
+            mark_active_thread_read(&window, &slot, &workspace);
         }
     });
     window.on_message_open_bot({
@@ -9443,26 +9634,96 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         let mut state = workspace.lock().expect("the workspace lock");
         state.mailbox_thread = active;
     }
-    let decisions = groups
+    let all_messages: Vec<&hub::MessageInfo> = groups
         .iter()
         .flat_map(|group| group.messages.iter())
+        .collect();
+    let total = all_messages.len();
+    let decisions = all_messages
+        .iter()
         .filter(|message| thread::needs_decision(message))
+        .count();
+    let unread = all_messages
+        .iter()
+        .filter(|message| message.is_unread_for_person())
+        .count();
+    let undelivered = all_messages
+        .iter()
+        .filter(|message| message.is_undelivered_for(&selected_bot))
+        .count();
+    let attention = all_messages
+        .iter()
+        .filter(|message| {
+            thread::needs_decision(message)
+                || message.is_unread_for_person()
+                || message.is_undelivered_for(&selected_bot)
+        })
         .count();
     window.set_message_threads(slint::ModelRc::new(slint::VecModel::from(threads)));
     window.set_message_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
-    window.set_message_count(
-        i32::try_from(
-            groups
-                .iter()
-                .map(|group| group.messages.len())
-                .sum::<usize>(),
-        )
-        .unwrap_or(0),
-    );
+    window.set_message_count(i32::try_from(total).unwrap_or(0));
     window.set_message_decisions(i32::try_from(decisions).unwrap_or(0));
+    window.set_message_unread(i32::try_from(unread).unwrap_or(0));
+    window.set_message_undelivered(i32::try_from(undelivered).unwrap_or(0));
+    window.set_message_attention(i32::try_from(attention).unwrap_or(0));
     window.set_messages_for(selected_bot.clone().into());
     window.set_message_reply_to(selected_bot.into());
     window.set_messages_message(slint::SharedString::default());
+}
+
+/// Marks the person's rows in the active mailbox thread read, when there are any waiting.
+///
+/// The route updates the hub's delivery/read timestamps; this only updates the local copy after the
+/// hub accepts it, so the badge never claims a state the store did not record. A hub that refuses
+/// leaves the badge alone and says so in the Messages panel.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn mark_active_thread_read(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let (bot, thread, needs) = {
+        let state = workspace.lock().expect("the workspace lock");
+        let bot = state
+            .bots
+            .get(state.selected)
+            .map(|bot| bot.name.clone())
+            .unwrap_or_default();
+        let thread = state.mailbox_thread.clone();
+        let needs = !thread.is_empty()
+            && state
+                .mailbox
+                .iter()
+                .any(|message| message.thread_id == thread && message.is_unread_for_person());
+        (bot, thread, needs)
+    };
+    if !needs {
+        return;
+    }
+    match block_on(hub::mark_thread_read(&address, &thread, &bot)) {
+        Ok(_) => {
+            let now = aerie_core::now_unix();
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                for message in &mut state.mailbox {
+                    if message.thread_id == thread && message.is_unread_for_person() {
+                        if message.delivered_at == 0 {
+                            message.delivered_at = now;
+                        }
+                        message.read_at = now;
+                    }
+                }
+            }
+            paint_messages(window, workspace);
+        }
+        Err(error) => window.set_messages_message(
+            format!("could not mark thread read: {}", error.message()).into(),
+        ),
+    }
 }
 
 /// Reads recent traffic and paints the Messages tab.
@@ -9502,6 +9763,10 @@ fn load_messages(
                 state.mailbox = relevant;
             }
             paint_messages(window, workspace);
+            // Opening the Messages view shows the active thread, so its human rows become read.
+            mark_active_thread_read(window, slot, workspace);
+            // A transcript link depends on the loaded mailbox rows, so draw it once they are here.
+            paint_chat(window, workspace);
         }
         // A hub that cannot be asked says so, rather than drawing an empty mailbox that looks like
         // one nobody has written to.
@@ -13318,6 +13583,58 @@ mod usability_tests {
     }
 
     #[test]
+    fn a_transcript_open_thread_needs_a_real_bot_and_mailbox_thread() {
+        let bots = vec!["Aerie".to_owned(), "Reviewer".to_owned()];
+        let mailbox = vec![hub::MessageInfo {
+            message_id: "m-1".to_owned(),
+            thread_id: "thread-7".to_owned(),
+            from: "Reviewer".to_owned(),
+            to: "Builder".to_owned(),
+            kind: "request".to_owned(),
+            priority: "normal".to_owned(),
+            origin: "bot".to_owned(),
+            body: "look".to_owned(),
+            created_at: 1,
+            delivered_at: 0,
+            read_at: 0,
+        }];
+        assert_eq!(
+            open_bot_thread_target("Reviewer", "thread-7", &bots, &mailbox),
+            Some(("Reviewer".to_owned(), "thread-7".to_owned()))
+        );
+        assert_eq!(
+            open_bot_thread_target("", "thread-7", &bots, &mailbox),
+            None,
+            "an old row with no sender draws no action"
+        );
+        assert_eq!(
+            open_bot_thread_target("Reviewer", "", &bots, &mailbox),
+            None,
+            "an old row with no thread draws no action"
+        );
+        assert_eq!(
+            open_bot_thread_target("Stranger", "thread-7", &bots, &mailbox),
+            None,
+            "a sender that is not a window bot draws no action"
+        );
+        assert_eq!(
+            open_bot_thread_target("Aerie", "thread-7", &bots, &mailbox),
+            None,
+            "a thread the sender is not in draws no action"
+        );
+
+        let mut workspace = Workspace::default();
+        workspace.mailbox = mailbox;
+        workspace.mailbox_thread = "thread-7".to_owned();
+        assert_eq!(mailbox_thread_for_bot(&workspace, "Reviewer"), "thread-7");
+        assert_eq!(
+            mailbox_thread_for_bot(&workspace, "Other"),
+            "",
+            "a bot outside the active thread carries no thread id"
+        );
+    }
+
+    #[test]
     fn a_message_action_reads_the_said_message_and_refuses_tool_metadata() {
         let mut workspace = Workspace::default();
         workspace.bots.push(hub::BotInfo {
@@ -13330,6 +13647,8 @@ mod usability_tests {
                 hub::ChatMessage {
                     role: "user",
                     content: "hello".to_owned(),
+                    sender: String::new(),
+                    thread_id: String::new(),
                 },
                 hub::ChatMessage {
                     role: transcript::CALL_ROLE,
@@ -13338,10 +13657,14 @@ mod usability_tests {
                         action: "ls".to_owned(),
                         decision: "allowed".to_owned(),
                     }),
+                    sender: String::new(),
+                    thread_id: String::new(),
                 },
                 hub::ChatMessage {
                     role: "assistant",
                     content: "hi".to_owned(),
+                    sender: "Aerie".to_owned(),
+                    thread_id: String::new(),
                 },
             ],
         );

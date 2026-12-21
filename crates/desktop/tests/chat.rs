@@ -132,6 +132,8 @@ async fn the_window_sends_a_prompt_with_no_key_and_gets_the_reply() {
         &[ChatMessage {
             role: "user",
             content: "Are you there?".to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
         }],
     )
     .await
@@ -165,6 +167,8 @@ async fn a_turn_that_ran_tools_reports_what_it_did() {
         &[ChatMessage {
             role: "user",
             content: "What is in notes.txt?".to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
         }],
     )
     .await
@@ -269,6 +273,8 @@ async fn a_hub_with_no_owner_refuses_the_window_rather_than_answering() {
         &[ChatMessage {
             role: "user",
             content: "Are you there?".to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
         }],
     )
     .await;
@@ -313,6 +319,8 @@ async fn a_hub_with_no_provider_refuses_with_a_sentence() {
         &[ChatMessage {
             role: "user",
             content: "Are you there?".to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
         }],
     )
     .await
