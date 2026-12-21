@@ -11873,7 +11873,8 @@ fn manage_run_row(run: &hub::UsageRun, bots: &[hub::BotInfo], now: i64) -> Manag
     }
 }
 
-/// Draws the Team view. V1 has one owner and the installation's agents; no member is invented.
+/// Draws the Team view. The installation card lists the owner and the installation's agents; no
+/// member is invented. The team cards below are built by [`manage_team_cards`] from the hub's read.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo]) {
     let mut rows = vec![ManageTeamRow {
@@ -11908,6 +11909,146 @@ fn paint_manage_team(window: &AppWindow, bots: &[hub::BotInfo]) {
         });
     }
     window.set_manage_team(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// One member spend line: cost and calls, or "unpriced" when the model has no price.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_person_spend(spend: &hub::UsageTotals) -> String {
+    if spend.calls == 0 {
+        return "no calls in this range".to_owned();
+    }
+    let cost = manage_cost_text(spend.cost_micros, spend.unpriced_calls, spend.calls);
+    format!("{cost} · {} call(s)", spend.calls)
+}
+
+/// Builds the team cards from the hub's Team read. Per-person spend is shown only where the hub
+/// set `per_person` and supplied it on the member; otherwise the card says aggregate only.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn manage_team_cards(read: &hub::UsageTeamRead, now: i64) -> Vec<ManageTeamCard> {
+    read.teams
+        .iter()
+        .map(|team| {
+            let members = if team.members.is_empty() {
+                "No member in this team.".to_owned()
+            } else {
+                team.members
+                    .iter()
+                    .map(|member| {
+                        let base = format!("{} · {}", member.name, member.status);
+                        if team.per_person {
+                            member.spend.as_ref().map_or(base.clone(), |spend| {
+                                format!("{base} · {}", manage_person_spend(spend))
+                            })
+                        } else {
+                            base
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let bindings = if team.bindings.is_empty() {
+                "No role is bound. A role grants nothing without a binding.".to_owned()
+            } else {
+                team.bindings
+                    .iter()
+                    .map(|binding| {
+                        format!(
+                            "{} · {} · {} {}",
+                            binding.member,
+                            binding.role,
+                            binding.scope_type,
+                            binding.scope_name
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let invitations = if team.invitations.is_empty() {
+                "No invitation.".to_owned()
+            } else {
+                team.invitations
+                    .iter()
+                    .map(|invitation| {
+                        let state = if invitation.accepted {
+                            "accepted"
+                        } else if invitation.revoked {
+                            "revoked"
+                        } else if invitation.expires_at > 0 && invitation.expires_at <= now {
+                            "expired"
+                        } else {
+                            "open"
+                        };
+                        let who = if invitation.email.is_empty() {
+                            "link".to_owned()
+                        } else {
+                            invitation.email.clone()
+                        };
+                        let left = if state == "open" {
+                            format!(
+                                " · {} left",
+                                invitation_when((invitation.expires_at - now).max(0))
+                            )
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{} · {} {} · {} · {state}{left}",
+                            invitation.role,
+                            invitation.scope_type,
+                            invitation.scope_name,
+                            who
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let note = if team.per_person {
+                "Per-person spend is visible for this team.".to_owned()
+            } else {
+                "Aggregate only: per-person spend needs the installation owner, a team owner, or a role with usage.read bound on this team.".to_owned()
+            };
+            let detail = format!(
+                "slug {} · {} member(s) · {} binding(s) · {} invitation(s)",
+                team.slug,
+                team.members.len(),
+                team.bindings.len(),
+                team.invitations.len()
+            );
+            ManageTeamCard {
+                id: team.id.clone().into(),
+                name: team.name.clone().into(),
+                detail: detail.into(),
+                note: note.into(),
+                members: members.into(),
+                bindings: bindings.into(),
+                invitations: invitations.into(),
+            }
+        })
+        .collect()
+}
+
+/// Draws the Team cards and the range aggregate note.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_manage_teams(window: &AppWindow, read: &hub::UsageTeamRead, now: i64) {
+    let totals = read.totals;
+    let summary = format!(
+        "This range: {} · {} call(s) · aggregate",
+        manage_cost_text(totals.cost_micros, totals.unpriced_calls, totals.calls),
+        totals.calls
+    );
+    window.set_manage_team_summary(summary.into());
+    window.set_manage_team_cards(slint::ModelRc::new(slint::VecModel::from(
+        manage_team_cards(read, now),
+    )));
+}
+
+/// Empties the team cards so a failed read leaves no stale members or spend on screen.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn clear_manage_teams(window: &AppWindow) {
+    window.set_manage_team_cards(slint::ModelRc::new(slint::VecModel::from(Vec::<
+        ManageTeamCard,
+    >::new())));
+    window.set_manage_team_summary(slint::SharedString::default());
 }
 
 /// Empties the Overview so a failed read does not leave yesterday's numbers on screen.
@@ -11992,19 +12133,21 @@ fn spawn_manage_read(
         let overview = block_on(hub::usage_overview(&address, &range));
         let costs = block_on(hub::usage_grouped(&address, &range, &group));
         let runs = block_on(hub::usage_runs(&address, &range));
+        let team = block_on(hub::usage_team(&address, &range));
         let now = aerie_core::now_unix();
         let _ = slint::invoke_from_event_loop(move || {
-            apply_manage_read(&weak, overview, costs, runs, &bots, &range, now);
+            apply_manage_read(&weak, overview, costs, runs, team, &bots, &range, now);
         });
     });
 }
 
-/// Puts the three reads on the screen, each keeping the last good view when it fails.
+/// Puts the four reads on the screen, each keeping the last good view when it fails.
 fn apply_manage_read(
     weak: &slint::Weak<AppWindow>,
     overview: std::result::Result<hub::UsageOverview, aerie_core::AerieError>,
     costs: std::result::Result<hub::UsageGrouped, aerie_core::AerieError>,
     runs: std::result::Result<hub::UsageRuns, aerie_core::AerieError>,
+    team: std::result::Result<hub::UsageTeamRead, aerie_core::AerieError>,
     bots: &[hub::BotInfo],
     range: &str,
     now: i64,
@@ -12015,7 +12158,7 @@ fn apply_manage_read(
     apply_manage_overview(&window, overview, bots, now);
     apply_manage_costs(&window, costs, range, bots);
     apply_manage_runs(&window, runs, bots, now);
-    paint_manage_team(&window, bots);
+    apply_manage_team(&window, team, bots, now);
     window.set_manage_as_of(format!("read-only · updated {} UTC", utc_clock(now)).into());
 }
 
@@ -12072,6 +12215,25 @@ fn apply_manage_runs(
                 ManageRunRow,
             >::new(
             ))));
+            if window.get_manage_message().is_empty() {
+                window.set_manage_message(error.message().into());
+            }
+        }
+    }
+}
+
+/// Draws the Team tab from the hub's read, or clears the team cards and keeps the installation rows.
+fn apply_manage_team(
+    window: &AppWindow,
+    team: std::result::Result<hub::UsageTeamRead, aerie_core::AerieError>,
+    bots: &[hub::BotInfo],
+    now: i64,
+) {
+    paint_manage_team(window, bots);
+    match team {
+        Ok(team) => paint_manage_teams(window, &team, now),
+        Err(error) => {
+            clear_manage_teams(window);
             if window.get_manage_message().is_empty() {
                 window.set_manage_message(error.message().into());
             }
@@ -12206,6 +12368,8 @@ fn paint_management(window: &AppWindow, state: &hub::ManagementState) {
     window.set_management_available(true);
     window.set_management_dashboard(state.dashboard_enabled);
     window.set_management_broadcast(state.broadcast_enabled);
+    window.set_management_broadcast_scope(state.broadcast_scope.clone().into());
+    window.set_management_broadcast_scope_index(i32::from(state.broadcast_scope == "public"));
     window.set_management_broadcast_token(state.broadcast_token.clone().into());
     window.set_management_broadcast_url(state.broadcast_url.clone().into());
     window.set_management_message(slint::SharedString::default());
@@ -12242,6 +12406,16 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         move |enabled| {
+            let scope = weak
+                .upgrade()
+                .map(|window| {
+                    if window.get_management_broadcast_scope().as_str() == "public" {
+                        "public"
+                    } else {
+                        "lan"
+                    }
+                })
+                .unwrap_or("lan");
             submit_management(
                 weak.clone(),
                 Arc::clone(&slot),
@@ -12250,9 +12424,36 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                 } else {
                     "broadcast-off"
                 },
-                enabled.then_some("lan"),
+                enabled.then_some(scope),
                 true,
             );
+        }
+    });
+    window.on_management_broadcast_scope_changed({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |scope| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let scope = if scope.as_str() == "public" {
+                "public"
+            } else {
+                "lan"
+            };
+            window.set_management_broadcast_scope(scope.into());
+            window.set_management_broadcast_scope_index(i32::from(scope == "public"));
+            // Off is a local choice that travels with the next enable. On is persisted now by the
+            // same broadcast-on action, which keeps the token and records the new scope.
+            if window.get_management_broadcast() {
+                submit_management(
+                    weak.clone(),
+                    Arc::clone(&slot),
+                    "broadcast-on",
+                    Some(scope),
+                    false,
+                );
+            }
         }
     });
     window.on_management_broadcast_rotate({
@@ -12291,10 +12492,15 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                                 .ffmpeg
                                 .as_deref()
                                 .and_then(|version| version.lines().next())
-                                .unwrap_or("no ffmpeg");
+                                .unwrap_or("no ffmpeg installed (optional)");
+                            let scope = if health.scope.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · scope {}", health.scope)
+                            };
                             window.set_management_broadcast_health(
                                 format!(
-                                    "{} bots · {} TV viewer(s) · {} · {}",
+                                    "{} bots · {} TV viewer(s) · {}{} · {}",
                                     health.bots,
                                     health.ts_viewers,
                                     if health.hls_running {
@@ -12302,6 +12508,7 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                                     } else {
                                         "HLS idle"
                                     },
+                                    scope,
                                     ffmpeg
                                 )
                                 .into(),
@@ -13252,6 +13459,90 @@ mod manage_tests {
         assert_eq!(fmt_elapsed(42), "42s");
         assert_eq!(fmt_elapsed(78), "1m 18s");
         assert_eq!(fmt_elapsed(7_440), "2h 04m");
+    }
+
+    #[test]
+    fn team_cards_show_members_bindings_invitations_and_the_spend_gate() {
+        let totals = hub::UsageTotals {
+            calls: 2,
+            input_tokens: 200,
+            output_tokens: 20,
+            cost_micros: 100,
+            unpriced_calls: 0,
+        };
+        let team = |per_person: bool, spend: Option<hub::UsageTotals>| hub::UsageTeam {
+            id: "t1".to_owned(),
+            name: "Lab".to_owned(),
+            slug: "lab".to_owned(),
+            per_person,
+            members: vec![hub::UsageTeamMember {
+                name: "bob".to_owned(),
+                status: "active".to_owned(),
+                spend,
+            }],
+            roles: vec!["reviewer".to_owned()],
+            bindings: vec![hub::UsageTeamBinding {
+                member: "bob".to_owned(),
+                role: "team_owner".to_owned(),
+                scope_type: "team".to_owned(),
+                scope_id: "t1".to_owned(),
+                scope_name: "Lab".to_owned(),
+            }],
+            invitations: vec![hub::UsageTeamInvitation {
+                role: "reviewer".to_owned(),
+                scope_type: "team".to_owned(),
+                scope_id: "t1".to_owned(),
+                scope_name: "Lab".to_owned(),
+                email: String::new(),
+                expires_at: 1_000,
+                accepted: false,
+                revoked: false,
+            }],
+        };
+        let visible = manage_team_cards(
+            &hub::UsageTeamRead {
+                range: "24h".to_owned(),
+                from: 0,
+                to: 10,
+                totals,
+                teams: vec![team(true, Some(totals))],
+            },
+            500,
+        );
+        assert_eq!(visible.len(), 1);
+        assert!(
+            visible[0].members.contains("bob · active · $0.000100"),
+            "{}",
+            visible[0].members
+        );
+        assert!(
+            visible[0].members.contains("2 call(s)"),
+            "{}",
+            visible[0].members
+        );
+        assert!(visible[0].bindings.contains("bob · team_owner · team Lab"));
+        assert!(
+            visible[0]
+                .invitations
+                .contains("reviewer · team Lab · link · open · 8 minutes left")
+        );
+
+        let hidden = manage_team_cards(
+            &hub::UsageTeamRead {
+                range: "24h".to_owned(),
+                from: 0,
+                to: 10,
+                totals,
+                teams: vec![team(false, None)],
+            },
+            500,
+        );
+        assert!(!hidden[0].members.contains('$'), "{}", hidden[0].members);
+        assert!(
+            hidden[0].note.contains("Aggregate only"),
+            "{}",
+            hidden[0].note
+        );
     }
 }
 

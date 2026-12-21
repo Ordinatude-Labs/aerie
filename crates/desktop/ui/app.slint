@@ -32,6 +32,7 @@ import {
     ManageCostRow,
     ManageRunRow,
     ManageTeamRow,
+    ManageTeamCard,
 } from "manage.slint";
 
 // One message in the conversation as the window draws it. The role is the label ("You" or the bot's
@@ -2024,6 +2025,8 @@ export component AppWindow inherits Window {
     in-out property <string> manage-cost-total: "";
     in-out property <string> manage-cost-detail: "";
     in-out property <[ManageTeamRow]> manage-team: [];
+    in-out property <[ManageTeamCard]> manage-team-cards: [];
+    in-out property <string> manage-team-summary: "";
     in-out property <string> manage-as-of: "";
     in-out property <string> manage-message: "";
     callback manage-open-request();
@@ -2656,6 +2659,8 @@ export component AppWindow inherits Window {
     // the controls are shown disabled with one line saying why.
     in-out property <bool> management-dashboard: false;
     in-out property <bool> management-broadcast: false;
+    in-out property <string> management-broadcast-scope: "lan";
+    in-out property <int> management-broadcast-scope-index: 0;
     in-out property <bool> management-available: false;
     in-out property <string> management-message: "";
     // The TV token, present only in the answer to the enable that minted it. A read never
@@ -2669,6 +2674,7 @@ export component AppWindow inherits Window {
     // above. Disabling the broadcast revokes the TV token hub-side.
     callback management-dashboard-toggle(enabled: bool);
     callback management-broadcast-toggle(enabled: bool);
+    callback management-broadcast-scope-changed(scope: string);
     // Replace the TV token. A running broadcast process on this machine claims the new value from
     // the hub, so the stream keeps serving without a restart; every other holder of the old token
     // stops working.
@@ -5562,6 +5568,42 @@ export component AppWindow inherits Window {
                                         enabled: root.management-available;
                                         chosen(next) => { root.management-broadcast-toggle(next); }
                                     }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "Broadcast scope";
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            width: 150px;
+                                        }
+                                        ComboBox {
+                                            model: ["LAN / tailnet", "Public"];
+                                            current-index <=> root.management-broadcast-scope-index;
+                                            width: 170px;
+                                            enabled: root.management-available;
+                                            selected(value) => {
+                                                root.management-broadcast-scope-changed(
+                                                    root.management-broadcast-scope-index == 1 ? "public" : "lan"
+                                                );
+                                            }
+                                            accessible-label: "Broadcast scope";
+                                        }
+                                        Text {
+                                            text: "LAN / tailnet is the default; Public is a separate explicit choice.";
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    Text {
+                                        text: "ffmpeg is optional and is not bundled. Turning the broadcast on starts no process; aerie-broadcast uses an ffmpeg you install and starts the encoder only when a viewer connects.";
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
                                     if root.management-broadcast && root.management-broadcast-token != "" : VerticalLayout {
                                         spacing: 4px;
                                         Text {
@@ -5691,6 +5733,8 @@ export component AppWindow inherits Window {
                 cost-total: root.manage-cost-total;
                 cost-detail: root.manage-cost-detail;
                 team: root.manage-team;
+                team-cards: root.manage-team-cards;
+                team-summary: root.manage-team-summary;
                 as-of: root.manage-as-of;
                 message: root.manage-message;
                 close => { root.manage-close(); }
