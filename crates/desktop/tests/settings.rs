@@ -131,6 +131,8 @@ fn question() -> [ChatMessage; 1] {
     [ChatMessage {
         role: "user",
         content: "Are you there?".to_owned(),
+        sender: String::new(),
+        thread_id: String::new(),
     }]
 }
 
@@ -364,10 +366,14 @@ async fn a_bot_is_a_listed_row_whose_instructions_and_model_are_its_own() {
             hub::ChatMessage {
                 role: "system",
                 content: reviewer.instructions.clone(),
+                sender: String::new(),
+                thread_id: String::new(),
             },
             hub::ChatMessage {
                 role: "user",
                 content: "Are you there?".to_owned(),
+                sender: String::new(),
+                thread_id: String::new(),
             },
         ],
         &[],

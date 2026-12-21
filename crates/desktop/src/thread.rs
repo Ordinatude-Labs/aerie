@@ -224,6 +224,8 @@ mod tests {
             },
             body: format!("body of {id}"),
             created_at: at,
+            delivered_at: 0,
+            read_at: 0,
         }
     }
 

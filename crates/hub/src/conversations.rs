@@ -174,6 +174,8 @@ async fn history(pool: &AnyPool, owner: &str, id: &str, query: &str) -> Result<A
                 "role": message.role,
                 "content": message.content,
                 "created_at": message.created_at,
+                "sender": message.sender,
+                "thread_id": message.thread_id,
             })
         })
         .collect();
@@ -212,11 +214,15 @@ async fn append(pool: &AnyPool, owner: &str, id: &str, body: &[u8]) -> Result<An
         return Err(AerieError::NotFound(format!("conversation {id}")));
     };
     if request.replace {
-        let replaced = aerie_store::conversations::replace_last_answer(
+        let sender = request.sender.trim();
+        let thread_id = request.thread_id.trim();
+        let replaced = aerie_store::conversations::replace_last_answer_with(
             pool,
             id,
             request.content.trim(),
             request.tokens.unwrap_or(0),
+            (!sender.is_empty()).then_some(sender),
+            (!thread_id.is_empty()).then_some(thread_id),
         )
         .await?;
         return Ok(Answer {
@@ -239,12 +245,14 @@ async fn append(pool: &AnyPool, owner: &str, id: &str, body: &[u8]) -> Result<An
             aerie_store::conversations::rename(pool, owner, id, &title).await?;
         }
     }
-    aerie_store::conversations::append(
+    aerie_store::conversations::append_with(
         pool,
         id,
         role,
         request.content.trim(),
         request.tokens.unwrap_or(0),
+        request.sender.trim(),
+        request.thread_id.trim(),
     )
     .await?;
     Ok(Answer {
@@ -299,6 +307,12 @@ struct Request {
     /// window's retry asks the question again and shows the new answer where
     /// the old one was, so the stored conversation stays what the person read.
     replace: bool,
+    /// The bot that answered the turn, when the window knows it.
+    #[serde(default)]
+    sender: String,
+    /// The mailbox thread the turn belongs to, when one exists.
+    #[serde(default)]
+    thread_id: String,
 }
 
 impl Request {
@@ -511,6 +525,55 @@ mod tests {
             "Aerie · What is failing in the build?"
         );
         assert_eq!(history.body["conversation"]["message_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn sender_and_thread_metadata_round_trip_and_a_retry_preserves_them() {
+        let (store, _owner) = store_with_owner().await;
+        let created = ask(store.pool(), "POST", PATH, br#"{"bot":"Aerie"}"#).await;
+        let id = created.body["conversation"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let target = format!("{ITEM_PREFIX}{id}/messages");
+        let user = ask(
+            store.pool(),
+            "POST",
+            &target,
+            br#"{"role":"user","content":"read the mailbox"}"#,
+        )
+        .await;
+        assert_eq!(user.status, 200, "{}", user.body);
+        let assistant = ask(
+            store.pool(),
+            "POST",
+            &target,
+            br#"{"role":"assistant","content":"done","sender":"Reviewer","thread_id":"thread-9"}"#,
+        )
+        .await;
+        assert_eq!(assistant.status, 200, "{}", assistant.body);
+
+        let history = ask(store.pool(), "GET", &format!("{ITEM_PREFIX}{id}"), b"").await;
+        assert_eq!(history.status, 200, "{}", history.body);
+        assert_eq!(history.body["messages"][0]["sender"], "");
+        assert_eq!(history.body["messages"][0]["thread_id"], "");
+        assert_eq!(history.body["messages"][1]["sender"], "Reviewer");
+        assert_eq!(history.body["messages"][1]["thread_id"], "thread-9");
+
+        // A retry that carries no metadata keeps the original sender and thread.
+        let replaced = ask(
+            store.pool(),
+            "POST",
+            &target,
+            br#"{"role":"assistant","content":"done again","replace":true}"#,
+        )
+        .await;
+        assert_eq!(replaced.status, 200, "{}", replaced.body);
+        assert_eq!(replaced.body["replaced"], true);
+        let history = ask(store.pool(), "GET", &format!("{ITEM_PREFIX}{id}"), b"").await;
+        assert_eq!(history.body["messages"][1]["content"], "done again");
+        assert_eq!(history.body["messages"][1]["sender"], "Reviewer");
+        assert_eq!(history.body["messages"][1]["thread_id"], "thread-9");
     }
 
     #[tokio::test]

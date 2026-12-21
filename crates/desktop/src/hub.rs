@@ -635,6 +635,10 @@ pub struct ChatMessage {
     pub role: &'static str,
     /// What was said.
     pub content: String,
+    /// The bot that answered, or empty when the row has no recorded sender. Never sent to the model.
+    pub sender: String,
+    /// The mailbox thread this turn belongs to, or empty when it has none. Never sent to the model.
+    pub thread_id: String,
 }
 
 /// Sends the conversation so far and returns the reply.
@@ -1255,6 +1259,10 @@ pub struct StoredMessage {
     pub role: String,
     /// What was said.
     pub content: String,
+    /// The bot that answered, or empty for an older row.
+    pub sender: String,
+    /// The mailbox thread the turn belongs to, or empty when it has none.
+    pub thread_id: String,
 }
 
 /// One conversation with its messages, as the history route answers.
@@ -1356,7 +1364,26 @@ pub async fn conversation(address: &str, id: &str) -> Result<StoredConversation>
 ///
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn append_turn(address: &str, id: &str, role: &str, content: &str) -> Result<()> {
-    post_turn(address, id, false, role, content).await?;
+    append_turn_with(address, id, role, content, "", "").await
+}
+
+/// Appends one turn with the sender and mailbox thread metadata the window knows.
+///
+/// The metadata is stored beside the turn for the transcript; the chat request still sends only
+/// role and content to the model.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn append_turn_with(
+    address: &str,
+    id: &str,
+    role: &str,
+    content: &str,
+    sender: &str,
+    thread_id: &str,
+) -> Result<()> {
+    post_turn(address, id, false, role, content, sender, thread_id).await?;
     Ok(())
 }
 
@@ -1370,7 +1397,25 @@ pub async fn append_turn(address: &str, id: &str, role: &str, content: &str) -> 
 ///
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn replace_last_answer(address: &str, id: &str, content: &str) -> Result<bool> {
-    let answer = post_turn(address, id, true, "assistant", content).await?;
+    replace_last_answer_with(address, id, content, "", "").await
+}
+
+/// Replaces the newest stored answer and updates its sender/thread when supplied.
+///
+/// Empty metadata leaves the stored answer's existing sender and thread in place, which is what a
+/// retry needs when the turn did not carry a new identity.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn replace_last_answer_with(
+    address: &str,
+    id: &str,
+    content: &str,
+    sender: &str,
+    thread_id: &str,
+) -> Result<bool> {
+    let answer = post_turn(address, id, true, "assistant", content, sender, thread_id).await?;
     Ok(answer["replaced"].as_bool().unwrap_or(false))
 }
 
@@ -1381,10 +1426,18 @@ async fn post_turn(
     replace: bool,
     role: &str,
     content: &str,
+    sender: &str,
+    thread_id: &str,
 ) -> Result<serde_json::Value> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("{}{id}/messages", aerie_hub::conversations::ITEM_PREFIX);
-    let body = serde_json::json!({ "role": role, "content": content, "replace": replace });
+    let mut body = serde_json::json!({ "role": role, "content": content, "replace": replace });
+    if !sender.trim().is_empty() {
+        body["sender"] = serde_json::Value::String(sender.trim().to_owned());
+    }
+    if !thread_id.trim().is_empty() {
+        body["thread_id"] = serde_json::Value::String(thread_id.trim().to_owned());
+    }
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the turn: {e}")))?;
     let request = aerie_hub::http::post_request(&target, &path, &[], "application/json", &bytes)?;
@@ -2081,6 +2134,8 @@ mod tests {
         ChatMessage {
             role: "user",
             content: text.to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
         }
     }
 
@@ -2149,6 +2204,45 @@ mod tests {
     }
 
     #[test]
+    fn a_message_row_reads_the_hubs_delivery_and_read_state() {
+        let unread = message_info(&serde_json::json!({
+            "message_id": "m-1",
+            "thread_id": "t-1",
+            "from": "Aerie",
+            "to": "human",
+            "kind": "request",
+            "priority": "normal",
+            "origin": "bot",
+            "body": "hello",
+            "created_at": 10,
+            "delivered_at": null,
+            "read_at": null,
+        }));
+        assert_eq!(unread.delivered_at, 0);
+        assert_eq!(unread.read_at, 0);
+        assert!(unread.is_unread_for_person());
+        assert!(!unread.is_undelivered_for("Aerie"));
+
+        let delivered = message_info(&serde_json::json!({
+            "message_id": "m-2",
+            "thread_id": "t-1",
+            "from": "human",
+            "to": "Aerie",
+            "kind": "relay",
+            "priority": "normal",
+            "origin": "human",
+            "body": "hi",
+            "created_at": 20,
+            "delivered_at": 25,
+            "read_at": 26,
+        }));
+        assert_eq!(delivered.delivered_at, 25);
+        assert_eq!(delivered.read_at, 26);
+        assert!(!delivered.is_unread_for_person());
+        assert!(!delivered.is_undelivered_for("Aerie"));
+    }
+
+    #[test]
     fn a_conversation_with_no_files_is_unchanged() {
         let messages = vec![user("hello")];
         assert_eq!(compose(&messages, &[]), messages);
@@ -2160,6 +2254,8 @@ mod tests {
             ChatMessage {
                 role: "assistant",
                 content: "earlier".to_owned(),
+                sender: String::new(),
+                thread_id: String::new(),
             },
             user("what does this do?"),
         ];
@@ -3659,6 +3755,10 @@ pub struct MessageInfo {
     pub body: String,
     /// When the hub received it.
     pub created_at: i64,
+    /// When the hub delivered it, or `0` when it is still waiting.
+    pub delivered_at: i64,
+    /// When the recipient read it, or `0` when it is unread.
+    pub read_at: i64,
 }
 
 impl MessageInfo {
@@ -3672,6 +3772,18 @@ impl MessageInfo {
     #[must_use]
     pub fn is_urgent(&self) -> bool {
         matches!(self.priority.as_str(), "high" | "blocking")
+    }
+
+    /// True when the message is addressed to the person and has not been read yet.
+    #[must_use]
+    pub fn is_unread_for_person(&self) -> bool {
+        self.is_for_a_person() && self.read_at == 0
+    }
+
+    /// True when the message is addressed to `bot` and has not been delivered yet.
+    #[must_use]
+    pub fn is_undelivered_for(&self, bot: &str) -> bool {
+        !bot.is_empty() && self.to == bot && self.delivered_at == 0
     }
 }
 
@@ -3753,6 +3865,8 @@ fn message_info(row: &serde_json::Value) -> MessageInfo {
         origin: row["origin"].as_str().unwrap_or_default().to_owned(),
         body: row["body"].as_str().unwrap_or_default().to_owned(),
         created_at: row["created_at"].as_i64().unwrap_or(0),
+        delivered_at: row["delivered_at"].as_i64().unwrap_or(0),
+        read_at: row["read_at"].as_i64().unwrap_or(0),
     }
 }
 
@@ -3793,6 +3907,38 @@ pub async fn send_message(
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|error| aerie_core::AerieError::Storage(format!("the message: {error}")))?;
     Ok(message_info(&parsed["message"]))
+}
+
+/// Marks the person's messages in one mailbox thread delivered and read on the hub.
+///
+/// Returns how many rows the hub marked. The hub only touches rows addressed to `human` in that
+/// thread, so the bot-to-bot traffic in the same conversation keeps its own state.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn mark_thread_read(address: &str, thread_id: &str, bot: &str) -> Result<u64> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "thread_id": thread_id,
+        "bot": bot,
+    }))
+    .map_err(|error| aerie_core::AerieError::Storage(format!("the thread read: {error}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::MESSAGES_READ,
+        &[],
+        "application/json",
+        &payload,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|error| aerie_core::AerieError::Storage(format!("the thread read: {error}")))?;
+    Ok(parsed["marked"].as_u64().unwrap_or(0))
 }
 
 /// Reads the hub's recent audit rows for the run trace.

@@ -2435,6 +2435,7 @@ fn is_workspace_path(path: &str) -> bool {
         crate::workspace::BOT_NETWORK,
         crate::workspace::SCHEDULES,
         crate::workspace::MESSAGES,
+        crate::workspace::MESSAGES_READ,
         crate::workspace::RECENT_MESSAGES,
         crate::workspace::GROUPS,
         crate::workspace::VAULT,
@@ -4160,6 +4161,8 @@ async fn workspace_bot_route<A: Api>(
         crate::workspace::schedules(pool, body).await
     } else if path == crate::workspace::MESSAGES {
         crate::workspace::messages(pool, query_of(target), body).await
+    } else if path == crate::workspace::MESSAGES_READ {
+        crate::workspace::mark_thread_read(pool, body).await
     } else if path == crate::workspace::RECENT_MESSAGES {
         crate::workspace::recent_messages(pool, query_of(target)).await
     } else if path == crate::workspace::GROUPS {

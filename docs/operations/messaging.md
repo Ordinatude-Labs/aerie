@@ -26,6 +26,8 @@ migrations):
 | `body` | what it says. At most 8192 bytes, and no secrets |
 | `attachments` | **references only** — a path in the sender's workspace or an artefact id, one per line. There is no column for content |
 | `grant_id` | the squad grant a cross-squad message was sent under; empty inside one squad |
+| `delivered_at` | when the message was returned to its recipient or its thread was opened; null while waiting |
+| `read_at` | when the recipient read the message; null while unread |
 
 `kind`, `priority`, and `visibility` are checked in `crates/store/src/mailbox.rs`, not by a SQLite
 `CHECK`: a check constraint cannot be widened later without rebuilding the table.
@@ -66,6 +68,11 @@ migrations):
   supervisor cannot queue one.
 - **Notify the person.** `to` may be `human`; the window draws the message for the person in front
   of this hub.
+- **Delivery and read state.** A bot's ordinary `read_messages` returns waiting rows and marks those
+  rows' `delivered_at` and `read_at` in the same transaction. A `thread_id` read is a transcript read
+  and does not mark delivery. Opening a thread in the window calls `POST /messages/read`, which marks
+  the messages addressed to `human` in that thread delivered and read. The mailbox badge counts
+  needs-decision, unread, and undelivered rows from these fields.
 - **Human relay.** The window's relay (`POST /messages`) stores the person's exact words and stamps
   `origin=human`. A bot reading it sees who wrote it, and the badge is the hub's, not the sender's.
 - **Expiry.** A message with a `ttl` is skipped by a read once it expires; `mailbox::expire` is the
@@ -84,8 +91,8 @@ migrations):
   ordinary model turn; there is no separate background loop that reads relays and calls the model,
   and no path from routing to approving, changing a role or budget, or speaking as the person.
   `visibility=squad` is recorded because the envelope is §7.26's, and it routes to nobody.
-- **No delivery receipt or read marker.** A message is waiting until it is read; nothing records that
-  it was.
+- **No cross-machine delivery receipt.** Delivery and read timestamps are recorded on this hub's
+  row; a peer hub's copy does not report back a remote read marker.
 
 ## Limits and retention
 
@@ -157,15 +164,25 @@ and the target the child proposed. Routing grants no approval and changes no rol
 ```
 
 `read_messages` takes `limit` (default 20, at most 100) or a `thread_id` for the conversation in
-order. A thread read is scoped to the bot: it returns the messages it sent and the ones addressed to
-it, not every message in somebody else's conversation.
+order. An ordinary read returns the waiting rows addressed to the bot, newest first, and marks the
+rows it returns delivered and read. A thread read is scoped to the bot and returns the messages it
+sent and the ones addressed to it, not every message in somebody else's conversation; it is a
+transcript read and leaves delivery state unchanged.
 
 ## The routes
 
 All are loopback only, and none needs an API key — the window's own hub trusts the machine it runs
 on (ADR 0032).
 
-- `GET /messages?bot=NAME` returns `{"bot": …, "messages": […]}`.
+- `GET /messages?bot=NAME` returns `{"bot": …, "messages": […]}` including `delivered_at` and
+  `read_at`.
+- `POST /messages/read` marks the person's messages in one thread delivered and read:
+
+```json
+{"thread_id": "THREAD_ID", "bot": "Aerie"}
+```
+
+  It returns how many rows were marked; rows addressed to a bot keep their own state.
 - `POST /messages` composes a human relay:
 
 ```json

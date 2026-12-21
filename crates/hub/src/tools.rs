@@ -997,9 +997,10 @@ pub fn catalogue() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_messages".to_owned(),
-            description: "Read the messages addressed to this bot in this installation, newest \
-                          first. One message per line with its sender, kind, priority, and origin; \
-                          a `thread_id` returns that conversation oldest first."
+            description: "Read the undelivered messages addressed to this bot in this installation, \
+                          newest first, marking the returned rows delivered and read. One message \
+                          per line with its sender, kind, priority, and origin; a `thread_id` returns \
+                          that conversation oldest first without marking it delivered."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -4151,7 +4152,7 @@ impl Admin {
                     Err(error) => return Outcome::refused(error.message().to_owned()),
                 }
             }
-            _ => match aerie_store::mailbox::read(&gate.pool, &gate.subject, limit).await {
+            _ => match aerie_store::mailbox::deliver(&gate.pool, &gate.subject, limit).await {
                 Ok(rows) => rows,
                 Err(error) => return Outcome::refused(error.message().to_owned()),
             },
@@ -7859,6 +7860,101 @@ mod tests {
         .await;
         assert_eq!(nowhere.decision, Decision::Refused);
         assert!(nowhere.content.contains("to_role"), "{}", nowhere.content);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_read_marks_the_returned_rows_delivered_and_read() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let sender = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::bots::add(store.pool(), "Builder", "", "build things")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut reader = admin(dir.path());
+        reader.gate = Some(Gate {
+            subject: "Builder".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(5),
+        });
+        let new = |id: &'static str, thread: &'static str| aerie_store::mailbox::New {
+            message_id: id,
+            thread_id: thread,
+            from: &sender.name,
+            to: "Builder",
+            kind: "request",
+            priority: "normal",
+            reply_to: None,
+            correlation_id: None,
+            origin: aerie_store::mailbox::Origin::Bot,
+            deadline: None,
+            ttl: None,
+            visibility: "private",
+            body: "read me",
+            attachments: &[],
+            via: "",
+            grant_id: "",
+            relay_request: false,
+            relay_target: "",
+        };
+        aerie_store::mailbox::send(store.pool(), &new("m-1", "thread-1"))
+            .await
+            .unwrap();
+        aerie_store::mailbox::send(store.pool(), &new("m-2", "thread-2"))
+            .await
+            .unwrap();
+
+        // A thread read is a transcript read and does not mark delivery.
+        let read_thread = Executor::run(
+            &reader,
+            &ToolCall {
+                id: "c-thread".to_owned(),
+                name: "read_messages".to_owned(),
+                arguments: serde_json::json!({"thread_id": "thread-1"}).to_string(),
+            },
+        )
+        .await;
+        assert_eq!(read_thread.decision, Decision::Allowed);
+        assert!(read_thread.content.contains("read me"));
+        let untouched = aerie_store::mailbox::get(store.pool(), "m-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(untouched.delivered_at.is_none());
+        assert!(untouched.read_at.is_none());
+
+        // The ordinary mailbox read returns waiting rows and records both timestamps on them.
+        let read_inbox = Executor::run(
+            &reader,
+            &ToolCall {
+                id: "c-inbox".to_owned(),
+                name: "read_messages".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(read_inbox.decision, Decision::Allowed);
+        assert!(read_inbox.content.contains("m-1"));
+        assert!(read_inbox.content.contains("m-2"));
+        for id in ["m-1", "m-2"] {
+            let row = aerie_store::mailbox::get(store.pool(), id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(row.delivered_at.is_some(), "{id} was not marked delivered");
+            assert!(row.read_at.is_some(), "{id} was not marked read");
+        }
+        // Delivered rows are not handed out a second time.
+        let again = Executor::run(
+            &reader,
+            &ToolCall {
+                id: "c-inbox-2".to_owned(),
+                name: "read_messages".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(again.content, "no messages");
         store.close().await;
     }
 
