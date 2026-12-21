@@ -17947,6 +17947,7 @@ mod tests {
     use super::*;
     use aerie_store::Store;
 
+    #[cfg(unix)]
     /// A fake admin socket that answers one terminal request with `lines`, then closes.
     ///
     /// It exists so the client's own handling of the *last* event can be tested without a hub, an
@@ -18040,6 +18041,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_terminal_that_closes_without_an_answer_is_not_a_success() {
         // A refusal, a crash, and a dropped event are the same thing from here. Reporting `Ok`
@@ -18057,6 +18059,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_terminal_that_reports_a_failed_command_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -18072,6 +18075,7 @@ mod tests {
         assert!(error.message().contains('3'), "{}", error.message());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_refusal_reaches_the_client_before_the_connection_closes() {
         // The client asks to close the terminal the moment its input ends, and that write can fail

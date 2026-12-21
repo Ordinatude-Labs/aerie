@@ -2759,6 +2759,7 @@ mod tests {
         drop(dir);
     }
 
+    #[cfg(unix)]
     /// A Unix socket that answers admin requests from a queue, so the lifecycle is proved without an
     /// agent: each request line is recorded and the next scripted answer is written back.
     fn fake_admin(
@@ -2808,6 +2809,7 @@ mod tests {
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_start_writes_awake_only_when_the_machine_answered() {
         // The defect: Start wrote `starting` and nothing else, so the window said "starting" forever.
@@ -2884,6 +2886,7 @@ mod tests {
         drop(dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_bots_network_policy_reaches_the_container_request() {
         // A bot in `off` must not get an egress-capable container by pressing Start, and a bot in
@@ -2941,6 +2944,7 @@ mod tests {
         drop(dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_stop_clears_the_container_identifier_after_the_machine_confirms() {
         let (store, dir) = store().await;
@@ -2981,6 +2985,7 @@ mod tests {
         drop(dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_reconcile_turns_a_stale_awake_computer_into_stopped() {
         // The machine rebooted: the row says awake and the container is gone. The window must not
