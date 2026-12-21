@@ -547,8 +547,8 @@ fn start_own_hub(
                     refresh(&window, &address, &running.data_dir, &workspace);
                 }
                 Err(error) => {
-                    window
-                        .set_status_line(format!("the embedded hub did not start: {error}").into());
+                    window.set_status_line("Hub did not start".into());
+                    window.set_status_detail(error.to_string().into());
                 }
             }
         });
@@ -735,6 +735,19 @@ fn wire_setup(
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         move || setup_skip(weak.clone(), &slot)
+    });
+    // A summary row's Edit action returns to the step that owns that answer. Any line the last
+    // attempt left on the summary is cleared, because the person is going back to change it.
+    window.on_setup_edit({
+        let weak = window.as_weak();
+        move |step| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            window.set_wizard_step(step.clamp(0, 6));
+            window.set_wizard_message(slint::SharedString::default());
+            window.set_wizard_hint(slint::SharedString::default());
+        }
     });
 
     // The local single-user path: record the two optional steps' own "none" and go to the summary.
@@ -1223,6 +1236,28 @@ fn setup_rename(
     refresh(&window, slot, data_dir, workspace);
 }
 
+/// The friendly footer sentence: the hub's state and whether it has an owner.
+///
+/// The raw address, key method, and data path belong in the details popover, not in the one line a
+/// person sees all day.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn status_summary(needs_setup: bool, has_owner: bool) -> String {
+    if needs_setup || !has_owner {
+        "Hub needs setup · no owner yet".to_owned()
+    } else {
+        "Hub healthy · owner created".to_owned()
+    }
+}
+
+/// The status details behind the footer summary: loopback address, key method, and data path.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn status_detail(address: &str, key_method: &str, data_dir: &Path) -> String {
+    format!(
+        "Hub address (loopback only): {address}\nKey method: {key_method}\nData path: {}",
+        data_dir.display()
+    )
+}
+
 /// Re-reads the setup route and paints what the hub now says.
 ///
 /// The name comes from the hub and not from the field, so a refusal leaves the old name on screen
@@ -1297,21 +1332,12 @@ fn refresh(
                 .expect("the key method slot");
             let key = key_method;
             window.set_key_method(key.into());
-            window.set_status_line(
-                format!(
-                    "hub {address} · {} · key: {key} · {}",
-                    if status.has_owner {
-                        "owner created"
-                    } else {
-                        "no owner yet: this is the first run"
-                    },
-                    data_dir.display()
-                )
-                .into(),
-            );
+            window.set_status_line(status_summary(status.needs_setup, status.has_owner).into());
+            window.set_status_detail(status_detail(&address, key, data_dir).into());
         }
         Err(error) => {
-            window.set_status_line(format!("the hub did not answer: {error}").into());
+            window.set_status_line("Hub needs attention".into());
+            window.set_status_detail(format!("{address}: {error}").into());
         }
     }
 }
@@ -1543,6 +1569,73 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
     wire_chat_chat_history_chosen(window, slot, workspace);
     wire_chat_chat_stop(window, slot, workspace);
     wire_chat_chat_retry(window, slot, workspace);
+    wire_chat_chat_copy(window, workspace);
+    wire_chat_chat_quote(window, workspace);
+}
+
+/// The words of one said message in the current transcript, by source message index.
+///
+/// Tool-call rows are stored transcript metadata, not a message a person can copy or quote, so
+/// they are refused even if a stale row ever reaches the callback.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn chat_message_text(workspace: &Arc<Mutex<Workspace>>, index: i32) -> Option<String> {
+    let index = usize::try_from(index).ok()?;
+    let state = workspace.lock().expect("the workspace lock");
+    let bot = conversation_name(&state);
+    let history = current_history(&state, &bot)?;
+    let message = history.get(index)?;
+    (message.role != transcript::CALL_ROLE).then(|| message.content.clone())
+}
+
+/// Puts text on the desktop clipboard, reporting a failure rather than panicking without one.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn copy_to_clipboard(text: &str) -> std::result::Result<(), String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+    clipboard
+        .set_text(text.to_owned())
+        .map_err(|error| error.to_string())
+}
+
+/// Wires Copy on a transcript message: copy the source message to the clipboard.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_copy(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_chat_copy({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |index| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(text) = chat_message_text(&workspace, index) else {
+                return;
+            };
+            match copy_to_clipboard(&text) {
+                Ok(()) => window.set_chat_action_message("Copied.".into()),
+                Err(error) => {
+                    window.set_chat_action_message(format!("Could not copy: {error}").into());
+                }
+            }
+        }
+    });
+}
+
+/// Wires Quote on a transcript message: put the source message text into the composer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_quote(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_chat_quote({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |index| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(text) = chat_message_text(&workspace, index) else {
+                return;
+            };
+            window.set_chat_prompt(text.into());
+            window.set_chat_action_message("Quoted in the composer.".into());
+        }
+    });
 }
 
 #[allow(unused_variables)]
@@ -9127,6 +9220,28 @@ fn wire_threads(
             paint_messages(&window, &workspace);
         }
     });
+    window.on_message_open_bot({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |bot| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let index = {
+                let state = workspace.lock().expect("the workspace lock");
+                state
+                    .bots
+                    .iter()
+                    .position(|candidate| candidate.name == bot.as_str())
+            };
+            if let Some(index) = index {
+                // Selecting the bot through the existing callback reloads its conversation,
+                // restoring its newest stored conversation when it has one and leaving a fresh
+                // empty transcript for a new conversation when it does not.
+                window.invoke_bot_chosen(i32::try_from(index).unwrap_or(0));
+            }
+        }
+    });
     window.on_message_reply_send({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -9220,6 +9335,25 @@ fn send_reply(
     });
 }
 
+/// The bot participant of a mailbox thread that the conversation column can open.
+///
+/// The selected bot wins when it is in the thread; otherwise the first participant that is one of
+/// the window's bots. Empty means no participant is a bot the window can select, so no link is
+/// drawn rather than a link to a name the window does not know.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn thread_bot(participants: &[String], bots: &[String], selected: &str) -> String {
+    let is_bot = |name: &str| bots.iter().any(|bot| bot == name);
+    if !selected.is_empty() && is_bot(selected) && participants.iter().any(|name| name == selected)
+    {
+        return selected.to_owned();
+    }
+    participants
+        .iter()
+        .find(|name| is_bot(name))
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Draws the messages addressed to the selected bot.
 ///
 /// A thread is the mailbox grouped by `thread_id`, newest conversation first. Inside a thread the
@@ -9228,17 +9362,19 @@ fn send_reply(
 /// rather than only a colour.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
-    let (messages, selected_bot, chosen) = {
+    let (messages, selected_bot, chosen, bot_names) = {
         let state = workspace.lock().expect("the workspace lock");
         let selected = state
             .bots
             .get(state.selected)
             .map(|bot| bot.name.clone())
             .unwrap_or_default();
+        let names: Vec<String> = state.bots.iter().map(|bot| bot.name.clone()).collect();
         (
             state.mailbox.clone(),
             selected,
             state.mailbox_thread.clone(),
+            names,
         )
     };
     let now = aerie_core::now_unix();
@@ -9292,12 +9428,26 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             title: group.title().into(),
             detail: group.detail(now).into(),
             active: group.id == active,
+            bot: thread_bot(&group.participants, &bot_names, &selected_bot).into(),
+            decisions: i32::try_from(
+                group
+                    .messages
+                    .iter()
+                    .filter(|message| thread::needs_decision(message))
+                    .count(),
+            )
+            .unwrap_or(0),
         })
         .collect();
     {
         let mut state = workspace.lock().expect("the workspace lock");
         state.mailbox_thread = active;
     }
+    let decisions = groups
+        .iter()
+        .flat_map(|group| group.messages.iter())
+        .filter(|message| thread::needs_decision(message))
+        .count();
     window.set_message_threads(slint::ModelRc::new(slint::VecModel::from(threads)));
     window.set_message_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_message_count(
@@ -9309,6 +9459,7 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         )
         .unwrap_or(0),
     );
+    window.set_message_decisions(i32::try_from(decisions).unwrap_or(0));
     window.set_messages_for(selected_bot.clone().into());
     window.set_message_reply_to(selected_bot.into());
     window.set_messages_message(slint::SharedString::default());
@@ -9782,9 +9933,17 @@ fn paint_roles(window: &AppWindow, roles: &[hub::RoleInfo]) {
             })
             .unwrap_or_default()
     };
-    window.set_settings_planner(value("planner").into());
-    window.set_settings_worker(value("worker").into());
-    window.set_settings_utility(value("utility").into());
+    let planner = value("planner");
+    let worker = value("worker");
+    let utility = value("utility");
+    window.set_settings_planner(planner.clone().into());
+    window.set_settings_worker(worker.clone().into());
+    window.set_settings_utility(utility.clone().into());
+    // The baseline is what the hub holds, so a typed edit is visibly unsaved until Save roles
+    // succeeds.
+    window.set_settings_planner_baseline(planner.into());
+    window.set_settings_worker_baseline(worker.into());
+    window.set_settings_utility_baseline(utility.into());
 }
 
 /// Parses a dollar amount from a settings field into millionths.
@@ -9983,14 +10142,18 @@ fn paint_providers(
 /// Puts one provider in the Settings form, and says what is known about its key.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn fill_provider_form(window: &AppWindow, provider: &hub::ProviderInfo) {
-    window.set_settings_name(provider.name.clone().into());
-    window.set_settings_reasoning(if provider.reasoning.is_empty() {
-        "openai".into()
+    let name = provider.name.clone();
+    let reasoning = if provider.reasoning.is_empty() {
+        "openai".to_owned()
     } else {
-        provider.reasoning.clone().into()
-    });
-    window.set_settings_base_url(provider.base_url.clone().into());
-    window.set_settings_models(provider.models.join(", ").into());
+        provider.reasoning.clone()
+    };
+    let base_url = provider.base_url.clone();
+    let models = provider.models.join(", ");
+    window.set_settings_name(name.clone().into());
+    window.set_settings_reasoning(reasoning.clone().into());
+    window.set_settings_base_url(base_url.clone().into());
+    window.set_settings_models(models.clone().into());
     window.set_settings_enabled(provider.enabled);
     // The key is never read back, so a field that kept the old value would be a value the surface
     // does not have. Empty is "keep the stored one", which is the only honest thing this surface can
@@ -9998,6 +10161,15 @@ fn fill_provider_form(window: &AppWindow, provider: &hub::ProviderInfo) {
     window.set_settings_api_key("".into());
     // The header values are sealed too, so the field starts empty; empty keeps what is stored.
     window.set_settings_headers("".into());
+    // The baseline is the form Rust just wrote: edits are measured against this, not against an
+    // assumed value.
+    window.set_settings_name_baseline(name.into());
+    window.set_settings_reasoning_baseline(reasoning.into());
+    window.set_settings_base_url_baseline(base_url.into());
+    window.set_settings_models_baseline(models.into());
+    window.set_settings_api_key_baseline("".into());
+    window.set_settings_headers_baseline("".into());
+    window.set_settings_enabled_baseline(provider.enabled);
     window.set_settings_message(
         if provider.has_key {
             "In use. A key is stored: leave the field empty to keep it, or type a new one."
@@ -10171,6 +10343,7 @@ fn save_roles(
     worker: String,
     utility: String,
 ) {
+    let baseline = (planner.clone(), worker.clone(), utility.clone());
     std::thread::spawn(move || {
         let entries = [
             ("planner", planner),
@@ -10203,8 +10376,14 @@ fn save_roles(
             };
             match failure {
                 Some(message) => window.set_roles_message(message.into()),
-                None => window
-                    .set_roles_message("Saved. Empty means the router decides that role.".into()),
+                None => {
+                    window.set_settings_planner_baseline(baseline.0.into());
+                    window.set_settings_worker_baseline(baseline.1.into());
+                    window.set_settings_utility_baseline(baseline.2.into());
+                    window.set_roles_message(
+                        "Saved. Empty means the router decides that role.".into(),
+                    );
+                }
             }
         });
     });
@@ -13089,5 +13268,87 @@ mod conversation_tests {
             collaboration: None,
         });
         assert_eq!(turn_end(&answered), TurnEnd::Replied);
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod usability_tests {
+    use super::*;
+
+    #[test]
+    fn the_footer_summary_is_friendly_and_the_detail_carries_the_loopback_facts() {
+        assert_eq!(
+            status_summary(true, false),
+            "Hub needs setup · no owner yet"
+        );
+        assert_eq!(
+            status_summary(false, false),
+            "Hub needs setup · no owner yet"
+        );
+        assert_eq!(status_summary(false, true), "Hub healthy · owner created");
+
+        let detail = status_detail("127.0.0.1:7090", "platform store", Path::new("/var/aerie"));
+        assert!(detail.contains("127.0.0.1:7090"), "{detail}");
+        assert!(detail.contains("platform store"), "{detail}");
+        assert!(detail.contains("/var/aerie"), "{detail}");
+    }
+
+    #[test]
+    fn a_thread_links_only_to_a_bot_the_window_knows() {
+        let bots = vec!["Planner".to_owned(), "Builder".to_owned()];
+        let participants = vec!["Planner".to_owned(), "Builder".to_owned()];
+        assert_eq!(
+            thread_bot(&participants, &bots, "Planner"),
+            "Planner",
+            "the selected bot wins when it is a participant"
+        );
+        assert_eq!(thread_bot(&participants, &bots, "Other"), "Planner");
+        assert_eq!(
+            thread_bot(
+                &[
+                    "stranger".to_owned(),
+                    aerie_store::mailbox::HUMAN.to_owned()
+                ],
+                &bots,
+                "Planner"
+            ),
+            "",
+            "a thread with no known bot participant draws no link"
+        );
+    }
+
+    #[test]
+    fn a_message_action_reads_the_said_message_and_refuses_tool_metadata() {
+        let mut workspace = Workspace::default();
+        workspace.bots.push(hub::BotInfo {
+            name: "Aerie".to_owned(),
+            ..hub::BotInfo::default()
+        });
+        workspace.histories.insert(
+            conversation::key("Aerie", None),
+            vec![
+                hub::ChatMessage {
+                    role: "user",
+                    content: "hello".to_owned(),
+                },
+                hub::ChatMessage {
+                    role: transcript::CALL_ROLE,
+                    content: transcript::encode(&transcript::Step {
+                        tool: "run".to_owned(),
+                        action: "ls".to_owned(),
+                        decision: "allowed".to_owned(),
+                    }),
+                },
+                hub::ChatMessage {
+                    role: "assistant",
+                    content: "hi".to_owned(),
+                },
+            ],
+        );
+        let workspace = Arc::new(Mutex::new(workspace));
+        assert_eq!(chat_message_text(&workspace, 0).as_deref(), Some("hello"));
+        assert_eq!(chat_message_text(&workspace, 2).as_deref(), Some("hi"));
+        assert!(chat_message_text(&workspace, 1).is_none());
+        assert!(chat_message_text(&workspace, -1).is_none());
     }
 }
