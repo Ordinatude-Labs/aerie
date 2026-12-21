@@ -17,6 +17,9 @@ use crate::hub::MessageInfo;
 /// The recipient name that means the person in front of the hub.
 const HUMAN: &str = aerie_store::mailbox::HUMAN;
 
+/// How many messages a mailbox thread may hold before Context → Messages folds it to one line.
+pub const LONG_THREAD_MESSAGES: usize = 6;
+
 /// Who wrote a message, as the hub witnessed it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Author {
@@ -144,6 +147,34 @@ impl Thread {
         let count = self.messages.len();
         let noun = if count == 1 { "message" } else { "messages" };
         format!("{count} {noun} \u{b7} {}", age(self.latest, now))
+    }
+
+    /// True when the thread is long enough to start folded in Context → Messages.
+    #[must_use]
+    pub fn is_long(&self) -> bool {
+        self.messages.len() > LONG_THREAD_MESSAGES
+    }
+
+    /// The one-line summary of a folded thread, naming the real parties.
+    #[must_use]
+    pub fn summary_line(&self) -> String {
+        let count = self.messages.len();
+        let noun = if count == 1 { "message" } else { "messages" };
+        let names: Vec<&str> = self
+            .participants
+            .iter()
+            .map(|name| if name == HUMAN { "you" } else { name.as_str() })
+            .collect();
+        let parties = match names.as_slice() {
+            [] => String::new(),
+            [one] => format!(" with {one}"),
+            [left, right] => format!(" between {left} and {right}"),
+            many => {
+                let (last, rest) = many.split_last().expect("two or more names");
+                format!(" between {}, and {last}", rest.join(", "))
+            }
+        };
+        format!("{count} {noun}{parties}")
     }
 }
 
@@ -290,6 +321,33 @@ mod tests {
         escalation.kind = "escalation".to_owned();
         assert!(needs_decision(&escalation));
         assert!(!needs_decision(&message("m-2", "t-1", "Builder", HUMAN, 2)));
+    }
+
+    #[test]
+    fn a_long_thread_folds_to_a_summary_naming_its_parties() {
+        let mut rows = Vec::new();
+        for index in 0..7 {
+            rows.push(message(
+                &format!("m-{index}"),
+                "t-1",
+                if index % 2 == 0 { "Planner" } else { "Builder" },
+                if index % 2 == 0 { "Builder" } else { "Planner" },
+                10 + index,
+            ));
+        }
+        let thread = groups(&rows).remove(0);
+        assert!(thread.is_long(), "seven messages are folded");
+        assert_eq!(
+            thread.summary_line(),
+            "7 messages between Planner and Builder"
+        );
+
+        let short = groups(&[message("m-1", "t-2", "Aerie", HUMAN, 1)]).remove(0);
+        assert!(!short.is_long());
+        assert_eq!(short.summary_line(), "1 message between Aerie and you");
+
+        let one = groups(&[message("m-2", "t-3", "Builder", "Builder", 2)]).remove(0);
+        assert_eq!(one.summary_line(), "1 message with Builder");
     }
 
     #[test]

@@ -59,6 +59,18 @@ existing Context → Messages filtered view on that thread. A row with no real s
 draws no action rather than inventing one. (UX-02 in the
 [desktop usability review](../quality/desktop-usability-review.md).)
 
+The transcript draws the assistant's name, its stored role where one is known, and the message's
+local clock time; a stored turn uses the hub's `created_at` timestamp and a live turn uses the local
+send/receive time, while a row with no timestamp draws no time. Message bodies are parsed in Rust
+into plain paragraphs, list and quote lines, and fenced code blocks with an optional language.
+Inline Markdown is reduced to readable text (emphasis markers removed, links shown as label and URL)
+and HTML is kept as literal text, never interpreted. Code blocks draw inset and monospaced with their
+own **Copy** action. For long mailbox threads, Context → Messages folds the active thread into
+“N messages between A and B” until **Expand** is chosen; **Open bot thread** opens the filtered thread
+expanded. A conversation search field searches the current transcript and stored conversations
+through Rust and shows real matches with excerpts, and a compact outline of the person's turns filters
+the transcript to one turn until **Show all** is chosen.
+
 ## What is not built
 
 - A cross-process bot-to-bot frame, a group thread, and an automatic supervisor turn. A supervisor

@@ -641,6 +641,9 @@ pub struct ChatMessage {
     pub sender: String,
     /// The mailbox thread this turn belongs to, or empty when it has none. Never sent to the model.
     pub thread_id: String,
+    /// When the turn was stored or sent, in Unix seconds, or `0` for a row with no timestamp.
+    /// Never sent to the model.
+    pub created_at: i64,
 }
 
 /// Sends the conversation so far and returns the reply.
@@ -1265,6 +1268,8 @@ pub struct StoredMessage {
     pub sender: String,
     /// The mailbox thread the turn belongs to, or empty when it has none.
     pub thread_id: String,
+    /// When the hub stored the turn, in Unix seconds, or `0` when the route did not send one.
+    pub created_at: i64,
 }
 
 /// One conversation with its messages, as the history route answers.
@@ -2139,6 +2144,7 @@ mod tests {
             content: text.to_owned(),
             sender: String::new(),
             thread_id: String::new(),
+            created_at: 0,
         }
     }
 
@@ -2207,6 +2213,28 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_message_keeps_its_timestamp_or_reports_no_time() {
+        let stamped: StoredMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": "ready",
+            "sender": "Reviewer",
+            "thread_id": "t-1",
+            "created_at": 1700000000,
+        }))
+        .expect("a stored message");
+        assert_eq!(stamped.created_at, 1_700_000_000);
+        assert_eq!(stamped.sender, "Reviewer");
+        assert_eq!(stamped.thread_id, "t-1");
+
+        let old: StoredMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": "old row",
+        }))
+        .expect("an old stored message");
+        assert_eq!(old.created_at, 0, "a missing timestamp is not invented");
+    }
+
+    #[test]
     fn a_message_row_reads_the_hubs_delivery_and_read_state() {
         let unread = message_info(&serde_json::json!({
             "message_id": "m-1",
@@ -2259,6 +2287,7 @@ mod tests {
                 content: "earlier".to_owned(),
                 sender: String::new(),
                 thread_id: String::new(),
+                created_at: 0,
             },
             user("what does this do?"),
         ];

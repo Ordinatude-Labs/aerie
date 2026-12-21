@@ -113,6 +113,7 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
             content: "What is the word in hello.txt?".to_owned(),
             sender: String::new(),
             thread_id: String::new(),
+            created_at: 0,
         }],
         &[],
         None,
@@ -144,6 +145,7 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
         content: "What is the word in hello.txt?".to_owned(),
         sender: String::new(),
         thread_id: String::new(),
+        created_at: 0,
     })
     .chain(reply.calls.iter().map(|call| ChatMessage {
         role: aerie_desktop::transcript::CALL_ROLE,
@@ -154,12 +156,14 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
         }),
         sender: String::new(),
         thread_id: String::new(),
+        created_at: 0,
     }))
     .chain(std::iter::once(ChatMessage {
         role: "assistant",
         content: reply.content.clone(),
         sender: String::new(),
         thread_id: String::new(),
+        created_at: 0,
     }))
     .collect();
     let nothing = std::collections::BTreeSet::new();

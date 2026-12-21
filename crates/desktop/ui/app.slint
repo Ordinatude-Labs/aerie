@@ -50,6 +50,8 @@ export struct TraceRow {
 
 export struct ChatRow {
     role: string,
+    // The bot's role where the installation knows it; empty for a person or an unknown sender.
+    role_detail: string,
     text: string,
     mine: bool,
     // A step is work the assistant did, not something it said: the transcript draws it as one
@@ -68,6 +70,36 @@ export struct ChatRow {
     thread: string,
     // True only when the sender and thread map to a real mailbox thread the window knows.
     open_thread: bool,
+    // The source message's local clock time, or empty when the row has no stored timestamp.
+    time: string,
+    // True for a fenced code block, which is drawn inset and monospaced.
+    code: bool,
+    // The language named on a code fence, or empty.
+    language: string,
+    // The block ordinal within the source message, used by the code Copy action.
+    block: int,
+    // First and last block of a said message: the role/time header sits on the first, actions on the last.
+    first: bool,
+    last: bool,
+}
+
+// One user turn in the compact conversation outline.
+export struct ChatOutlineRow {
+    label: string,
+    time: string,
+    index: int,
+    selected: bool,
+}
+
+// One search match from the current transcript or a stored conversation.
+export struct ChatSearchRow {
+    title: string,
+    detail: string,
+    excerpt: string,
+    // The stored conversation identifier to open, or empty for a match in the current transcript.
+    conversation: string,
+    // The user turn to filter to for a current-transcript match, or -1.
+    index: int,
 }
 
 // One stored conversation in the history panel: what it is called, and how much it holds.
@@ -2046,9 +2078,22 @@ export component AppWindow inherits Window {
     in-out property <bool> chat-history-open: false;
     in-out property <[ConversationRow]> chat-history-rows: [];
     in-out property <string> chat-history-message: "";
+    // Conversation search and the user-turn outline. Search runs in Rust over the current
+    // transcript and stored conversations; the outline filters the transcript to a real turn.
+    in-out property <string> chat-search: "";
+    in-out property <[ChatSearchRow]> chat-search-rows: [];
+    in-out property <string> chat-search-message: "";
+    in-out property <[ChatOutlineRow]> chat-outline-rows: [];
+    in-out property <bool> chat-outline-open: false;
+    in-out property <int> chat-filter-index: -1;
+    in-out property <string> chat-filter-label: "";
     callback chat-new();
     callback chat-history-toggle();
     callback chat-history-chosen(id: string);
+    callback chat-search-requested(query: string);
+    callback chat-search-chosen(conversation: string, index: int);
+    callback chat-outline-chosen(index: int);
+    callback chat-filter-clear();
     in-out property <string> chat-prompt: "";
     // A short sentence about the last message action (for example "Copied.") or its refusal.
     in-out property <string> chat-action-message: "";
@@ -2137,6 +2182,7 @@ export component AppWindow inherits Window {
     // Message-level actions: copy the source message to the clipboard, or put its text in the
     // composer. The index is the source message index from the transcript row.
     callback chat-copy(index: int);
+    callback chat-copy-code(index: int, block: int);
     callback chat-quote(index: int);
     callback chat-open-bot-thread(bot: string, thread: string);
     // Ask the last question again, in place of the answer the transcript ends on.
@@ -2354,7 +2400,12 @@ export component AppWindow inherits Window {
     in-out property <string> message-reply-to: "";
     in-out property <bool> message-reply-pending: false;
     in-out property <bool> message-reply-failed: false;
+    // A long mailbox thread folds into one summary line until expanded in place.
+    in-out property <bool> message-thread-long: false;
+    in-out property <bool> message-thread-expanded: false;
+    in-out property <string> message-thread-summary: "";
     callback message-thread-chosen(id: string);
+    callback message-thread-toggle();
     // Select the named bot and open its existing conversation when it has one, or a fresh one when
     // it has none. Only a bot participant of the visible thread is passed here.
     callback message-open-bot(bot: string);
@@ -5923,6 +5974,230 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                // Conversation navigation: a real search over the transcript and stored
+                // conversations, and a compact outline of the person's own turns.
+                HorizontalLayout {
+                    spacing: 6px;
+                    LineEdit {
+                        text <=> root.chat-search;
+                        min-height: root.field-height;
+                        horizontal-stretch: 1;
+                        placeholder-text: "Search conversations";
+                        accessible-label: "Search conversations";
+                        accepted => { root.chat-search-requested(root.chat-search); }
+                    }
+                    Rectangle {
+                        height: root.field-height;
+                        border-radius: 6px;
+                        background: search-area.has-hover ? AerieTheme.surface-3 : AerieTheme.surface-1;
+                        border-width: 1px;
+                        border-color: AerieTheme.border;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: "Search";
+                                color: AerieTheme.text-secondary;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        search-area := TouchArea {
+                            clicked => { root.chat-search-requested(root.chat-search); }
+                            accessible-role: button;
+                            accessible-label: "Search conversations";
+                        }
+                    }
+                    Rectangle {
+                        height: root.field-height;
+                        border-radius: 6px;
+                        background: outline-area.has-hover ? AerieTheme.surface-3 : AerieTheme.surface-1;
+                        border-width: 1px;
+                        border-color: root.chat-outline-open ? AerieTheme.selected-border : AerieTheme.border;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: root.chat-outline-open ? "Hide outline" : "Outline · \{root.chat-outline-rows.length}";
+                                color: root.chat-outline-open ? AerieTheme.text-primary : AerieTheme.text-secondary;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        outline-area := TouchArea {
+                            clicked => { root.chat-outline-open = !root.chat-outline-open; }
+                            accessible-role: button;
+                            accessible-label: root.chat-outline-open ? "Hide user turn outline" : "Show user turn outline";
+                        }
+                    }
+                }
+
+                if root.chat-outline-open : Rectangle {
+                    height: 150px;
+                    border-radius: 10px;
+                    background: AerieTheme.surface-1;
+                    border-width: 1px;
+                    border-color: AerieTheme.border;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 4px;
+                        Text {
+                            text: "Your turns";
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            font-weight: 600;
+                        }
+                        if root.chat-outline-rows.length == 0 : Text {
+                            text: "No questions in this conversation yet.";
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        ScrollView {
+                            VerticalLayout {
+                                spacing: 2px;
+                                for turn in root.chat-outline-rows : Rectangle {
+                                    height: 32px;
+                                    border-radius: 6px;
+                                    background: turn.selected
+                                        ? AerieTheme.selected-fill
+                                        : (outline-row.has-hover ? AerieTheme.surface-2 : transparent);
+                                    border-width: 1px;
+                                    border-color: turn.selected ? AerieTheme.selected-border : transparent;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 6px;
+                                        Text {
+                                            text: turn.label;
+                                            color: AerieTheme.text-primary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                        }
+                                        if turn.time != "" : Text {
+                                            text: turn.time;
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    outline-row := TouchArea {
+                                        clicked => { root.chat-outline-chosen(turn.index); }
+                                        accessible-role: button;
+                                        accessible-label: turn.selected
+                                            ? "Show all turns instead of: " + turn.label
+                                            : "Show turn: " + turn.label;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.chat-filter-index >= 0 : HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "Showing turn: " + root.chat-filter-label;
+                        color: AerieTheme.text-secondary;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    Rectangle {
+                        height: 28px;
+                        border-radius: 6px;
+                        background: show-all-area.has-hover ? AerieTheme.surface-3 : transparent;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: "Show all";
+                                color: #8fb7e8;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        show-all-area := TouchArea {
+                            clicked => { root.chat-filter-clear(); }
+                            accessible-role: button;
+                            accessible-label: "Show all turns";
+                        }
+                    }
+                }
+
+                if root.chat-search-rows.length > 0 : Rectangle {
+                    height: 170px;
+                    border-radius: 10px;
+                    background: AerieTheme.surface-1;
+                    border-width: 1px;
+                    border-color: AerieTheme.border;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 4px;
+                        Text {
+                            text: "Search results";
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            font-weight: 600;
+                        }
+                        ScrollView {
+                            VerticalLayout {
+                                spacing: 2px;
+                                for row in root.chat-search-rows : Rectangle {
+                                    height: 52px;
+                                    border-radius: 6px;
+                                    background: search-row.has-hover ? AerieTheme.surface-2 : transparent;
+                                    VerticalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        padding-top: 4px;
+                                        padding-bottom: 4px;
+                                        spacing: 1px;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Text {
+                                                text: row.title;
+                                                color: AerieTheme.text-primary;
+                                                font-size: 13px;
+                                                overflow: elide;
+                                                horizontal-stretch: 1;
+                                            }
+                                            Text {
+                                                text: row.detail;
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Text {
+                                            text: row.excerpt;
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    search-row := TouchArea {
+                                        clicked => { root.chat-search-chosen(row.conversation, row.index); }
+                                        accessible-role: button;
+                                        accessible-label: "Open search result: " + row.title + ", " + row.excerpt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.chat-search-message != "" : Text {
+                    text: root.chat-search-message;
+                    color: AerieTheme.text-secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
                 if root.chat-history-open : Rectangle {
                     height: 190px;
                     border-radius: 10px;
@@ -6040,17 +6315,97 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 padding: row.step ? 3px : (row.header ? 4px : 12px);
                                 spacing: row.step ? 0px : (row.header ? 0px : 4px);
-                                if !(row.header || row.step) : Text {
-                                    text: row.role;
-                                    color: AerieTheme.text-secondary;
-                                    font-size: 12px;
+                                if !(row.header || row.step) && row.first : HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: row.role;
+                                        color: AerieTheme.text-primary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    if row.role_detail != "" : Text {
+                                        text: "· " + row.role_detail;
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    if row.time != "" : Text {
+                                        text: row.time;
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
                                 }
-                                Text {
+                                if row.header : Text {
+                                    text: row.text;
+                                    color: #8fb7e8;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if row.step : Text {
                                     // A step is indented under its header, which is what says it
                                     // belongs to it without a second label.
-                                    text: row.step ? "   " + row.text : row.text;
-                                    color: row.header ? #8fb7e8 : (row.step ? #7f8a99 : AerieTheme.text-primary);
-                                    font-size: row.step ? 12px : (row.header ? 12px : 15px);
+                                    text: "   " + row.text;
+                                    color: #7f8a99;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if !(row.header || row.step) && row.code : Rectangle {
+                                    border-radius: 6px;
+                                    background: AerieTheme.surface-inset;
+                                    border-width: 1px;
+                                    border-color: AerieTheme.border;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Text {
+                                                text: row.language == "" ? "code" : row.language;
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                            }
+                                            Rectangle {
+                                                height: 24px;
+                                                border-radius: 5px;
+                                                background: code-copy-area.has-hover ? AerieTheme.surface-3 : transparent;
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    Text {
+                                                        text: "Copy";
+                                                        color: AerieTheme.text-secondary;
+                                                        font-size: 12px;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                code-copy-area := TouchArea {
+                                                    clicked => { root.chat-copy-code(row.index, row.block); }
+                                                    accessible-role: button;
+                                                    accessible-label: "Copy code";
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: row.text;
+                                            color: AerieTheme.text-primary;
+                                            font-size: 13px;
+                                            font-family: "monospace";
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                                if !(row.header || row.step) && !row.code : Text {
+                                    text: row.text;
+                                    color: AerieTheme.text-primary;
+                                    font-size: 15px;
                                     wrap: word-wrap;
                                 }
                                 if row.header : TouchArea {
@@ -6066,7 +6421,7 @@ export component AppWindow inherits Window {
                                 // Message-level actions belong to a said turn, never to a step line
                                 // or a group header. Copy puts the source message on the clipboard;
                                 // Quote writes it into the composer for editing.
-                                if !(row.header || row.step) : HorizontalLayout {
+                                if !(row.header || row.step) && row.last : HorizontalLayout {
                                     spacing: 4px;
                                     alignment: start;
                                     Rectangle {
@@ -8056,88 +8411,64 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                if root.message-rows.length > 0 : Rectangle {
-                                    height: 1px;
-                                    background: AerieTheme.border;
-                                }
-                                for message in root.message-rows : Rectangle {
-                                    // A handoff belongs to neither end, so it is a capsule in the
-                                    // middle rather than a bubble with a side.
-                                    if message.handoff : Rectangle {
-                                        border-radius: 16px;
-                                        background: #1b2b3d;
-                                        border-width: 1px;
-                                        border-color: #2f5d99;
-                                        VerticalLayout {
-                                            padding: 8px;
-                                            spacing: 3px;
+                                if root.message-thread-long : HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: root.message-thread-summary;
+                                        color: AerieTheme.text-primary;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                    }
+                                    Rectangle {
+                                        height: 28px;
+                                        border-radius: 6px;
+                                        background: thread-toggle-area.has-hover ? AerieTheme.surface-3 : transparent;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
                                             Text {
-                                                text: "handoff · " + message.from + " → " + message.to;
-                                                color: #cfe2ff;
+                                                text: root.message-thread-expanded ? "Collapse" : "Expand";
+                                                color: #8fb7e8;
                                                 font-size: 12px;
-                                                font-weight: 700;
-                                                horizontal-alignment: center;
-                                            }
-                                            Text {
-                                                text: message.body;
-                                                color: #d5e1ef;
-                                                font-size: 12px;
-                                                wrap: word-wrap;
-                                            }
-                                            Text {
-                                                text: message.origin + " · " + message.kind + " · " + message.time;
-                                                color: AerieTheme.text-secondary;
-                                                font-size: 12px;
-                                                horizontal-alignment: center;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
                                             }
                                         }
+                                        thread-toggle-area := TouchArea {
+                                            clicked => { root.message-thread-toggle(); }
+                                            accessible-role: button;
+                                            accessible-label: root.message-thread-expanded
+                                                ? "Collapse bot thread"
+                                                : "Expand bot thread";
+                                        }
                                     }
-                                    if !message.handoff : HorizontalLayout {
-                                        alignment: message.side == "right" ? end : start;
-                                        Rectangle {
-                                            width: 92%;
-                                            border-radius: 10px;
-                                            background: message.side == "right" ? #17241f : AerieTheme.surface-1;
-                                            // The edge is the origin's colour; the badge below
-                                            // repeats it in words.
+                                }
+                                if !root.message-thread-long || root.message-thread-expanded : VerticalLayout {
+                                    spacing: 6px;
+                                    if root.message-rows.length > 0 : Rectangle {
+                                        height: 1px;
+                                        background: AerieTheme.border;
+                                    }
+                                    for message in root.message-rows : Rectangle {
+                                        // A handoff belongs to neither end, so it is a capsule in the
+                                        // middle rather than a bubble with a side.
+                                        if message.handoff : Rectangle {
+                                            border-radius: 16px;
+                                            background: #1b2b3d;
                                             border-width: 1px;
-                                            border-color: message.side == "right"
-                                                ? #2b6e4f
-                                                : (message.urgent ? #6b3a3a : AerieTheme.border);
+                                            border-color: #2f5d99;
                                             VerticalLayout {
                                                 padding: 8px;
-                                                spacing: 4px;
-                                                HorizontalLayout {
-                                                    spacing: 6px;
-                                                    Text {
-                                                        text: message.from;
-                                                        color: message.urgent ? AerieTheme.destructive-text : AerieTheme.text-primary;
-                                                        font-size: 12px;
-                                                        font-weight: 600;
-                                                        overflow: elide;
-                                                    }
-                                                    Rectangle {
-                                                        width: 50px;
-                                                        height: 18px;
-                                                        border-radius: 9px;
-                                                        background: message.origin == "human" ? #2b6e4f : AerieTheme.surface-3;
-                                                        Text {
-                                                            text: message.origin;
-                                                            color: AerieTheme.text-primary;
-                                                            font-size: 12px;
-                                                            horizontal-alignment: center;
-                                                            vertical-alignment: center;
-                                                            width: parent.width;
-                                                            height: parent.height;
-                                                        }
-                                                    }
-                                                    Rectangle { horizontal-stretch: 1; }
-                                                    Text {
-                                                        text: message.time;
-                                                        color: AerieTheme.text-secondary;
-                                                        font-size: 12px;
-                                                        vertical-alignment: center;
-                                                    }
+                                                spacing: 3px;
+                                                Text {
+                                                    text: "handoff · " + message.from + " → " + message.to;
+                                                    color: #cfe2ff;
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
                                                 }
                                                 Text {
                                                     text: message.body;
@@ -8145,67 +8476,129 @@ export component AppWindow inherits Window {
                                                     font-size: 12px;
                                                     wrap: word-wrap;
                                                 }
-                                                HorizontalLayout {
-                                                    spacing: 6px;
+                                                Text {
+                                                    text: message.origin + " · " + message.kind + " · " + message.time;
+                                                    color: AerieTheme.text-secondary;
+                                                    font-size: 12px;
+                                                    horizontal-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        if !message.handoff : HorizontalLayout {
+                                            alignment: message.side == "right" ? end : start;
+                                            Rectangle {
+                                                width: 92%;
+                                                border-radius: 10px;
+                                                background: message.side == "right" ? #17241f : AerieTheme.surface-1;
+                                                // The edge is the origin's colour; the badge below
+                                                // repeats it in words.
+                                                border-width: 1px;
+                                                border-color: message.side == "right"
+                                                    ? #2b6e4f
+                                                    : (message.urgent ? #6b3a3a : AerieTheme.border);
+                                                VerticalLayout {
+                                                    padding: 8px;
+                                                    spacing: 4px;
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        Text {
+                                                            text: message.from;
+                                                            color: message.urgent ? AerieTheme.destructive-text : AerieTheme.text-primary;
+                                                            font-size: 12px;
+                                                            font-weight: 600;
+                                                            overflow: elide;
+                                                        }
+                                                        Rectangle {
+                                                            width: 50px;
+                                                            height: 18px;
+                                                            border-radius: 9px;
+                                                            background: message.origin == "human" ? #2b6e4f : AerieTheme.surface-3;
+                                                            Text {
+                                                                text: message.origin;
+                                                                color: AerieTheme.text-primary;
+                                                                font-size: 12px;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                                width: parent.width;
+                                                                height: parent.height;
+                                                            }
+                                                        }
+                                                        Rectangle { horizontal-stretch: 1; }
+                                                        Text {
+                                                            text: message.time;
+                                                            color: AerieTheme.text-secondary;
+                                                            font-size: 12px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
                                                     Text {
-                                                        text: "to " + message.to + " · " + message.kind;
-                                                        color: AerieTheme.text-secondary;
+                                                        text: message.body;
+                                                        color: #d5e1ef;
                                                         font-size: 12px;
-                                                        overflow: elide;
+                                                        wrap: word-wrap;
                                                     }
-                                                    Rectangle { horizontal-stretch: 1; }
-                                                    if message.decision : Text {
-                                                        text: "Needs decision";
-                                                        color: #f5b74e;
-                                                        font-size: 12px;
-                                                        font-weight: 600;
-                                                    }
-                                                    if message.urgent : Text {
-                                                        text: "urgent";
-                                                        color: AerieTheme.destructive-text;
-                                                        font-size: 12px;
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        Text {
+                                                            text: "to " + message.to + " · " + message.kind;
+                                                            color: AerieTheme.text-secondary;
+                                                            font-size: 12px;
+                                                            overflow: elide;
+                                                        }
+                                                        Rectangle { horizontal-stretch: 1; }
+                                                        if message.decision : Text {
+                                                            text: "Needs decision";
+                                                            color: #f5b74e;
+                                                            font-size: 12px;
+                                                            font-weight: 600;
+                                                        }
+                                                        if message.urgent : Text {
+                                                            text: "urgent";
+                                                            color: AerieTheme.destructive-text;
+                                                            font-size: 12px;
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                }
-                                if root.message-reply-to != "" : VerticalLayout {
-                                    spacing: 6px;
-                                    Rectangle { height: 1px; background: AerieTheme.border; }
-                                    Text {
-                                        text: "Reply to " + root.message-reply-to;
-                                        color: AerieTheme.text-secondary;
-                                        font-size: 12px;
-                                    }
-                                    LineEdit {
-                                        text <=> root.message-reply;
-                                        min-height: root.field-height;
-                                        placeholder-text: "Write a reply…";
-                                        accepted => {
-                                            if (root.message-reply != "" && !root.message-reply-pending) {
-                                                root.message-reply-send(root.message-reply);
+                                    if root.message-reply-to != "" : VerticalLayout {
+                                        spacing: 6px;
+                                        Rectangle { height: 1px; background: AerieTheme.border; }
+                                        Text {
+                                            text: "Reply to " + root.message-reply-to;
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                        }
+                                        LineEdit {
+                                            text <=> root.message-reply;
+                                            min-height: root.field-height;
+                                            placeholder-text: "Write a reply…";
+                                            accepted => {
+                                                if (root.message-reply != "" && !root.message-reply-pending) {
+                                                    root.message-reply-send(root.message-reply);
+                                                }
                                             }
                                         }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        PrimaryButton {
-                                            text: root.message-reply-pending ? "Sending…" : "Send";
-                                            enabled: !root.message-reply-pending && root.message-reply != "";
-                                            clicked => { root.message-reply-send(root.message-reply); }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            PrimaryButton {
+                                                text: root.message-reply-pending ? "Sending…" : "Send";
+                                                enabled: !root.message-reply-pending && root.message-reply != "";
+                                                clicked => { root.message-reply-send(root.message-reply); }
+                                            }
+                                            if root.message-reply-failed : Button {
+                                                text: "Retry";
+                                                enabled: !root.message-reply-pending;
+                                                clicked => { root.message-reply-retry(); }
+                                            }
                                         }
-                                        if root.message-reply-failed : Button {
-                                            text: "Retry";
-                                            enabled: !root.message-reply-pending;
-                                            clicked => { root.message-reply-retry(); }
+                                        if root.message-reply-failed : Text {
+                                            text: "The reply was not delivered. The text is kept; Retry sends it again.";
+                                            color: #f5b74e;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
                                         }
-                                    }
-                                    if root.message-reply-failed : Text {
-                                        text: "The reply was not delivered. The text is kept; Retry sends it again.";
-                                        color: #f5b74e;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
                                     }
                                 }
                                 if root.messages-message != "" : Text {
