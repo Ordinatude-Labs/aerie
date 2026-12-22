@@ -454,6 +454,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     window.set_window_controls(false);
     if let Some((width, height)) = window_size() {
+        window.set_window_width(width);
+        window.set_window_height(height);
         window
             .window()
             .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
@@ -518,7 +520,46 @@ pub fn run() -> Result<(), slint::PlatformError> {
         outcome
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    window.run()
+    {
+        let _size_sync = follow_platform_window_size(&window);
+        window.run()
+    }
+}
+
+/// Keeps the layout width and height in step with the platform-owned window on a phone.
+///
+/// On iOS and Android the window is created at the screen's size, not at the Slint component's
+/// preferred size. The root `width` and `height` bindings in `app.slint` start at the desktop
+/// default, so without this the compact layout never starts on a phone. The timer reads the
+/// window's logical size and updates the two properties the root is bound to; it stops with the
+/// window when the event loop ends.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn follow_platform_window_size(window: &AppWindow) -> std::rc::Rc<slint::Timer> {
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    let weak = window.as_weak();
+    timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(50),
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let physical = window.window().size();
+            let scale = window.window().scale_factor().max(1.0);
+            let width = physical.width as f32 / scale;
+            let height = physical.height as f32 / scale;
+            if width < 320.0 || height < 320.0 {
+                return;
+            }
+            if (window.get_window_width() - width).abs() > 0.5 {
+                window.set_window_width(width);
+            }
+            if (window.get_window_height() - height).abs() > 0.5 {
+                window.set_window_height(height);
+            }
+        },
+    );
+    timer
 }
 
 /// Starts the timer that watches for privilege requests.
