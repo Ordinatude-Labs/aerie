@@ -118,6 +118,8 @@ export component HubView inherits Rectangle {
     in property <string> address;
     in property <string> mode: "2d";
     in property <bool> motion: true;
+    // True when Settings → Work has reduced motion on, so the local switch stays off and says why.
+    in property <bool> motion-locked: false;
     in property <bool> live: false;
     in property <bool> compact: false;
     // The dot animation runs only while recent traffic is on screen and motion is on. `dots-hold` is
@@ -297,8 +299,8 @@ export component HubView inherits Rectangle {
                     toggled => { root.mode-changed("3d"); }
                 }
                 if !root.compact : HubToggle {
-                    label: root.motion ? "Motion on" : "Motion off";
-                    on: root.motion;
+                    label: root.motion-locked ? "Motion off" : (root.motion ? "Motion on" : "Motion off");
+                    on: root.motion && !root.motion-locked;
                     width: 96px;
                     toggled => { root.motion-toggle(); }
                 }

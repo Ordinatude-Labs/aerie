@@ -522,6 +522,81 @@ pub async fn set_provider(pool: &AnyPool, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The key the window's reduced-motion preference is stored under.
+pub const UI_REDUCED_MOTION_KEY: &str = "ui_reduced_motion";
+
+/// The key the last Settings group a person opened is stored under.
+pub const UI_SETTINGS_SECTION_KEY: &str = "ui_settings_section";
+
+/// How many goal groups Settings has. The stored section is kept inside this range.
+pub const UI_SETTINGS_SECTION_COUNT: i64 = 5;
+
+/// The window preferences that outlive one launch.
+///
+/// These are the window's own state, not a permission and not a hub setting: reduced motion and the
+/// Settings group the person last looked at. They live in the settings table because they are two
+/// rows and a device that reconnects should remember the same surface it left.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UiPreferences {
+    /// `Some(true)` when the person asked for reduced motion, `Some(false)` when they asked for
+    /// motion, and `None` when they have not chosen, so the platform's preference decides.
+    pub reduced_motion: Option<bool>,
+    /// The last Settings goal group, from `0` to [`UI_SETTINGS_SECTION_COUNT`] - 1.
+    pub settings_section: i64,
+}
+
+/// Reads the window preferences, with defaults for a fresh profile.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the query fails.
+pub async fn ui_preferences(pool: &AnyPool) -> Result<UiPreferences> {
+    let reduced_motion = match stored(pool, UI_REDUCED_MOTION_KEY).await?.as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    };
+    let settings_section = stored(pool, UI_SETTINGS_SECTION_KEY)
+        .await?
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .filter(|section| (0..UI_SETTINGS_SECTION_COUNT).contains(section))
+        .unwrap_or(0);
+    Ok(UiPreferences {
+        reduced_motion,
+        settings_section,
+    })
+}
+
+/// Stores the window's reduced-motion preference.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the write fails.
+pub async fn set_ui_reduced_motion(pool: &AnyPool, reduced: bool) -> Result<()> {
+    set_value(
+        pool,
+        UI_REDUCED_MOTION_KEY,
+        if reduced { "on" } else { "off" },
+    )
+    .await
+}
+
+/// Stores the Settings group a person last opened.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Invalid`] when the section is outside the five goal groups, and
+/// [`aerie_core::AerieError::Storage`] when the write fails.
+pub async fn set_ui_settings_section(pool: &AnyPool, section: i64) -> Result<()> {
+    if !(0..UI_SETTINGS_SECTION_COUNT).contains(&section) {
+        return Err(aerie_core::AerieError::Invalid(format!(
+            "the settings section is 0 to {}",
+            UI_SETTINGS_SECTION_COUNT - 1
+        )));
+    }
+    set_value(pool, UI_SETTINGS_SECTION_KEY, &section.to_string()).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,5 +712,33 @@ mod tests {
         .unwrap();
         assert!(parsed.contains(90));
         assert!(!parsed.contains(120));
+    }
+
+    #[tokio::test]
+    async fn window_preferences_start_at_defaults_and_survive_a_round_trip() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let fresh = ui_preferences(store.pool()).await.unwrap();
+        assert_eq!(
+            fresh.reduced_motion, None,
+            "no choice lets the platform decide"
+        );
+        assert_eq!(fresh.settings_section, 0);
+
+        set_ui_reduced_motion(store.pool(), true).await.unwrap();
+        set_ui_settings_section(store.pool(), 3).await.unwrap();
+        let stored = ui_preferences(store.pool()).await.unwrap();
+        assert_eq!(stored.reduced_motion, Some(true));
+        assert_eq!(stored.settings_section, 3);
+
+        set_ui_reduced_motion(store.pool(), false).await.unwrap();
+        assert_eq!(
+            ui_preferences(store.pool()).await.unwrap().reduced_motion,
+            Some(false)
+        );
+        assert!(set_ui_settings_section(store.pool(), 9).await.is_err());
+        assert_eq!(
+            ui_preferences(store.pool()).await.unwrap().settings_section,
+            3
+        );
     }
 }

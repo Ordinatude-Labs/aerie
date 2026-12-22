@@ -70,6 +70,8 @@ struct Embedded {
     /// Shared for the same reason: the port is bound on the hub's thread, and the supervisor reads it
     /// from the event loop.
     agent_address: Arc<Mutex<String>>,
+    /// True once the window preferences have been read for this launch.
+    preferences_loaded: bool,
 }
 
 /// One step of the run trace: what the hub recorded, in the order it happened.
@@ -479,6 +481,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_chat(&window, &address, &workspace);
         wire_threads(&window, &address, &workspace);
         wire_workspace(&window, &data_dir, &address, &workspace, &providers);
+        wire_ui_preferences(&window, &address);
         wire_profile(&window, &address, &workspace);
         wire_squad(&window, &address, &workspace);
         wire_message_groups(&window, &address, &workspace);
@@ -1437,6 +1440,7 @@ fn refresh(
             // to run while the window was being wired, before the embedded hub had bound, so the bot
             // column stayed empty for the life of the window — and every read keyed off a bot (files,
             // secrets, the conversation) stayed empty with it.
+            load_ui_preferences(window, slot);
             if !status.needs_setup {
                 // The profile is read before the bots, because it decides whether the left column
                 // draws a list and whether the schedule list is drawn at all.
@@ -1738,6 +1742,7 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
     wire_chat_chat_retry(window, slot, workspace);
     wire_chat_chat_copy(window, workspace);
     wire_chat_chat_copy_code(window, workspace);
+    wire_chat_chat_copy_link(window);
     wire_chat_chat_quote(window, workspace);
     wire_chat_chat_open_thread(window, slot, workspace);
     wire_chat_chat_search(window, slot, workspace);
@@ -2026,6 +2031,32 @@ fn wire_chat_chat_copy_code(window: &AppWindow, workspace: &Arc<Mutex<Workspace>
             };
             match copy_to_clipboard(&text) {
                 Ok(()) => window.set_chat_action_message("Copied code.".into()),
+                Err(error) => {
+                    window.set_chat_action_message(format!("Could not copy: {error}").into());
+                }
+            }
+        }
+    });
+}
+
+/// Wires Copy on a safe link block: copy the URL without opening it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_copy_link(window: &AppWindow) {
+    window.on_chat_copy_link({
+        let weak = window.as_weak();
+        move |url| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let url = url.as_str();
+            if !transcript::safe_link_url(url) {
+                window.set_chat_action_message(
+                    "Only HTTP, HTTPS, and mailto links can be copied.".into(),
+                );
+                return;
+            }
+            match copy_to_clipboard(url) {
+                Ok(()) => window.set_chat_action_message("Copied link.".into()),
                 Err(error) => {
                     window.set_chat_action_message(format!("Could not copy: {error}").into());
                 }
@@ -3749,6 +3780,9 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 time: time.into(),
                 code: false,
                 language: String::new().into(),
+                link: false,
+                link_url: String::new().into(),
+                attached: false,
                 block: -1,
                 first: true,
                 last: !(step || header),
@@ -3757,11 +3791,39 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         }
         let last = blocks.len() - 1;
         for (at, block) in blocks.iter().enumerate() {
-            let (block_text, code, language) = match block {
-                transcript::Block::Code { language, code } => {
-                    (code.clone(), true, language.clone())
-                }
-                other => (other.rendered_text().to_owned(), false, String::new()),
+            let (block_text, code, language, link, link_url, attached) = match block {
+                transcript::Block::Code { language, code } => (
+                    code.clone(),
+                    true,
+                    language.clone(),
+                    false,
+                    String::new(),
+                    false,
+                ),
+                transcript::Block::Link { label, url } => (
+                    label.clone(),
+                    false,
+                    String::new(),
+                    true,
+                    url.clone(),
+                    false,
+                ),
+                transcript::Block::Attachments(names) => (
+                    names.clone(),
+                    false,
+                    String::new(),
+                    false,
+                    String::new(),
+                    true,
+                ),
+                other => (
+                    other.rendered_text().to_owned(),
+                    false,
+                    String::new(),
+                    false,
+                    String::new(),
+                    false,
+                ),
             };
             rows.push(ChatRow {
                 role: role.clone().into(),
@@ -3778,6 +3840,9 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 time: time.clone().into(),
                 code,
                 language: language.into(),
+                link,
+                link_url: link_url.into(),
+                attached,
                 block: i32::try_from(at).unwrap_or(-1),
                 first: at == 0,
                 last: at == last,
@@ -5671,6 +5736,11 @@ fn toggle_settings(
         return;
     };
     let open = !window.get_settings_open();
+    if open {
+        // Reopening Settings returns to the group the person left, including after a restart.
+        let last = window.get_settings_last_section().clamp(0, 4);
+        window.set_settings_section(last);
+    }
     window.set_settings_open(open);
     if !open {
         // A switch changed while Settings was open is reflected as soon as the page closes, so the
@@ -5703,6 +5773,157 @@ fn toggle_settings(
                 &network_slot,
             );
         });
+    });
+}
+
+/// Parses a boolean flag from an environment variable or a command's output.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn parse_bool_flag(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Reads one command's standard output when it exits successfully.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// The platform's own reduced-motion preference, best effort.
+///
+/// An explicit `AERIE_REDUCED_MOTION` value wins, which keeps a test or a walkthrough honest on a
+/// headless host. Otherwise GNOME, Cinnamon, MATE, and KDE are asked on Linux, macOS answers through
+/// `defaults`, and Windows reads `MinAnimate`. A host with none of these reads as motion on.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn platform_reduced_motion() -> bool {
+    if let Some(value) = std::env::var("AERIE_REDUCED_MOTION")
+        .ok()
+        .and_then(|text| parse_bool_flag(&text))
+    {
+        return value;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for schema in [
+            "org.gnome.desktop.interface",
+            "org.cinnamon.desktop.interface",
+            "org.mate.interface",
+        ] {
+            if let Some(answer) = command_output("gsettings", &["get", schema, "enable-animations"])
+                && let Some(enabled) = parse_bool_flag(&answer)
+            {
+                return !enabled;
+            }
+        }
+        for tool in ["kreadconfig6", "kreadconfig5"] {
+            if let Some(answer) = command_output(
+                tool,
+                &["--group", "KDE", "--key", "AnimationDurationFactor"],
+            ) && let Ok(factor) = answer.trim().parse::<f64>()
+            {
+                return factor == 0.0;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(answer) = command_output(
+            "defaults",
+            &["read", "com.apple.universalaccess", "reduceMotion"],
+        ) && let Some(reduced) = parse_bool_flag(&answer)
+        {
+            return reduced;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(answer) = command_output(
+            "reg",
+            &[
+                "query",
+                "HKCU\\Control Panel\\Desktop\\WindowMetrics",
+                "/v",
+                "MinAnimate",
+            ],
+        ) && let Some(index) = answer.to_ascii_lowercase().find("minanimate")
+        {
+            let tail = answer[index..].trim();
+            if let Some(value) = tail.split_whitespace().last()
+                && let Some(enabled) = parse_bool_flag(value)
+            {
+                return !enabled;
+            }
+        }
+    }
+    false
+}
+
+/// Reads the stored window preferences once and applies them to the window.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_ui_preferences(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    let address = {
+        let mut state = slot.lock().expect("the address lock");
+        if state.preferences_loaded || state.address.is_empty() {
+            return;
+        }
+        state.preferences_loaded = true;
+        state.address.clone()
+    };
+    let stored = block_on(hub::ui_preferences(&address)).unwrap_or_default();
+    let reduced = stored
+        .reduced_motion
+        .unwrap_or_else(platform_reduced_motion);
+    window.set_reduced_motion(reduced);
+    let section = stored.settings_section.clamp(0, 4) as i32;
+    window.set_settings_last_section(section);
+    window.set_settings_section(section);
+}
+
+/// Wires the two window preferences the Settings page changes.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_ui_preferences(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    window.on_settings_section_changed({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |section| {
+            let Some(_window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let section = i64::from(section.clamp(0, 4));
+            std::thread::spawn(move || {
+                let _ = block_on(hub::save_ui_preferences(&address, None, Some(section)));
+            });
+        }
+    });
+    window.on_reduced_motion_changed({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |on| {
+            let Some(_window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            std::thread::spawn(move || {
+                let _ = block_on(hub::save_ui_preferences(&address, Some(on), None));
+            });
+        }
     });
 }
 
@@ -11210,6 +11431,19 @@ fn add_files(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>, paths: &[std
     });
 }
 
+/// A readable file size for the composer's attachment chips.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn format_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let kb = bytes as f64 / 1024.0;
+    if kb < 1024.0 {
+        return format!("{kb:.1} KB");
+    }
+    format!("{:.1} MB", kb / 1024.0)
+}
+
 /// Draws the chips of the files the composer carries.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_files(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
@@ -11220,7 +11454,7 @@ fn paint_files(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .iter()
         .map(|file| AttachedFile {
             name: file.name.clone().into(),
-            detail: format!("{} bytes", file.bytes()).into(),
+            detail: format_bytes(file.bytes()).into(),
         })
         .collect();
     window.set_chat_files(slint::ModelRc::new(slint::VecModel::from(rows)));
@@ -11551,7 +11785,7 @@ fn saved_model_rows(provider: &hub::ProviderInfo) -> Vec<ProviderModelRow> {
 
 /// The Settings search index: each group's fields, searched as real text.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-const SETTINGS_SEARCH_FIELDS: [(&str, usize, &str, &str); 30] = [
+const SETTINGS_SEARCH_FIELDS: [(&str, usize, &str, &str); 31] = [
     (
         "Models",
         0,
@@ -11593,6 +11827,12 @@ const SETTINGS_SEARCH_FIELDS: [(&str, usize, &str, &str); 30] = [
         1,
         "Surfaces",
         "Squads, board, routines, workspace, lab, and integrations",
+    ),
+    (
+        "Work",
+        1,
+        "Window",
+        "Reduce motion and remembered view preferences",
     ),
     (
         "Work",
@@ -13611,6 +13851,140 @@ fn manage_person_spend(spend: &hub::UsageTotals) -> String {
     format!("{cost} · {} call(s)", spend.calls)
 }
 
+/// Escapes one CSV field: quotes are doubled and a field with a comma, quote, or newline is quoted.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Joins CSV fields into one line.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn csv_line(fields: &[String]) -> String {
+    fields
+        .iter()
+        .map(|field| csv_field(field))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The visible Team tab as a CSV file: teams, members, role bindings, invitations, and per-person
+/// spend only where the hub gave it to this viewer. Empty values mean "not visible", never zero.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn team_csv(read: &hub::UsageTeamRead, now: i64) -> String {
+    let mut lines = Vec::new();
+    lines.push(
+        "team_id,team_name,team_slug,per_person_visible,row_kind,name,status,role,scope_type,scope_name,calls,input_tokens,output_tokens,tokens,cost_micros,unpriced_calls,invitation,invitation_state,expires_at"
+            .to_owned(),
+    );
+    for team in &read.teams {
+        let visible = if team.per_person { "true" } else { "false" };
+        let mut row = |kind: &str,
+                       name: &str,
+                       status: &str,
+                       role: &str,
+                       scope_type: &str,
+                       scope_name: &str,
+                       spend: Option<&hub::UsageTotals>,
+                       invitation: &str,
+                       invitation_state: &str,
+                       expires_at: i64| {
+            let fields = vec![
+                team.id.clone(),
+                team.name.clone(),
+                team.slug.clone(),
+                visible.to_owned(),
+                kind.to_owned(),
+                name.to_owned(),
+                status.to_owned(),
+                role.to_owned(),
+                scope_type.to_owned(),
+                scope_name.to_owned(),
+                spend.map_or_else(String::new, |totals| totals.calls.to_string()),
+                spend.map_or_else(String::new, |totals| totals.input_tokens.to_string()),
+                spend.map_or_else(String::new, |totals| totals.output_tokens.to_string()),
+                spend.map_or_else(String::new, |totals| totals.tokens().to_string()),
+                spend.map_or_else(String::new, |totals| totals.cost_micros.to_string()),
+                spend.map_or_else(String::new, |totals| totals.unpriced_calls.to_string()),
+                invitation.to_owned(),
+                invitation_state.to_owned(),
+                if expires_at > 0 {
+                    expires_at.to_string()
+                } else {
+                    String::new()
+                },
+            ];
+            lines.push(csv_line(&fields));
+        };
+        row("team", &team.name, "", "", "", "", None, "", "", 0);
+        for member in &team.members {
+            let spend = if team.per_person {
+                member.spend.as_ref()
+            } else {
+                None
+            };
+            row(
+                "member",
+                &member.name,
+                &member.status,
+                "",
+                "",
+                "",
+                spend,
+                "",
+                "",
+                0,
+            );
+        }
+        for binding in &team.bindings {
+            row(
+                "binding",
+                &binding.member,
+                "",
+                &binding.role,
+                &binding.scope_type,
+                &binding.scope_name,
+                None,
+                "",
+                "",
+                0,
+            );
+        }
+        for invitation in &team.invitations {
+            let state = if invitation.accepted {
+                "accepted"
+            } else if invitation.revoked {
+                "revoked"
+            } else if invitation.expires_at > 0 && invitation.expires_at <= now {
+                "expired"
+            } else {
+                "open"
+            };
+            let who = if invitation.email.is_empty() {
+                "link"
+            } else {
+                invitation.email.as_str()
+            };
+            row(
+                "invitation",
+                who,
+                "",
+                &invitation.role,
+                &invitation.scope_type,
+                &invitation.scope_name,
+                None,
+                who,
+                state,
+                invitation.expires_at,
+            );
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
 /// Builds the team cards from the hub's Team read. Per-person spend is shown only where the hub
 /// set `per_person` and supplied it on the member; otherwise the card says aggregate only.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -14031,6 +14405,51 @@ fn wire_manage(
             window.set_manage_cost_group(group.clamp(0, 2));
             window.set_manage_tab(1);
             load_manage(&window, &slot, &workspace);
+        }
+    });
+
+    window.on_manage_team_csv_export({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |path| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let path = path.trim().to_owned();
+            if path.is_empty() {
+                window.set_manage_team_csv_message("Name a file to write the export to.".into());
+                return;
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                window.set_manage_team_csv_message("The hub is not answering yet.".into());
+                return;
+            }
+            let range = manage_range_key(window.get_manage_range().as_str()).to_owned();
+            window.set_manage_team_csv_message("Exporting…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let now = aerie_core::now_unix();
+                let outcome = block_on(hub::usage_team(&address, &range)).and_then(|read| {
+                    let csv = team_csv(&read, now);
+                    let rows = csv.lines().count().saturating_sub(1);
+                    std::fs::write(&path, csv.as_bytes()).map_err(|error| {
+                        aerie_core::AerieError::Invalid(format!("cannot write {path}: {error}"))
+                    })?;
+                    Ok::<_, aerie_core::AerieError>((rows, path.clone()))
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok((rows, path)) => window.set_manage_team_csv_message(
+                            format!("Exported {rows} row(s) to {path}").into(),
+                        ),
+                        Err(error) => window.set_manage_team_csv_message(error.message().into()),
+                    }
+                });
+            });
         }
     });
 
@@ -14943,6 +15362,9 @@ fn toggle_hub_motion(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspac
     let Some(window) = weak.upgrade() else {
         return;
     };
+    if window.get_reduced_motion() {
+        return;
+    }
     {
         let mut state = workspace.lock().expect("the workspace lock");
         state.hub.motion = !state.hub.motion;
@@ -15991,5 +16413,128 @@ mod usability_tests {
         assert_eq!(saved.len(), 1);
         assert!(saved[0].selected, "the single saved model is the default");
         assert_eq!(saved[0].detail.as_str(), "free");
+    }
+
+    #[test]
+    fn team_csv_quotes_fields_and_leaves_hidden_spend_empty() {
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("a, b"), "\"a, b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("two\nlines"), "\"two\nlines\"");
+
+        let spend = hub::UsageTotals {
+            calls: 3,
+            input_tokens: 100,
+            output_tokens: 40,
+            cost_micros: 12_000,
+            unpriced_calls: 1,
+        };
+        let read = hub::UsageTeamRead {
+            range: "24h".to_owned(),
+            totals: spend.clone(),
+            teams: vec![
+                hub::UsageTeam {
+                    id: "team-1".to_owned(),
+                    name: "Release, \"squad\"".to_owned(),
+                    slug: "release".to_owned(),
+                    per_person: true,
+                    members: vec![
+                        hub::UsageTeamMember {
+                            name: "ada".to_owned(),
+                            status: "active".to_owned(),
+                            spend: Some(spend.clone()),
+                        },
+                        hub::UsageTeamMember {
+                            name: "bob".to_owned(),
+                            status: "invited".to_owned(),
+                            spend: None,
+                        },
+                    ],
+                    bindings: vec![hub::UsageTeamBinding {
+                        member: "ada".to_owned(),
+                        role: "reviewer".to_owned(),
+                        scope_type: "project".to_owned(),
+                        scope_id: "p-1".to_owned(),
+                        scope_name: "release".to_owned(),
+                    }],
+                    invitations: vec![hub::UsageTeamInvitation {
+                        role: "contributor".to_owned(),
+                        scope_type: "team".to_owned(),
+                        scope_id: "team-1".to_owned(),
+                        scope_name: "Release".to_owned(),
+                        email: String::new(),
+                        expires_at: 500,
+                        accepted: false,
+                        revoked: false,
+                    }],
+                    ..hub::UsageTeam::default()
+                },
+                hub::UsageTeam {
+                    id: "team-2".to_owned(),
+                    name: "Hidden".to_owned(),
+                    slug: "hidden".to_owned(),
+                    per_person: false,
+                    members: vec![hub::UsageTeamMember {
+                        name: "eve".to_owned(),
+                        status: "active".to_owned(),
+                        spend: Some(spend.clone()),
+                    }],
+                    ..hub::UsageTeam::default()
+                },
+            ],
+            ..hub::UsageTeamRead::default()
+        };
+        let csv = team_csv(&read, 200);
+        let lines = csv.lines().collect::<Vec<_>>();
+        assert!(lines[0].starts_with("team_id,team_name,"));
+        assert!(
+            lines[1].contains("\"Release, \"\"squad\"\"\""),
+            "team name is quoted: {}",
+            lines[1]
+        );
+
+        let ada = lines
+            .iter()
+            .find(|line| line.contains(",member,ada,active,"))
+            .expect("ada member row");
+        assert!(ada.contains(",3,100,40,140,12000,1,"), "{ada}");
+        let bob = lines
+            .iter()
+            .find(|line| line.contains(",member,bob,invited,"))
+            .expect("bob member row");
+        assert!(
+            bob.matches(",,").count() >= 5,
+            "no invented spend for bob: {bob}"
+        );
+        // The hidden team still lists its member but never carries per-person numbers.
+        let eve = lines
+            .iter()
+            .find(|line| line.contains("team-2") && line.contains(",member,eve,"))
+            .expect("eve member row");
+        assert!(eve.contains(",false,member,eve,active,"), "{eve}");
+        assert!(!eve.contains("12000"), "hidden spend leaked: {eve}");
+        // Invitations render their derived state, not only the stored booleans.
+        let invitation = lines
+            .iter()
+            .find(|line| line.contains(",invitation,link,"))
+            .expect("invitation row");
+        assert!(invitation.contains(",link,open,500"), "{invitation}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(",binding,ada,,reviewer,project,release,"))
+        );
+    }
+
+    #[test]
+    fn byte_sizes_and_flag_parsing_are_readable() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
+        assert_eq!(parse_bool_flag(" true "), Some(true));
+        assert_eq!(parse_bool_flag("OFF"), Some(false));
+        assert_eq!(parse_bool_flag("false"), Some(false));
+        assert_eq!(parse_bool_flag("maybe"), None);
     }
 }

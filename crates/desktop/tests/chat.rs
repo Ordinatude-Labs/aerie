@@ -47,10 +47,12 @@ async fn start_provider_with(reply: &'static str, aerie: serde_json::Value) -> S
             };
             let aerie = aerie.clone();
             tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                let mut buffer = vec![0_u8; 64 * 1024];
-                let read = stream.read(&mut buffer).await.unwrap_or(0);
-                assert!(read > 0, "the hub sent no request to the provider");
+                use tokio::io::AsyncWriteExt as _;
+                let request = read_request(&mut stream).await;
+                assert!(
+                    !request.is_empty(),
+                    "the hub sent no request to the provider"
+                );
                 let body = serde_json::json!({
                     "id": "chatcmpl-test",
                     "object": "chat.completion",
@@ -72,6 +74,41 @@ async fn start_provider_with(reply: &'static str, aerie: serde_json::Value) -> S
         }
     });
     format!("http://{address}/v1")
+}
+
+/// Reads the whole request, not one segment of it.
+///
+/// The hub writes headers and body separately; answering after one partial read could leave body
+/// bytes queued and reset the connection before the reply was read.
+async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt as _;
+    let mut request = String::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = stream.read(&mut buffer).await.unwrap_or(0);
+        if read == 0 {
+            break;
+        }
+        request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        if let Some(end) = request.find("\r\n\r\n") {
+            let length = content_length(&request[..end]);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+    request
+}
+
+/// The content length a request's head declares, or zero when it declares none.
+fn content_length(head: &str) -> usize {
+    head.lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0)
 }
 
 /// A provider on loopback that answers a streaming request with two delayed content deltas.

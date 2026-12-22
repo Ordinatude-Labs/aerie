@@ -79,9 +79,13 @@ A message has a sender, a time, and a body. Human messages are on the right; bot
 left with the bot's avatar and role. Tool work is a compact line, not a bubble: “3 steps · 1 refused”.
 A handoff is a capsule between the two ends, with both names and the task. An approval is a card with
 the exact action, the risk class, and the two answers. Rich message text is parsed in Rust into
-plain paragraphs, list/quote lines, and inset monospaced code blocks with a **Copy** action; inline
-Markdown is reduced to readable text and HTML is never interpreted. A row with no stored timestamp
-draws no time.
+plain paragraphs, list/quote lines, inset monospaced code blocks with a **Copy** action, standalone
+link blocks with **Open** and **Copy link**, and the composer's attachment note as an **Attached**
+block. Only `http`, `https`, and `mailto` URLs become link blocks; an unsafe scheme stays readable
+text and is never opened. Inline Markdown is reduced to readable text and HTML is never interpreted.
+A row with no stored timestamp draws no time. The transcript follows new rows while the person is at
+the bottom and stops following when they scroll up; the scroll position jumps to the newest block
+when a turn finishes or a conversation opens.
 
 A message bubble has a 12 px radius, one 3 px corner toward the speaker, and a body of 15 px. The
 edge is the bot's hue; the fill is the surface. No message fills the whole column.
@@ -103,8 +107,9 @@ icon control keeps its accessible label and 44 px target.
 
 One box holds the message, the attachments, the project, the model, and the permission state. The
 send button becomes **Stop** while a run is active. “Ask before tools” is a shield, not the word
-“Ask”. The token count and queue depth are one quiet line. Every control is at least 44 px on touch
-and has an accessible label.
+“Ask”. The token count and queue depth are one quiet line. Attachment chips wrap, elide long names,
+and show a human-readable size (`1.5 KB`, not raw bytes); the transcript draws the same attachment
+note as an **Attached** block. Every control is at least 44 px on touch and has an accessible label.
 
 ### The context panel
 
@@ -229,7 +234,9 @@ The visual concept is [manage-dashboard.html](assets/manage-dashboard.html), wit
 
 The dashboard never writes, approves, or returns a secret. A person's spend is aggregate-only until
 a team role grants more. Every chart has a text value and a table alternative; the view is not a
-second console for starting work.
+second console for starting work. The Team tab's **Export CSV** writes the teams, members, role
+bindings, invitations, and visible per-person spend for the current range to the path the person
+names; a value the hub did not give that viewer stays empty rather than becoming zero.
 
 ## Settings
 
@@ -248,7 +255,12 @@ models with their prices through the existing discovery and price store. A loopb
 labelled as local: no internet and no key required. Settings search is a real filter over groups and
 fields; choosing a result jumps to its group. Settings keeps the 680 px content cap, named Close,
 sticky dirty bar, accessible labels, and 12 px minimum text, and does not draw a panel whose route is
-not available.
+not available. Settings opens on the last group the person visited; the group is stored as a window
+preference (`GET`/`POST /ui-preferences`, loopback only). **Work** also has a **Window** card with
+**Reduce motion**, which is stored and shown in every surface; a fresh profile with no stored choice
+follows the platform preference (`AERIE_REDUCED_MOTION` overrides it for tests, then GNOME/Cinnamon/
+MATE/KDE, macOS `reduceMotion`, or Windows `MinAnimate`). Turning reduced motion on locks the hub
+view's own Motion switch off.
 
 ## Key pool
 
@@ -286,10 +298,12 @@ if every key is unavailable, a request is refused rather than silently falling b
 - Contrast is 4.5:1 for body text and 3:1 for large text; an urgent message also carries the word
   “urgent”.
 - `AppWindow.reduced-motion` stops the live pulse timer, zeroes the guarded transition durations,
-  and reaches the hub view as `motion: hub-motion && !reduced-motion`. Motion is limited to the live
-  streaming indicator, the current trace node, and the newest handoff capsule while work is live;
-  finished rows and decorative chrome stay still. The property is exposed for a host or a later
-  persisted setting; it is not stored across restarts yet.
+  and reaches the hub view as `motion: hub-motion && !reduced-motion` with the local Motion switch
+  locked off. Motion is limited to the live streaming indicator, the current trace node, and the
+  newest handoff capsule while work is live; finished rows and decorative chrome stay still. The
+  Settings → Work **Window** card stores the choice in the hub's window preferences and it survives
+  a restart; a profile with no stored choice follows the platform preference, and
+  `AERIE_REDUCED_MOTION` overrides the probe.
 - Keyboard: Tab reaches every control; Enter sends; Shift+Enter is a new line; Escape closes a
   drawer, not the wizard.
 

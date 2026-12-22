@@ -3228,6 +3228,77 @@ pub async fn set_bot_appearance(address: &str, name: &str, color: &str) -> Resul
     bots(address).await
 }
 
+/// The window preferences that outlive one launch.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UiPreferences {
+    /// `Some(true)` or `Some(false)` when the person chose, `None` to follow the platform.
+    pub reduced_motion: Option<bool>,
+    /// The last Settings goal group, from 0 to 4.
+    pub settings_section: i64,
+}
+
+fn ui_preferences_of(parsed: &serde_json::Value) -> UiPreferences {
+    UiPreferences {
+        reduced_motion: parsed["reduced_motion"].as_bool(),
+        settings_section: parsed["settings_section"].as_i64().unwrap_or(0).clamp(0, 4),
+    }
+}
+
+/// Reads the window's stored preferences.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn ui_preferences(address: &str) -> Result<UiPreferences> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::workspace::UI_PREFERENCES, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the preferences answer: {e}")))?;
+    Ok(ui_preferences_of(&parsed))
+}
+
+/// Saves one window preference and returns what the hub now holds.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn save_ui_preferences(
+    address: &str,
+    reduced_motion: Option<bool>,
+    settings_section: Option<i64>,
+) -> Result<UiPreferences> {
+    let mut body = serde_json::Map::new();
+    if let Some(reduced) = reduced_motion {
+        body.insert("reduced_motion".into(), serde_json::Value::Bool(reduced));
+    }
+    if let Some(section) = settings_section {
+        body.insert("settings_section".into(), serde_json::Value::from(section));
+    }
+    let bytes = serde_json::to_vec(&serde_json::Value::Object(body))
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the preferences: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::UI_PREFERENCES,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the preferences answer: {e}")))?;
+    Ok(ui_preferences_of(&parsed))
+}
+
 /// One grant that stands: what it allows, and how long it lasts.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GrantInfo {

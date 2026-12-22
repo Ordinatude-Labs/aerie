@@ -2442,6 +2442,7 @@ fn is_workspace_path(path: &str) -> bool {
         crate::workspace::VAULT,
         crate::workspace::TEAMS,
         crate::workspace::NETWORK,
+        crate::workspace::UI_PREFERENCES,
         crate::profile::PATH,
         crate::routine::PATH,
         crate::board::PATH,
@@ -4463,6 +4464,8 @@ async fn workspace_other_route(
 ) -> Response {
     let answer = if path == crate::profile::PATH {
         crate::profile::answer(pool, body).await
+    } else if path == crate::workspace::UI_PREFERENCES {
+        crate::workspace::ui_preferences(pool, body).await
     } else if path == crate::board::PATH {
         crate::board::answer(pool, target, body).await
     } else if path == crate::squad::PATH {
@@ -11260,6 +11263,36 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(body, admin.body);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_window_saves_and_reads_its_own_preferences() {
+        let (store, address) = window_listener().await;
+        let (status, fresh) = send(address, &head("GET", "/ui-preferences", None, 0), b"").await;
+        assert_eq!(status, 200, "{fresh}");
+        assert_eq!(fresh["reduced_motion"], serde_json::Value::Null);
+        assert_eq!(fresh["settings_section"], 0);
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "reduced_motion": true,
+            "settings_section": 3,
+        }))
+        .unwrap();
+        let (status, saved) = send(
+            address,
+            &head("POST", "/ui-preferences", None, body.len()),
+            &body,
+        )
+        .await;
+        assert_eq!(status, 200, "{saved}");
+        assert_eq!(saved["reduced_motion"], true);
+        assert_eq!(saved["settings_section"], 3);
+
+        let (status, read) = send(address, &head("GET", "/ui-preferences", None, 0), b"").await;
+        assert_eq!(status, 200);
+        assert_eq!(read["reduced_motion"], true);
+        assert_eq!(read["settings_section"], 3);
         store.close().await;
     }
 

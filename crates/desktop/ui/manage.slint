@@ -9,7 +9,7 @@
 //   * every chart carries its own text value, so the number is legible without the bar;
 //   * an unpriced model says "unpriced", never "$0.00", because a missing price is not free.
 
-import { ScrollView } from "std-widgets.slint";
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { AerieTheme } from "theme.slint";
 
 /// One headline number on Overview.
@@ -255,6 +255,10 @@ export component ManageView inherits Rectangle {
     in property <[ManageTeamRow]> team;
     in property <[ManageTeamCard]> team-cards;
     in property <string> team-summary: "";
+    // The team CSV export: a path and the last sentence about it. The file carries only the rows
+    // the hub already let this viewer read.
+    in-out property <string> team-csv-path: "aerie-team.csv";
+    in property <string> team-csv-message: "";
     in property <string> as-of: "";
     // A read refusal, or why this view has nothing to draw. Empty is the ordinary state.
     in property <string> message: "";
@@ -263,6 +267,7 @@ export component ManageView inherits Rectangle {
     callback range-changed(range: string);
     callback tab-changed(tab: int);
     callback cost-group-changed(group: int);
+    callback team-csv-export(path: string);
 
     background: AerieTheme.ink-background;
 
@@ -869,6 +874,37 @@ export component ManageView inherits Rectangle {
                     detail: root.team-summary;
                     Text {
                         text: "Members, role bindings, and invitations come from the hub's teams. Per-person spend appears only for a viewer the hub allows; otherwise only the range aggregate is shown.";
+                        color: AerieTheme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                ManageCard {
+                    title: "Export CSV";
+                    detail: root.range-label;
+                    Text {
+                        text: "Write the teams, members, role bindings, invitations, and visible per-person spend for this range to a CSV file. A value the hub did not give this viewer stays empty.";
+                        color: AerieTheme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            text <=> root.team-csv-path;
+                            horizontal-stretch: 1;
+                            placeholder-text: "aerie-team.csv";
+                            accessible-label: "Team CSV file path";
+                        }
+                        Button {
+                            text: "Export CSV";
+                            enabled: root.team-csv-path != "";
+                            clicked => { root.team-csv-export(root.team-csv-path); }
+                        }
+                    }
+                    if root.team-csv-message != "" : Text {
+                        text: root.team-csv-message;
                         color: AerieTheme.text-secondary;
                         font-size: 12px;
                         wrap: word-wrap;

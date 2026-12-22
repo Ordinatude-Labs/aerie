@@ -25,7 +25,7 @@ when it is hidden. A local model can keep the GPU.
 | **2D map** | A flat constellation: hub in the centre, bots in an inner ring, machines and clients outside. Cards under each bot, edges between the nodes, message dots along the edges. | No GPU context. Static when idle. 30 fps only while a live turn moves something. |
 | **3D orbit** | The same graph in depth. Drag to circle the hub; scroll to zoom; click a bot to select it. Depth dims and shrinks the far nodes. | Renderer is created on the first toggle, stopped on the way back to 2D, and paused when the window is hidden. |
 | **Terminals** | In 3D, “selected” shows one full terminal and a one-line command chip under every other bot; “all” opens every terminal. In 2D every terminal is open. | No extra data call; the same rows. |
-| **Motion** | Message dots, a slow orbit, and the live pulse. Motion off freezes all three. | One switch; reduced-motion is the default when the platform asks. |
+| **Motion** | Message dots, a slow orbit, and the live pulse. Motion off freezes all three. | One switch; Settings → Work → Window stores Reduce motion across restarts and a fresh profile follows the platform preference. When Reduce motion is on, the local switch is locked to `Motion off`. |
 
 ## What is drawn
 
