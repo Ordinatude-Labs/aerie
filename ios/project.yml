@@ -21,6 +21,10 @@ settings:
     ONLY_ACTIVE_ARCH: true
     # The Rust library exports `aerie_ios_main`, which the Swift `main` calls.
     SWIFT_OBJC_BRIDGING_HEADER: Aerie/BridgingHeader.h
+    # The Keychain item needs an access group. Simulator builds sign ad-hoc with these
+    # entitlements; a device build uses the team's identity and provisioning profile.
+    CODE_SIGN_ENTITLEMENTS: Aerie/Aerie.entitlements
+    CODE_SIGN_IDENTITY[sdk=iphonesimulator*]: "-"
     # `cargo build --target aarch64-apple-ios --release -p aerie-desktop --no-default-features`
     # writes the library here. The flag drops the desktop's `keystore` feature, which links D-Bus
     # for the platform credential store and iOS has none (ADR 0033).

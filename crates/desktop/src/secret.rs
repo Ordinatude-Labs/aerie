@@ -53,7 +53,7 @@ pub fn load(data_dir: &Path) -> Option<String> {
 }
 
 /// Removes the saved API key from the platform key store.
-#[cfg_attr(target_os = "ios", allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn delete(data_dir: &Path) {
     #[cfg(target_os = "ios")]
     {

@@ -10,25 +10,53 @@ hub address, sign in with the hub API key, and use `/chat`. The hub serves the p
 needs no store, no install, and no second token. A phone performs no device action.
 
 The native mobile client in `crates/desktop` is a remote client. A phone cannot host a hub, so
-Settings → Hub takes the hub's address and an `aer_` API key, checks them with `GET /v1/models`,
-and sends chat turns to `POST /v1/chat/completions` with the bearer key. A remote address must use
-HTTPS; plain HTTP is allowed only on loopback for local testing. The conversation stays in memory
-on the phone, and the hub's API answers each turn from the latest user message. The address and key
-are saved in the app's data directory (`remote.json`, mode `0600`), not yet in Keychain or Keystore.
+Settings → Hub takes the hub's address, an `aer_` API key, and an optional private-CA certificate
+(PEM), checks them with `GET /v1/models`, and sends chat turns to `POST /v1/chat/completions` with
+the bearer key. A remote address must use HTTPS; plain HTTP is allowed only on loopback for local
+testing. On iOS the key is held in the Keychain (`kSecClassGenericPassword`, accessible when
+unlocked on this device only); `remote.json` holds only the address and optional CA PEM, mode
+`0600`. A legacy plaintext `api_key` in `remote.json` is migrated into the Keychain on load. Builds
+without a Keychain bridge (Android until its Keystore bridge is built and run, and Linux tests) use
+`remote.key` in the app data directory with mode `0600`.
+
+On iOS, LocalAuthentication prompts for Face ID or Touch ID before a saved connection is used;
+when the device or simulator has no enrolled biometric the client continues without a prompt. The
+UI has no separate biometric toggle yet.
+
+The phone keeps local conversations in `store.json` (mode `0600`): History lists them, Search
+matches current and stored turns, Outline filters by user turn, Export writes Markdown under the
+app's `exports` directory, and the composer attaches text files from the iOS document picker
+(bounded to 8 files and 64 KiB each, folded as `<<<FILE name>>>` blocks). Clipboard copy uses
+UIPasteboard on iOS. Prompt turns are queued in `store.json` when the hub is unreachable and are
+sent in order after the next successful connection. The hub's OpenAI-compatible API is stateless
+per request, so each turn is answered from its own user prompt; the local list is the phone's
+history, not the hub's stored conversation list.
+
+A private-CA or self-signed server certificate is trusted by pasting its PEM certificate in Settings
+→ Hub. `aerie_hub::http::exchange_with_roots` adds those certificates beside the public roots for
+that connection only; hostname and certificate validation still apply. Several certificates may
+be pasted as a chain.
+
+Push notifications and the seven `device.*` capabilities from the plan are not built: they need
+APNs credentials and a signed device app, hub device-token registration and a push rule channel,
+phone-as-machine enrollment, policy and consent UI, and native Android/iOS implementations. The
+Apple host here has no signing identity or physical device.
 
 What a phone does not get in this version:
 
 - No push notification. Email, Slack, Teams, and webhook remain the network channels, and each is a
   per-rule destination with the fixed payload from
   [ADR 0017](../decisions/0017-notification-transports.md).
-- No native device capability. The seven `device.*` names in the plan do not exist in the tree.
-- No biometric unlock, no screenshot protection, no encrypted offline cache, and no store listing.
-- No Keychain/Keystore storage for the native client's key and no logout wipe. The browser page
-  holds no cache, so its key lives in memory for the page load and is gone when the tab closes. The
-  native client's address and key sit in its app data directory with mode `0600`.
-- No stored conversation list, conversation search, Markdown export, attachments, push, or device
-  capability on the native client.
-- No private-CA or self-signed certificate support: HTTPS uses the bundled public roots.
+- No native device capability. The seven `device.*` names in the plan still do not exist in the
+  tree.
+- No screenshot protection, encrypted offline database, or store listing, and no logout wipe. The
+  browser page holds no cache, so its key lives in memory for the page load and is gone when the
+  tab closes. On iOS the native key lives in the Keychain; on Android the fallback key file still
+  has mode `0600` until a Keystore bridge is built and run.
+- No push notification, device capability, or consent screen. Biometrics gates connection use on
+  iOS but has no setting to disable it, and has not been exercised on a physical device.
+- No Android implementation yet of the iOS Keychain, LocalAuthentication, document picker, or
+  clipboard bridges; those builds use the fallback/refusal paths.
 
 Parent: [docs/README.md](../README.md).
 

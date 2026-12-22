@@ -45,17 +45,35 @@ hub address that a person types into the window:
 - The address in the **Hub address** field of Settings → Hub, for example
   `https://hub.example.lan:8443`.
 - An API key for that hub, issued with `aerie-hub apikey new`, pasted into the **API key** field.
+- For a hub signed by a private CA or a self-signed certificate, its PEM certificate in **Private
+  CA certificate (PEM, optional)**.
 
 The mobile entry point (`crates/desktop/src/mobile.rs`) wires the shared window's callbacks to
-`crates/desktop/src/remote.rs`. It checks the connection with `GET /v1/models`, saves the address and
-key in the app's data directory as `remote.json` (mode `0600`), and sends each chat turn to
-`POST /v1/chat/completions` with the bearer key. The address parser accepts `https://host[:port]` or
-a bare host (HTTPS by default); plain `http://` is accepted only for `localhost`, loopback IPs, and
-`[::1]` so a key does not cross a network in the clear. The phone keeps the current conversation in
-memory; stored conversation history, conversation search, Markdown export, attachments,
-Keychain/Keystore token storage, device capabilities, push, biometrics, and an offline queue remain
-open under ADR 0031. TLS checks the
-bundled public roots only, so a private-CA or self-signed certificate is not accepted yet.
+`crates/desktop/src/remote.rs`, `crates/desktop/src/secret.rs`, and `crates/desktop/src/mobile_store.rs`.
+It checks the connection with `GET /v1/models`, sends each chat turn to
+`POST /v1/chat/completions` with the bearer key, and keeps the address and optional CA certificate in
+`remote.json` (mode `0600`). On iOS the API key is stored in the Keychain as a generic password item
+accessible only when unlocked on this device; a legacy plaintext `remote.json` key is migrated on
+load. Builds without the Keychain bridge (Android until a Keystore bridge is built and run, and host
+tests) use `remote.key` in the app data directory with mode `0600`.
+
+The address parser accepts `https://host[:port]` or a bare host (HTTPS by default); plain `http://`
+is accepted only for `localhost`, loopback IPs, and `[::1]` so a key does not cross the network in
+the clear. `aerie_hub::http::exchange_with_roots` adds pasted private CA certificates beside the
+public roots for that connection only; hostname and certificate checks still apply.
+
+The phone keeps local conversations in `store.json` (mode `0600`): History lists them, Search
+matches current and stored turns, Outline filters by user turn, and Export writes Markdown under
+the app's `exports` directory. Text attachments come from the iOS document picker (up to 8 files,
+64 KiB each) and are folded into the prompt as `<<<FILE name>>>` blocks; copy uses UIPasteboard.
+Unsent prompts are queued in `store.json` when the hub is unreachable and sent in order after the
+next successful connection. On iOS, LocalAuthentication prompts for Face ID or Touch ID before a
+saved connection is used; a simulator or device without an enrolled biometric continues without a
+prompt. The hub's OpenAI-compatible API is stateless per request, so each turn answers its own
+user prompt.
+
+Push notifications, the seven `device.*` capabilities, Android Keystore/biometric/picker bridges,
+and store signing/listing remain open under ADR 0031.
 
 The Android manifest sets `usesCleartextTraffic="true"` because a self-hosted hub on a local
 network may speak HTTP. An operator who runs the hub with TLS should set it to `false`.
@@ -147,7 +165,7 @@ cargo build --release --target aarch64-apple-ios-sim -p aerie-desktop --no-defau
 xcodebuild -project Aerie.xcodeproj -scheme Aerie \
   -configuration Release \
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
-  -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+  -derivedDataPath build CODE_SIGNING_ALLOWED=YES build
 xcrun simctl boot 'iPhone 18 Pro'
 xcrun simctl install booted build/Build/Products/Release-iphonesimulator/Aerie.app
 xcrun simctl launch booted dev.aerie.client
@@ -158,6 +176,9 @@ xcrun simctl launch booted dev.aerie.client
 writes `libaerie_desktop.a` for each target. `ONLY_ACTIVE_ARCH` is true so the simulator build uses
 the single host-architecture library the command above produces. `PRODUCT_NAME`,
 `MARKETING_VERSION`, and `CURRENT_PROJECT_VERSION` feed the values in `Aerie/Info.plist`.
+`Aerie/Aerie.entitlements` carries the Keychain access group; the simulator build signs ad-hoc
+with it (`CODE_SIGN_IDENTITY[sdk=iphonesimulator*]: "-"`), while a device build needs a team's
+signing identity and provisioning profile.
 
 `ios/Aerie/Info.plist` names `SlintWindowSceneDelegate` in `UIApplicationSceneManifest`. UIKit
 reads the manifest before any code runs. A delegate installed later is too late, and iOS 27 aborts
@@ -218,11 +239,12 @@ installed on the booted iPhone 18 Pro simulator.
 - No signed device `.app` or `.ipa` was built; the simulator `.app` was built and run. No signing
   identity or provisioning profile exists.
 - The remote-hub wiring is built in both mobile entry points, but it has been exercised in the iOS
-  simulator only; Android has no build, and no real device has run against a hub. The key is stored
-  in a mode-`0600` file, not Keychain/Keystore.
-- No store submission exists, and the mobile capabilities in ADR 0031 are not built:
-  certificate pinning, Keychain/Keystore tokens, biometrics, device capabilities, consent screens,
-  push, offline queue, and rooted/jailbroken-device policy.
+  simulator only; Android has no build, and no real device has run against a hub. Android's key is
+  still the mode-`0600` fallback file, not Android Keystore.
+- No store submission exists, and the mobile capabilities in ADR 0031 are not built: certificate
+  pinning, Android Keystore tokens, device capabilities, consent screens, push, and
+  rooted/jailbroken-device policy. Biometrics and the document picker compile in the simulator but
+  need a real device check for Face ID/Touch ID and a picker run.
 
 Do not call either client done until a host builds the device artefact, runs it against a hub, and
 records the result. ADR 0031 holds the decision and the reason.
