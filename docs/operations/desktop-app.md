@@ -28,7 +28,10 @@ uses the native macOS dialog; tray and desktop notifications are not wired on ma
 master key uses the Keychain when the login keychain is available and falls back to `master.key`
 when it is not — a synthetic `HOME` with no `Library/Keychains` reproduces the file fallback.
 `installer/macos/build-app.sh` packages the window as `Aerie.app` and a drag-to-Applications
-`.dmg`; see [macOS package](macos-package.md#the-desktop-application-bundle).
+`.dmg`; see [macOS package](macos-package.md#the-desktop-application-bundle). On 2026-12-21 that
+script produced an ad-hoc-signed arm64 `Aerie.app` (with its `Aerie.icns`) and a verified 29 MB
+`aerie-desktop-0.0.0.dmg`; a smoke launch from a throwaway `HOME` opened the 1180x800 window and
+its embedded hub. The bundle is not Developer ID signed or notarised.
 
 The window keeps its data in `~/.local/share/aerie`. Nothing is written beside the binary, and no
 path has to be chosen before the first run.

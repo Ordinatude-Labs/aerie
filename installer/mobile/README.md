@@ -52,8 +52,9 @@ key in the app's data directory as `remote.json` (mode `0600`), and sends each c
 `POST /v1/chat/completions` with the bearer key. The address parser accepts `https://host[:port]` or
 a bare host (HTTPS by default); plain `http://` is accepted only for `localhost`, loopback IPs, and
 `[::1]` so a key does not cross a network in the clear. The phone keeps the current conversation in
-memory; stored conversation history, attachments, Keychain/Keystore token storage, device
-capabilities, push, biometrics, and an offline queue remain open under ADR 0031. TLS checks the
+memory; stored conversation history, conversation search, Markdown export, attachments,
+Keychain/Keystore token storage, device capabilities, push, biometrics, and an offline queue remain
+open under ADR 0031. TLS checks the
 bundled public roots only, so a private-CA or self-signed certificate is not accepted yet.
 
 The Android manifest sets `usesCleartextTraffic="true"` because a self-hosted hub on a local
@@ -206,6 +207,9 @@ installed on the booted iPhone 18 Pro simulator.
 - This run exercised the saved-connection restore and the models check. Sending a chat turn through
   the simulator UI was not automated; the `POST /v1/chat/completions` path is covered by the
   loopback mock test in `crates/desktop/src/remote.rs`.
+- Commit `e379073` (retry and copy wording changes) rebuilt the simulator library and `Aerie.app`
+  again and relaunched it on the simulator with no `remote.json`; the Hub settings card was still
+  shown with `No hub configured`.
 
 ## What has not happened
 

@@ -26,7 +26,8 @@ What a phone does not get in this version:
 - No Keychain/Keystore storage for the native client's key and no logout wipe. The browser page
   holds no cache, so its key lives in memory for the page load and is gone when the tab closes. The
   native client's address and key sit in its app data directory with mode `0600`.
-- No stored conversation list, attachments, push, or device capability on the native client.
+- No stored conversation list, conversation search, Markdown export, attachments, push, or device
+  capability on the native client.
 - No private-CA or self-signed certificate support: HTTPS uses the bundled public roots.
 
 Parent: [docs/README.md](../README.md).

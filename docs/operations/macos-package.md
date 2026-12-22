@@ -41,6 +41,22 @@ from `Cargo.toml`, turns `crates/desktop/ui/aerie.svg` into the Finder icon when
 image holds `Aerie.app` and an `Applications` link. Neither the bundle nor the image is signed with
 a Developer ID, notarised, or stapled; a downloaded copy is still refused by Gatekeeper.
 
+### Verification on the Mac
+
+Checked on 2026-12-21 on `Ryans-Mac-mini.local` (macOS 27.3.1 arm64) on commit `e379073`:
+
+- `./installer/macos/build-app.sh` succeeded and wrote `dist/macos/Aerie.app` and
+  `dist/macos/aerie-desktop-0.0.0.dmg` (29 MB). The bundle holds the 76 MB arm64 `aerie-desktop`
+  executable and a 248 KB `Aerie.icns` generated from `crates/desktop/ui/aerie.svg`.
+- `plutil -lint` accepted `Contents/Info.plist`. `codesign -dv` reports identifier
+  `dev.aerie.desktop`, Mach-O thin `arm64`, an ad-hoc signature, and no team identifier.
+- `hdiutil verify` reported `VALID`; the read-only mounted image held `Aerie.app` and
+  `Applications -> /Applications`, and detached cleanly.
+- A smoke launch of the bundle executable with a throwaway `HOME` opened an onscreen 1180x800
+  `Aerie` window, created `admin.sock`, `hub.db`, and `master.key` under
+  `~/.local/share/aerie`, and logged the loopback API listener and admin channel. The process was
+  stopped and the throwaway directory removed.
+
 ## What the package installs
 
 | Path | What |
