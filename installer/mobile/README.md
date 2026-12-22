@@ -232,6 +232,34 @@ installed on the booted iPhone 18 Pro simulator.
   again and relaunched it on the simulator with no `remote.json`; the Hub settings card was still
   shown with `No hub configured`.
 
+### Keychain, private-CA TLS, and local store verified (2026-12-22)
+
+On commit `4809c05` on the same Mac and iPhone 18 Pro simulator:
+
+- `xcodegen generate` and `xcodebuild ... CODE_SIGNING_ALLOWED=YES build` signed the simulator app
+  ad-hoc with the `keychain-access-groups` entitlement from `ios/Aerie/Aerie.entitlements`
+  (simulated values `application-identifier = FAKETEAMID.dev.aerie.client` and the same keychain
+  access group). Without the entitlement, `SecItemAdd` failed with status `-34018`.
+- `nm -gU` on `Aerie.app/Aerie` showed exported Swift symbols `_aerie_ios_biometric_unlock`,
+  `_aerie_ios_copy_text`, and `_aerie_ios_pick_file` for the runtime lookup bridge.
+- A legacy `remote.json` holding `{"address":"http://127.0.0.1:18888","api_key":"test-key"}` was
+  read at launch; the mock logged `GET /v1/models` with `Authorization: Bearer test-key`, and the
+  file was rewritten without `api_key` leaving only `remote.json` (mode `0600`) and no `remote.key`
+  in the data directory. A terminate/relaunch logged a second `GET /v1/models` with the same key
+  from the Keychain. The connected screenshot showed `Connected to a remote hub` and `Remote hub ·
+  http://127.0.0.1:18888`.
+- A self-signed certificate for `127.0.0.1` was pasted into `ca_pem` with
+  `{"address":"https://127.0.0.1:18889"}` and **no** `api_key`. On launch the app used the
+  Keychain key to connect over TLS 1.3 to the self-signed mock (`GET /v1/models` with `Authorization:
+  Bearer test-key`), and the screenshot showed `Connected · https://127.0.0.1:18889`.
+- The Hub settings screenshot on the previous runtime pass showed the Private CA certificate field,
+  Reconnect button, and Connection text mentioning Keychain. The simulator has no enrolled
+  biometric, so Face ID/Touch ID and the document picker interaction still need a physical-device
+  check; the biometric/picker/clipboard code compiles and its symbols are exported.
+- Host tests cover the local store, search, export, attachments, offline queue, Keychain-adjacent
+  config migration, and `exchange_with_roots` against a real loopback TLS server (3 hub HTTP tests
+  passed, including a `rcgen` self-signed handshake; 13 remote/store/secret tests passed).
+
 ## What has not happened
 
 - No APK was built, signed, installed, or run. The Gradle files and `AndroidManifest.xml` have not
