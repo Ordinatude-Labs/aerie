@@ -1,6 +1,6 @@
 # Capabilities and risk classes
 
-Status: draft.
+Status: current as of 2026-12-22, internal review only; no external review yet.
 
 The agent has no hidden features. Every tool names a capability. Every action has a risk class. The policy engine combines the two.
 

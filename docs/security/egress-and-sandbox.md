@@ -1,6 +1,6 @@
 # Egress and sandbox
 
-Status: draft.
+Status: current as of 2026-12-22, internal review only; no external review yet.
 
 A job has no network by default. The network policy is enforced outside the command, not by reading the command text.
 
@@ -28,8 +28,7 @@ Three rules make it a control:
 `egress: "off"` exists for development and is logged at start. The code is in
 `crates/agent/src/egress.rs`.
 
-The nftables rule set inside the namespace, and the allowlist policy that opens
-one host and port, come with the sandbox work in Phase 2.
+The nftables rule set inside the namespace and the allowlist policy that opens one address and port pair are built: `crates/agent/src/nft.rs` and `network_allowlist` in the agent config. The `hub` policy is refused until it is implemented.
 
 ## Network policy
 
@@ -67,7 +66,7 @@ A sandbox rule is data with these fields: identifier, group, title, description,
 
 The floor cannot be disabled without an admin step-up, an R3 approval, and an audit row.
 
-Phase 0 has no sandbox enforcement. The Phase 0 work is the `NetworkPolicy` type, the classifier classes, and the protected path list. The sandbox rule set, the assignment table, and the enforcement report land in Phase 1 and Phase 4.
+The sandbox rules are built: `crates/agent/src/sandbox.rs` holds `Rules` and `validate`, `enforcement()` reports what the host enforces, and the doctor prints that report. The per-rule sandbox catalogue of plan §7.16 (identifier, group, title, description, floor flag, default state, platform list, backend list, risk note, test fixture) and its assignment table are not built; the built rule fields live in the agent configuration.
 
 ## Tests today
 
