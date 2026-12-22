@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The Android application. Configured, not executed: no APK has been built (ADR 0031).
+<!-- The Android application. A debug APK was built on the macOS test host on 2026-12-22; no
+     host has installed or run it, and the release build is not executed (ADR 0031).
 
      There is no Java or Kotlin activity. `android.app.NativeActivity` loads
      `libaerie_desktop.so` and the `android-activity` crate in it calls `android_main`, which

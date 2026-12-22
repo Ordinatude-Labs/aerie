@@ -19,6 +19,24 @@ store packaging, Android Keystore, push, the seven `device.*` capabilities, and 
 capabilities below remain as this record describes. ADR 0031's rule still applies: a client is not
 done until it is built, run against a hub, and recorded.
 
+**Update 2026-12-22:** On the macOS 27.3.1 arm64 test host (Rust 1.99.1 with targets
+`aarch64-linux-android` and `x86_64-linux-android`, cargo-ndk 4.1.2, NDK 27.0.12077973, Temurin
+JDK 17.0.21.1+2, SDK platform android-35, build-tools 35.0.0, Gradle 8.9, AGP 8.7.3) a debug APK of
+`dev.aerie.client` was built. `cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs
+build --release -p aerie-desktop --no-default-features` produced
+`libaerie_desktop.so` for arm64-v8a and x86_64, and `gradle --no-daemon assembleDebug` reported
+`BUILD SUCCESSFUL` and wrote `android/app/build/outputs/apk/debug/app-debug.apk` (80,637,472 bytes,
+SHA-256 `e1a7c31080277b8c67529ea11583fcb842049d78f5c7abb4bd6100cff2ae7d2d`), debug-signed. The APK and
+the native libraries are ignored by git and are not committed. The first `cargo ndk` command failed
+at `i-slint-backend-android-activity-1.18.1/build.rs:34` with `No Android platforms found` because
+cargo-ndk 4.1.2 exports `ANDROID_PLATFORM=21`; setting
+`ANDROID_JAR=$ANDROID_HOME/platforms/android-35/android.jar` and `JAVA_HOME` made it succeed. This
+supersedes the "no APK" sentence for the debug build only: the APK has not been installed or run on
+a device or emulator, no hub connection was attempted from Android, and `assembleRelease`/R8,
+release signing, store packaging, Android Keystore, push, the seven `device.*` capabilities, and the
+other mobile capabilities below remain as this record describes. ADR 0031's rule still applies: a
+client is not done until it is built, run against a hub, and recorded.
+
 Parent: [docs/README.md](../README.md).
 
 ## Context

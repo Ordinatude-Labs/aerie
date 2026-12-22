@@ -1,10 +1,12 @@
 # The Aerie mobile clients
 
-Status: **iOS simulator built, run, and wired to a remote hub; Android not executed.** On 2026-12-21
-on `Ryans-Mac-mini.local` (macOS 27.3.1 arm64) with Xcode 27.3, XcodeGen 2.49.1, and the iOS 27.3
-simulator runtime, the iOS simulator build produced `Aerie.app` and launched it on an iPhone 18 Pro
-simulator. The window's Settings → Hub card and remote chat path are wired to the hub's
-OpenAI-compatible API. No APK, signed device `.app`/`.ipa`, or store submission exists yet.
+Status: **iOS simulator built, run, and wired to a remote hub; Android debug APK built, not run.**
+On 2026-12-21 on the macOS test host (macOS 27.3.1 arm64) with Xcode 27.3, XcodeGen 2.49.1, and the
+iOS 27.3 simulator runtime, the iOS simulator build produced `Aerie.app` and launched it on an
+iPhone 18 Pro simulator. The window's Settings → Hub card and remote chat path are wired to the
+hub's OpenAI-compatible API. On 2026-12-22 on the same macOS test host, the Android debug build
+produced `app-debug.apk` for arm64-v8a and x86_64; the APK was not installed or run. No signed
+device `.app`/`.ipa`, release APK, or store submission exists yet.
 
 The original Linux host had no Android SDK and no macOS. The checks that led to ADR 0031 were:
 
@@ -84,11 +86,12 @@ Code and configuration: `android/`, with `crates/desktop` for the native library
 
 ### Toolchain
 
-- Android SDK, platform 35 and build tools. Set `ANDROID_HOME`.
-- Android NDK, r27 or newer. Set `ANDROID_NDK_ROOT`.
-- JDK 17. Set `JAVA_HOME`.
-- Gradle 8.7 or newer, or the Gradle wrapper from Android Studio.
-- `cargo-ndk` 3.5 or newer.
+- Android SDK, platform 35 and build-tools 35.0.0. Set `ANDROID_HOME`.
+- Android NDK, r27 or newer (27.0.12077973 was used). Set `ANDROID_NDK_ROOT`.
+- JDK 17 (Temurin 17.0.21.1+2 was used). Set `JAVA_HOME`.
+- Gradle 8.9 or newer, or the Gradle wrapper from Android Studio. AGP 8.7.3 requires Gradle 8.9
+  or newer; Gradle 8.7 does not work.
+- `cargo-ndk` 3.5 or newer (4.1.2 was used).
 - Rust targets `aarch64-linux-android` and `x86_64-linux-android`.
 - The `slint` crate builds with `backend-android-activity-06`. That backend renders with Skia, so
   the Skia build runs during the first compile and it is slow.
@@ -102,6 +105,10 @@ cargo install cargo-ndk
 export ANDROID_HOME="${HOME}/Android/Sdk"
 export ANDROID_NDK_ROOT="${ANDROID_HOME}/ndk/27.0.12077973"
 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+# cargo-ndk 4.1.2 exports ANDROID_PLATFORM=21, and the Slint Android backend refuses to configure
+# when it finds no android-21 platform. Point it at the platform 35 android.jar instead.
+export ANDROID_JAR="${ANDROID_HOME}/platforms/android-35/android.jar"
+export ANDROID_BUILD_TOOLS_VERSION=35.0.0
 
 # The cdylib for both ABIs, written where Gradle finds it.
 #
@@ -113,15 +120,48 @@ cargo ndk -t arm64-v8a -t x86_64 \
   build --release -p aerie-desktop --no-default-features
 
 cd android
-gradle assembleDebug
+gradle --no-daemon assembleDebug
 
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+On a host with only platform 35, `cargo ndk` fails at
+`i-slint-backend-android-activity-1.18.1/build.rs:34` with `No Android platforms found` unless
+`ANDROID_JAR` names `platforms/android-35/android.jar` and `JAVA_HOME` is set.
 
 `android/local.properties` is not committed. Gradle or Android Studio writes the SDK path there.
 
 `cargo apk` is an alternative for the debug loop. It builds and installs in one command, and it
 needs the same SDK, NDK, and targets.
+
+### Verified debug APK build (2026-12-22)
+
+On the macOS 27.3.1 arm64 test host with Rust 1.99.1 (targets `aarch64-linux-android` and
+`x86_64-linux-android`), cargo-ndk 4.1.2, NDK 27.0.12077973, Temurin JDK 17.0.21.1+2, SDK platform
+android-35, build-tools 35.0.0, Gradle 8.9, and AGP 8.7.3, with the toolchain under
+`~/android-toolchain`:
+
+- `cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release -p
+  aerie-desktop --no-default-features` first failed at
+  `i-slint-backend-android-activity-1.18.1/build.rs:34` with `No Android platforms found` because
+  cargo-ndk 4.1.2 exports `ANDROID_PLATFORM=21`. With
+  `ANDROID_JAR=$ANDROID_HOME/platforms/android-35/android.jar`, `JAVA_HOME`, and
+  `ANDROID_BUILD_TOOLS_VERSION=35.0.0`, it wrote
+  `android/app/src/main/jniLibs/arm64-v8a/libaerie_desktop.so` (62,716,616 bytes, ELF aarch64) and
+  `android/app/src/main/jniLibs/x86_64/libaerie_desktop.so` (61,022,392 bytes, ELF x86-64), with
+  one dead-code warning for `Biometric::Ok` and `Biometric::Failed` in `crates/desktop/src/mobile.rs`.
+- `gradle --no-daemon assembleDebug` reported `BUILD SUCCESSFUL` and wrote
+  `android/app/build/outputs/apk/debug/app-debug.apk` (80,637,472 bytes, SHA-256
+  `e1a7c31080277b8c67529ea11583fcb842049d78f5c7abb4bd6100cff2ae7d2d`). The APK is debug-signed
+  (`CN=Android Debug`, signer certificate SHA-256
+  `df502fe2a488e7deaf1bacb230a0a91867de40f59a3631f77dd1b4cc19e59468`), package `dev.aerie.client`,
+  versionCode 1, versionName `0.0.0`, minSdk 26, targetSdk 35, `android.app.NativeActivity`,
+  INTERNET permission, debuggable. The APK zip contains `lib/arm64-v8a/libaerie_desktop.so`
+  (39,000,568 bytes), `lib/x86_64/libaerie_desktop.so` (41,603,560 bytes), `classes.dex` (1,068
+  bytes), and the manifest (2,732 bytes).
+- Not executed: `adb install`, any device or emulator install or launch, any hub connection,
+  `assembleRelease`/R8, and release signing. The APK and native libraries are gitignored
+  (`/android/app/build/`, `/android/app/src/main/jniLibs/`) and are not committed.
 
 ## iPhone
 
@@ -262,13 +302,13 @@ On commit `4809c05` on the same Mac and iPhone 18 Pro simulator:
 
 ## What has not happened
 
-- No APK was built, signed, installed, or run. The Gradle files and `AndroidManifest.xml` have not
-  been read by their tools.
+- The debug APK was built on the macOS test host, but it was not installed or run. No release APK,
+  `assembleRelease`/R8 run, or release signing exists.
 - No signed device `.app` or `.ipa` was built; the simulator `.app` was built and run. No signing
   identity or provisioning profile exists.
 - The remote-hub wiring is built in both mobile entry points, but it has been exercised in the iOS
-  simulator only; Android has no build, and no real device has run against a hub. Android's key is
-  still the mode-`0600` fallback file, not Android Keystore.
+  simulator only; Android has no device or emulator run, and no real device has run against a hub.
+  Android's key is still the mode-`0600` fallback file, not Android Keystore.
 - No store submission exists, and the mobile capabilities in ADR 0031 are not built: certificate
   pinning, Android Keystore tokens, device capabilities, consent screens, push, and
   rooted/jailbroken-device policy. Biometrics and the document picker compile in the simulator but

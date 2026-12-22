@@ -1,9 +1,23 @@
 # Mobile
 
 Status: the shared iOS window builds and runs in the iOS simulator and is wired as a remote client
-of another machine's hub; Android is still not built. See
-[`installer/mobile/README.md`](../../installer/mobile/README.md) for the simulator evidence and the
-remaining work under [ADR 0031](../decisions/0031-mobile-clients-are-unverified.md).
+of another machine's hub; the Android debug APK is built on the macOS test host and has not been
+installed or run. See
+[`installer/mobile/README.md`](../../installer/mobile/README.md) for the build and simulator
+evidence and the remaining work under
+[ADR 0031](../decisions/0031-mobile-clients-are-unverified.md).
+
+Android build evidence (2026-12-22, macOS 27.3.1 arm64 test host): Rust 1.99.1 with targets
+`aarch64-linux-android` and `x86_64-linux-android`, cargo-ndk 4.1.2, NDK 27.0.12077973, Temurin
+JDK 17.0.21.1+2, SDK platform android-35, build-tools 35.0.0, Gradle 8.9, and AGP 8.7.3 built
+`libaerie_desktop.so` for arm64-v8a and x86_64 and a debug APK, `dev.aerie.client` version 0.0.0
+(versionCode 1), at `android/app/build/outputs/apk/debug/app-debug.apk` (80,637,472 bytes, SHA-256
+`e1a7c31080277b8c67529ea11583fcb842049d78f5c7abb4bd6100cff2ae7d2d`). The APK is debug-signed and is
+not committed. The first `cargo ndk` command failed with `No Android platforms found` because
+cargo-ndk 4.1.2 exported `ANDROID_PLATFORM=21`; setting `ANDROID_JAR` to the platform-35
+`android.jar` and `JAVA_HOME` fixed it. Not executed: `adb install`, any device or emulator install
+or launch, any hub connection from Android, `assembleRelease` with R8, release signing, and store
+submission. A built APK is not a run.
 
 The supported way to use Aerie from a phone is the hub's own web page in the phone browser. Open the
 hub address, sign in with the hub API key, and use `/chat`. The hub serves the page, so the phone
