@@ -56,6 +56,9 @@ targets:
           - Info.plist
     settings:
       base:
+        PRODUCT_NAME: Aerie
+        MARKETING_VERSION: 0.0.0
+        CURRENT_PROJECT_VERSION: 1
         PRODUCT_BUNDLE_IDENTIFIER: dev.aerie.client
         GENERATE_INFOPLIST_FILE: false
         INFOPLIST_FILE: Aerie/Info.plist
