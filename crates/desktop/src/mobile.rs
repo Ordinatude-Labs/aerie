@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use aerie_core::AerieError;
-use slint::{ModelRc, VecModel};
+use slint::{ComponentHandle as _, ModelRc, VecModel};
 
 use crate::remote::{self, Message, RemoteConfig};
 use crate::{AppWindow, BotRow, ChatRow};
@@ -66,7 +66,9 @@ fn initial_paint(window: &AppWindow) {
     window.set_bot_index(0);
     window.set_chat_title("Aerie".into());
     window.set_chat_rows(ModelRc::new(VecModel::from(Vec::<ChatRow>::new())));
-    window.set_chat_models(ModelRc::new(VecModel::from(vec!["Aerie".to_string()])));
+    window.set_chat_models(ModelRc::new(VecModel::from(vec![
+        slint::SharedString::from("Aerie"),
+    ])));
     window.set_chat_model(0);
     window.set_chat_busy(false);
     window.set_chat_model_ready(false);
@@ -89,7 +91,9 @@ fn paint_bot(window: &AppWindow, detail: &str) {
         color: crate::icon::DEFAULT.into(),
     };
     window.set_bots(ModelRc::new(VecModel::from(vec![bot])));
-    window.set_bot_names(ModelRc::new(VecModel::from(vec!["Aerie".to_string()])));
+    window.set_bot_names(ModelRc::new(VecModel::from(vec![
+        slint::SharedString::from("Aerie"),
+    ])));
 }
 
 /// Runs one future on a temporary Tokio runtime, returning a string when the runtime cannot start.
