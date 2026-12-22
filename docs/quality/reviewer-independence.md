@@ -24,10 +24,12 @@ Parent: [docs/README.md](../README.md).
 
 Status: not performed. The owner decided on 2026-11-02 that the external review happens after 1.0, and it remains a post-1.0 release gate tracked in [issue #17](https://github.com/Ordinatude-Labs/aerie/issues/17).
 
+An earlier external audit, the Gemini audit of 2026-10-25 ([docs/appendix/gemini-audit-2026-10-25.md](../appendix/gemini-audit-2026-10-25.md)), reviewed the plan, not the tree. It is not the #17 tree review and does not satisfy the independence criteria for the built code.
+
 Two internal reviews have occurred and neither is the external review:
 
 - The threat-model review of 2026-11-04, accepted by the owner. Its record is in [threat-model.md](../security/threat-model.md#review).
-- The internal review of 2026-11-10. It found eleven findings (three HIGH, six MEDIUM, and two documentation findings), all fixed. It also accepted three risks, recorded in [threat-model.md](../security/threat-model.md#controls-that-are-narrower-than-they-look). The record is [plan §7.49.296](../plan/implementation-plan.md#749296-eleven-findings-answered).
+- The internal review of 2026-11-10. It found eleven findings (three HIGH, six MEDIUM, and two documentation corrections), all fixed. It also accepted three risks, tagged `Accepted risk (2026-11-10 internal review)` in [threat-model.md](../security/threat-model.md#controls-that-are-narrower-than-they-look). The record is [plan §7.49.296](../plan/implementation-plan.md#749296-eleven-findings-answered).
 
 ### Independence criteria
 
@@ -51,18 +53,19 @@ An external review satisfies #17 only when all of these hold:
 - [docs/security/capabilities.md](../security/capabilities.md) and [docs/security/screenshot-and-media.md](../security/screenshot-and-media.md).
 - [docs/features/mobile.md](../features/mobile.md) and [ADR 0031](../decisions/0031-mobile-clients-are-unverified.md): the mobile remote client, Keychain, private-CA trust, local store, and exports.
 - [docs/operations/dependency-security-review.md](../operations/dependency-security-review.md), `deny.toml`, and `.cargo/audit.toml`: accepted advisories and exit conditions.
-- The tree itself, including `crates/desktop/src/{remote,mobile_store,secret}.rs`, `crates/hub/src/http.rs`, `crates/store/src/approvals.rs`, `crates/agent/src/{egress,persist,persist_approval}.rs`, and the tests named in the threat model. `scripts/check-threat-model-tests.py` checks that those names still exist.
+- [docs/appendix/gemini-audit-2026-10-25.md](../appendix/gemini-audit-2026-10-25.md): the external audit of the plan, not the tree.
+- The tree itself, including `crates/desktop/src/{remote,mobile_store,secret}.rs`, `crates/hub/src/http.rs`, `crates/store/src/approvals.rs`, `crates/agent/src/{egress,persist,persist_approval}.rs`, and the tests named in the threat model. `scripts/check-threat-model-tests.py` checks that those names still exist in the module they name.
 
 ### Checklist
 
 1. Read the threat model against the code that exists: assets, adversaries, decisions, trust boundaries, and residual risk.
-2. For each invariant, find the named test in the tree, run it, and record the result. For partial rows 2, 3, 6, 9, and 12, check that the missing work is named and tracked. Check that invariant 6's Phase 1 gate claim is not presented as a unit test.
+2. For each invariant, find the named test in the tree, run it, and record the result. Five invariant rows are not fully proved by a unit test: 2, 3, 9, and 12 are Partial and name their missing work, and 6 is Partial because no unit test forces the failing-probe branch that the Phase 1 gate covers on Linux. Check that each missing piece is named and tracked.
 3. Check the trust boundaries for the browser, desktop app, mobile client, agent, job, and provider. Check the mobile claims (HTTPS outside loopback, Keychain or `remote.key`, `0600` files, `exchange_with_roots`, plaintext `store.json`, Markdown export, no certificate pinning, no biometric toggle) against the code and tests.
 4. Check the key hierarchy: the hub holds the Ed25519 signing key with the private half sealed by the master key; an agent holds only the public half, pinned, and no `master.key`.
 5. Check that approval grants are bound to the exact action, single-use, short-lived, and verified by the agent; check nonce storage, the consumed row, and `used-grants`.
 6. Check the approved persistence path, kept history, rollback, and the remaining R3 step-up and hub-diff gap.
 7. Check the supply-chain policy against `.cargo/audit.toml`, `deny.toml`, and `Cargo.lock`; check that no advisory ignore is stale.
-8. Check the three accepted risks in the threat model and decide whether each reason holds.
+8. Check the three risks tagged `Accepted risk (2026-11-10 internal review)` in the threat model and decide whether each reason holds. The mobile bullet added on 2026-12-22 is not one of those three.
 9. Report every finding with severity, file or line, reproduction, and whether it violates an invariant. A code fix needs a test that fails before the fix.
 
 ### Out of scope
@@ -70,5 +73,5 @@ An external review satisfies #17 only when all of these hold:
 - A penetration test, formal verification, or compliance certification.
 - Performance and load numbers at the expected machine count.
 - A Windows run of the red-team sandbox corpus and a hardware TPM proof; both are listed under "Things a release must still prove" in the threat model.
-- Release artefact reproducibility and the post-1.0 release gate itself.
+- Release artefact reproducibility.
 - Fixing findings inside the review. Report them; a fix is a separate change.

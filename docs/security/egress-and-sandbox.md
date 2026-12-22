@@ -44,12 +44,12 @@ The type is `aerie_policy::NetworkPolicy`. It is part of the action hash, so a c
 
 | Platform | Mechanism | Level in v1 |
 |---|---|---|
-| Linux | Network namespace plus nftables, or a cgroup with nftables | Required |
-| Windows | Windows Filtering Platform for the job token or AppContainer | Strongest available |
-| macOS | Sandbox profile with network deny, or pf rules | Strongest available |
+| Linux | Network namespace plus nftables, or a cgroup with nftables | Required (built: network namespace and nftables allowlist) |
+| Windows | Windows Filtering Platform for the job token or AppContainer | Planned, not built: `egress::run_probe` reports `isolated: false` on non-Linux, so `wrap_policy` refuses a `netns` job there |
+| macOS | Sandbox profile with network deny, or pf rules | Planned, not built: `egress::run_probe` reports `isolated: false` on non-Linux, so `wrap_policy` refuses a `netns` job there |
 | FreeBSD | None. The platform is not supported in this version ([ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md)), so a job is refused rather than run with no control | Not supported |
 
-The UI and the doctor show the level that the machine reports. A machine that cannot enforce `none` shows a warning and refuses a job that needs the default level.
+Only Linux has an enforcement mechanism in this build. On Windows and macOS `egress::run_probe` returns `isolated: false` and `wrap_policy` refuses a `netns` job; the mechanisms above are planned. The UI and the doctor show the level that the machine reports. A machine that cannot enforce `none` shows a warning and refuses a job that needs the default level.
 
 ## Anti-exfiltration rules
 
@@ -62,11 +62,9 @@ The UI and the doctor show the level that the machine reports. A machine that ca
 
 ## Sandbox rules
 
-A sandbox rule is data with these fields: identifier, group, title, description, floor flag, default state, platform list, backend list, risk note, and a test fixture. An owner toggles a rule like an editor lint rule.
+The design in plan §7.16 describes a sandbox rule as data with these fields: identifier, group, title, description, floor flag, default state, platform list, backend list, risk note, and a test fixture. An owner toggles a rule like an editor lint rule, and the design requires an admin step-up and an R3 approval to disable a floor rule. Neither the per-rule catalogue nor the admin step-up and R3 approval for a floor change is built (see [approvals.md](approvals.md#gaps-for-later-phases)).
 
-The floor cannot be disabled without an admin step-up, an R3 approval, and an audit row.
-
-The sandbox rules are built: `crates/agent/src/sandbox.rs` holds `Rules` and `validate`, `enforcement()` reports what the host enforces, and the doctor prints that report. The per-rule sandbox catalogue of plan §7.16 (identifier, group, title, description, floor flag, default state, platform list, backend list, risk note, test fixture) and its assignment table are not built; the built rule fields live in the agent configuration.
+The built sandbox rules are the agent-config `Rules` in `crates/agent/src/sandbox.rs`: `no_new_privs`, CPU, memory, open-file and process limits, and read-only paths. `validate` refuses an unsafe value, `enforcement()` reports what the host enforces, and the doctor prints that report. The per-rule sandbox catalogue and its assignment table are not built.
 
 ## Tests today
 
