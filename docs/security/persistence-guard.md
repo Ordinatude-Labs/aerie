@@ -1,6 +1,6 @@
 # The persistence guard
 
-Status: draft.
+Status: current as of 2026-12-22, internal review only; no external review yet.
 
 A persistence file decides what runs later: `authorized_keys`, a shell profile, a
 cron entry, a service unit. An intruder who edits one keeps a foothold across a

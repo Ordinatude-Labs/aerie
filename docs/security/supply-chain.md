@@ -1,6 +1,6 @@
 # Supply chain
 
-Status: draft.
+Status: current as of 2026-12-22, internal review only; no external review yet.
 
 A package, a plugin, or an update runs code. Each one needs a verified source before it runs.
 
@@ -27,11 +27,9 @@ Design source: [7.11 Software install and supply-chain verification](../plan/imp
 
 A second stack is an audit problem, not a size problem. The hub uses rustls.
 
-## Accepted advisory
+## Accepted advisories
 
-`RUSTSEC-2023-0071` names `rsa` 0.9.10. The crate is in `Cargo.lock` as an optional dependency of `sqlx-macros-core`. No Aerie crate enables a feature that builds it, and `cargo tree -i rsa` finds no path to it. Aerie does not do RSA.
-
-The ignore is in `.cargo/audit.toml` with the reason. Remove it when `sqlx` drops the dependency.
+`RUSTSEC-2023-0071` is not in the tree. `Cargo.lock` holds no `rsa` package, and `.cargo/audit.toml` no longer ignores the advisory; the ignore was deleted when `sqlx` 0.9 dropped the dependency (plan §7.49.296).
 
 `RUSTSEC-2026-0543` (`chrono`) and `RUSTSEC-2026-0555` (`chrono-tz`) are
 unmaintained advisories with no patched release. Both crates are used directly
