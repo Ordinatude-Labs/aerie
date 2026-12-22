@@ -3572,7 +3572,7 @@ export component AppWindow inherits Window {
                                         text <=> root.hub-ca;
                                         height: 72px;
                                         wrap: word-wrap;
-                                        font-size: 11px;
+                                        font-size: 12px;
                                         placeholder-text: "-----BEGIN CERTIFICATE-----";
                                         accessible-label: "Private CA certificate PEM";
                                     }
@@ -6952,8 +6952,18 @@ export component AppWindow inherits Window {
                         }
                         if !root.chat-model-ready : HorizontalLayout {
                             alignment: start;
-                            PrimaryButton {
-                                text: root.phone ? "Connect a hub" : "Connect a model";
+                            if !root.phone : PrimaryButton {
+                                text: "Connect a model";
+                                height: compact ? root.touch-target : 32px;
+                                clicked => {
+                                    root.settings-section = 0;
+                                    root.settings-last-section = 0;
+                                    root.settings-section-changed(0);
+                                    root.settings-toggle();
+                                }
+                            }
+                            if root.phone : PrimaryButton {
+                                text: "Connect a hub";
                                 height: compact ? root.touch-target : 32px;
                                 clicked => {
                                     root.settings-section = 0;
