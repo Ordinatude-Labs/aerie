@@ -108,21 +108,81 @@ Checked on 2026-12-21 on `Ryans-Mac-mini.local` (macOS 27.3.1, arm64):
   daemon was then stopped with `launchctl bootout` and the test store was cleared so a person can
   initialise it normally.
 
-## Sign and notarise it
+## Sign, notarise, and staple
 
-An unsigned `.pkg` on macOS 10.15 or later is refused by Gatekeeper for a normal
-user, and an unnotarised one that is downloaded is quarantined.
+An unsigned `.pkg` on macOS 10.15 or later is refused by Gatekeeper for a normal user, and an
+unnotarised one that is downloaded is quarantined. The scripts here produce unsigned or ad-hoc
+builds because no certificate or Apple credentials are kept in this repository. Signing needs an
+Apple Developer Program membership and two Developer ID certificates in the signing machine's login
+keychain:
+
+- **Developer ID Installer** signs and notarises `aerie-<version>.pkg`.
+- **Developer ID Application** signs and notarises `Aerie.app` and the disk image that carries it.
+
+Check what the machine has:
 
 ```bash
-productsign --sign "Developer ID Installer: <name> (<team>)" \
-  dist/macos/aerie-<version>.pkg dist/macos/aerie-<version>-signed.pkg
-xcrun notarytool submit dist/macos/aerie-<version>-signed.pkg \
-  --keychain-profile aerie --wait
-xcrun stapler staple dist/macos/aerie-<version>-signed.pkg
+security find-identity -v -p basic | grep "Developer ID"
 ```
 
-The certificate, the notary profile, and the stapling step belong to the release
-pipeline in Phase 10. They are not in this repository, and they should not be.
+Create a notary profile once (an app-specific Apple ID password, or an App Store Connect API key
+with `--key`, `--key-id`, and `--issuer`):
+
+```bash
+xcrun notarytool store-credentials aerie \
+  --apple-id "<apple-id>" --team-id "<TEAMID>" --password "<app-specific-password>"
+```
+
+### The `.pkg`
+
+```bash
+version=0.0.0
+productsign --sign "Developer ID Installer: <name> (<TEAMID>)" \
+  "dist/macos/aerie-${version}.pkg" "dist/macos/aerie-${version}-signed.pkg"
+pkgutil --check-signature "dist/macos/aerie-${version}-signed.pkg"
+xcrun notarytool submit "dist/macos/aerie-${version}-signed.pkg" \
+  --keychain-profile aerie --wait
+xcrun stapler staple "dist/macos/aerie-${version}-signed.pkg"
+xcrun stapler validate "dist/macos/aerie-${version}-signed.pkg"
+spctl -a -vv --type install "dist/macos/aerie-${version}-signed.pkg"
+```
+
+### `Aerie.app` and its `.dmg`
+
+Sign the app before putting it in the disk image. `--options runtime` enables the hardened runtime
+that notarisation requires; `--timestamp` lets Apple verify the signature after the certificate
+expires.
+
+```bash
+codesign --force --deep --options runtime --timestamp \
+  --sign "Developer ID Application: <name> (<TEAMID>)" dist/macos/Aerie.app
+codesign --verify --deep --strict --verbose=2 dist/macos/Aerie.app
+spctl -a -vv --type execute dist/macos/Aerie.app
+
+# Rebuild the disk image around the signed app (the same staging as build-app.sh).
+staging="$(mktemp -d)"
+cp -R dist/macos/Aerie.app "$staging/Aerie.app"
+ln -s /Applications "$staging/Applications"
+hdiutil create -volname "Aerie" -srcfolder "$staging" -ov -format UDZO \
+  "dist/macos/aerie-desktop-${version}-signed.dmg"
+rm -rf "$staging"
+codesign --force --options runtime --timestamp \
+  --sign "Developer ID Application: <name> (<TEAMID>)" \
+  "dist/macos/aerie-desktop-${version}-signed.dmg"
+xcrun notarytool submit "dist/macos/aerie-desktop-${version}-signed.dmg" \
+  --keychain-profile aerie --wait
+xcrun stapler staple "dist/macos/aerie-desktop-${version}-signed.dmg"
+xcrun stapler validate "dist/macos/aerie-desktop-${version}-signed.dmg"
+spctl --assess --type open --context context:primary-signature -v \
+  "dist/macos/aerie-desktop-${version}-signed.dmg"
+shasum -a 256 "dist/macos/aerie-desktop-${version}-signed.dmg" > \
+  "dist/macos/aerie-desktop-${version}-signed.dmg.sha256"
+```
+
+The certificate, the notary profile, and the stapling step belong to the release pipeline in Phase
+10. They are not in this repository, and they should not be. Neither path has been executed on the
+Mac host because it has no Developer ID certificate; a verifier with the credentials must run and
+record it before a release claims Gatekeeper acceptance.
 
 ## Open items
 

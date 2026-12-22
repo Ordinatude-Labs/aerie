@@ -144,13 +144,6 @@ fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, AerieError> 
     Ok(runtime.block_on(future))
 }
 
-/// Saves the local store, ignoring a disk refusal the UI already surfaced elsewhere.
-fn persist(state: &PhoneState) {
-    if let Ok(store) = state.store.lock() {
-        let _ = mobile_store::save(&state.data_dir, &store);
-    }
-}
-
 /// Checks one saved or newly typed connection, then paints the result.
 fn verify(
     weak: slint::Weak<AppWindow>,
@@ -863,13 +856,14 @@ fn retry_current(window: &AppWindow, state: &Arc<PhoneState>) {
             let Some(id) = store.current.clone() else {
                 return;
             };
-            let Some(row) = store.conversations.iter_mut().find(|row| row.id == id) else {
-                return;
-            };
-            if row.messages.last().is_some_and(|m| m.role == "assistant") {
-                row.messages.pop();
-            }
-            let Some(last) = row.messages.last().cloned() else {
+            mobile_store::drop_last_assistant(&mut store, &id);
+            let Some(last) = store
+                .conversations
+                .iter()
+                .find(|row| row.id == id)
+                .and_then(|row| row.messages.last())
+                .cloned()
+            else {
                 return;
             };
             if last.role != "user" {
@@ -1112,21 +1106,44 @@ mod platform {
 
     #[cfg(target_os = "ios")]
     mod ffi {
+        use std::ffi::c_void;
         use std::os::raw::c_char;
 
+        type UnlockFn = unsafe extern "C" fn(*const c_char) -> i32;
+        type PickFn = unsafe extern "C" fn(*mut c_char, usize) -> i32;
+        type CopyFn = unsafe extern "C" fn(*const c_char);
+
+        // Darwin's RTLD_DEFAULT, which searches the main executable and loaded images. The Swift
+        // helpers are compiled into the app target, not into Cargo's standalone dylib, so looking
+        // them up at run time keeps `cargo build --target aarch64-apple-ios-sim` linkable while the
+        // final app resolves them.
+        const RTLD_DEFAULT: *mut c_void = (usize::MAX - 1) as *mut c_void;
+
         unsafe extern "C" {
-            fn aerie_ios_biometric_unlock(reason: *const c_char) -> i32;
-            fn aerie_ios_pick_file(out: *mut c_char, len: usize) -> i32;
-            fn aerie_ios_copy_text(text: *const c_char);
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+
+        fn resolve<T: Copy>(name: &[u8]) -> Option<T> {
+            // SAFETY: the symbol name is a live NUL-terminated byte string for the call.
+            let pointer = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr().cast::<c_char>()) };
+            if pointer.is_null() {
+                return None;
+            }
+            // SAFETY: every resolved name is one of the C-callable function symbols below, and a
+            // data/function pointer has the pointer's size.
+            Some(unsafe { std::mem::transmute_copy(&pointer) })
         }
 
         pub(super) fn biometric_unlock(reason: &str) -> super::Biometric {
+            let Some(unlock) = resolve::<UnlockFn>(b"aerie_ios_biometric_unlock\0") else {
+                return super::Biometric::Unavailable;
+            };
             let Ok(reason) = std::ffi::CString::new(reason) else {
                 return super::Biometric::Unavailable;
             };
             // SAFETY: the reason is a live NUL-terminated string for the call. The Swift helper
             // blocks on a semaphore until LocalAuthentication answers, so call it from a worker.
-            match unsafe { aerie_ios_biometric_unlock(reason.as_ptr()) } {
+            match unsafe { unlock(reason.as_ptr()) } {
                 0 => super::Biometric::Ok,
                 1 => super::Biometric::Unavailable,
                 _ => super::Biometric::Failed,
@@ -1134,9 +1151,12 @@ mod platform {
         }
 
         pub(super) fn pick_file() -> std::result::Result<Option<std::path::PathBuf>, String> {
+            let Some(pick) = resolve::<PickFn>(b"aerie_ios_pick_file\0") else {
+                return Err("the file picker is unavailable in this build".to_owned());
+            };
             let mut buffer = vec![0_i8; 4096];
             // SAFETY: the buffer is writable for the length passed and stays alive across the call.
-            let status = unsafe { aerie_ios_pick_file(buffer.as_mut_ptr(), buffer.len()) };
+            let status = unsafe { pick(buffer.as_mut_ptr(), buffer.len()) };
             match status {
                 0 => {
                     let bytes: Vec<u8> = buffer
@@ -1159,11 +1179,14 @@ mod platform {
         }
 
         pub(super) fn copy_text(text: &str) -> bool {
+            let Some(copy) = resolve::<CopyFn>(b"aerie_ios_copy_text\0") else {
+                return false;
+            };
             let Ok(text) = std::ffi::CString::new(text) else {
                 return false;
             };
             // SAFETY: `text` is a live NUL-terminated string for the call.
-            unsafe { aerie_ios_copy_text(text.as_ptr()) };
+            unsafe { copy(text.as_ptr()) };
             true
         }
     }

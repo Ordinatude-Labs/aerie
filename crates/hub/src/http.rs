@@ -14,9 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aerie_core::{AerieError, Result};
+use rustls::pki_types::CertificateDer;
 use rustls::pki_types::ServerName;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -569,5 +569,51 @@ mod tests {
             client_config(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_private_certificate_serves_one_tls_exchange() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsAcceptor;
+        use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
+
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("generate a certificate");
+        let cert_der = generated.cert.der().clone();
+        let key_der = PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der());
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der.into())
+            .expect("a server configuration");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            let mut stream = acceptor.accept(tcp).await.expect("TLS accept");
+            let mut buffer = [0_u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .expect("write response");
+            let _ = stream.shutdown().await;
+        });
+        let target = Target {
+            host: "localhost".to_owned(),
+            port: address.port(),
+            tls: true,
+        };
+        let request = get_request(&target, "/healthz", &[]).expect("build request");
+        let pem = generated.cert.pem();
+        let answer = exchange_with_roots(&target, &Limits::default(), &request, pem.as_bytes())
+            .await
+            .expect("the private certificate is trusted");
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body, b"ok");
+        server.await.expect("server task");
     }
 }

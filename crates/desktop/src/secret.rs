@@ -9,10 +9,11 @@
 
 use std::path::{Path, PathBuf};
 
-use aerie_core::{AerieError, Result};
+use aerie_core::Result;
 
 /// The path of the fallback key file on non-Keychain builds.
 #[must_use]
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub fn fallback_path(data_dir: &Path) -> PathBuf {
     data_dir.join("remote.key")
 }
@@ -67,6 +68,7 @@ pub(crate) fn delete(data_dir: &Path) {
 
 #[cfg(not(target_os = "ios"))]
 fn fallback_store(data_dir: &Path, key: &str) -> Result<()> {
+    use aerie_core::AerieError;
     std::fs::create_dir_all(data_dir)
         .map_err(|e| AerieError::Storage(format!("create {}: {e}", data_dir.display())))?;
     let path = fallback_path(data_dir);
@@ -292,19 +294,38 @@ mod ios {
     pub(super) fn load() -> Option<String> {
         let service = cf_string(SERVICE).ok()?;
         let account = cf_string(ACCOUNT).ok()?;
-        let query = base_query(&service, &account).ok()?;
         // SAFETY: the Keychain constants are static CoreFoundation strings/values.
-        let (return_data, match_limit, match_one, true_value) = unsafe {
+        let (
+            class,
+            generic,
+            attr_service,
+            attr_account,
+            return_data,
+            match_limit,
+            match_one,
+            true_value,
+        ) = unsafe {
             (
+                kSecClass,
+                kSecClassGenericPassword,
+                kSecAttrService,
+                kSecAttrAccount,
                 kSecReturnData,
                 kSecMatchLimit,
                 kSecMatchLimitOne,
                 kCFBooleanTrue,
             )
         };
-        let request = dictionary(&[(return_data, true_value), (match_limit, match_one)]).ok()?;
+        let query = dictionary(&[
+            (class, generic),
+            (attr_service, service.0),
+            (attr_account, account.0),
+            (return_data, true_value),
+            (match_limit, match_one),
+        ])
+        .ok()?;
         let mut result: CfTypeRef = ptr::null();
-        // SAFETY: query and request are valid; result points to a local pointer.
+        // SAFETY: query is valid; result points to a local pointer.
         let status = unsafe { SecItemCopyMatching(query.0, &mut result) };
         if status != ERR_SEC_SUCCESS || result.is_null() {
             return None;
@@ -351,7 +372,7 @@ mod tests {
         store(dir.path(), "aer_test_key").unwrap();
         #[cfg(not(target_os = "ios"))]
         assert_eq!(load(dir.path()).as_deref(), Some("aer_test_key"));
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "ios")))]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(fallback_path(dir.path()))
