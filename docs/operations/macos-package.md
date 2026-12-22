@@ -1,6 +1,6 @@
 # macOS package
 
-Status: built, installed, and started on macOS 27.3.1 arm64 on the macOS test host on 2026-12-21.
+Status: built, installed, and started on macOS 27.3.1 arm64 (`Ryans-Mac-mini.local`) on 2026-12-21.
 The package is unsigned. `installer/macos/sign-and-notarize.sh` adds automated signing,
 notarisation, and stapling, but it has not yet run against signed artefacts because no Developer ID
 certificate or notary credentials are present. Issue
@@ -118,8 +118,9 @@ builds because no certificate or Apple credentials are kept in this repository. 
 Apple Developer Program membership, two Developer ID certificates, and notary credentials.
 
 `installer/macos/sign-and-notarize.sh` automates the full sequence on a macOS host: sign, verify,
-notarise, staple, assess, and write SHA-256 checksum files. It reads no secret from the command
-line. It uses the keychain for certificates and a `notarytool` keychain profile for notarisation.
+notarise, staple, assess, and write SHA-256 checksum files. It signs, notarises, and staples the
+`.pkg`, the `Aerie.app` bundle, and the `.dmg`. It reads no secret from the command line. It uses the
+keychain for certificates and a `notarytool` keychain profile for notarisation.
 
 ### One-time setup on the macOS test host
 
@@ -134,13 +135,25 @@ Check what the host has:
 security find-identity -v -p basic | grep "Developer ID"
 ```
 
+The script matches the configured identities in the output of `security find-identity -v -p basic`.
+Confirm on the macOS test host that this command lists both Developer ID certificates. Adjust the
+lookup if the installed macOS policy or output differs.
+
 Create a notary profile once. Use an app-specific Apple ID password, or an App Store Connect API
 key with `--key`, `--key-id`, and `--issuer`:
 
 ```bash
 xcrun notarytool store-credentials aerie \
-  --apple-id "<apple-id>" --team-id "<TEAMID>" --password "<app-specific-password>"
+  --apple-id "<apple-id>" --team-id "<TEAMID>"
 ```
+
+Let `notarytool` prompt for the app-specific password. Do not put the password on the command line
+because shell history and the process list can record it. The prompt form is the intended setup and
+has not yet been confirmed on the macOS test host.
+
+The notary profile must be in the default keychain that `notarytool` searches, which is the login
+keychain on the macOS test host. `AERIE_MACOS_KEYCHAIN` applies to `codesign` and `productsign`
+only. The script passes only `--keychain-profile` to `notarytool`.
 
 ### Run the signing script
 
@@ -153,7 +166,7 @@ Build the unsigned artefacts first, then sign them:
 export AERIE_MACOS_INSTALLER_IDENTITY="Developer ID Installer: <name> (<TEAMID>)"
 export AERIE_MACOS_APP_IDENTITY="Developer ID Application: <name> (<TEAMID>)"
 export AERIE_NOTARY_PROFILE="aerie"
-# Optional: a keychain other than the login keychain.
+# Optional: keychain path for codesign and productsign.
 # export AERIE_MACOS_KEYCHAIN="$HOME/Library/Keychains/aerie.keychain-db"
 
 ./installer/macos/sign-and-notarize.sh --check
@@ -170,8 +183,8 @@ profile.
 |---|---|---|
 | `AERIE_MACOS_INSTALLER_IDENTITY` | yes | Developer ID Installer identity for the `.pkg`. |
 | `AERIE_MACOS_APP_IDENTITY` | yes | Developer ID Application identity for `Aerie.app` and the `.dmg`. |
-| `AERIE_NOTARY_PROFILE` | yes | `notarytool` keychain profile name. |
-| `AERIE_MACOS_KEYCHAIN` | no | Keychain path for the certificates. The default is the login keychain. |
+| `AERIE_NOTARY_PROFILE` | yes | `notarytool` keychain profile name in the login keychain. |
+| `AERIE_MACOS_KEYCHAIN` | no | Keychain path for signing certificates. Applies to `codesign` and `productsign` only. Default is the login keychain. |
 
 The script writes:
 
@@ -179,16 +192,24 @@ The script writes:
 |---|---|
 | `dist/macos/aerie-<version>-signed.pkg` | Signed, notarised, and stapled installer package. |
 | `dist/macos/aerie-<version>-signed.pkg.sha256` | SHA-256 checksum of the signed package. |
-| `dist/macos/Aerie.app` | The bundle, re-signed in place with the Developer ID Application identity. |
-| `dist/macos/aerie-desktop-<version>-signed.dmg` | Signed, notarised, and stapled disk image around the signed app. |
+| `dist/macos/Aerie.app` | The bundle, replaced by the signed, notarised, and stapled copy. |
+| `dist/macos/aerie-desktop-<version>-signed.dmg` | Signed, notarised, and stapled disk image around the stapled app. |
 | `dist/macos/aerie-desktop-<version>-signed.dmg.sha256` | SHA-256 checksum of the signed disk image. |
 | `dist/macos/aerie-desktop-<version>-signed.binary.sha256` | SHA-256 checksum of the signed `aerie-desktop` executable. |
 
-The script removes earlier signed outputs and their checksum files before it starts, so a failed run
-does not leave stale files with those names. The unsigned outputs and checksum files from the build
-scripts stay in place.
+The script stages signed artefacts in a temporary directory under `dist/macos`. It publishes them
+to the final names only after every signing, notarisation, stapling, assessment, and checksum step
+passes. If one of those steps fails, the script removes the temporary directory and earlier signed
+outputs and checksums stay in place. A successful run replaces any earlier signed outputs and removes the stale
+`dist/macos/aerie-desktop-<version>.binary.sha256` file that `build-app.sh` wrote for the
+pre-signing binary. It writes the signed binary checksum under the `-signed.binary.sha256` name.
+`Aerie.app` is replaced by the signed bundle. The unsigned `aerie-<version>.pkg`, the unsigned
+`aerie-desktop-<version>.dmg`, and their checksum files stay as the build scripts wrote them.
 
 ### The steps the script runs
+
+The script runs these steps on temporary names inside `dist/macos/.signing.*` and publishes the
+results at the end.
 
 The `.pkg`:
 
@@ -207,35 +228,67 @@ shasum -a 256 "dist/macos/aerie-${version}-signed.pkg" > \
 ```
 
 The script requires the `pkgutil --check-signature` output to name the configured identity. It also
-requires the `notarytool` output to report `status: Accepted` in addition to a zero exit status.
+requires the `notarytool` output to report `status: Accepted` in addition to a zero exit status. The
+script uses the default plain `notarytool` output. The `--output-format json` form was considered
+for an exact check, but its output shape is not confirmed on a Mac, so the plain output check stays
+as the fallback. Confirm it on the macOS test host.
 
-`Aerie.app` and its `.dmg`: `codesign --force --options runtime --timestamp` signs the app with
+`Aerie.app`: `codesign --force --options runtime --timestamp` signs a copy of the app with
 `--options runtime` for the hardened runtime that notarisation requires, and `--timestamp` lets
 Apple verify the signature after the certificate expires. The signature is verified with
-`codesign --verify --deep --strict --verbose=2`. The script rebuilds the disk image around the
-signed app with the same staging as `build-app.sh` (`Aerie.app` and an `/Applications` link), signs
-the image with the same identity and options, and verifies it with `codesign --verify`.
-
-Then the script submits the signed disk image with `xcrun notarytool submit ... --keychain-profile
-"$AERIE_NOTARY_PROFILE" --wait`, checks the result, runs `xcrun stapler staple` and `xcrun stapler
-validate`, and assesses it with:
+`codesign --verify --deep --strict --verbose=2`. The script then notarises and staples the app
+before it builds the disk image:
 
 ```bash
+xcrun notarytool submit "dist/macos/Aerie.app" \
+  --keychain-profile "$AERIE_NOTARY_PROFILE" --wait
+xcrun stapler staple "dist/macos/Aerie.app"
+xcrun stapler validate "dist/macos/Aerie.app"
+spctl -a -vv --type execute "dist/macos/Aerie.app"
+```
+
+The script then rebuilds the disk image around the stapled app with the same staging as
+`build-app.sh` (`Aerie.app` and an `/Applications` link), signs the image with the same identity and
+options, and verifies it with `codesign --verify`. It notarises, staples, validates, and assesses
+the image:
+
+```bash
+xcrun notarytool submit "dist/macos/aerie-desktop-${version}-signed.dmg" \
+  --keychain-profile "$AERIE_NOTARY_PROFILE" --wait
+xcrun stapler staple "dist/macos/aerie-desktop-${version}-signed.dmg"
+xcrun stapler validate "dist/macos/aerie-desktop-${version}-signed.dmg"
 spctl --assess --type open --context context:primary-signature -v \
   "dist/macos/aerie-desktop-${version}-signed.dmg"
 ```
 
-Finally it writes the signed `.dmg` checksum and the signed binary checksum.
+Finally the script writes the checksums for the signed `.pkg`, the signed `.dmg`, and the signed
+`aerie-desktop` executable, and publishes the outputs.
 
 ### Not yet verified
 
 The script has not run against real signed artefacts on the macOS test host. No Developer ID
-certificate and no notary profile exist yet. The checks so far are a bash syntax check (`bash -n`),
-a refusal check on a non-macOS host, fail-closed checks for missing variables and missing tools, and
-a run with mock Apple tools in a temporary directory. A verifier with the certificates and
-credentials must run the script on the macOS test host and record the output
-(`pkgutil --check-signature`, `codesign --verify`, `xcrun stapler validate`, and `spctl`) before a
-release claims Gatekeeper acceptance.
+certificate and no notary profile exist yet. The checks so far are shell syntax checks (`bash -n`)
+and `scripts/macos-signing-test.sh`, which runs the script with fake Apple tools in a temporary
+directory. That test proves the fail-closed rules, the `--check` mode, the staging and cleanup
+rules, and the tool call order. It does not prove Apple signing, notarisation, stapling, or
+Gatekeeper acceptance.
+
+Before a release claims Gatekeeper acceptance, a verifier with the certificates and credentials
+must run the script on the macOS test host and record `pkgutil --check-signature`,
+`codesign --verify`, `xcrun notarytool` results, `xcrun stapler validate`, and `spctl` for the
+`.pkg`, the `Aerie.app`, and the `.dmg`. Confirm these details on the Mac:
+
+- `security find-identity -v -p basic` lists both Developer ID certificates. Adjust the identity
+  lookup if the installed policy or output differs.
+- `xcrun notarytool store-credentials` prompts for the app-specific password when no password option
+  is given.
+- `xcrun notarytool submit` accepts the `Aerie.app` bundle path directly. If it requires an archive,
+  wrap the app with `ditto -c -k --keepParent` and submit the archive while still stapling the
+  `.app` bundle.
+- The plain `notarytool` output reports `status: Accepted`; confirm the check or switch to
+  `--output-format json` if needed.
+- `notarytool` finds the keychain profile in the default login keychain when
+  `AERIE_MACOS_KEYCHAIN` names a custom keychain for signing certificates.
 
 ## Open items
 
@@ -243,6 +296,7 @@ release claims Gatekeeper acceptance.
 - No signature, notarisation, or stapling on a real artefact yet. The package is still unsigned and
   the application bundle is ad-hoc signed until the signing script runs with Developer ID
   certificates and a notary profile on the macOS test host. The checksum files are unsigned too.
+  The mock harness in `scripts/macos-signing-test.sh` proves control flow only.
 - The `macOS package` workflow still builds unsigned artefacts. It has no signing step because a
   hosted runner has no Developer ID certificate or notary profile.
 - No upgrade or uninstall test. `pkgutil --forget com.ordinatude.aerie` is the

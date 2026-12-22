@@ -63,6 +63,16 @@ echo "== stale processes =="
 sh scripts/stale-guard-test.sh
 sh scripts/stale-guard.sh
 
+echo "== macos signing =="
+# The macOS signing script needs Apple tools, so this gate checks the syntax of the
+# installer/macos scripts and runs scripts/macos-signing-test.sh with fake Apple tools.
+# The harness proves the fail-closed rules, --check mode, cleanup, and tool order; it does
+# not sign, notarise, or staple anything.
+for script in installer/macos/*.sh; do
+  bash -n "$script"
+done
+step_script "macos signing" bash scripts/macos-signing-test.sh
+
 echo "== node =="
 # The UI needs Node 24. Use nvm when it is there, then refuse to continue on an
 # older runtime rather than producing a result that CI would not reproduce.
