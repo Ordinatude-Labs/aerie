@@ -749,8 +749,12 @@ fn emit(sink: &PtySink, payload: aerie_protocol::messages::Payload) -> Result<()
 
 /// Opens the master and the slave of one pty.
 fn pair(spec: &PtySpec) -> Result<(OwnedFd, OwnedFd)> {
-    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)
         .map_err(|e| AerieError::Config(format!("open a pty: {e}")))?;
+    // `posix_openpt` has no `O_CLOEXEC` on macOS, so the flag is set after the open; it keeps the
+    // master out of a later child's descriptor table on every Unix.
+    rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)
+        .map_err(|e| AerieError::Config(format!("mark the pty close-on-exec: {e}")))?;
     grantpt(&master).map_err(|e| AerieError::Config(format!("grant the pty: {e}")))?;
     unlockpt(&master).map_err(|e| AerieError::Config(format!("unlock the pty: {e}")))?;
     let name = ptsname(&master, Vec::new())

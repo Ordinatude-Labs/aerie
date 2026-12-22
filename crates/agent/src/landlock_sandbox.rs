@@ -25,9 +25,12 @@
 //! Every other path is denied. A path that the caller names and that does not
 //! exist refuses the ruleset, so the job does not run.
 
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 use landlock::{
