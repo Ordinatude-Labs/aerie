@@ -2,22 +2,36 @@
 //!
 //! A phone cannot host a hub, so the shared window reaches a remote hub through its
 //! OpenAI-compatible API: `GET /v1/models` proves the key and address, and
-//! `POST /v1/chat/completions` carries the conversation. The address and key are kept in the
-//! application's own data directory with mode `0600`; the platform key store is a later decision
-//! (ADR 0031).
+//! `POST /v1/chat/completions` carries the conversation. The Keychain holds the API key on iOS
+//! (`crate::secret`); `remote.json` holds the address and optional private-CA certificate, with
+//! mode `0600` in the app data directory. On a build without Keychain support the key falls back
+//! to `remote.key` with the same mode.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use aerie_core::{AerieError, Result};
 
-/// The saved connection to a remote hub.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The saved connection to a remote hub, with the key loaded from the platform store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemoteConfig {
     /// The hub address as the person typed it, for example `https://hub.example.lan:8443`.
     pub address: String,
     /// The `aer_` API key issued by `aerie-hub apikey new`.
     pub api_key: String,
+    /// Optional PEM certificate chain for a hub signed by a private CA or self-signed certificate.
+    pub ca_pem: String,
+}
+
+/// The on-disk part of the connection. The API key is not part of this file after migration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct StoredConfig {
+    address: String,
+    #[serde(default)]
+    ca_pem: String,
+    /// Read only to migrate a connection saved before the key moved to the platform store.
+    #[serde(default, skip_serializing)]
+    api_key: String,
 }
 
 /// One message in the remote conversation.
@@ -25,8 +39,29 @@ pub struct RemoteConfig {
 pub struct Message {
     /// `user` or `assistant`.
     pub role: String,
-    /// What was said.
+    /// What the transcript shows.
     pub content: String,
+    /// What the hub receives when this differs from `content` (attached file blocks), or empty.
+    #[serde(default)]
+    pub sent: String,
+    /// Unix time the message was recorded on the phone, or zero for an old row.
+    #[serde(default)]
+    pub created_at: i64,
+    /// Names of the files folded into this message, for the transcript chips.
+    #[serde(default)]
+    pub attachments: Vec<String>,
+}
+
+impl Message {
+    /// The text sent to the hub: the composed prompt when attachments gave one, else the display.
+    #[must_use]
+    pub fn request_content(&self) -> &str {
+        if self.sent.is_empty() {
+            &self.content
+        } else {
+            &self.sent
+        }
+    }
 }
 
 /// The application data directory on a mobile host.
@@ -49,23 +84,61 @@ pub fn config_path(data_dir: &Path) -> PathBuf {
     data_dir.join("remote.json")
 }
 
-/// Loads the saved connection, or `None` when none has been saved yet.
+/// Loads the saved connection, migrating a legacy plaintext key into the platform store.
 #[must_use]
 pub fn load_config(data_dir: &Path) -> Option<RemoteConfig> {
     let bytes = std::fs::read(config_path(data_dir)).ok()?;
-    let config: RemoteConfig = serde_json::from_slice(&bytes).ok()?;
-    if config.address.trim().is_empty() || config.api_key.trim().is_empty() {
+    let stored: StoredConfig = serde_json::from_slice(&bytes).ok()?;
+    if stored.address.trim().is_empty() {
         return None;
     }
-    Some(config)
+    let mut api_key = crate::secret::load(data_dir).unwrap_or_default();
+    if api_key.trim().is_empty() {
+        let legacy = stored.api_key.trim().to_owned();
+        if legacy.is_empty() {
+            return None;
+        }
+        // A connection saved before the key moved to the Keychain keeps working. When the store
+        // accepts the key, the plaintext copy is removed from remote.json at once; when it refuses,
+        // the old file is left alone rather than losing the only copy of the key.
+        if crate::secret::store(data_dir, &legacy).is_ok() {
+            let clean = StoredConfig {
+                address: stored.address.clone(),
+                ca_pem: stored.ca_pem.clone(),
+                api_key: String::new(),
+            };
+            let _ = write_config(data_dir, &clean);
+        }
+        api_key = legacy;
+    }
+    Some(RemoteConfig {
+        address: stored.address,
+        api_key,
+        ca_pem: stored.ca_pem,
+    })
 }
 
-/// Saves the connection in the data directory, readable only by this app account.
+/// Saves the connection: the key goes to the platform store and the rest to `remote.json`.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::Storage`] when the directory or the file cannot be written.
+/// Returns [`AerieError::Storage`] when the key store, directory, or file cannot be written.
 pub fn save_config(data_dir: &Path, config: &RemoteConfig) -> Result<()> {
+    let api_key = config.api_key.trim();
+    if api_key.is_empty() {
+        return Err(AerieError::Config("enter the hub API key".to_owned()));
+    }
+    crate::secret::store(data_dir, api_key)?;
+    let clean = StoredConfig {
+        address: config.address.clone(),
+        ca_pem: config.ca_pem.clone(),
+        api_key: String::new(),
+    };
+    write_config(data_dir, &clean)
+}
+
+/// Writes the non-secret connection file with mode `0600`.
+fn write_config(data_dir: &Path, config: &StoredConfig) -> Result<()> {
     std::fs::create_dir_all(data_dir)
         .map_err(|e| AerieError::Storage(format!("create {}: {e}", data_dir.display())))?;
     let bytes = serde_json::to_vec_pretty(config)
@@ -235,7 +308,9 @@ pub async fn models(config: &RemoteConfig) -> Result<Vec<String>> {
         &[("Authorization", authorization.as_str())],
     )?;
     let limits = aerie_hub::http::Limits::default();
-    let answer = aerie_hub::http::exchange(&target, &limits, &request).await?;
+    let answer =
+        aerie_hub::http::exchange_with_roots(&target, &limits, &request, config.ca_pem.as_bytes())
+            .await?;
     if answer.status != 200 {
         return Err(refusal(answer.status, &answer.body));
     }
@@ -259,6 +334,24 @@ pub async fn models(config: &RemoteConfig) -> Result<Vec<String>> {
     Ok(models)
 }
 
+/// True when an error is a transport failure that may clear when the hub is reachable again.
+///
+/// A hub refusal (a non-200 answer) is `Invalid` and is not queued. Missing address/key and a
+/// malformed request are also not queued; only a connection, TLS, timeout, or broken response is.
+#[must_use]
+pub fn is_offline(error: &AerieError) -> bool {
+    let AerieError::Storage(message) = error else {
+        return false;
+    };
+    message.starts_with("connect:")
+        || message.starts_with("TLS:")
+        || message.starts_with("send the request:")
+        || message.starts_with("read the response:")
+        || message.starts_with("read the body:")
+        || message.starts_with("the server did not answer within")
+        || message.starts_with("the server closed the connection")
+}
+
 /// Sends the conversation to the remote hub and returns the assistant's reply.
 ///
 /// # Errors
@@ -273,7 +366,7 @@ pub async fn chat(config: &RemoteConfig, messages: &[Message]) -> Result<String>
             .iter()
             .map(|message| serde_json::json!({
                 "role": message.role,
-                "content": message.content,
+                "content": message.request_content(),
             }))
             .collect::<Vec<_>>(),
     });
@@ -287,7 +380,9 @@ pub async fn chat(config: &RemoteConfig, messages: &[Message]) -> Result<String>
         &bytes,
     )?;
     let limits = aerie_hub::http::Limits::default();
-    let answer = aerie_hub::http::exchange(&target, &limits, &request).await?;
+    let answer =
+        aerie_hub::http::exchange_with_roots(&target, &limits, &request, config.ca_pem.as_bytes())
+            .await?;
     if answer.status != 200 {
         return Err(refusal(answer.status, &answer.body));
     }
@@ -342,14 +437,18 @@ mod tests {
     }
 
     #[test]
-    fn config_round_trips_with_private_mode() {
+    fn config_round_trips_without_the_key_in_the_json_file() {
         let dir = tempfile::tempdir().unwrap();
         let config = RemoteConfig {
             address: "https://hub.example.lan:8443".to_owned(),
             api_key: "aer_test".to_owned(),
+            ca_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_owned(),
         };
         save_config(dir.path(), &config).unwrap();
         assert_eq!(load_config(dir.path()), Some(config));
+        let json = std::fs::read_to_string(config_path(dir.path())).unwrap();
+        assert!(!json.contains("aer_test"), "the key is not in remote.json");
+        assert!(json.contains("ca_pem"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -359,7 +458,29 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
+            #[cfg(not(target_os = "ios"))]
+            {
+                let key_mode = std::fs::metadata(crate::secret::fallback_path(dir.path()))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(key_mode, 0o600);
+            }
         }
+    }
+
+    #[test]
+    fn a_legacy_plaintext_key_is_migrated_out_of_remote_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = r#"{"address":"http://127.0.0.1:18888","api_key":"aer_legacy"}"#;
+        std::fs::write(config_path(dir.path()), legacy).unwrap();
+        let loaded = load_config(dir.path()).unwrap();
+        assert_eq!(loaded.api_key, "aer_legacy");
+        assert_eq!(loaded.address, "http://127.0.0.1:18888");
+        let json = std::fs::read_to_string(config_path(dir.path())).unwrap();
+        assert!(!json.contains("aer_legacy"));
+        assert_eq!(load_config(dir.path()).unwrap().api_key, "aer_legacy");
     }
 
     /// Starts a two-request loopback server: `GET /v1/models` and one chat completion.
@@ -425,6 +546,7 @@ mod tests {
         let config = RemoteConfig {
             address,
             api_key: "test-key".to_owned(),
+            ca_pem: String::new(),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -438,6 +560,9 @@ mod tests {
                 &[Message {
                     role: "user".to_owned(),
                     content: "hello hub".to_owned(),
+                    sent: String::new(),
+                    created_at: 1,
+                    attachments: Vec::new(),
                 }],
             ))
             .unwrap();

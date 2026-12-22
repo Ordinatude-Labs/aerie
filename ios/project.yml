@@ -49,6 +49,8 @@ settings:
       - Foundation
       - -framework
       - Security
+      - -framework
+      - LocalAuthentication
 
 targets:
   Aerie:

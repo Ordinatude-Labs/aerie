@@ -1909,10 +1909,11 @@ export component AppWindow inherits Window {
     // A phone reaches a hub on another machine, so the person types its address and API key here.
     in-out property <string> hub-address: "";
     in-out property <string> hub-key: "";
+    in-out property <string> hub-ca: "";
     in-out property <bool> hub-key-stored: false;
     in-out property <bool> hub-busy: false;
     in-out property <string> hub-message: "";
-    callback hub-connect(address: string, api_key: string);
+    callback hub-connect(address: string, api_key: string, ca_pem: string);
     // True until an owner exists, which is when the first-run form is the way in.
     in-out property <bool> needs-setup: true;
     // A line under the form: a refusal from the hub, or what happened.
@@ -3540,7 +3541,7 @@ export component AppWindow inherits Window {
                                 spacing: 12px;
                                 SettingsCard {
                                     title: "Remote hub";
-                                    detail: "Enter the address of an Aerie hub and an API key issued for this phone. The hub keeps the models and provider keys; the phone sends prompts to its OpenAI-compatible API over TLS and keeps this conversation in memory.";
+                                    detail: "Enter the address of an Aerie hub and an API key issued for this phone. The hub keeps the models and provider keys; the phone sends prompts to its OpenAI-compatible API over TLS.";
                                     Text { text: "Hub address"; color: AerieTheme.text-secondary; font-size: 13px; }
                                     LineEdit {
                                         text <=> root.hub-address;
@@ -3562,6 +3563,19 @@ export component AppWindow inherits Window {
                                         placeholder-text: "aer_…";
                                         accessible-label: "Hub API key";
                                     }
+                                    Text {
+                                        text: "Private CA certificate (PEM, optional)";
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 13px;
+                                    }
+                                    TextEdit {
+                                        text <=> root.hub-ca;
+                                        height: 72px;
+                                        wrap: word-wrap;
+                                        font-size: 11px;
+                                        placeholder-text: "-----BEGIN CERTIFICATE-----";
+                                        accessible-label: "Private CA certificate PEM";
+                                    }
                                     HorizontalLayout {
                                         spacing: 8px;
                                         alignment: start;
@@ -3569,7 +3583,13 @@ export component AppWindow inherits Window {
                                             text: root.hub-busy ? "Connecting…" : "Save and connect";
                                             enabled: !root.hub-busy;
                                             height: root.touch-target;
-                                            clicked => { root.hub-connect(root.hub-address, root.hub-key); }
+                                            clicked => { root.hub-connect(root.hub-address, root.hub-key, root.hub-ca); }
+                                        }
+                                        if root.hub-key-stored : Button {
+                                            text: "Reconnect";
+                                            enabled: !root.hub-busy;
+                                            height: root.touch-target;
+                                            clicked => { root.hub-connect(root.hub-address, "", root.hub-ca); }
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
@@ -3582,7 +3602,7 @@ export component AppWindow inherits Window {
                                 }
                                 SettingsCard {
                                     title: "Connection";
-                                    detail: "The hub is reached by its API address. The address and key are stored in this app's data directory; the key is never shown back.";
+                                    detail: "The hub is reached by its API address. On iOS the key is held in the Keychain; other builds use a private file in this app's data directory. The key is never shown back.";
                                     Text { text: root.status-line; color: AerieTheme.text-primary; font-size: 14px; wrap: word-wrap; }
                                     if root.status-detail != "" : Text {
                                         text: root.status-detail;

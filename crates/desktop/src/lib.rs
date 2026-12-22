@@ -30,11 +30,14 @@ pub mod icon;
 pub mod machine;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod mobile;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod mobile_store;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod notify;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod qr;
 pub mod remote;
+pub(crate) mod secret;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod surfaces;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

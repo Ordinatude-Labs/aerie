@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use aerie_core::{AerieError, Result};
 use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -248,7 +250,26 @@ fn build_request(
 /// [`AerieError::Storage`] when the connection fails, and
 /// [`AerieError::Protocol`] when the response is malformed or above a cap.
 pub async fn exchange(target: &Target, limits: &Limits, request: &[u8]) -> Result<Response> {
-    let mut stream = connect(target, limits).await?;
+    exchange_with_roots(target, limits, request, &[]).await
+}
+
+/// Performs one exchange with additional PEM trust roots beside the public roots.
+///
+/// `roots_pem` is empty for the ordinary public-root path. A non-empty value must hold at least one
+/// PEM `CERTIFICATE` item, which is used for a self-hosted hub signed by a private CA. The extra
+/// certificates are only trusted for this request; nothing is written to the process store.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when `roots_pem` is not a valid PEM certificate list, in addition
+/// to the transport and framing errors of [`exchange`].
+pub async fn exchange_with_roots(
+    target: &Target,
+    limits: &Limits,
+    request: &[u8],
+    roots_pem: &[u8],
+) -> Result<Response> {
+    let mut stream = connect(target, limits, roots_pem).await?;
     timeout(limits.command_timeout, async {
         stream
             .write_all(request)
@@ -268,10 +289,11 @@ pub async fn exchange(target: &Target, limits: &Limits, request: &[u8]) -> Resul
 trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
 
-async fn connect(target: &Target, limits: &Limits) -> Result<Box<dyn IoStream>> {
+async fn connect(target: &Target, limits: &Limits, roots_pem: &[u8]) -> Result<Box<dyn IoStream>> {
     let host = target.host.clone();
     let port = target.port;
     let tls = target.tls;
+    let roots = roots_pem.to_vec();
     let attempt = async move {
         let tcp = TcpStream::connect((host.as_str(), port))
             .await
@@ -281,7 +303,7 @@ async fn connect(target: &Target, limits: &Limits) -> Result<Box<dyn IoStream>> 
             // The host is loopback, so the traffic never leaves the machine.
             return Ok(Box::new(tcp) as Box<dyn IoStream>);
         }
-        let connector = TlsConnector::from(Arc::new(client_config()?));
+        let connector = TlsConnector::from(Arc::new(client_config(&roots)?));
         let name = ServerName::try_from(host.clone()).map_err(|error| {
             AerieError::Config(format!("{host} is not a TLS server name: {error}"))
         })?;
@@ -296,9 +318,26 @@ async fn connect(target: &Target, limits: &Limits) -> Result<Box<dyn IoStream>> 
         .map_err(|_| timeout_error("connect", limits))?
 }
 
-fn client_config() -> Result<ClientConfig> {
+fn client_config(extra_roots_pem: &[u8]) -> Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if !extra_roots_pem.iter().all(u8::is_ascii_whitespace) {
+        let mut added = 0usize;
+        for cert in CertificateDer::pem_slice_iter(extra_roots_pem) {
+            let cert = cert.map_err(|error| {
+                AerieError::Config(format!("the CA certificate cannot be parsed: {error}"))
+            })?;
+            roots.add(cert).map_err(|error| {
+                AerieError::Config(format!("the CA certificate was refused: {error}"))
+            })?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(AerieError::Config(
+                "the CA certificate contains no PEM CERTIFICATE block".to_owned(),
+            ));
+        }
+    }
     Ok(ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth())
@@ -508,4 +547,27 @@ fn shorten(text: &str) -> String {
         end -= 1;
     }
     format!("{}...", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_ca_certificate_is_added_to_the_roots() {
+        let cert = rcgen::generate_simple_self_signed(vec!["hub.example.lan".to_owned()])
+            .expect("generate a certificate");
+        let pem = cert.cert.pem();
+        client_config(pem.as_bytes()).expect("a PEM certificate is a valid private root");
+    }
+
+    #[test]
+    fn an_empty_or_broken_private_ca_is_refused() {
+        client_config(&[]).expect("no extra roots keeps the public roots");
+        assert!(client_config(b"not a certificate").is_err());
+        assert!(
+            client_config(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+                .is_err()
+        );
+    }
 }
