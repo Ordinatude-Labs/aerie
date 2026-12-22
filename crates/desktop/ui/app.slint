@@ -3000,8 +3000,10 @@ export component AppWindow inherits Window {
 
     // A phone in portrait is 360 to 430 logical pixels wide. Below 1024 the 232-pixel bot column, a
     // readable conversation, and a 280-pixel panel column cannot fit side by side, so the side
-    // columns fold away and the conversation keeps the width.
+    // columns fold away and the conversation keeps the width. Below 600 the toolbar also sheds
+    // desktop-only controls so everything fits a phone.
     property <bool> compact: self.width < 1024px;
+    property <bool> phone: self.width < 600px;
     // Whether the footer's status details popover is open.
     property <bool> footer-details-open: false;
     // A finger needs 44 pixels. Every control is at least 44, in both layouts.
@@ -3037,6 +3039,11 @@ export component AppWindow inherits Window {
     }
 
     VerticalLayout {
+        // Keep the status bar, the notch, and the home indicator clear on a phone.
+        padding-top: root.safe-area-insets.top;
+        padding-bottom: root.safe-area-insets.bottom;
+        padding-left: root.safe-area-insets.left;
+        padding-right: root.safe-area-insets.right;
         // The top bar: the menu, the installation's name, the window controls, and — on a phone,
         // where the bot column is folded away — which bot answers.
         Rectangle {
@@ -3083,7 +3090,7 @@ export component AppWindow inherits Window {
                     height: 38px;
                 }
 
-                Text {
+                if !root.phone : Text {
                     text: root.app-name;
                     color: AerieTheme.text-primary;
                     font-size: 18px;
@@ -3095,8 +3102,9 @@ export component AppWindow inherits Window {
 
                 // The selected bot's computer, as a compact state chip with one action. Awake,
                 // Asleep, Starting, and Stopped are words, not only colour; the whole chip is the
-                // action so the states have one consistent target.
-                if !root.wizard-open : Rectangle {
+                // action so the states have one consistent target. A phone has no local hub to
+                // show here, and the row needs the width for the bot picker.
+                if !root.wizard-open && !root.phone : Rectangle {
                     height: compact ? 40px : 32px;
                     horizontal-stretch: 0;
                     border-radius: 16px;
@@ -3149,8 +3157,8 @@ export component AppWindow inherits Window {
                 // The hub view is the other angle on the installation. It sits beside the menu and
                 // Settings, and it has nothing to show while the wizard is the only legal surface.
                 if !root.wizard-open : hub-focus := FocusScope {
-                    width: 58px;
-                    height: 32px;
+                    width: root.phone ? 44px : 58px;
+                    height: root.phone ? root.touch-target : 32px;
                     accessible-role: button;
                     accessible-label: "Open the hub view";
                     key-pressed(event) => {
@@ -3187,7 +3195,7 @@ export component AppWindow inherits Window {
                 // Manage is the manager's surface beside the hub. It is absent unless the hub's
                 // manager dashboard switch is on, and it has nothing to show while the wizard, the
                 // settings page, or the hub own the body.
-                if !root.wizard-open && !root.settings-open && !root.hub-open && root.management-dashboard : manage-focus := FocusScope {
+                if !root.wizard-open && !root.settings-open && !root.hub-open && root.management-dashboard && !root.phone : manage-focus := FocusScope {
                     width: 72px;
                     height: 32px;
                     accessible-role: button;
@@ -3228,7 +3236,7 @@ export component AppWindow inherits Window {
                 if compact && !root.wizard-open && !root.settings-open && !root.manage-open && root.squads-on : ComboBox {
                     model: root.bot-names;
                     current-index <=> root.bot-index;
-                    width: 180px;
+                    width: root.phone ? min(170px, root.width - 180px) : 180px;
                     selected(value) => { root.bot-chosen(root.bot-index); }
                 }
 
@@ -6398,10 +6406,10 @@ export component AppWindow inherits Window {
                         color: AerieTheme.text-primary;
                         font-size: 15px;
                         font-weight: 600;
+                        horizontal-stretch: 1;
                         vertical-alignment: center;
                         overflow: elide;
                     }
-                    Rectangle { horizontal-stretch: 1; }
                     Rectangle {
                         height: root.touch-target;
                         border-radius: AerieTheme.radius-chip;
@@ -6409,12 +6417,12 @@ export component AppWindow inherits Window {
                         border-width: 1px;
                         border-color: root.chat-export-open ? AerieTheme.selected-border : transparent;
                         HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 6px;
+                            padding-left: root.phone ? 14px : 10px;
+                            padding-right: root.phone ? 14px : 10px;
+                            spacing: root.phone ? 0px : 6px;
                             alignment: center;
                             Icon { kind: "download"; icon-size: 16px; tint: AerieTheme.text-secondary; }
-                            Text {
+                            if !root.phone : Text {
                                 text: "Export";
                                 color: AerieTheme.text-secondary;
                                 font-size: 12px;
@@ -6438,12 +6446,12 @@ export component AppWindow inherits Window {
                         border-radius: AerieTheme.radius-chip;
                         background: history-area.has-hover ? AerieTheme.surface-3 : transparent;
                         HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 6px;
+                            padding-left: root.phone ? 14px : 10px;
+                            padding-right: root.phone ? 14px : 10px;
+                            spacing: root.phone ? 0px : 6px;
                             alignment: center;
                             Icon { kind: "history"; icon-size: 16px; tint: AerieTheme.text-secondary; }
-                            Text {
+                            if !root.phone : Text {
                                 text: root.chat-history-open ? "Close history" : "History";
                                 color: AerieTheme.text-secondary;
                                 font-size: 12px;
@@ -6461,12 +6469,12 @@ export component AppWindow inherits Window {
                         border-radius: AerieTheme.radius-chip;
                         background: new-area.has-hover ? AerieTheme.surface-3 : transparent;
                         HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 6px;
+                            padding-left: root.phone ? 14px : 10px;
+                            padding-right: root.phone ? 14px : 10px;
+                            spacing: root.phone ? 0px : 6px;
                             alignment: center;
                             Icon { kind: "plus"; icon-size: 16px; tint: AerieTheme.accent-strong; }
-                            Text {
+                            if !root.phone : Text {
                                 text: "New";
                                 color: AerieTheme.accent-strong;
                                 font-size: 12px;
@@ -6550,10 +6558,10 @@ export component AppWindow inherits Window {
                         border-width: 1px;
                         border-color: AerieTheme.border;
                         HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
+                            padding-left: root.phone ? 8px : 10px;
+                            padding-right: root.phone ? 8px : 10px;
                             Text {
-                                text: "Search";
+                                text: root.phone ? "Find" : "Search";
                                 color: AerieTheme.text-secondary;
                                 font-size: 12px;
                                 font-weight: 600;
@@ -6573,10 +6581,12 @@ export component AppWindow inherits Window {
                         border-width: 1px;
                         border-color: root.chat-outline-open ? AerieTheme.selected-border : AerieTheme.border;
                         HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
+                            padding-left: root.phone ? 8px : 10px;
+                            padding-right: root.phone ? 8px : 10px;
                             Text {
-                                text: root.chat-outline-open ? "Hide outline" : "Outline · \{root.chat-outline-rows.length}";
+                                text: root.phone
+                                    ? (root.chat-outline-open ? "Hide" : "Outline")
+                                    : (root.chat-outline-open ? "Hide outline" : "Outline · \{root.chat-outline-rows.length}");
                                 color: root.chat-outline-open ? AerieTheme.text-primary : AerieTheme.text-secondary;
                                 font-size: 12px;
                                 font-weight: 600;
@@ -6855,6 +6865,7 @@ export component AppWindow inherits Window {
                             alignment: start;
                             PrimaryButton {
                                 text: "Connect a model";
+                                height: compact ? root.touch-target : 32px;
                                 clicked => {
                                     root.settings-section = 0;
                                     root.settings-last-section = 0;
@@ -7597,7 +7608,9 @@ export component AppWindow inherits Window {
                             height: compact ? 82px : 96px;
                             wrap: word-wrap;
                             font-size: 15px;
-                            placeholder-text: root.chat-busy ? "Waiting… (a message now waits in the queue)" : "Ask " + root.app-name + " — Enter to send, Shift+Enter for a new line";
+                            placeholder-text: root.chat-busy
+                                ? (root.phone ? "Waiting…" : "Waiting… (a message now waits in the queue)")
+                                : (root.phone ? "Ask " + root.app-name : "Ask " + root.app-name + " — Enter to send, Shift+Enter for a new line");
                             key-pressed(event) => {
                                 if (event.text == "\n" && !event.modifiers.shift) {
                                     root.chat-send(root.chat-prompt);
@@ -7651,7 +7664,7 @@ export component AppWindow inherits Window {
                                     ComboBox {
                                         model: root.chat-models;
                                         current-index <=> root.chat-model;
-                                        min-width: compact ? 84px : 150px;
+                                        min-width: root.phone ? 68px : (compact ? 84px : 150px);
                                         height: root.touch-target;
                                         horizontal-stretch: 2;
                                         enabled: root.chat-models.length > 1;
@@ -7659,7 +7672,7 @@ export component AppWindow inherits Window {
                                         accessible-label: "Model";
                                     }
 
-                                    ComboBox {
+                                    if !root.phone : ComboBox {
                                         model: root.chat-latencies;
                                         current-index <=> root.chat-latency;
                                         min-width: compact ? 68px : 96px;
@@ -7677,9 +7690,9 @@ export component AppWindow inherits Window {
                                         border-radius: AerieTheme.radius-chip;
                                         background: permissions-area.has-hover ? AerieTheme.surface-3 : transparent;
                                         HorizontalLayout {
-                                            padding-left: AerieTheme.space-2;
-                                            padding-right: AerieTheme.space-2;
-                                            spacing: 5px;
+                                            padding-left: root.phone ? 6px : AerieTheme.space-2;
+                                            padding-right: root.phone ? 6px : AerieTheme.space-2;
+                                            spacing: root.phone ? 4px : 5px;
                                             alignment: center;
                                             Icon {
                                                 kind: "shield";
@@ -7687,7 +7700,7 @@ export component AppWindow inherits Window {
                                                 tint: root.permissions-full ? AerieTheme.accent-strong : AerieTheme.text-secondary;
                                             }
                                             Text {
-                                                text: root.permissions-label;
+                                                text: root.phone ? (root.permissions-full ? "All" : "Ask") : root.permissions-label;
                                                 color: root.permissions-full ? AerieTheme.accent-strong : AerieTheme.text-secondary;
                                                 font-size: 12px;
                                                 vertical-alignment: center;
@@ -7700,13 +7713,13 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    if root.chat-queued > 0 : Text {
+                                    if root.chat-queued > 0 && !root.phone : Text {
                                         text: root.chat-queued == 1 ? "1 waiting" : "\{root.chat-queued} waiting";
                                         font-size: 12px;
                                         color: AerieTheme.text-secondary;
                                         vertical-alignment: center;
                                     }
-                                    if root.chat-tokens > 0 : Text {
+                                    if root.chat-tokens > 0 && !root.phone : Text {
                                         text: root.chat-window > 0
                                             ? "\{root.chat-tokens} / \{root.chat-window}"
                                             : "\{root.chat-tokens} tokens";
