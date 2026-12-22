@@ -22,7 +22,7 @@ as [the Windows installer note](windows-installer.md) says. The packaged builds 
 `installer/desktop/build.sh`, which writes `SHA256SUMS` and signs it when `AERIE_RELEASE_KEY` is set.
 
 On macOS, `cargo build --release -p aerie-desktop -p aerie-agent` builds the same binary. It was
-verified on `Ryans-Mac-mini.local` (macOS 27.3.1, arm64) on 2026-12-21: the release binary opened
+verified on the macOS test host (macOS 27.3.1, arm64) on 2026-12-21: the release binary opened
 one onscreen window at 1180x800 and started the embedded hub API and admin socket. The file dialog
 uses the native macOS dialog; tray and desktop notifications are not wired on macOS yet. The
 master key uses the Keychain when the login keychain is available and falls back to `master.key`

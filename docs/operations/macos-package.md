@@ -1,6 +1,6 @@
 # macOS package
 
-Status: built, installed, and started on macOS 27.3.1 arm64 (`Ryans-Mac-mini.local`) on 2026-12-21.
+Status: built, installed, and started on macOS 27.3.1 arm64 (the macOS test host) on 2026-12-21.
 The package is unsigned. Issue [#18](https://github.com/Ordinatude-Labs/aerie/issues/18) tracks the
 close-out.
 
@@ -43,7 +43,7 @@ a Developer ID, notarised, or stapled; a downloaded copy is still refused by Gat
 
 ### Verification on the Mac
 
-Checked on 2026-12-21 on `Ryans-Mac-mini.local` (macOS 27.3.1 arm64) on commit `e379073`:
+Checked on 2026-12-21 on the macOS test host (macOS 27.3.1 arm64) on commit `e379073`:
 
 - `./installer/macos/build-app.sh` succeeded and wrote `dist/macos/Aerie.app` and
   `dist/macos/aerie-desktop-0.0.0.dmg` (29 MB). The bundle holds the 76 MB arm64 `aerie-desktop`
@@ -86,7 +86,7 @@ universal build needs both targets and `lipo`, and it is not part of this script
 
 ### Verification on the Mac
 
-Checked on 2026-12-21 on `Ryans-Mac-mini.local` (macOS 27.3.1, arm64):
+Checked on 2026-12-21 on the macOS test host (macOS 27.3.1, arm64):
 
 - `./installer/macos/build-pkg.sh` built `dist/macos/aerie-0.0.0.pkg` (26,787,905 bytes,
   SHA-256 `3bf127b02f3ea174d77c705fbb1106c6f1078e65aadf073484d3057bb057378c`) and its

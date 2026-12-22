@@ -1,7 +1,7 @@
 # The Aerie mobile clients
 
 Status: **iOS simulator built, run, and wired to a remote hub; Android not executed.** On 2026-12-21
-on `Ryans-Mac-mini.local` (macOS 27.3.1 arm64) with Xcode 27.3, XcodeGen 2.49.1, and the iOS 27.3
+on the macOS test host (macOS 27.3.1 arm64) with Xcode 27.3, XcodeGen 2.49.1, and the iOS 27.3
 simulator runtime, the iOS simulator build produced `Aerie.app` and launched it on an iPhone 18 Pro
 simulator. The window's Settings → Hub card and remote chat path are wired to the hub's
 OpenAI-compatible API. No APK, signed device `.app`/`.ipa`, or store submission exists yet.
@@ -192,7 +192,7 @@ SDK and `target/aarch64-apple-ios/release/libaerie_desktop.a` has not been attem
 
 ### Verified on the simulator (2026-12-21)
 
-On `Ryans-Mac-mini.local` (macOS 27.3.1 arm64, Xcode 27.3, iOS 27.3 Simulator runtime 24C64,
+On the macOS test host (macOS 27.3.1 arm64, Xcode 27.3, iOS 27.3 Simulator runtime 24C64,
 Rust 1.99.1 pinned by `rust-toolchain.toml`):
 
 - `rustc` and `cargo` built `target/aarch64-apple-ios-sim/release/libaerie_desktop.a` (151 MB,

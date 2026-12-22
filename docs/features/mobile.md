@@ -47,14 +47,14 @@ What a phone does not get in this version:
 - No push notification. Email, Slack, Teams, and webhook remain the network channels, and each is a
   per-rule destination with the fixed payload from
   [ADR 0017](../decisions/0017-notification-transports.md).
-- No native device capability. The seven `device.*` names in the plan still do not exist in the
-  tree.
+- No native device capability or consent screen. The seven `device.*` names in the plan still do
+  not exist in the tree.
 - No screenshot protection, encrypted offline database, or store listing, and no logout wipe. The
   browser page holds no cache, so its key lives in memory for the page load and is gone when the
   tab closes. On iOS the native key lives in the Keychain; on Android the fallback key file still
   has mode `0600` until a Keystore bridge is built and run.
-- No push notification, device capability, or consent screen. Biometrics gates connection use on
-  iOS but has no setting to disable it, and has not been exercised on a physical device.
+- Biometrics gates connection use on iOS but has no setting to disable it, and has not been
+  exercised on a physical device.
 - No Android implementation yet of the iOS Keychain, LocalAuthentication, document picker, or
   clipboard bridges; those builds use the fallback/refusal paths.
 
