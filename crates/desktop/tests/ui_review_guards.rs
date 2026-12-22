@@ -503,6 +503,94 @@ fn bot_collaboration_words_survive_in_the_ui() {
     }
 }
 
+#[test]
+fn window_preferences_are_persisted_from_settings() {
+    let app = without_comments(APP);
+    assert!(
+        app.contains("callback settings-section-changed(section: int)"),
+        "Settings has no callback to persist the last group"
+    );
+    assert!(
+        app.contains("callback reduced-motion-changed(on: bool)"),
+        "the reduced-motion toggle has no persistence callback"
+    );
+    assert!(
+        app.contains("text: \"Reduce motion\"") && app.contains("checked: root.reduced-motion"),
+        "Settings → Work has no Reduce motion control"
+    );
+    assert!(
+        app.contains("root.settings-section-changed("),
+        "changing Settings groups is not reported to Rust"
+    );
+    assert!(
+        app.contains("motion-locked: root.reduced-motion"),
+        "the hub Motion switch does not say reduced motion is on"
+    );
+}
+
+#[test]
+fn transcript_follows_new_rows_and_stops_when_scrolled_up() {
+    let app = without_comments(APP);
+    assert!(
+        app.contains("changed chat-rows =>")
+            && app.contains("root.chat-scroll-pending = root.chat-stick-bottom;"),
+        "the transcript does not follow new rows while at the bottom"
+    );
+    assert!(
+        app.contains("transcript-scroll := ScrollView")
+            && app.contains(
+                "min(0px, transcript-scroll.visible-height - transcript-scroll.content-height)"
+            ),
+        "the transcript does not scroll to the newest block with a negative content offset"
+    );
+    assert!(
+        app.contains("scrolled => {")
+            && app.contains("root.chat-stick-bottom = transcript-scroll.content-y + transcript-scroll.content-height"),
+        "scrolling up does not release the transcript from the bottom"
+    );
+}
+
+#[test]
+fn transcript_links_and_attachments_have_safe_actions() {
+    let app = without_comments(APP);
+    assert!(
+        app.contains("row.link") && app.contains("Platform.open-url(row.link_url)"),
+        "a safe link row has no explicit Open action"
+    );
+    assert!(
+        app.contains("chat-copy-link(row.link_url)")
+            && app.contains("accessible-label: \"Copy link\""),
+        "a safe link row has no labelled Copy action"
+    );
+    assert!(
+        app.contains("row.attached") && app.contains("text: \"Attached\""),
+        "the composer's attachment note is not drawn as its own block"
+    );
+    assert!(
+        app.contains("FlexboxLayout") && app.contains("width: min(180px, root.width - 140px)"),
+        "composer attachment chips do not wrap or elide"
+    );
+}
+
+#[test]
+fn manage_team_has_a_csv_export_control() {
+    let manage = without_comments(MANAGE);
+    let app = without_comments(APP);
+    assert!(
+        manage.contains("callback team-csv-export(path: string)"),
+        "Manage Team has no CSV export callback"
+    );
+    assert!(
+        manage.contains("text: \"Export CSV\"") && manage.contains("text <=> root.team-csv-path"),
+        "Manage Team has no CSV path field and Export CSV button"
+    );
+    assert!(
+        app.contains("callback manage-team-csv-export(path: string)")
+            && app.contains("team-csv-export(path) => { root.manage-team-csv-export(path); }"),
+        "AppWindow does not forward the Team CSV export"
+    );
+}
+
 /// Parses literal `font-size: <n>px` values on one line.
 fn literal_font_sizes(line: &str) -> Vec<u32> {
     let mut sizes = Vec::new();

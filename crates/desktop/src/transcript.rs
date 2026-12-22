@@ -40,6 +40,15 @@ pub enum Block {
         /// The code as it was written, without the fence lines.
         code: String,
     },
+    /// A standalone link with a safe scheme, drawn as a row with Open and Copy actions.
+    Link {
+        /// The readable text of the link.
+        label: String,
+        /// The HTTP, HTTPS, or mailto URL the Open action uses.
+        url: String,
+    },
+    /// The attachment note the composer folds into a message, drawn as file chips.
+    Attachments(String),
 }
 
 impl Block {
@@ -47,8 +56,17 @@ impl Block {
     #[must_use]
     pub fn rendered_text(&self) -> &str {
         match self {
-            Self::Text(text) | Self::List(text) | Self::Quote(text) => text,
+            Self::Text(text) | Self::List(text) | Self::Quote(text) | Self::Attachments(text) => {
+                text
+            }
             Self::Code { code, .. } => code,
+            Self::Link { label, url } => {
+                if label.is_empty() {
+                    url
+                } else {
+                    label
+                }
+            }
         }
     }
 
@@ -178,6 +196,20 @@ pub fn parse(content: &str) -> Vec<Block> {
             continue;
         }
         flush_quote(&mut blocks, &mut quote);
+        if let Some(attached) = trimmed.strip_prefix("attached: ") {
+            flush_text(&mut blocks, &mut text);
+            let names = attached
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !names.is_empty() {
+                blocks.push(Block::Attachments(names));
+                index += 1;
+                continue;
+            }
+        }
         if let Some(item) = list_item(trimmed) {
             flush_text(&mut blocks, &mut text);
             blocks.push(Block::List(reduce_inline(&item)));
@@ -187,6 +219,12 @@ pub fn parse(content: &str) -> Vec<Block> {
         if let Some(heading) = heading(trimmed) {
             flush_text(&mut blocks, &mut text);
             blocks.push(Block::Text(reduce_inline(heading)));
+            index += 1;
+            continue;
+        }
+        if let Some((label, url)) = standalone_link(trimmed) {
+            flush_text(&mut blocks, &mut text);
+            blocks.push(Block::Link { label, url });
             index += 1;
             continue;
         }
@@ -372,6 +410,46 @@ fn find_run(chars: &[char], from: usize, marker: char, len: usize) -> Option<usi
         i += 1;
     }
     None
+}
+
+/// True when a link may leave the window: an HTTP, HTTPS, or mailto URL with no control characters.
+#[must_use]
+pub fn safe_link_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+/// Reads a line that is one safe Markdown or angle-bracket link and nothing else.
+fn standalone_link(trimmed: &str) -> Option<(String, String)> {
+    if let Some(inner) = trimmed.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
+        let url = inner.trim();
+        if safe_link_url(url) {
+            return Some((url.to_owned(), url.to_owned()));
+        }
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let image = trimmed.starts_with("![");
+    let (label, url, next) = link_at(&chars, 0, 0)?;
+    if next != chars.len() || !safe_link_url(&url) {
+        return None;
+    }
+    let label = if image {
+        if label.is_empty() {
+            "image".to_owned()
+        } else {
+            format!("image: {label}")
+        }
+    } else if label.is_empty() {
+        url.clone()
+    } else {
+        label
+    };
+    Some((label, url))
 }
 
 fn link_at(chars: &[char], start: usize, depth: usize) -> Option<(String, String, usize)> {
@@ -1327,5 +1405,96 @@ mod tests {
         assert_eq!(turn_range(&history, 2), Some((2, 5)));
         assert_eq!(turn_range(&history, 1), None);
         assert_eq!(turn_range(&history, 99), None);
+    }
+
+    #[test]
+    fn safe_links_become_blocks_and_unsafe_schemes_stay_text() {
+        assert!(safe_link_url("https://example.test/a?b=1"));
+        assert!(safe_link_url("mailto:ada@example.test"));
+        assert!(!safe_link_url("javascript:alert(1)"));
+        assert!(!safe_link_url("file:///etc/passwd"));
+        assert!(!safe_link_url("data:text/html,hi"));
+        assert!(!safe_link_url("https://example.test/a\nb"));
+
+        assert_eq!(
+            parse("[release notes](https://example.test/notes)"),
+            vec![Block::Link {
+                label: "release notes".to_owned(),
+                url: "https://example.test/notes".to_owned(),
+            }]
+        );
+        assert_eq!(
+            parse("<https://example.test/guide>"),
+            vec![Block::Link {
+                label: "https://example.test/guide".to_owned(),
+                url: "https://example.test/guide".to_owned(),
+            }]
+        );
+        assert_eq!(
+            parse("![chart](https://example.test/chart.png)"),
+            vec![Block::Link {
+                label: "image: chart".to_owned(),
+                url: "https://example.test/chart.png".to_owned(),
+            }]
+        );
+        let unsafe_link = parse("[run](javascript:alert(1))");
+        assert!(
+            !unsafe_link
+                .iter()
+                .any(|block| matches!(block, Block::Link { .. })),
+            "an unsafe scheme never becomes a link block: {unsafe_link:#?}"
+        );
+        // A link inside a sentence stays readable prose, not a clickable row.
+        let prose = parse("see [docs](https://example.test) for more");
+        assert!(
+            !prose
+                .iter()
+                .any(|block| matches!(block, Block::Link { .. })),
+            "{prose:#?}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_answer_with_a_link_and_code_parses_into_three_blocks() {
+        let blocks = parse(concat!(
+            "Hello from the local mock provider. This answer streams one chunk at a time.\n\n",
+            "[local docs](https://example.test/aerie)\n\n",
+            "```text\n",
+            "stream-ok\n",
+            "```",
+        ));
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Text(
+                    "Hello from the local mock provider. This answer streams one chunk at a time."
+                        .to_owned()
+                ),
+                Block::Link {
+                    label: "local docs".to_owned(),
+                    url: "https://example.test/aerie".to_owned(),
+                },
+                Block::Code {
+                    language: "text".to_owned(),
+                    code: "stream-ok".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_composer_attachment_note_becomes_an_attached_block() {
+        assert_eq!(
+            parse("summarise this\n\nattached: notes.txt, build.log"),
+            vec![
+                Block::Text("summarise this".to_owned()),
+                Block::Attachments("notes.txt, build.log".to_owned()),
+            ]
+        );
+        assert_eq!(
+            parse("attached: "),
+            vec![Block::Text("attached:".to_owned())],
+            "an empty note is not an attachment block"
+        );
     }
 }

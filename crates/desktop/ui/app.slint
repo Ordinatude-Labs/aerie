@@ -77,6 +77,12 @@ export struct ChatRow {
     code: bool,
     // The language named on a code fence, or empty.
     language: string,
+    // True for a standalone safe link block, drawn with Open and Copy actions.
+    link: bool,
+    // The URL of a link block, present only when link is true.
+    link_url: string,
+    // True for the attachment note the composer folds into a message.
+    attached: bool,
     // The block ordinal within the source message, used by the code Copy action.
     block: int,
     // First and last block of a said message: the role/time header sits on the first, actions on the last.
@@ -2051,14 +2057,19 @@ export component AppWindow inherits Window {
         "The security checks, standing grants, bot budgets, project and tool narrowing, and squad pools.",
         "The installation's name and address, the manager dashboard, and the live broadcast."
     ];
-    property <int> settings-section: 0;
+    in-out property <int> settings-section: 0;
     // Settings search: a real filter over the goal groups and their fields, filled by Rust from the
     // query. Clicking a result jumps to the group that owns the field.
     in-out property <string> settings-search: "";
     in-out property <[SettingsSearchResult]> settings-search-results: [];
     callback settings-search-changed(query: string);
-    // Remembering the last section visited keeps a return from the hub on the same goal.
+    // Remembering the last section visited keeps a return from the hub on the same goal. Rust stores
+    // it so the next launch opens on the same group.
     in-out property <int> settings-last-section: 0;
+    callback settings-section-changed(section: int);
+    // The persisted reduced-motion choice. A fresh profile follows the platform preference until the
+    // person sets it here.
+    callback reduced-motion-changed(on: bool);
     // The context panel's tab. View state, like the settings section: no hub call changes it.
     in-out property <int> context-tab: 0;
 
@@ -2132,6 +2143,8 @@ export component AppWindow inherits Window {
     in-out property <[ManageTeamRow]> manage-team: [];
     in-out property <[ManageTeamCard]> manage-team-cards: [];
     in-out property <string> manage-team-summary: "";
+    in-out property <string> manage-team-csv-path: "aerie-team.csv";
+    in-out property <string> manage-team-csv-message: "";
     in-out property <string> manage-as-of: "";
     in-out property <string> manage-message: "";
     callback manage-open-request();
@@ -2139,10 +2152,18 @@ export component AppWindow inherits Window {
     callback manage-range-changed(range: string);
     callback manage-tab-changed(tab: int);
     callback manage-cost-group-changed(group: int);
+    callback manage-team-csv-export(path: string);
 
     // The conversation. The window holds it in memory, sends the whole thing with each prompt, and
     // appends every finished turn to the stored conversation the hub keeps.
     in-out property <[ChatRow]> chat-rows: [];
+    // The transcript follows new rows while the person is at the bottom, and stops following as
+    // soon as they scroll up to read something older.
+    in-out property <bool> chat-stick-bottom: true;
+    property <bool> chat-scroll-pending: false;
+    changed chat-rows => {
+        root.chat-scroll-pending = root.chat-stick-bottom;
+    }
     // The stored conversation's subject, so the header names what is open and "+ New" starts
     // another one under the same bot.
     in-out property <string> chat-title: "";
@@ -2269,6 +2290,7 @@ export component AppWindow inherits Window {
     // composer. The index is the source message index from the transcript row.
     callback chat-copy(index: int);
     callback chat-copy-code(index: int, block: int);
+    callback chat-copy-link(url: string);
     callback chat-quote(index: int);
     callback chat-open-bot-thread(bot: string, thread: string);
     // Ask the last question again, in place of the answer the transcript ends on.
@@ -3315,6 +3337,7 @@ export component AppWindow inherits Window {
                             chosen => {
                                 root.settings-section = i;
                                 root.settings-last-section = i;
+                                root.settings-section-changed(i);
                             }
                         }
                     }
@@ -3355,6 +3378,7 @@ export component AppWindow inherits Window {
                                 clicked => {
                                     root.settings-section = result.section;
                                     root.settings-last-section = result.section;
+                                    root.settings-section-changed(result.section);
                                     root.settings-search = "";
                                     root.settings-search-changed("");
                                 }
@@ -3405,6 +3429,7 @@ export component AppWindow inherits Window {
                             clicked => {
                                 root.settings-section = result.section;
                                 root.settings-last-section = result.section;
+                                root.settings-section-changed(result.section);
                                 root.settings-search = "";
                                 root.settings-search-changed("");
                             }
@@ -3453,6 +3478,10 @@ export component AppWindow inherits Window {
                     if compact : ComboBox {
                         model: root.settings-sections;
                         current-index <=> root.settings-section;
+                        selected(value) => {
+                            root.settings-last-section = root.settings-section;
+                            root.settings-section-changed(root.settings-section);
+                        }
                     }
 
                     ScrollView {
@@ -3926,6 +3955,28 @@ export component AppWindow inherits Window {
                                         text: root.profile-message;
                                         color: AerieTheme.text-secondary;
                                         font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                SettingsCard {
+                                    title: "Window";
+                                    detail: "Motion and the view on this window. These are window preferences, not permissions, and they are remembered.";
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        reduced-motion-box := CheckBox {
+                                            text: "Reduce motion";
+                                            checked: root.reduced-motion;
+                                            toggled => {
+                                                root.reduced-motion = reduced-motion-box.checked;
+                                                root.reduced-motion-changed(reduced-motion-box.checked);
+                                            }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    Text {
+                                        text: "Stops the live pulse, the handoff capsule, and every guarded transition. A fresh profile follows this computer's reduced-motion setting until you choose here.";
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 12px;
                                         wrap: word-wrap;
                                     }
                                 }
@@ -6182,12 +6233,15 @@ export component AppWindow inherits Window {
                 team: root.manage-team;
                 team-cards: root.manage-team-cards;
                 team-summary: root.manage-team-summary;
+                team-csv-path <=> root.manage-team-csv-path;
+                team-csv-message: root.manage-team-csv-message;
                 as-of: root.manage-as-of;
                 message: root.manage-message;
                 close => { root.manage-close(); }
                 range-changed(range) => { root.manage-range-changed(range); }
                 tab-changed(tab) => { root.manage-tab-changed(tab); }
                 cost-group-changed(group) => { root.manage-cost-group-changed(group); }
+                team-csv-export(path) => { root.manage-team-csv-export(path); }
             }
         }
 
@@ -6206,6 +6260,7 @@ export component AppWindow inherits Window {
                 address: root.hub-loopback;
                 mode: root.hub-mode;
                 motion: root.hub-motion && !root.reduced-motion;
+                motion-locked: root.reduced-motion;
                 live: root.chat-busy;
                 compact: root.compact;
                 selected-name: root.hub-selected-name;
@@ -6658,10 +6713,14 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                ScrollView {
+                transcript-scroll := ScrollView {
                     // The transcript takes what is left of the column after the composer.
                     vertical-stretch: 1;
                     min-height: 160px;
+                    scrolled => {
+                        root.chat-stick-bottom = transcript-scroll.content-y + transcript-scroll.content-height
+                            <= transcript-scroll.visible-height + 16px;
+                    }
                     VerticalLayout {
                         alignment: start;
                         spacing: 8px;
@@ -6705,6 +6764,7 @@ export component AppWindow inherits Window {
                                         clicked => {
                                             root.settings-section = 0;
                                             root.settings-last-section = 0;
+                                            root.settings-section-changed(0);
                                             root.settings-toggle();
                                         }
                                     }
@@ -6833,7 +6893,117 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                if !(row.header || row.step) && !row.code : Text {
+                                if !(row.header || row.step) && row.link : Rectangle {
+                                    border-radius: 6px;
+                                    background: AerieTheme.surface-inset;
+                                    border-width: 1px;
+                                    border-color: AerieTheme.border;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: center;
+                                            Icon { kind: "chevron-right"; icon-size: 15px; tint: AerieTheme.accent-text; }
+                                            Text {
+                                                text: row.text;
+                                                color: AerieTheme.accent-text;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Text {
+                                            text: row.link_url;
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            alignment: start;
+                                            Rectangle {
+                                                height: root.touch-target;
+                                                min-width: root.touch-target;
+                                                border-radius: AerieTheme.radius-chip;
+                                                background: link-open-area.has-hover ? AerieTheme.surface-3 : transparent;
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 6px;
+                                                    alignment: center;
+                                                    Text {
+                                                        text: "Open";
+                                                        color: AerieTheme.accent-text;
+                                                        font-size: 12px;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                link-open-area := TouchArea {
+                                                    clicked => { Platform.open-url(row.link_url); }
+                                                    accessible-role: button;
+                                                    accessible-label: "Open link " + row.text;
+                                                }
+                                            }
+                                            Rectangle {
+                                                height: root.touch-target;
+                                                min-width: root.touch-target;
+                                                border-radius: AerieTheme.radius-chip;
+                                                background: link-copy-area.has-hover ? AerieTheme.surface-3 : transparent;
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 6px;
+                                                    alignment: center;
+                                                    Icon { kind: "copy"; icon-size: 15px; tint: AerieTheme.text-secondary; }
+                                                    Text {
+                                                        text: "Copy link";
+                                                        color: AerieTheme.text-secondary;
+                                                        font-size: 12px;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                link-copy-area := TouchArea {
+                                                    clicked => { root.chat-copy-link(row.link_url); }
+                                                    accessible-role: button;
+                                                    accessible-label: "Copy link";
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !(row.header || row.step) && row.attached : Rectangle {
+                                    border-radius: 6px;
+                                    background: AerieTheme.surface-inset;
+                                    border-width: 1px;
+                                    border-color: AerieTheme.border;
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Icon { kind: "attach"; icon-size: 16px; tint: AerieTheme.text-secondary; }
+                                        VerticalLayout {
+                                            spacing: 1px;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: "Attached";
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                            }
+                                            Text {
+                                                text: row.text;
+                                                color: AerieTheme.text-primary;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !(row.header || row.step) && !row.code && !row.link && !row.attached : Text {
                                     text: row.text;
                                     color: AerieTheme.text-primary;
                                     font-size: 15px;
@@ -6925,6 +7095,17 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                            }
+                        }
+                        // One short timer lets the new rows lay out before the scroll jumps to
+                        // the newest block. It runs only after a row change while the person is at
+                        // the bottom, so reading older turns is never interrupted.
+                        Timer {
+                            interval: 30ms;
+                            running: root.chat-scroll-pending;
+                            triggered => {
+                                transcript-scroll.content-y = min(0px, transcript-scroll.visible-height - transcript-scroll.content-height);
+                                root.chat-scroll-pending = false;
                             }
                         }
                         // The last answer can be asked again. A retry is a replacement, not a second
@@ -7145,9 +7326,9 @@ export component AppWindow inherits Window {
                         padding: AerieTheme.space-2;
                         spacing: AerieTheme.space-2;
 
-                        if root.chat-files.length > 0 : HorizontalLayout {
+                        if root.chat-files.length > 0 : FlexboxLayout {
                             spacing: 6px;
-                            alignment: start;
+                            flex-direction: row;
                             for file[idx] in root.chat-files : Rectangle {
                                 border-radius: AerieTheme.radius-chip;
                                 background: AerieTheme.surface-3;
@@ -7161,6 +7342,8 @@ export component AppWindow inherits Window {
                                         text: file.name;
                                         color: AerieTheme.text-primary;
                                         font-size: 12px;
+                                        width: min(180px, root.width - 140px);
+                                        overflow: elide;
                                         vertical-alignment: center;
                                     }
                                     Text {

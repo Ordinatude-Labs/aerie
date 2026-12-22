@@ -240,7 +240,11 @@ Stop/cancel landed as cooperative cancellation at loop boundaries and an aborted
 call. The usage ledger starts at its migration date; a tool call already running cannot be killed,
 only the next one prevented. A run-history picker replays older stored runs, bounded run-event
 retention runs in the minute sweep, and the simple non-tool desktop path streams provider deltas
-into the trace. The remaining follow-up is team CSV export.
+into the trace. The remaining follow-ups closed on 21 December 2026: the Team tab exports a CSV,
+the reduced-motion choice is stored and follows the platform when unset, the last Settings group is
+remembered across restarts, and transcript links/attachments have explicit safe actions and
+follow-bottom scrolling. A live streaming/replay walkthrough was run against a loopback
+OpenAI-compatible mock provider.
 
 ## Wave 2
 
@@ -260,7 +264,8 @@ into the trace. The remaining follow-up is team CSV export.
 | Broadcast token UX | Landed: one-time token, rotation, scope selector, and optional external ffmpeg verification; no process starts at launch |
 | Settings drawer and Context tabs | Landed: section navigation, 680-pixel content column, Close and sticky unsaved-changes bar, Context tabs with counts, computer state chip in the top bar, Management switches wired to the hub |
 | Usability review remainder | Landed: summary Edit actions, Copy and Quote transcript actions, mailbox thread-to-bot link and needs-decision markers, friendly footer with status-details popover, visual tokens and 12px minimum contrast, 1024px compact breakpoint, and accessible labels on custom controls. Guarded by `crates/desktop/tests/ui_review_guards.rs`. |
-| Mailbox state, transcript metadata, streaming, replay, passwordless first run, team roles, broadcast scope | Landed: real read/delivered mailbox counts and human mark-read; sender/thread metadata and filtered `Open bot thread`; passwordless local desktop first run; provider SSE token deltas with persisted run events and read-only replay; run-history picker and bounded run-event retention; simple non-tool desktop streaming; team/member/role cards with role-gated per-person spend; broadcast scope selector and verified optional ffmpeg path. Remaining follow-up: team CSV export. |
+| Mailbox state, transcript metadata, streaming, replay, passwordless first run, team roles, broadcast scope | Landed: real read/delivered mailbox counts and human mark-read; sender/thread metadata and filtered `Open bot thread`; passwordless local desktop first run; provider SSE token deltas with persisted run events and read-only replay; run-history picker and bounded run-event retention; simple non-tool desktop streaming; team/member/role cards with role-gated per-person spend; broadcast scope selector and verified optional ffmpeg path. Team CSV export landed with header plus team/member/binding/invitation rows and empty hidden spend. |
+| Window preferences and transcript polish | Landed: `/ui-preferences` stores reduced motion and the last Settings group; Settings → Work → Window has Reduce motion; Hub Motion locks off when reduced motion is on; safe standalone links become Open/Copy link blocks; attachments render as blocks and wrap in the composer; the transcript follows new rows until scrolled up. Guarded by `ui_review_guards` and unit tests; live-walked on 21 December 2026. |
 
 The event stream is typed, persisted to `run_events`, and replayable; a stop is cooperative rather
 than a kill. The usage ledger is the one meter; the hub, dashboard, and broadcast must read it rather
@@ -303,7 +308,7 @@ Rules:
   third column below 1024 px.
 - **No invented progress.** If the hub has not emitted an event, the node is queued, not “working”.
 
-## Aerie and Grok Bot
+## Aerie and Grok Bot (build reviewed 12 November 2026)
 
 | Dimension | Aerie | Grok Bot |
 |---|---|---|
@@ -323,6 +328,32 @@ the consequence of an action, which a single “Allow all” toggle cannot.
 
 The work packages that raise these scores are in the
 [usability improvement plan](usability-improvement-plan.md).
+
+## Current comparison — 21 December 2026
+
+Aerie's column is a provisional evidence-based re-score after the usability waves and the live
+loopback walkthrough; Grok Bot is the September baseline and was not re-tested. ChatGPT and Claude
+are external references from their public desktop/web products, not tested in this environment and
+subject to change; they are hosted assistant UIs, not local multi-bot installations.
+
+| Dimension | Aerie current (provisional) | Grok Bot (baseline) | ChatGPT desktop/web | Claude desktop/web |
+|---|---:|---:|---:|---:|
+| Structure / explainability | 9 | 6 | 7 | 7 |
+| Time to first useful message | 8 | 8 | 9 | 9 |
+| Conversation legibility | 9 | 8 | 9 | 9 |
+| Run and progress visibility | 9 | 8 | 8 | 8 |
+| Bot collaboration UI | 8 | 2 | 4 | 4 |
+| Visual polish | 9 | 8 | 9 | 9 |
+| Trust and approvals | 9 | 4 | 5 | 5 |
+| Settings simplicity | 9 | 7 | 8 | 8 |
+
+Where Aerie leads is the product difference: explicit local trust and approvals, a persisted run
+trace and replay, provider choice including air-gapped loopback models, and multi-bot/team roles.
+ChatGPT and Claude lead on instant hosted onboarding and mature hosted chat polish; both show
+tool/thinking activity, but neither is a local installation with a human approval gate and audit
+chain built into the conversation. Aerie's remaining near-term gaps are a real-key provider-card
+walkthrough, wider visual regression captures after the new link/attachment blocks, and the
+deliberate absence of a separate bot-to-bot surface (filtered review is the chosen model).
 
 ## Resolved questions
 
@@ -347,4 +378,8 @@ layouts, and the main shell at all three sizes. It found and fixed layout defect
 cards, Settings sticky bar placement, Context tab truncation, composer bottom clipping, custom title
 bar alignment, owner-step key wording, and the compact attach-path field. The full record is in the
 [usability improvement plan](usability-improvement-plan.md#walkthrough-record--21-december-2026).
-A live provider call was not made in this walkthrough; streaming and replay are covered by tests.
+A live provider call was not made in the first walkthrough; streaming and replay were covered by
+tests then. The 21 December follow-up walkthrough ran a loopback OpenAI-compatible mock provider
+through streaming, run history, read-only replay, Settings persistence across a restart, compact
+720 search, and Manage Team CSV export; the record and provisional re-score are in the plan's
+[follow-up closure](usability-improvement-plan.md#follow-up-closure-and-re-score--21-december-2026).

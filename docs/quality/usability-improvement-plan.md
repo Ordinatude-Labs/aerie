@@ -48,7 +48,7 @@ These branches are in progress now. Land them before the score-focused waves.
 | Transcript sender/thread metadata and Open bot thread | Landed | Stored messages carry sender/thread; clicking a bot-thread item opens that filtered thread in Context → Messages for read-only review |
 | Passwordless local first run | Landed | The desktop wizard asks for no password; the local owner is created without a password gate; CLI/remote auth is unchanged |
 | Token-level streaming and replay | Landed | Provider deltas become live model events on the tool loop and the simple non-tool desktop path (plain JSON providers emit none); the run panel shows them; a finished run has a read-only replay. The window replays the last finished run and older runs chosen from the run-history picker; `GET /window/trace?run=<run_id>` reads stored events, `GET /window/trace/runs?limit=...` lists them, and the minute sweep prunes old or excess run events while protecting active and recent runs |
-| Per-person/team roles and broadcast scope | Landed | The Manage Team view lists real teams, members, roles, and per-person spend; Settings selects the broadcast scope and the optional ffmpeg broadcast is documented and verified. Team CSV export remains a follow-up |
+| Per-person/team roles and broadcast scope | Landed | The Manage Team view lists real teams, members, roles, and per-person spend; Settings selects the broadcast scope and the optional ffmpeg broadcast is documented and verified. The Team tab's **Export CSV** writes the same visible rows to a named file; hidden per-person spend stays empty |
 
 ## Wave 1 — time to first useful message
 
@@ -136,8 +136,10 @@ Progress on `feat/time-settings`: Settings navigation is grouped as **Models**, 
 **Security**, and **Advanced** with a real group/field search and jump. The provider connection card
 leads Models, with raw provider fields behind **Advanced** and route-not-connected placeholders
 removed. The 680 px column, Close control, sticky dirty bar, accessibility labels, and 12 px minimum
-typography remain guarded by static tests. Remembering the last section across restarts and the full
-team and role surface remain follow-ups.
+typography remain guarded by static tests. Settings opens on the last group visited and the group
+survives a restart through the loopback `/ui-preferences` route; the full team and role surface is
+landed in Settings → Teams and Manage → Team. A fresh profile follows the platform reduced-motion
+setting until the person sets **Reduce motion** in Settings → Work → Window.
 
 ### Work packages
 
@@ -170,7 +172,8 @@ a factual read-only review line with real message, handoff, and decision counts,
 and origin on rows, keeps long-thread fold/expand, and gives the newest live handoff capsule
 restrained motion. Approval cards now lead with **Approval needed** and show the requester's role and
 grant scope; their answers stay neutral and human-owned. No separate direct bot-to-bot surface was
-added. The `reduced-motion` property is exposed but not yet persisted.
+added. `reduced-motion` is persisted through the window preferences, follows the platform setting
+when unset, and locks the hub view's Motion switch off when on.
 
 ### Work packages
 
@@ -205,6 +208,8 @@ reaches the hub view). New `AerieTheme` radius, spacing, motion, and semantic co
 applied to the touched shell, composer, overview, Messages, and Manage Team surfaces; static guards
 cover the icons, chrome, reduced motion, tokens, and 12 px/AA rules. The 720 px and 1440 px
 walkthrough screenshots were captured on 21 December 2026 and the defects they exposed were fixed.
+The follow-up polish adds safe link blocks with explicit Open/Copy actions, attachment blocks and
+wrapping size chips, and a transcript that follows new rows until the person scrolls up.
 
 ### Work packages
 
@@ -266,3 +271,45 @@ regression gate: a convenience feature that hides a gate does not ship.
   model connected), so streaming and replay were verified by the automated streaming test rather
   than a screenshot. The Xvfb session has no desktop portal, so the fallback attach-path field is
   visible; a real desktop with a portal hides it.
+
+## Follow-up closure and re-score — 21 December 2026
+
+This pass closes the documented follow-ups and re-runs the walkthrough with a loopback provider.
+
+- **Build and environment:** `target/debug/aerie-desktop` built 21 December 2026 from the working
+  tree on `main` at `57412d1` plus these changes; Xvfb `:99` at 1440x900; temporary profile
+  `HOME=/tmp/opencode/aerie-walk-live` (removed after the walkthrough); sizes 1180x800 and 720x800
+  (`AERIE_UI_PREVIEW=720x800`). The provider was a local loopback OpenAI-compatible mock at
+  `http://127.0.0.1:18080/v1` serving SSE deltas; no external network or key was used.
+- **Walked:** a connected model's empty conversation; sending a prompt and seeing live streamed
+  text with the Stop slot, elapsed line, and partial RUN node while the turn was still open; the
+  final rendered link block (**Open**, **Copy link**) and code block (**Copy**); auto-scroll to the
+  newest blocks; **Run history** listing two stored runs and read-only **Replay** at `1 of 20`;
+  Settings → Work → Window **Reduce motion** toggled on; restart showing Settings reopening on Work
+  with **Reduce motion** still checked; Hub view showing `Motion off` locked by reduced motion;
+  compact 720 search finding **Work · Window** and jumping to the checked control; Manage → Team
+  **Export CSV** writing `aerie-team.csv` with a header and 0 rows (the profile has no team).
+- **Findings fixed during the walkthrough:** the transcript did not follow a new, taller answer, so
+  its link and code blocks stayed below the fold. The transcript now follows new rows at the bottom
+  and stops following when the person scrolls up; both 1180 and 720 then showed the newest blocks.
+- **What the walkthrough did not cover:** the temporary profile had no team, so the CSV row shapes
+  are covered by the unit test rather than a populated export; the provider was a local mock, so
+  provider-specific streaming quirks and pricing display beyond the zero-cost mock were not tested;
+  the platform reduced-motion commands were not probed on a GNOME/KDE/macOS/Windows desktop in
+  headless Xvfb (the stored preference and `AERIE_REDUCED_MOTION` override were exercised instead).
+- **Provisional re-score (same rubric; evidence in this record and the landed tests):**
+
+| Dimension | Baseline | Previous provisional | Re-score | Evidence |
+|---|---:|---:|---:|---|
+| Structure / explainability | 9 | 9 | 9 | One conversation model, visible role/approval context, safe link/code blocks |
+| Time to first useful message | 4 | 8 | 8 | Starter prompt with model/cost context and working live send; provider-card path not re-walked with a real fetch in this profile |
+| Conversation legibility | 4 | 8 | 9 | Time/sender/thread rows, rich code/link/attachment blocks, search/outline, follow-bottom scroll |
+| Run and progress visibility | 2 | 9 | 9 | Live streamed text, Stop, partial RUN node, stored run history, read-only replay |
+| Bot collaboration UI | 3 | 8 | 8 | Filtered thread review, roles/invitations/grants, handoff capsules, human-owned approvals |
+| Visual polish | 4 | 8 | 9 | Tokens/icons/chrome, no clipped compact cards, link/code/attachments consistent at 720 and 1180 |
+| Trust and approvals | 9 | 9 | 9 | Still human-owned; no convenience removed a gate |
+| Settings simplicity | 3 | 8 | 9 | Goal groups/search, remembered last group, Window preferences card, team surface |
+
+The two honest 8s are time to first useful message (the live provider connection-card path still
+deserves a real-key walkthrough) and bot collaboration (deliberately no direct bot-to-bot surface;
+the filtered review is the product decision).

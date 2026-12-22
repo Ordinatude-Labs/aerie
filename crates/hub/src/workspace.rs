@@ -35,6 +35,55 @@ pub const TEAMS: &str = "/teams";
 /// The path that reads and changes the network this installation is on.
 pub const NETWORK: &str = "/network";
 
+/// The path that reads and saves the window's own preferences.
+///
+/// Reduced motion and the last Settings group are view state, not permissions: they are stored so a
+/// reopened window keeps the same surface, and the route is loopback only like the other window
+/// surfaces. An unset reduced-motion value stays null so the platform preference decides.
+pub const UI_PREFERENCES: &str = "/ui-preferences";
+
+/// One window preference change as the window sends it.
+#[derive(serde::Deserialize)]
+struct UiPreferencesRequest {
+    /// `Some(true)` or `Some(false)` when the person chose, absent when unchanged.
+    #[serde(default)]
+    reduced_motion: Option<bool>,
+    /// The last Settings goal group, absent when unchanged.
+    #[serde(default)]
+    settings_section: Option<i64>,
+}
+
+/// Answers the window-preferences route: the stored values, or one save.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the body is not an object with the known fields or the
+/// Settings section is outside the goal groups, and [`AerieError::Storage`] when the read or write
+/// fails.
+pub async fn ui_preferences(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
+    if let Some(body) = body {
+        let request: UiPreferencesRequest = serde_json::from_slice(body).map_err(|error| {
+            AerieError::Invalid(format!(
+                "the window preferences body is not an object of known fields: {error}"
+            ))
+        })?;
+        if let Some(reduced) = request.reduced_motion {
+            aerie_store::settings::set_ui_reduced_motion(pool, reduced).await?;
+        }
+        if let Some(section) = request.settings_section {
+            aerie_store::settings::set_ui_settings_section(pool, section).await?;
+        }
+    }
+    let stored = aerie_store::settings::ui_preferences(pool).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "reduced_motion": stored.reduced_motion,
+            "settings_section": stored.settings_section,
+        }),
+    })
+}
+
 /// The account a loopback write is attributed to: the oldest enabled owner.
 ///
 /// It is the same account the command line acts as when it is not told, and the same one a loopback
@@ -2307,6 +2356,31 @@ mod tests {
             .write_new(&dir.path().join("master.key"))
             .unwrap();
         (store, dir)
+    }
+
+    #[tokio::test]
+    async fn window_preferences_round_trip_and_a_bad_section_is_refused() {
+        let (store, _dir) = store().await;
+        let fresh = ui_preferences(store.pool(), None).await.unwrap();
+        assert_eq!(fresh.body["reduced_motion"], serde_json::Value::Null);
+        assert_eq!(fresh.body["settings_section"], 0);
+
+        let save = serde_json::to_vec(&serde_json::json!({
+            "reduced_motion": true,
+            "settings_section": 2,
+        }))
+        .unwrap();
+        let saved = ui_preferences(store.pool(), Some(&save)).await.unwrap();
+        assert_eq!(saved.body["reduced_motion"], true);
+        assert_eq!(saved.body["settings_section"], 2);
+
+        let bad = serde_json::to_vec(&serde_json::json!({ "settings_section": 8 })).unwrap();
+        assert!(ui_preferences(store.pool(), Some(&bad)).await.is_err());
+        let bad_shape = b"not json";
+        assert!(ui_preferences(store.pool(), Some(bad_shape)).await.is_err());
+        let unchanged = ui_preferences(store.pool(), None).await.unwrap();
+        assert_eq!(unchanged.body["settings_section"], 2);
+        store.close().await;
     }
 
     #[tokio::test]
