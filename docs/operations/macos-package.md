@@ -1,6 +1,8 @@
 # macOS package
 
-Status: deferred to the next version. There is no Mac to test on, so the scripts in `installer/macos/` are written and have never run, and nothing in this version claims they work. The `macOS package` workflow is the first test, and it needs a machine with `pkgbuild` to mean anything. Until then this directory is source that has never been compiled into a package.
+Status: built, installed, and started on macOS 27.3.1 arm64 (`Ryans-Mac-mini.local`) on 2026-12-21.
+The package is unsigned. Issue [#18](https://github.com/Ordinatude-Labs/aerie/issues/18) tracks the
+close-out.
 
 Parent: [docs/README.md](../README.md).
 Design source: [Phase 2](../plan/implementation-plan.md#phase-2-guided-installer-tailscale-onboarding-and-hardened-mode).
@@ -49,6 +51,30 @@ The script builds for the host architecture (`aarch64-apple-darwin` or
 `x86_64-apple-darwin`), assembles a package root, and calls `pkgbuild`. A
 universal build needs both targets and `lipo`, and it is not part of this script.
 
+### Verification on the Mac
+
+Checked on 2026-12-21 on `Ryans-Mac-mini.local` (macOS 27.3.1, arm64):
+
+- `./installer/macos/build-pkg.sh` built `dist/macos/aerie-0.0.0.pkg` (26,787,905 bytes,
+  SHA-256 `3bf127b02f3ea174d77c705fbb1106c6f1078e65aadf073484d3057bb057378c`) and its
+  checksum file. `pkgutil --check-signature` reports `no signature`.
+- The macOS build exposed two Rust portability faults that the Linux host could not see:
+  `rustix::pipe::pipe_with`/`PipeFlags` and `OpenptFlags::CLOEXEC` are not available on Apple.
+  The code now uses `rustix::pipe::pipe()` and sets `FD_CLOEXEC` on the pty master with
+  `fcntl_setfd`.
+- `sudo installer -pkg dist/macos/aerie-0.0.0.pkg -target /` succeeded and recorded receipt
+  `com.ordinatude.aerie` version `0.0.0`.
+- The package created the `_aerie` group (gid 703) and user (PrimaryGroupID 703), rather than
+  pointing the user at `staff` while the launchd plists named `_aerie`.
+- `/usr/local/bin/aerie-hub`, `aerie-agent`, and `aerie-install` were installed, as were both
+  launch daemons and the `/usr/local/var/aerie`, `/usr/local/var/aerie-agent`, and
+  `/usr/local/etc/aerie` directories with the documented owners and modes.
+- `aerie-hub --data-dir /usr/local/var/aerie store init --password-stdin` created the owner and
+  master key. `launchctl bootstrap system /Library/LaunchDaemons/com.ordinatude.aerie.hub.plist`
+  started the hub as `_aerie:_aerie`, holding the lease and listening on `127.0.0.1:8787`; the
+  daemon was then stopped with `launchctl bootout` and the test store was cleared so a person can
+  initialise it normally.
+
 ## Sign and notarise it
 
 An unsigned `.pkg` on macOS 10.15 or later is refused by Gatekeeper for a normal
@@ -67,12 +93,8 @@ pipeline in Phase 10. They are not in this repository, and they should not be.
 
 ## Open items
 
-- The scripts have never run. The first dispatched workflow will find the
-  mistakes, and the plan says so rather than calling this done.
-- No universal binary.
-- No signature, no notarisation, no stapling.
-- The service user is created with `dscl` and `PrimaryGroupID 20` (`staff`). A
-  dedicated group would be tidier; `dscl` group creation adds a second failure
-  mode for no security gain here.
+- No universal binary; the package is built for the host architecture.
+- No signature, no notarisation, no stapling. The package is unsigned, and the
+  checksum file is unsigned too.
 - No upgrade or uninstall test. `pkgutil --forget com.ordinatude.aerie` is the
   only removal path for the receipts, and the data directory stays.

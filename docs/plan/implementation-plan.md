@@ -4965,14 +4965,19 @@ into `/Applications`. Aerie on macOS is two daemons, a service user, two launch
 daemons, and a state directory with a fixed mode. That needs a `.pkg`, which runs
 scripts and installs outside the application bundle.
 
-The scripts exist and have never run, because `pkgbuild` is an Apple tool and
-there is no honest way to produce a `.pkg` on Linux. `.github/workflows/macos.yml`
-is the test, and it is dispatched by hand for the same cost reason as the other
-workflows. Until it runs, this section describes intent, not a result, and the
-operations document says so at the top.
+The scripts were verified on `Ryans-Mac-mini.local` (macOS 27.3.1, arm64) on
+2026-12-21. `build-pkg.sh` produced an unsigned `aerie-0.0.0.pkg` (26,787,905
+bytes, SHA-256 `3bf127b02f3ea174d77c705fbb1106c6f1078e65aadf073484d3057bb057378c`),
+`installer -pkg` installed it, and launchd started the hub under `_aerie:_aerie`
+on `127.0.0.1:8787` after `store init`. The run found Apple portability faults
+in `rustix` pipe and pty calls and a missing `_aerie` group, both fixed.
+`.github/workflows/macos.yml` remains the manual macOS build trigger.
+`docs/operations/macos-package.md` holds the evidence and the remaining limits:
+no universal binary, no signature or notarisation, and no upgrade or uninstall
+test.
 
-The `.dmg` becomes right when the desktop app exists: an `.app` bundle is
-something a person expects to drag.
+The `.dmg` still becomes right when the macOS desktop app is packaged: an `.app`
+bundle is something a person expects to drag.
 
 ## 8. Data model
 

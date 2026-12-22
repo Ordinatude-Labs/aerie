@@ -473,6 +473,7 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | `tailscale serve` and the HTTPS check | done | `installer/src/tailscale.rs` runs `serve` and `serve status`, `installer/src/https.rs` verifies the chain against the public roots and the status line |
 | Windows installer built in a container | done | `installer/windows/`, `docs/operations/windows-installer.md` |
 | Linux packages: `.deb`, `.rpm`, shell installer | done (unsigned) | `installer/linux/`, `docs/operations/linux-packages.md` |
+| macOS package: `.pkg` | done (unsigned) | Built on `Ryans-Mac-mini.local` (macOS 27.3.1, arm64) with `installer/macos/build-pkg.sh`: `aerie-0.0.0.pkg` (26,787,905 bytes, SHA-256 `3bf127b02f3ea174d77c705fbb1106c6f1078e65aadf073484d3057bb057378c`), `pkgutil --check-signature` reports no signature. Installed with `sudo installer -pkg ... -target /`; created `_aerie` group and user (gid/uid group 703), installed the three binaries and launch daemons, initialised the store, started `system/com.ordinatude.aerie.hub` under launchd as `_aerie:_aerie` on `127.0.0.1:8787` and stopped it again. The Mac build found and fixed Apple portability faults in `rustix` pipe/pty calls. `docs/operations/macos-package.md` records the evidence and remaining unsigned/no-universal/no-upgrade-test limits. |
 | Direct LAN mode with mutual TLS | done | TLS 1.3 with a required client certificate, a private CA, `pki issue` and `pki renew`, renewal over the authenticated session, and a `--allowed-subnet` check before the handshake |
 | Run the verification pipeline for Tailscale and Aerie artefacts | done | `aerie-install verify` checks the hash and the Ed25519 signature; `.github/workflows/release.yml` and `scripts/release.sh` build, write `SHA256SUMS`, and sign it, with the key kept off the command line |
 | Hardened mode | done | The installer creates the `aerie` user and group, chowns the data directory to `0750`, writes the agent config owned by it, and runs the store steps as the service user. The agent refuses the settings hardened mode forbids and reaches it with `no_new_privs`, rlimits, and Landlock. Seccomp is not in this build. |
@@ -532,7 +533,6 @@ Skia. Any claim stronger than that needs a host with the SDKs and a device.
 
 | Item | Why it is not in this version |
 |---|---|
-| macOS `.pkg` | The owner has no Mac to test on. The scripts in `installer/macos/` are written and have never run, and an installer nobody has executed is not an installer. It moves to the next version, where it can be built and run on a Mac before it is offered. |
 | One-click rollback of an approved persistence change | Approving a change makes the live content the new baseline and replaces the copy, so there is no previous content to go back to and a rollback needs a kept history. The approval itself, the revert of an unapproved change, and the read that shows what is waiting are all built (§7.49.224); the history is a store and a decision of its own. Issue #43. |
 
 Nothing else is deferred. Every other row in Phases 0 to 6 is `done`, names a

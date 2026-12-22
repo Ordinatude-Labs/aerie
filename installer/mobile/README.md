@@ -127,9 +127,10 @@ xcodebuild -project Aerie.xcodeproj -scheme Aerie \
   -sdk iphonesimulator -configuration Release
 ```
 
-`project.yml` names the search path
-`target/aarch64-apple-ios/release`, which is where Cargo writes `libaerie_desktop.a`. A simulator
-build needs a second search path and a second library, which this description does not yet have.
+`project.yml` names the device path `target/aarch64-apple-ios/release`, and the simulator paths
+`target/aarch64-apple-ios-sim/release` and `target/x86_64-apple-ios/release`, which is where Cargo
+writes `libaerie_desktop.a` for each target. Both libraries still need to be built before Xcode
+links an application.
 
 `ios/Aerie/Info.plist` names `SlintWindowSceneDelegate` in `UIApplicationSceneManifest`. UIKit
 reads the manifest before any code runs. A delegate installed later is too late, and iOS 27 aborts
