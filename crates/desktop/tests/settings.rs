@@ -51,11 +51,12 @@ async fn start_provider(reply: &'static str) -> (String, Arc<Mutex<Vec<Recorded>
             };
             let recorded = Arc::clone(&recorded);
             tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                let mut buffer = vec![0_u8; 64 * 1024];
-                let read = stream.read(&mut buffer).await.unwrap_or(0);
-                assert!(read > 0, "the hub sent no request to the provider");
-                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                use tokio::io::AsyncWriteExt as _;
+                let request = read_request(&mut stream).await;
+                assert!(
+                    !request.is_empty(),
+                    "the hub sent no request to the provider"
+                );
                 let authorization = request
                     .lines()
                     .find_map(|line| {
@@ -89,6 +90,41 @@ async fn start_provider(reply: &'static str) -> (String, Arc<Mutex<Vec<Recorded>
         }
     });
     (format!("http://{address}/v1"), seen)
+}
+
+/// Reads the whole request, not one segment of it.
+///
+/// Headers and body are written separately, so one `read` can return only the head and leave the
+/// body in the socket. Recording that partial read made the instruction check flaky under CI load.
+async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt as _;
+    let mut request = String::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = stream.read(&mut buffer).await.unwrap_or(0);
+        if read == 0 {
+            break;
+        }
+        request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        if let Some(end) = request.find("\r\n\r\n") {
+            let length = content_length(&request[..end]);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+    request
+}
+
+/// The content length a request's head declares, or zero when it declares none.
+fn content_length(head: &str) -> usize {
+    head.lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0)
 }
 
 /// A hub with an owner and one provider, started the way the window starts it.
