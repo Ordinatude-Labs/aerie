@@ -82,12 +82,13 @@ pub fn read_attachment(path: &Path) -> Result<Attachment> {
 
 /// Opens the session's file dialog and returns what was chosen.
 ///
-/// The dialog is the desktop portal's, not this program's: the session already runs one, and asking
-/// it means the window draws no file list of its own and needs no GTK at build time (ADR 0030).
+/// Linux asks the desktop portal, not this program: the session already runs one, and asking it
+/// means the window draws no file list of its own and needs no GTK at build time (ADR 0030). macOS
+/// and Windows use their native dialog.
 ///
-/// A session with no portal is a real session — a bare X server, a remote shell, a machine where the
-/// service is not running — so [`picker_usable`] answers first and the window offers a field to type
-/// a path into instead. This function is only called when the dialog can work.
+/// A Linux session with no portal is a real session — a bare X server, a remote shell, a machine
+/// where the service is not running — so [`picker_usable`] answers first and the window offers a
+/// field to type a path into instead. This function is only called when the dialog can work.
 ///
 /// # Errors
 ///
@@ -108,15 +109,22 @@ pub fn pick_files() -> Result<Option<Vec<PathBuf>>> {
     Ok(chosen)
 }
 
-/// True when a desktop portal answered a request, so the dialog can be offered.
+/// True when the platform file dialog can be offered.
 ///
 /// It is asked once, at start, because a picker that fails when a person clicks it is a click that
-/// does nothing. The probe is the portal's own property read and not a socket guess.
+/// does nothing. On Linux the dialog is the desktop portal's, and a session with no
+/// `DBUS_SESSION_BUS_ADDRESS` cannot have a portal: the service is reached over the session bus
+/// and there is none. macOS and Windows use their own dialog, which needs no session bus.
 #[must_use]
 pub fn picker_usable() -> bool {
-    // A session with no `DBUS_SESSION_BUS_ADDRESS` cannot have a portal: the service is reached over
-    // the session bus and there is none. This is the cheap check, and it is the truthful one.
-    std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty())
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 #[cfg(test)]
