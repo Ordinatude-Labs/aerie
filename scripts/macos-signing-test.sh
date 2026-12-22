@@ -50,11 +50,24 @@ cat > "$bin/productsign" <<'EOF'
 #!/usr/bin/env bash
 previous=""
 last=""
+keychain=""
+expect_keychain=0
 for arg in "$@"; do
+  if [[ "$expect_keychain" -eq 1 ]]; then
+    keychain="$arg"
+    expect_keychain=0
+  fi
+  if [[ "$arg" == "--keychain" ]]; then
+    expect_keychain=1
+  fi
   previous="$last"
   last="$arg"
 done
-printf 'productsign %s %s\n' "$(basename "$previous")" "$(basename "$last")" >> "$FAKE_LOG"
+if [[ -n "$keychain" ]]; then
+  printf 'productsign %s %s --keychain %s\n' "$(basename "$previous")" "$(basename "$last")" "$keychain" >> "$FAKE_LOG"
+else
+  printf 'productsign %s %s\n' "$(basename "$previous")" "$(basename "$last")" >> "$FAKE_LOG"
+fi
 cp "$previous" "$last"
 EOF
 cat > "$bin/pkgutil" <<'EOF'
@@ -71,16 +84,40 @@ cat > "$bin/codesign" <<'EOF'
 #!/usr/bin/env bash
 action="sign"
 last=""
+keychain=""
+expect_keychain=0
 for arg in "$@"; do
+  if [[ "$expect_keychain" -eq 1 ]]; then
+    keychain="$arg"
+    expect_keychain=0
+  fi
+  if [[ "$arg" == "--keychain" ]]; then
+    expect_keychain=1
+  fi
   if [[ "$arg" == "--verify" ]]; then
     action="verify"
   fi
   last="$arg"
 done
-printf 'codesign %s %s\n' "$action" "$(basename "$last")" >> "$FAKE_LOG"
+if [[ -n "$keychain" ]]; then
+  printf 'codesign %s %s --keychain %s\n' "$action" "$(basename "$last")" "$keychain" >> "$FAKE_LOG"
+else
+  printf 'codesign %s %s\n' "$action" "$(basename "$last")" >> "$FAKE_LOG"
+fi
 if [[ "$action" == "sign" && "$(basename "$last")" == "Aerie.app" ]]; then
   printf 'signed\n' >> "$last/Contents/MacOS/aerie-desktop"
 fi
+EOF
+cat > "$bin/ditto" <<'EOF'
+#!/usr/bin/env bash
+previous=""
+last=""
+for arg in "$@"; do
+  previous="$last"
+  last="$arg"
+done
+printf 'ditto %s %s\n' "$(basename "$previous")" "$(basename "$last")" >> "$FAKE_LOG"
+printf 'zip of %s\n' "$(basename "$previous")" > "$last"
 EOF
 cat > "$bin/hdiutil" <<'EOF'
 #!/usr/bin/env bash
@@ -140,7 +177,7 @@ fi
 echo "xcrun: unexpected arguments: $*" >&2
 exit 1
 EOF
-for tool in uname security productsign pkgutil codesign hdiutil ln spctl shasum xcrun; do
+for tool in uname security productsign pkgutil codesign hdiutil ditto ln spctl shasum xcrun; do
   chmod +x "$bin/$tool"
 done
 
@@ -250,6 +287,12 @@ assert_no_work_dir() {
   fi
 }
 
+assert_no_signing_calls() {
+  if grep -Fq 'productsign' "$log" || grep -Fq 'codesign' "$log"; then
+    fail "a signing tool was called for a missing build input"
+  fi
+}
+
 # 1. Refuse a non-macOS host.
 set_valid_env
 fake_uname="Linux"
@@ -330,6 +373,15 @@ run_signing --check
 expect_status 1
 expect_output "AERIE_MACOS_APP_IDENTITY is not a valid identity in the keychain"
 
+# 5b. A keychain path that does not exist fails closed before any tool check.
+set_valid_env
+keychain="$root/missing.keychain-db"
+: > "$log"
+run_signing --check
+expect_status 1
+expect_output "AERIE_MACOS_KEYCHAIN does not exist: ${keychain}"
+expect_log "uname"
+
 # 6. --check creates and modifies nothing.
 set_valid_env
 before="$(snapshot)"
@@ -377,7 +429,8 @@ stapler validate aerie-9.9.9-signed.pkg
 spctl aerie-9.9.9-signed.pkg
 codesign sign Aerie.app
 codesign verify Aerie.app
-notarytool submit Aerie.app
+ditto Aerie.app Aerie.zip
+notarytool submit Aerie.zip
 stapler staple Aerie.app
 stapler validate Aerie.app
 spctl Aerie.app
@@ -414,11 +467,66 @@ if ! grep -Fxq 'unsigned package checksum' "$repo/dist/macos/aerie-9.9.9.pkg.sha
 fi
 assert_no_work_dir
 
+# 7b. An existing keychain file is passed to security, productsign, and codesign.
+set_valid_env
+keychain="$root/aerie.keychain-db"
+: > "$keychain"
+: > "$log"
+run_signing
+expect_status 0
+if ! grep -Fq "security find-identity -v -p basic $keychain" "$log"; then
+  cat "$log" >&2
+  fail "security did not receive the keychain path"
+fi
+if ! grep -Fq "productsign aerie-9.9.9.pkg aerie-9.9.9-signed.pkg --keychain $keychain" "$log"; then
+  cat "$log" >&2
+  fail "productsign did not receive --keychain ${keychain}"
+fi
+if ! grep -Fq "codesign sign Aerie.app --keychain $keychain" "$log"; then
+  cat "$log" >&2
+  fail "codesign did not receive --keychain ${keychain} for Aerie.app"
+fi
+if ! grep -Fq "codesign sign aerie-desktop-9.9.9-signed.dmg --keychain $keychain" "$log"; then
+  cat "$log" >&2
+  fail "codesign did not receive --keychain ${keychain} for the disk image"
+fi
+if ! grep -Fq "notarytool submit Aerie.zip" "$log"; then
+  cat "$log" >&2
+  fail "the application was not notarised as a ZIP archive"
+fi
+assert_no_work_dir
+
+# 7c. Each missing build input fails closed before any signing call.
+set_valid_env
+mv "$repo/dist/macos/aerie-9.9.9.pkg" "$root/pkg.saved"
+: > "$log"
+run_signing
+expect_status 1
+expect_output "missing dist/macos/aerie-9.9.9.pkg; run installer/macos/build-pkg.sh first"
+assert_no_signing_calls
+mv "$root/pkg.saved" "$repo/dist/macos/aerie-9.9.9.pkg"
+
+mv "$repo/dist/macos/Aerie.app" "$root/app.saved"
+: > "$log"
+run_signing
+expect_status 1
+expect_output "missing dist/macos/Aerie.app; run installer/macos/build-app.sh first"
+assert_no_signing_calls
+mv "$root/app.saved" "$repo/dist/macos/Aerie.app"
+
+mv "$repo/dist/macos/Aerie.app/Contents/MacOS/aerie-desktop" "$root/binary.saved"
+: > "$log"
+run_signing
+expect_status 1
+expect_output "missing dist/macos/Aerie.app/Contents/MacOS/aerie-desktop; run installer/macos/build-app.sh first"
+assert_no_signing_calls
+mv "$root/binary.saved" "$repo/dist/macos/Aerie.app/Contents/MacOS/aerie-desktop"
+
 # 8. A rejected notarisation after partial work keeps the previous outputs,
 #    changes no input, and removes the temporary directory.
 set_valid_env
 before="$(snapshot)"
-fake_reject="Aerie.app"
+fake_reject="Aerie.zip"
 : > "$log"
 run_signing
 expect_status 1

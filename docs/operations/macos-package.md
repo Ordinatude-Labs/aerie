@@ -200,11 +200,13 @@ The script writes:
 The script stages signed artefacts in a temporary directory under `dist/macos`. It publishes them
 to the final names only after every signing, notarisation, stapling, assessment, and checksum step
 passes. If one of those steps fails, the script removes the temporary directory and earlier signed
-outputs and checksums stay in place. A successful run replaces any earlier signed outputs and removes the stale
-`dist/macos/aerie-desktop-<version>.binary.sha256` file that `build-app.sh` wrote for the
-pre-signing binary. It writes the signed binary checksum under the `-signed.binary.sha256` name.
-`Aerie.app` is replaced by the signed bundle. The unsigned `aerie-<version>.pkg`, the unsigned
-`aerie-desktop-<version>.dmg`, and their checksum files stay as the build scripts wrote them.
+outputs and checksums stay in place. A successful run replaces any earlier signed outputs and
+removes the stale `dist/macos/aerie-desktop-<version>.binary.sha256` file that `build-app.sh` wrote
+for the pre-signing binary. It writes the signed binary checksum under the `-signed.binary.sha256`
+name. `Aerie.app` is replaced by the signed bundle. The unsigned `aerie-<version>.pkg`, the unsigned
+`aerie-desktop-<version>.dmg`, and their checksum files stay as the build scripts wrote them. The
+publish step is a sequence of renames inside `dist/macos`; it is not one atomic operation across
+files.
 
 ### The steps the script runs
 
@@ -236,16 +238,20 @@ as the fallback. Confirm it on the macOS test host.
 `Aerie.app`: `codesign --force --options runtime --timestamp` signs a copy of the app with
 `--options runtime` for the hardened runtime that notarisation requires, and `--timestamp` lets
 Apple verify the signature after the certificate expires. The signature is verified with
-`codesign --verify --deep --strict --verbose=2`. The script then notarises and staples the app
-before it builds the disk image:
+`codesign --verify --deep --strict --verbose=2`. The script does not submit the bare `.app` bundle.
+It submits a ZIP archive of the app, then staples and validates the app bundle before it builds the
+disk image:
 
 ```bash
-xcrun notarytool submit "dist/macos/Aerie.app" \
+ditto -c -k --keepParent "dist/macos/Aerie.app" "dist/macos/Aerie.zip"
+xcrun notarytool submit "dist/macos/Aerie.zip" \
   --keychain-profile "$AERIE_NOTARY_PROFILE" --wait
 xcrun stapler staple "dist/macos/Aerie.app"
 xcrun stapler validate "dist/macos/Aerie.app"
 spctl -a -vv --type execute "dist/macos/Aerie.app"
 ```
+
+The ZIP archive is a temporary staging file. It is not published with the signed outputs.
 
 The script then rebuilds the disk image around the stapled app with the same staging as
 `build-app.sh` (`Aerie.app` and an `/Applications` link), signs the image with the same identity and
@@ -269,9 +275,9 @@ Finally the script writes the checksums for the signed `.pkg`, the signed `.dmg`
 The script has not run against real signed artefacts on the macOS test host. No Developer ID
 certificate and no notary profile exist yet. The checks so far are shell syntax checks (`bash -n`)
 and `scripts/macos-signing-test.sh`, which runs the script with fake Apple tools in a temporary
-directory. That test proves the fail-closed rules, the `--check` mode, the staging and cleanup
-rules, and the tool call order. It does not prove Apple signing, notarisation, stapling, or
-Gatekeeper acceptance.
+directory. That test proves the fail-closed rules, the `--check` mode, missing build inputs,
+keychain arguments, the staging and cleanup rules, and the tool call order. It does not prove Apple
+signing, notarisation, stapling, or Gatekeeper acceptance.
 
 Before a release claims Gatekeeper acceptance, a verifier with the certificates and credentials
 must run the script on the macOS test host and record `pkgutil --check-signature`,
@@ -282,9 +288,8 @@ must run the script on the macOS test host and record `pkgutil --check-signature
   lookup if the installed policy or output differs.
 - `xcrun notarytool store-credentials` prompts for the app-specific password when no password option
   is given.
-- `xcrun notarytool submit` accepts the `Aerie.app` bundle path directly. If it requires an archive,
-  wrap the app with `ditto -c -k --keepParent` and submit the archive while still stapling the
-  `.app` bundle.
+- Confirm the notary service accepts `Aerie.zip` and that stapling the `Aerie.app` bundle after the
+  ZIP submission works as implemented.
 - The plain `notarytool` output reports `status: Accepted`; confirm the check or switch to
   `--output-format json` if needed.
 - `notarytool` finds the keychain profile in the default login keychain when

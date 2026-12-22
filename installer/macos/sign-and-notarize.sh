@@ -2,8 +2,8 @@
 # Signs, notarises, and staples the macOS installer package, desktop
 # application bundle, and desktop disk image.
 #
-# This script needs macOS: productsign, codesign, pkgutil, hdiutil, spctl, and
-# xcrun are Apple tools. It runs on the macOS test host after build-pkg.sh and
+# This script needs macOS: productsign, codesign, pkgutil, hdiutil, ditto, spctl,
+# and xcrun are Apple tools. It runs on the macOS test host after build-pkg.sh and
 # build-app.sh. It reads certificates from the signing keychain and notary
 # credentials from a notarytool keychain profile. It takes no password or key on
 # the command line and writes no secret to the repository.
@@ -38,7 +38,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "sign-and-notarize.sh: this needs macOS; productsign, codesign, hdiutil, spctl, and xcrun are Apple tools" >&2
+  echo "sign-and-notarize.sh: this needs macOS; productsign, codesign, hdiutil, ditto, spctl, and xcrun are Apple tools" >&2
   exit 1
 fi
 
@@ -107,7 +107,7 @@ if [[ -n "$keychain" && ! -f "$keychain" ]]; then
   exit 1
 fi
 
-for tool in productsign codesign pkgutil hdiutil xcrun spctl shasum security; do
+for tool in productsign codesign pkgutil hdiutil ditto xcrun spctl shasum security; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "sign-and-notarize.sh: required tool not found on PATH: ${tool}" >&2
     exit 1
@@ -190,9 +190,10 @@ work="$(mktemp -d "dist/macos/.signing.XXXXXX")"
 staged_pkg="$work/aerie-${version}-signed.pkg"
 staged_dmg="$work/aerie-desktop-${version}-signed.dmg"
 staged_app="$work/Aerie.app"
+app_zip="$work/Aerie.zip"
 staging="$work/staging"
 
-notarise_and_staple() {
+notarise() {
   local artifact="$1"
   local submit_output
   echo "sign-and-notarize.sh: notarising ${artifact}"
@@ -210,6 +211,10 @@ notarise_and_staple() {
     echo "sign-and-notarize.sh: the notary service did not accept ${artifact}" >&2
     exit 1
   fi
+}
+
+staple_and_validate() {
+  local artifact="$1"
   echo "sign-and-notarize.sh: stapling ${artifact}"
   xcrun stapler staple "$artifact"
   xcrun stapler validate "$artifact"
@@ -242,7 +247,8 @@ if ! printf '%s\n' "$signature_text" | grep -Fq "$installer_identity"; then
   exit 1
 fi
 
-notarise_and_staple "$staged_pkg"
+notarise "$staged_pkg"
+staple_and_validate "$staged_pkg"
 
 echo "sign-and-notarize.sh: assessing ${signed_pkg}"
 if ! spctl -a -vv --type install "$staged_pkg"; then
@@ -250,8 +256,9 @@ if ! spctl -a -vv --type install "$staged_pkg"; then
   exit 1
 fi
 
-# The desktop application bundle: sign a copy, verify, notarise, staple, and
-# assess it before the disk image is built around it.
+# The desktop application bundle: sign a copy, verify, submit a ZIP archive to
+# the notary service, staple and validate the app bundle, and assess it before
+# the disk image is built around it.
 codesign_args=(--force --options runtime --timestamp --sign "$app_identity")
 if [[ -n "$keychain" ]]; then
   codesign_args+=(--keychain "$keychain")
@@ -262,7 +269,10 @@ codesign "${codesign_args[@]}" "$staged_app"
 echo "sign-and-notarize.sh: verifying ${app}"
 codesign --verify --deep --strict --verbose=2 "$staged_app"
 
-notarise_and_staple "$staged_app"
+echo "sign-and-notarize.sh: archiving ${app} for notarisation"
+ditto -c -k --keepParent "$staged_app" "$app_zip"
+notarise "$app_zip"
+staple_and_validate "$staged_app"
 
 echo "sign-and-notarize.sh: assessing ${app}"
 if ! spctl -a -vv --type execute "$staged_app"; then
@@ -284,7 +294,8 @@ codesign "${codesign_args[@]}" "$staged_dmg"
 echo "sign-and-notarize.sh: verifying ${signed_dmg}"
 codesign --verify --verbose=2 "$staged_dmg"
 
-notarise_and_staple "$staged_dmg"
+notarise "$staged_dmg"
+staple_and_validate "$staged_dmg"
 
 echo "sign-and-notarize.sh: assessing ${signed_dmg}"
 if ! spctl --assess --type open --context context:primary-signature -v "$staged_dmg"; then
@@ -311,12 +322,13 @@ if ! mv "$staged_app" "$app"; then
 fi
 rm -rf "$work/previous-app"
 
-# The pre-signing binary checksum from build-app.sh no longer matches the signed
-# bundle. Remove it and write the signed binary checksum instead.
-rm -f "$unsigned_binary_sha"
 mv -f "$staged_dmg" "$signed_dmg"
 mv -f "$work/signed.dmg.sha256" "$signed_dmg_sha"
 mv -f "$work/signed.binary.sha256" "$signed_binary_sha"
+
+# The pre-signing binary checksum from build-app.sh no longer matches the signed
+# bundle. Remove it only after the signed outputs and checksums are published.
+rm -f "$unsigned_binary_sha"
 
 echo "sign-and-notarize.sh: wrote ${signed_pkg}"
 echo "sign-and-notarize.sh: wrote ${signed_dmg}"
