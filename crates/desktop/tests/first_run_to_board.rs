@@ -458,6 +458,65 @@ async fn the_first_run_reaches_a_supervised_board_and_the_gates_hold() {
     assert_eq!(stored.body, "please check the build logs");
     assert_eq!(stored.to, "Implementer");
 
+    // Bot-to-bot collaboration is transparent: the window can read the complete stored history of a
+    // collaboration thread, with the routing supervisor and delivery state the hub recorded.
+    for (id, from, to, kind, via) in [
+        ("bot-1", "Implementer", "Verifier", "handoff", ""),
+        (
+            "bot-2",
+            "Verifier",
+            "Implementer",
+            "response",
+            "Coordinator",
+        ),
+    ] {
+        aerie_store::mailbox::send(
+            store.pool(),
+            &aerie_store::mailbox::New {
+                message_id: id,
+                thread_id: "acceptance-bot-thread",
+                from,
+                to,
+                kind,
+                priority: "normal",
+                reply_to: None,
+                correlation_id: None,
+                origin: aerie_store::mailbox::Origin::Bot,
+                deadline: None,
+                ttl: None,
+                visibility: "private",
+                body: "the build is ready for review",
+                attachments: &[],
+                via,
+                grant_id: "",
+                relay_request: false,
+                relay_target: "",
+            },
+        )
+        .await
+        .expect("a bot-to-bot message");
+    }
+    aerie_store::mailbox::deliver(store.pool(), "Verifier", 10)
+        .await
+        .expect("the verifier's read marks the first row delivered and read");
+    let history = hub::message_thread(&address, "acceptance-bot-thread")
+        .await
+        .expect("the complete thread history is readable");
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert_eq!(history[0].from, "Implementer");
+    assert_eq!(history[0].to, "Verifier");
+    assert_eq!(history[1].via, "Coordinator");
+    assert_eq!(history[0].state(), "read");
+    assert_eq!(history[1].state(), "waiting");
+    let all = hub::message_threads(&address, 100)
+        .await
+        .expect("the thread list answers");
+    assert!(
+        all.iter()
+            .any(|message| message.thread_id == "acceptance-bot-thread"),
+        "the thread is listed with its full history"
+    );
+
     let _ = running;
     store.close().await;
 }

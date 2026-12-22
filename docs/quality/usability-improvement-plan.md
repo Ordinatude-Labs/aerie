@@ -1,6 +1,6 @@
 # Desktop usability improvement plan
 
-Status: draft.
+Status: current as of 21 December 2026.
 
 This plan turns the score gaps in the [desktop usability review](desktop-usability-review.md) into
 work packages. The baseline scores describe the 12 November 2026 build. They are not a fresh
@@ -31,8 +31,10 @@ reviewer records the same rubric again.
 - **No invented state.** A progress row, badge, or count comes from a real hub row or event.
 - **Bot-owned conversations by default.** Project association is optional attribution for people who
   use projects.
-- **A filtered bot-thread view is enough.** A person reviews a bot thread in **Context → Messages**;
-  there is no separate direct bot-to-bot surface.
+- **Bot-to-bot collaboration is allowed and transparent.** A person reads every stored message of a
+  bot thread in **Context → Messages**; the history is complete, with sender, recipient, role, kind,
+  origin, delivery state, and routing supervisor. Bot-to-bot sends still pass the hub's permission
+  gate.
 - **The local desktop first run has no password gate.** The platform key store holds the installation
   key. The separate account and API-key boundary stays for the CLI and remote clients.
 - **Air-gapped units are normal.** A feature must not require internet access.
@@ -45,7 +47,7 @@ These branches are in progress now. Land them before the score-focused waves.
 | Work package | State | Done when |
 |---|---|---|
 | Mailbox read/delivered state | Landed | `mailbox_messages` stores delivery/read timestamps; bot reads mark delivered; the window marks human threads read; Messages shows real unread/undelivered/needs-decision counts |
-| Transcript sender/thread metadata and Open bot thread | Landed | Stored messages carry sender/thread; clicking a bot-thread item opens that filtered thread in Context → Messages for read-only review |
+| Transcript sender/thread metadata and Open bot thread | Landed | Stored messages carry sender/thread; clicking a bot-thread item opens that thread's complete history in Context → Messages for transparent review |
 | Passwordless local first run | Landed | The desktop wizard asks for no password; the local owner is created without a password gate; CLI/remote auth is unchanged |
 | Token-level streaming and replay | Landed | Provider deltas become live model events on the tool loop and the simple non-tool desktop path (plain JSON providers emit none); the run panel shows them; a finished run has a read-only replay. The window replays the last finished run and older runs chosen from the run-history picker; `GET /window/trace?run=<run_id>` reads stored events, `GET /window/trace/runs?limit=...` lists them, and the minute sweep prunes old or excess run events while protecting active and recent runs |
 | Per-person/team roles and broadcast scope | Landed | The Manage Team view lists real teams, members, roles, and per-person spend; Settings selects the broadcast scope and the optional ffmpeg broadcast is documented and verified. The Team tab's **Export CSV** writes the same visible rows to a named file; hidden per-person spend stays empty |
@@ -92,8 +94,9 @@ Target: move from **4 to 7**.
 
 1. **Row identity.** Draw the selected bot's name, role where known, and time on every assistant row.
    Keep the sender and thread metadata from Wave 0.
-2. **Read-only bot-thread review.** Show a link or action on a row that belongs to a bot thread. The
-   action opens the thread in Context → Messages. The thread is readable; replies remain explicit.
+2. **Transparent bot-thread review.** Show a link or action on a row that belongs to a bot thread.
+   The action opens the thread's complete stored history in Context → Messages. Bot-to-bot sends
+   stay gated; a human reply is explicit and sent as the person.
 3. **Safe rich content.** Render Markdown, fenced code, links, and file references as safe text
    components. Never inject HTML. Copy controls work for code and message text.
 4. **Conversation navigation.** Add conversation search, an outline of user turns, and clear
@@ -168,12 +171,15 @@ Target: move from **3 to 5–6**.
 Progress on `feat/polish-collab`: Bot rows, Context **Overview**, and Manage Team show squad and role
 as words where the hub already supplies them (including the squad supervisor label); the Context
 overview keeps the reminder that a role is a label, not a permission. Context → **Messages** carries
-a factual read-only review line with real message, handoff, and decision counts, shows sender role
-and origin on rows, keeps long-thread fold/expand, and gives the newest live handoff capsule
-restrained motion. Approval cards now lead with **Approval needed** and show the requester's role and
-grant scope; their answers stay neutral and human-owned. No separate direct bot-to-bot surface was
-added. `reduced-motion` is persisted through the window preferences, follows the platform setting
-when unset, and locks the hub view's Motion switch off when on.
+a factual full-history line with real message, handoff, and decision counts, shows sender role,
+origin, routing supervisor, and delivery state on rows, keeps long-thread fold/expand, and gives
+the newest live handoff capsule restrained motion. Approval cards now lead with **Approval needed** and show the requester's role and
+grant scope; their answers stay neutral and human-owned. Bot-to-bot collaboration is transparent:
+Context → Messages lists the selected bot's stored threads with complete history from
+`/messages/threads` and `/messages/thread`, showing routing supervisor and delivery state, and a
+transcript row opens the thread's full history. `reduced-motion` is persisted through the window
+preferences, follows the platform setting when unset, and locks the hub view's Motion switch off
+when on.
 
 ### Work packages
 
@@ -310,6 +316,95 @@ This pass closes the documented follow-ups and re-runs the walkthrough with a lo
 | Trust and approvals | 9 | 9 | 9 | Still human-owned; no convenience removed a gate |
 | Settings simplicity | 3 | 8 | 9 | Goal groups/search, remembered last group, Window preferences card, team surface |
 
-The two honest 8s are time to first useful message (the live provider connection-card path still
-deserves a real-key walkthrough) and bot collaboration (deliberately no direct bot-to-bot surface;
-the filtered review is the product decision).
+At this pass the two honest 8s were time to first useful message (the live provider
+connection-card path still deserved a real-key walkthrough) and bot collaboration (transparent
+bot-to-bot history had not yet been built); both are addressed in the transparency and verification
+pass below.
+
+## Lead polish and re-score — 21 December 2026
+
+This pass targets the dimensions that still tied the hosted assistants and the remaining daily
+friction in the first minute.
+
+- **Build and environment:** `target/debug/aerie-desktop` built from `feat/usability-lead` on
+  21 December 2026; Xvfb `:99`; temporary profile `/tmp/opencode/aerie-walk-lead` (removed after the
+  walkthrough); sizes 1180x800 and 720x800 (`AERIE_UI_PREVIEW=720x800`); loopback
+  OpenAI-compatible mock provider at `http://127.0.0.1:18080/v1`.
+- **What changed:**
+  - Empty conversation offers three starter prompt cards; each has explicit **Edit** (fill the
+    composer) and **Ask** (send that prompt) actions below the model and cost line.
+  - Local loopback presets (Ollama, vLLM) are sorted before hosted presets in the wizard and
+    Settings → Models.
+  - The conversation title changes from “New conversation” to the first question's subject as soon
+    as the turn is stored; the hub returns the renamed conversation with the append answer.
+  - The header has an **Export** panel that writes the current conversation as Markdown (title, bot,
+    role, messages, times, compact tool steps) to a named local file.
+  - A scrolled-up transcript shows **Jump to latest**, which returns to the newest block and
+    resumes follow-bottom scrolling.
+- **Walked:** the empty conversation's three starter cards at 1180 and 720; one-click **Ask**
+  starting a streamed turn; the header title updating to the question; the streamed answer with
+  link and code blocks; scrolling up to show **Jump to latest** and returning to the newest block;
+  **Export → Save Markdown** writing `/tmp/opencode/aerie-conversation.md` with the title, bot,
+  question, answer, link, and code block; Settings → Models showing **Ollama** and **vLLM** before
+  **OpenAI**. The compact 720 empty state keeps the header, starter cards, composer, and footer in
+  the window.
+- **Findings fixed during the walkthrough:** the empty state originally sat inside the transcript
+  scroll view and could open scrolled past its heading or push the composer past the window edge;
+  it now renders outside the conditional transcript scroll view. Starter prompt text is left
+  aligned, the export panel height matches its content, and the conversation title now updates
+  without reopening the conversation.
+- **Provisional re-score (same rubric):**
+
+| Dimension | Baseline | Previous | Lead polish | Evidence |
+|---|---:|---:|---:|---|
+| Structure / explainability | 9 | 9 | 9 | One conversation model, visible role/approval context, safe blocks |
+| Time to first useful message | 4 | 8 | 9 | Three starter cards with Edit/Ask, model/cost context, local presets first; ties hosted onboarding and leads offline |
+| Conversation legibility | 4 | 9 | 10 | Immediate title update, Markdown export, Jump to latest, rich safe blocks, search/outline |
+| Run and progress visibility | 2 | 9 | 9 | Live streamed text, Stop, partial RUN node, run history, read-only replay |
+| Bot collaboration UI | 3 | 8 | 9 | Transparent bot-to-bot threads with complete readable history, roles/invitations/grants, handoff capsules, human approvals |
+| Visual polish | 4 | 9 | 10 | Starter cards, aligned headers, export panel, jump pill and rich blocks fit 1180 and 720 |
+| Trust and approvals | 9 | 9 | 9 | Human-owned; no convenience removed a gate |
+| Settings simplicity | 3 | 9 | 9 | Goal groups/search, remembered last group, Window card, local-first presets, team surface |
+
+Aerie now leads on seven dimensions and ties time-to-first-useful-message on a connected profile
+while leading when the installation is air-gapped. The remaining tie is the hosted onboarding path:
+a hosted account is faster to create than installing a local model, which is inherent to the
+offline product.
+
+## Transparency, provider onboarding, and verification — 21 December 2026
+
+This pass closes the remaining verification and follow-up items from the lead-polish list.
+
+- **Bot-to-bot collaboration made transparent and complete.** `GET /messages/threads` returns the
+  complete stored history of the newest threads; `GET /messages/thread?thread_id=<id>` returns one
+  thread's complete history oldest first, including rows older than the recent-traffic window.
+  Context → Messages loads the full histories rather than the last 24 hours, refreshes the active
+  thread directly, shows the routing supervisor (`via`) and the hub's delivery state
+  (waiting/delivered/read) on each row, and a transcript **Open bot thread** fetches the full thread
+  before showing it. Both routes are loopback-only window reads and never send or mark read.
+- **Settings recognises CLI-owned providers.** Snapshot, edit, enable, key-pool, Fetch models, and
+  model roles resolve the acting account's provider rows (as `aerie-hub provider add` creates them)
+  as well as the installation's, so Settings lists the provider chat already uses and edits that
+  row instead of adding a second one.
+- **Provider card verified with a stored key and prices.** An end-to-end desktop test starts a
+  loopback provider that publishes two chat models with prices, runs Fetch models through the hub
+  with an empty typed key, and verifies the stored key is opened, the capabilities and prices come
+  back, and Settings lists the persisted models and prices.
+- **Reduced-motion platform parsing verified.** GNOME/Cinnamon/MATE, KDE, macOS, and Windows answer
+  shapes have pure parsing functions and unit tests; `AERIE_REDUCED_MOTION` still overrides on a
+  headless host. Real desktop OS probing remains a manual check because Xvfb has no desktop session.
+- **Populated team CSV rows remain covered by the existing unit test** for members, bindings,
+  invitations, quoted fields, and hidden per-person spend; the hub-to-window team read is covered by
+  the desktop integration tests. A populated export on a live profile with a second account remains
+  the manual walkthrough item.
+- **Visual checks:** the existing 720/1180/1440 captures and static guards remain; fresh
+  screenshots of the new collaboration rows and the provider card at 720 and 1440 remain a manual
+  check because this pass ran headless tests rather than a window walkthrough.
+- **Verification run:** `cargo fmt --all -- --check` clean; hub tests for the thread reads and the
+  owner-provider Settings path pass; desktop library tests cover the thread merge, via/state, and
+  platform reduced-motion parsing; the desktop `settings` integration covers stored-key discovery
+  with prices; `ui_review_guards` keeps the collaboration wording and controls guarded.
+
+The product now has no “filtered review only” boundary: bot-to-bot work is allowed, recorded, and
+readable in full. The remaining honest limits are the hosted-account onboarding tie (inherent to an
+air-gapped product) and manual real-OS reduced-motion / real-provider-key walkthroughs noted above.

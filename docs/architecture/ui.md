@@ -1,7 +1,7 @@
 # User interface
 
-Status: draft. This page describes the desktop window as it should look and behave. The build is
-ahead of parts of it: the usability review carries the gap list and the phases.
+Status: current as of 21 December 2026. This page describes the desktop window as it looks and
+behaves. The usability review carries the comparison and the verification record.
 
 Parent: [docs/README.md](../README.md).
 
@@ -33,8 +33,10 @@ The window has three columns, but only one of them is the product:
    to, and stopped here. A conversation belongs to a bot by default; a project is optional
    attribution, not a gate to chat.
 3. **Context** — what the selected bot or run touches: files, secrets, messages, the live trace.
-   Bot-to-bot traffic is reviewed in the filtered **Messages** view rather than a second direct
-   thread surface.
+   Bot-to-bot collaboration is allowed and transparent: **Messages** shows the selected bot's
+   threads with their complete stored history, and a transcript row opens its thread. Every message
+   names its sender, recipient, role, kind, origin, delivery state, and routing supervisor where one
+   exists.
 
 Below about 1024 logical pixels the context column folds into a drawer and the bot column becomes a
 picker in the top bar. The conversation never becomes the narrowest thing on the screen.
@@ -118,13 +120,19 @@ action. The computer state is a chip in the top bar. Operational paths, the key 
 detail live in a status popover or in Settings, not in the footer. **Overview** names the selected
 bot's squad and role as words, with the reminder that a role is a label and grants, budgets, and
 approvals decide what runs. In **Messages**, a long active thread folds into “N messages between A
-and B” with an **Expand** control; expanding shows the existing read-only bubbles and reply
-composer, and **Open bot thread** opens the filtered thread expanded. The thread header states its
-read-only review line with real message, handoff, and decision counts; each row names the sender,
-role where known, and origin, and a handoff capsule names both ends and the task. An approval card is
+and B” with an **Expand** control; expanding shows the complete history and reply composer, and
+**Open bot thread** opens the thread expanded after fetching its full stored history from the hub.
+The thread header states its full-history line with real message, handoff, and decision counts;
+each row names the sender, role where known, origin, delivery state, routing supervisor where one
+was used, and time, and a handoff capsule names both ends and the task. Bot-to-bot traffic between
+two other bots is readable in full once their thread is selected or opened. An approval card is
 still human-owned and names the requesting bot, role, action, and grant scope. The conversation
-header keeps **History** and **+ New** and adds a Rust-backed conversation search and a compact
-outline of the person's turns that filters the transcript without inventing matches.
+header keeps **History** and **+ New** and adds a Rust-backed conversation search, a compact
+outline of the person's turns that filters the transcript without inventing matches, and an
+**Export** panel that writes the title, bot, role, messages, times, and compact tool steps as
+Markdown to a named local file. The first question updates the conversation title in the header
+immediately. When the person scrolls up, a **Jump to latest** control returns to the newest block
+and resumes follow-bottom scrolling.
 
 ### The wizard
 
@@ -133,31 +141,39 @@ and “Step N of 7” in the head. The body is content-height up to 620 px, with
 a bottom pad so the last row is never clipped. The primary action is the accent; Skip is a text
 action; Back is secondary. The model step shows provider presets as readable choice cards rather than
 small chips, and **Continue without a model** is always visible while a provider is chosen instead of
-appearing only after a failed Next. A loopback provider says it needs no internet and may have no
-API key. The summary uses human labels and offers Edit on each row.
+appearing only after a failed Next. Local loopback presets (Ollama and vLLM) are shown before the
+hosted presets, and a loopback provider says it needs no internet and may have no API key. The
+summary uses human labels and offers Edit on each row.
 
 ### The empty conversation
 
 The empty conversation uses the real model state, not a guessed task. When a model can answer it
-shows **Send your first question**, one clear starter prompt, and the current model and cost context.
-When no model is connected it shows the reason and one **Connect a model** action that opens
-Settings → Models; it does not offer a starter task that would fail. After first-run setup with a
-model, the window leaves a starter question in the composer and says to send it, but never sends a
-call automatically.
+shows **Send your first question**, the current model and cost context, and three starter prompt
+cards. Each card has **Edit** (put the prompt in the composer) and **Ask** (send that explicit
+prompt); the model and cost stay visible above them. When no model is connected it shows the reason
+and one **Connect a model** action that opens Settings → Models; it does not offer a starter task
+that would fail. After first-run setup with a model, the window leaves a starter question in the
+composer and says to send it, but never sends a call automatically. The first question updates the
+conversation title from “New conversation” to the question's subject as soon as the turn is stored.
 
 ## Bot-to-bot communication
 
 The envelope in §7.26 is the source. The UI does not invent a message shape.
 
 - **Thread:** human right, bots left, handoff capsule centred, approval card amber.
-- **Identity:** sender, role, recipient, time, kind, and origin are text. Colour reinforces. Bot rows,
-  Context overview, and Manage Team also show squad and role as words where the hub already supplies
-  them; a role remains a label, not a permission.
+- **Identity:** sender, role, recipient, time, kind, origin, delivery state, and routing supervisor
+  (when the hub relayed through one) are text. Colour reinforces. Bot rows, Context overview, and
+  Manage Team also show squad and role as words where the hub already supplies them; a role remains a
+  label, not a permission.
 - **Tool work:** compact activity lines; open one to read the full action.
 - **Origin:** the hub stamps `human`, `bot`, `system`, or `trigger`; a body that claims to be human
   still says `bot`.
 - **Secrecy:** a message never carries a value. It may carry a reference.
-- **Long threads:** collapse into “N messages between A and B”, expandable.
+- **Full history:** `GET /messages/threads` returns the complete stored messages of the newest
+  threads and `GET /messages/thread?thread_id=<id>` returns one thread's complete history, oldest
+  first, including rows older than the recent-traffic window. Both are loopback-only reads; opening
+  a thread in Context → Messages fetches its full history directly.
+- **Long threads:** collapse into “N messages between A and B”, expandable to the complete history.
 - **The same component** draws the thread, the mailbox, and the trace's message node.
 
 See [the diagram](assets/bot-communication.svg) for the envelope, the thread, and the
@@ -248,8 +264,11 @@ roles and bindings, provider grants, requests, reviews, peers, and audit export.
 the checklist, standing grants, budgets, project/tool narrowing, and squad pools. **Advanced** holds
 the installation identity, manager dashboard, and live broadcast.
 
-The provider connection card shows presets as choice cards, then name, base URL, and API key. Raw
-model lists, reasoning dialect, extra headers, and the enabled switch live behind the
+The provider connection card shows presets as choice cards, with local loopback presets first, then
+name, base URL, and API key. Providers added from the command line are owned by the acting account;
+the card lists them beside the installation's provider, shows which one is active, and edits, key
+pools, Fetch models, and model roles resolve that same row instead of reporting “No provider yet.”
+Raw model lists, reasoning dialect, extra headers, and the enabled switch live behind the
 `settings-provider-advanced` disclosure. **Fetch models** persists and displays the chat-capable
 models with their prices through the existing discovery and price store. A loopback provider is
 labelled as local: no internet and no key required. Settings search is a real filter over groups and

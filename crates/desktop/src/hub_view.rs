@@ -798,6 +798,9 @@ mod tests {
                 "bot".to_owned()
             },
             body: "this must not reach the map".to_owned(),
+            reply_to: String::new(),
+            via: String::new(),
+            visibility: "private".to_owned(),
             created_at: at,
             delivered_at: 0,
             read_at: 0,

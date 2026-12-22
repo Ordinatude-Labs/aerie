@@ -500,6 +500,16 @@ async fn stored(pool: &AnyPool, key: &str) -> Result<Option<String>> {
     value(pool, key).await
 }
 
+/// Returns the provider name this installation explicitly chose, or the empty string when none was
+/// chosen.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the query fails.
+pub async fn provider_choice(pool: &AnyPool) -> Result<String> {
+    Ok(value(pool, PROVIDER_KEY).await?.unwrap_or_default())
+}
+
 /// Stores which provider this installation answers with.
 ///
 /// An empty name clears the choice, and a hub with no choice falls back to the most recently

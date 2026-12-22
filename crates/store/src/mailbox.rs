@@ -1111,6 +1111,31 @@ pub async fn thread(pool: &AnyPool, thread_id: &str) -> Result<Vec<Message>> {
     rows.into_iter().map(|row| from_row(&row)).collect()
 }
 
+/// Reads every message of the newest threads, oldest first, for the human's transparent view.
+///
+/// This is the window's read: it returns the complete history of up to `limit` threads, including
+/// messages older than the retention read or the recent-traffic window. A bot never reaches this
+/// function; its [`read`], [`deliver`], and [`thread_for`] remain scoped to its own mailbox.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn threads(pool: &AnyPool, limit: i64) -> Result<Vec<Message>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM mailbox_messages \
+         WHERE thread_id IN (\
+             SELECT thread_id FROM mailbox_messages \
+             GROUP BY thread_id \
+             ORDER BY MAX(created_at) DESC, thread_id DESC LIMIT $1\
+         ) \
+         ORDER BY created_at ASC, message_id ASC"
+    )))
+    .bind(limit.max(1))
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(|row| from_row(&row)).collect()
+}
+
 /// Reads one thread as one participant saw it: the messages it sent and those addressed to it.
 ///
 /// A thread is not a public transcript. A bot that names somebody else's thread gets the rows it is

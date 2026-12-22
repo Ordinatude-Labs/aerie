@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The app identifier's Keychain access group. A device build needs a real signing identity and
+     provisioning profile so AppIdentifierPrefix is the team prefix; the simulator build signs
+     ad-hoc with the same entitlement so SecItemAdd has a group instead of returning -34018. -->
+<plist version="1.0">
+<dict>
+    <key>keychain-access-groups</key>
+    <array>
+        <string>$(AppIdentifierPrefix)dev.aerie.client</string>
+    </array>
+</dict>
+</plist>

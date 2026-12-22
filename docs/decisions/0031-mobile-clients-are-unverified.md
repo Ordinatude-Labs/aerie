@@ -3,6 +3,22 @@
 Status: accepted. Answers the question [ADR 0029](0029-mobile-track-dropped.md) left open when
 [ADR 0030](0030-native-desktop-app.md) reopened it.
 
+**Update 2026-12-21:** On `Ryans-Mac-mini.local` (macOS 27.3.1 arm64, Xcode 27.3, iOS 27.3
+simulator runtime) the iOS simulator build was produced and run: the Rust `aarch64-apple-ios-sim`
+static library built, XcodeGen generated the project, `xcodebuild` reported `BUILD SUCCEEDED`, and
+the app installed and launched on an iPhone 18 Pro simulator with the compact layout fitting the
+screen and safe areas. The mobile window is now wired as a remote client: Settings → Hub saves a
+remote hub address and API key (iOS Keychain; `remote.json` keeps the address and optional CA PEM
+at mode `0600`), checks `GET /v1/models`, and sends turns to `POST /v1/chat/completions` with the
+bearer key (plain HTTP is refused outside loopback). The simulator build verified legacy key
+migration into the Keychain, Keychain restore after relaunch, private-CA self-signed TLS 1.3, and
+the local store's history/search/export/attachments/offline queue logic; LocalAuthentication
+biometrics compiles but needs a physical-device check. This supersedes the "no `.app` or simulator
+build was produced or run" sentence for the iOS simulator only: Android, signed device builds,
+store packaging, Android Keystore, push, the seven `device.*` capabilities, and the other mobile
+capabilities below remain as this record describes. ADR 0031's rule still applies: a client is not
+done until it is built, run against a hub, and recorded.
+
 Parent: [docs/README.md](../README.md).
 
 ## Context

@@ -21,6 +21,18 @@ hub and shows the first-run window; the embedded admin channel and job execution
 as [the Windows installer note](windows-installer.md) says. The packaged builds are produced by
 `installer/desktop/build.sh`, which writes `SHA256SUMS` and signs it when `AERIE_RELEASE_KEY` is set.
 
+On macOS, `cargo build --release -p aerie-desktop -p aerie-agent` builds the same binary. It was
+verified on `Ryans-Mac-mini.local` (macOS 27.3.1, arm64) on 2026-12-21: the release binary opened
+one onscreen window at 1180x800 and started the embedded hub API and admin socket. The file dialog
+uses the native macOS dialog; tray and desktop notifications are not wired on macOS yet. The
+master key uses the Keychain when the login keychain is available and falls back to `master.key`
+when it is not — a synthetic `HOME` with no `Library/Keychains` reproduces the file fallback.
+`installer/macos/build-app.sh` packages the window as `Aerie.app` and a drag-to-Applications
+`.dmg`; see [macOS package](macos-package.md#the-desktop-application-bundle). On 2026-12-21 that
+script produced an ad-hoc-signed arm64 `Aerie.app` (with its `Aerie.icns`) and a verified 29 MB
+`aerie-desktop-0.0.0.dmg`; a smoke launch from a throwaway `HOME` opened the 1180x800 window and
+its embedded hub. The bundle is not Developer ID signed or notarised.
+
 The window keeps its data in `~/.local/share/aerie`. Nothing is written beside the binary, and no
 path has to be chosen before the first run.
 

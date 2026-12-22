@@ -25,14 +25,19 @@ mod gl_orbit;
 pub mod hub;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod hub_view;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod icon;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod machine;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod mobile;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod mobile_store;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod notify;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod qr;
+pub mod remote;
+pub(crate) mod secret;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod surfaces;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -520,7 +525,47 @@ pub fn run() -> Result<(), slint::PlatformError> {
         outcome
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    window.run()
+    {
+        let _size_sync = follow_platform_window_size(&window);
+        mobile::wire(&window);
+        window.run()
+    }
+}
+
+/// Keeps the layout width and height in step with the platform-owned window on a phone.
+///
+/// On iOS and Android the window is created at the screen's size, not at the Slint component's
+/// preferred size. The root `width` and `height` bindings in `app.slint` start at the desktop
+/// default, so without this the compact layout never starts on a phone. The timer reads the
+/// window's logical size and updates the two properties the root is bound to; it stops with the
+/// window when the event loop ends.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn follow_platform_window_size(window: &AppWindow) -> std::rc::Rc<slint::Timer> {
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    let weak = window.as_weak();
+    timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(50),
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let physical = window.window().size();
+            let scale = window.window().scale_factor().max(1.0);
+            let width = physical.width as f32 / scale;
+            let height = physical.height as f32 / scale;
+            if width < 320.0 || height < 320.0 {
+                return;
+            }
+            if (window.get_window_width() - width).abs() > 0.5 {
+                window.set_window_width(width);
+            }
+            if (window.get_window_height() - height).abs() > 0.5 {
+                window.set_window_height(height);
+            }
+        },
+    );
+    timer
 }
 
 /// Starts the timer that watches for privilege requests.
@@ -1166,6 +1211,7 @@ fn setup_check_network(
 }
 
 /// The optional answers the first run records after the owner and provider are written.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct SetupAnswers {
     /// `credential`, `join`, or anything else for a step that was skipped.
     network_mode: String,
@@ -1736,6 +1782,7 @@ fn open_conversation(
 fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
     wire_chat_chat_send(window, slot, workspace);
     wire_chat_chat_new(window, slot, workspace);
+    wire_chat_chat_export(window, workspace);
     wire_chat_chat_history_toggle(window, slot, workspace);
     wire_chat_chat_history_chosen(window, slot, workspace);
     wire_chat_chat_stop(window, slot, workspace);
@@ -2065,6 +2112,70 @@ fn wire_chat_chat_copy_link(window: &AppWindow) {
     });
 }
 
+/// Wires Export conversation: writes the transcript the window holds as Markdown to a named file.
+///
+/// The export is a local file write of what the person can already read. It carries no hidden
+/// instruction, no secret, and no tool result body: only the title, bot, role, messages, times,
+/// and the compact tool steps.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_export(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_chat_export({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |path| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let path = path.trim().to_owned();
+            if path.is_empty() {
+                window
+                    .set_chat_export_message("Name a file to write the Markdown export to.".into());
+                return;
+            }
+            let (bot, role, history) = {
+                let state = workspace.lock().expect("the workspace lock");
+                let bot = conversation_name(&state);
+                let role = state
+                    .bots
+                    .get(state.selected)
+                    .map(|bot| bot.role.clone())
+                    .unwrap_or_default();
+                let key = history_key(&state, &bot);
+                let history = state.histories.get(&key).cloned().unwrap_or_default();
+                (bot, role, history)
+            };
+            let said = history
+                .iter()
+                .filter(|message| message.role == "user" || message.role == "assistant")
+                .count();
+            if said == 0 {
+                window.set_chat_export_message("Nothing to export yet.".into());
+                return;
+            }
+            let title = window.get_chat_title().to_string();
+            let markdown = transcript::conversation_markdown(&title, &bot, &role, &history);
+            window.set_chat_export_message("Saving…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = std::fs::write(&path, markdown.as_bytes()).map_err(|error| {
+                    aerie_core::AerieError::Invalid(format!("cannot write {path}: {error}"))
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(()) => window.set_chat_export_message(
+                            format!("Exported {said} message(s) to {path}").into(),
+                        ),
+                        Err(error) => window.set_chat_export_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+}
+
 /// Searches the current transcript and the bot's stored conversations through Rust.
 ///
 /// The current transcript is searched locally; stored conversations are read one by one from the
@@ -2336,8 +2447,9 @@ fn wire_chat_chat_quote(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 /// Wires "Open bot thread" on a transcript row: select its sender and show that mailbox thread.
 ///
 /// The row only offers the action when its sender and thread map to a real loaded thread. The
-/// callback selects the bot, opens Context -> Messages, and asks that thread to be the active one;
-/// the existing mailbox view remains the read surface.
+/// callback selects the bot, opens Context -> Messages, fetches the thread's complete history, and
+/// makes that thread active. The thread is transparent and readable in full; a reply is composed as
+/// the person.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_chat_chat_open_thread(
     window: &AppWindow,
@@ -2386,6 +2498,10 @@ fn wire_chat_chat_open_thread(
                     .any(|message| message.thread_id == thread);
                 if present {
                     drop(state);
+                    let address = slot.lock().expect("the address lock").address.clone();
+                    if !address.is_empty() {
+                        load_thread_history(&address, &workspace, &thread);
+                    }
                     let mut state = workspace.lock().expect("the workspace lock");
                     state.mailbox_thread = thread.clone();
                     state.mailbox_expanded_thread = thread;
@@ -2400,6 +2516,7 @@ fn wire_chat_chat_open_thread(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_chat_chat_send(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -2421,6 +2538,7 @@ fn wire_chat_chat_send(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_chat_chat_new(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -2497,6 +2615,7 @@ fn wire_chat_chat_new(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_chat_chat_history_toggle(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -2527,6 +2646,7 @@ fn wire_chat_chat_history_toggle(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_chat_chat_history_chosen(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -2554,6 +2674,7 @@ fn wire_chat_chat_history_chosen(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_chat_chat_stop(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -2576,6 +2697,7 @@ fn wire_chat_chat_stop(
 }
 
 /// Asks the hub to stop the running turn, retrying briefly while it publishes its token.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn stop_chat(weak: slint::Weak<AppWindow>, address: String) {
     std::thread::spawn(move || {
         // The request can reach the hub in the moment between the window setting busy and the turn
@@ -2618,6 +2740,7 @@ fn stop_chat(weak: slint::Weak<AppWindow>, address: String) {
 
 /// Wires the retry of the last answer.
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_chat_chat_retry(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -2647,6 +2770,7 @@ fn wire_chat_chat_retry(
 /// and the new answer takes the old one's place in the window and in the hub. A turn that is still
 /// running, a transcript that does not end on an answer, and a request whose words were never kept
 /// all do nothing rather than invent a retry.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn retry_chat(
     window: AppWindow,
     weak: slint::Weak<AppWindow>,
@@ -2721,6 +2845,7 @@ fn retry_chat(
 /// The poll is slow (every ten seconds) and stops on the first decision: allowed, denied, or
 /// expired. It holds no copy of a conversation beyond the paused answer's own words, and a
 /// transcript that moved on is left alone rather than retried under a different question.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn watch_collaboration(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -2749,6 +2874,7 @@ fn watch_collaboration(
 }
 
 /// The decision on one request, or `None` while it is open, absent, or unreadable.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn decided_request(slot: &Arc<Mutex<Embedded>>, request: &str) -> Option<String> {
     let address = slot.lock().expect("the address lock").address.clone();
     if address.is_empty() {
@@ -2760,6 +2886,7 @@ fn decided_request(slot: &Arc<Mutex<Embedded>>, request: &str) -> Option<String>
 }
 
 /// Retries the pause when it is allowed, or says why it will not resume.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn resume_paused(
     window: AppWindow,
     weak: slint::Weak<AppWindow>,
@@ -2800,6 +2927,7 @@ fn resume_paused(
     retry_chat(window, weak, slot, workspace);
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn send_chat(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -2920,6 +3048,7 @@ fn send_chat(
 ///
 /// A send and a retry both come through here, so the run line, the busy slot, and the trace are the
 /// same for the answer that is asked twice as for the question that was typed.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn begin_chat_turn(window: &AppWindow, turn: ChatTurn) {
     window.set_chat_prompt(slint::SharedString::default());
     window.set_chat_message(slint::SharedString::default());
@@ -2978,6 +3107,7 @@ fn begin_chat_turn(window: &AppWindow, turn: ChatTurn) {
 }
 
 /// Everything one sent turn needs after the composer is cleared.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct ChatTurn {
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -2999,6 +3129,7 @@ struct ChatTurn {
 }
 
 /// Queues one message behind a running reply.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn enqueue_chat(
     weak: slint::Weak<AppWindow>,
     address: String,
@@ -3024,6 +3155,7 @@ fn enqueue_chat(
 }
 
 /// Asks the hub one turn, stores it when it finished, then applies it on the window's thread.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn run_chat_turn(turn: ChatTurn) {
     let mut messages = turn
         .workspace
@@ -3070,6 +3202,7 @@ fn run_chat_turn(turn: ChatTurn) {
     ));
     // A finished exchange is the stored turn, and only a finished one. A provider failure leaves
     // nothing here to be read back as an answer the model never gave.
+    let mut stored_title: Option<String> = None;
     if let (Ok(reply), Some(id)) = (&outcome, turn.stored.as_deref()) {
         if turn.retry {
             // The stored answer takes the new one's place. A conversation whose answer the hub no
@@ -3094,20 +3227,41 @@ fn run_chat_turn(turn: ChatTurn) {
             {
                 tracing::warn!(%error, "cannot store the reply");
             }
-        } else if let Err(error) =
-            block_on(hub::append_turn(&turn.address, id, "user", &turn.shown))
-        {
-            tracing::warn!(%error, "cannot store the question");
-        } else if let Err(error) = block_on(hub::append_turn_with(
-            &turn.address,
-            id,
-            "assistant",
-            &reply.content,
-            &turn.bot,
-            &turn.thread_id,
-        )) {
-            tracing::warn!(%error, "cannot store the reply");
+        } else {
+            let mut question_stored = false;
+            match block_on(hub::append_turn_with(
+                &turn.address,
+                id,
+                "user",
+                &turn.shown,
+                "",
+                "",
+            )) {
+                Ok(title) => {
+                    question_stored = true;
+                    stored_title = title;
+                }
+                Err(error) => tracing::warn!(%error, "cannot store the question"),
+            }
+            if question_stored {
+                match block_on(hub::append_turn_with(
+                    &turn.address,
+                    id,
+                    "assistant",
+                    &reply.content,
+                    &turn.bot,
+                    &turn.thread_id,
+                )) {
+                    Ok(Some(title)) if stored_title.is_none() => stored_title = Some(title),
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, "cannot store the reply"),
+                }
+            }
         }
+    }
+    if let (Some(id), Some(title)) = (turn.stored.as_deref(), stored_title) {
+        let mut state = turn.workspace.lock().expect("the workspace lock");
+        state.titles.insert(id.to_owned(), title);
     }
     let weak = turn.weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
@@ -3119,6 +3273,7 @@ fn run_chat_turn(turn: ChatTurn) {
 }
 
 /// Draws a finished turn, stops the trace, and drains the queue unless the person stopped it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_chat_turn(
     window: &AppWindow,
     turn: ChatTurn,
@@ -3191,6 +3346,7 @@ fn apply_chat_turn(
 }
 
 /// Applies what a finished turn said to the transcript it belongs to.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn record_finished_turn(
     workspace: &Arc<Mutex<Workspace>>,
     key: &str,
@@ -3250,6 +3406,7 @@ fn record_finished_turn(
 }
 
 /// Ends the run trace with the word the turn ended on.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn finish_trace(workspace: &Arc<Mutex<Workspace>>, bot: &str, end: TurnEnd) {
     let mut state = workspace.lock().expect("the workspace lock");
     state.trace_running = false;
@@ -3289,6 +3446,7 @@ fn finish_trace(workspace: &Arc<Mutex<Workspace>>, bot: &str, end: TurnEnd) {
 }
 
 /// Says what the end of the turn means in the composer's message slot.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn show_turn_end(
     window: &AppWindow,
     turn: &ChatTurn,
@@ -3334,6 +3492,7 @@ enum TurnEnd {
     Failed,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn turn_end(outcome: &std::result::Result<hub::Reply, aerie_core::AerieError>) -> TurnEnd {
     match outcome {
         Ok(_) => TurnEnd::Replied,
@@ -3432,6 +3591,7 @@ fn drain_queue(
 }
 
 /// Asks the hub one queued question, keeping the transcript in step when the hub refuses.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn queued_turn(
     address: &str,
     workspace: &Arc<Mutex<Workspace>>,
@@ -3468,6 +3628,7 @@ async fn queued_turn(
 }
 
 /// Stores the queued question and its answer, when the turn produced one.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn store_queued_turn(
     address: &str,
     stored: Option<&str>,
@@ -3494,6 +3655,7 @@ fn store_queued_turn(
 }
 
 /// Draws the queued answer, or the refusal, into the transcript.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_queued_reply(
     window: &AppWindow,
     workspace: &Arc<Mutex<Workspace>>,
@@ -3943,11 +4105,13 @@ fn spawn_trace_poll(window: &AppWindow, address: String, workspace: Arc<Mutex<Wo
 }
 
 /// Whether the window is still drawing a running turn's trace.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn trace_running(workspace: &Arc<Mutex<Workspace>>) -> bool {
     workspace.lock().expect("the workspace lock").trace_running
 }
 
 /// One trace read, applied and painted only when it added or changed a step.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn poll_trace(weak: &slint::Weak<AppWindow>, address: &str, workspace: &Arc<Mutex<Workspace>>) {
     if !poll_trace_data(address, workspace) {
         return;
@@ -3962,6 +4126,7 @@ fn poll_trace(weak: &slint::Weak<AppWindow>, address: &str, workspace: &Arc<Mute
 }
 
 /// Reads `/window/trace` (or the audit fallback) and records what arrived.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn poll_trace_data(address: &str, workspace: &Arc<Mutex<Workspace>>) -> bool {
     let (from_events, since) = {
         let state = workspace.lock().expect("the workspace lock");
@@ -3985,6 +4150,7 @@ fn poll_trace_data(address: &str, workspace: &Arc<Mutex<Workspace>>) -> bool {
 }
 
 /// Adds the typed run events after the baseline and updates the live rows.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_live_trace_page(workspace: &Arc<Mutex<Workspace>>, page: hub::TracePage) -> bool {
     let mut changed = false;
     let mut state = workspace.lock().expect("the workspace lock");
@@ -4018,8 +4184,10 @@ fn apply_live_trace_page(workspace: &Arc<Mutex<Workspace>>, page: hub::TracePage
 }
 
 /// The longest live answer line kept for the RUN panel while tokens stream.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const LIVE_ANSWER_CAP: usize = 4_000;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn cap_live_answer(text: &mut String) {
     let count = text.chars().count();
     if count <= LIVE_ANSWER_CAP {
@@ -4032,6 +4200,7 @@ fn cap_live_answer(text: &mut String) {
 }
 
 /// Applies one typed event to the live trace rows for the RUN panel.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_live_trace_event(state: &mut Workspace, event: &hub::TraceEvent) {
     let id = i64::try_from(event.id).unwrap_or(i64::MAX);
     let actor = if event.actor.is_empty() {
@@ -4140,6 +4309,7 @@ fn apply_live_trace_event(state: &mut Workspace, event: &hub::TraceEvent) {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn end_live_trace_step(state: &mut Workspace, actor: &str, fallback: &str, state_word: &str) {
     let detail = if state_word == "done" && !state.trace_live_answer.is_empty() {
         state.trace_live_answer.clone()
@@ -4159,6 +4329,7 @@ fn end_live_trace_step(state: &mut Workspace, actor: &str, fallback: &str, state
 }
 
 /// Adds the audit rows the transcript has not drawn yet, and says whether it added any.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_trace_events(workspace: &Arc<Mutex<Workspace>>, events: Vec<hub::AuditEvent>) -> bool {
     let mut changed = false;
     let mut state = workspace.lock().expect("the workspace lock");
@@ -4619,6 +4790,7 @@ fn access_request_terms(request: &hub::AccessRequestInfo) -> String {
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_audit(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_team_audit_export({
         let weak = window.as_weak();
@@ -4667,6 +4839,7 @@ fn wire_workspace_team_audit(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_access_requests(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_access_request_answer({
         let weak = window.as_weak();
@@ -4817,6 +4990,7 @@ enum ConnectorChange {
 
 /// Wires the connector card: one add, one assignment, one denial.
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_connectors(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_connector_add({
         let weak = window.as_weak();
@@ -5034,6 +5208,7 @@ fn paint_deferred(window: &AppWindow, board: &hub::DeferredBoard) {
 
 /// Wires the deferred queue's actions and the paid-work window form.
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_deferred(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     wire_deferred_action(window, slot);
     wire_deferred_window_save(window, slot);
@@ -5041,6 +5216,7 @@ fn wire_workspace_deferred(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
 
 /// Wires one queue action. A promotion may call a model, so it runs off the interface thread.
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_deferred_action(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_deferred_act({
         let weak = window.as_weak();
@@ -5084,6 +5260,7 @@ fn wire_deferred_action(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
 }
 
 /// The note a person reads after one queue action.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn deferred_action_note(action: &str) -> &'static str {
     match action {
         "promote" => "Promoted and run. The answer is on its row.",
@@ -5094,6 +5271,7 @@ fn deferred_action_note(action: &str) -> &'static str {
 
 /// Wires the paid-work window form.
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_deferred_window_save(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_deferred_window_save({
         let weak = window.as_weak();
@@ -5225,6 +5403,7 @@ fn memory_terms(entry: &hub::MemoryEntryInfo) -> String {
 
 /// Wires the memory card: a search, an add, and the three changes.
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_memory(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_memory_search_requested({
         let weak = window.as_weak();
@@ -5299,6 +5478,7 @@ fn wire_workspace_memory(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
 
 /// Wires the pin, forget, and edit callbacks, which all read the board back.
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_memory_change(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_memory_toggle_pin({
         let weak = window.as_weak();
@@ -5443,6 +5623,7 @@ fn review_due(due_at: Option<i64>, now: i64, overdue: bool) -> String {
 
 /// Wires the review decisions: approve with an evidence hash, or ask for changes.
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_reviews(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_review_decide({
         let weak = window.as_weak();
@@ -5556,6 +5737,7 @@ fn peer_token_terms(token: &hub::PeerTokenInfo) -> String {
 
 /// Wires the ask form: one signed request, then the board as it stands.
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_peer_requests(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_peer_ask({
         let weak = window.as_weak();
@@ -5604,6 +5786,7 @@ fn wire_workspace_peer_requests(window: &AppWindow, slot: &Arc<Mutex<Embedded>>)
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_provider_grants(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_provider_grant_create({
         let weak = window.as_weak();
@@ -5698,6 +5881,7 @@ fn wire_workspace_provider_grants(window: &AppWindow, slot: &Arc<Mutex<Embedded>
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_settings_toggle(
     window: &AppWindow,
     data_dir: &Path,
@@ -5725,6 +5909,7 @@ fn wire_workspace_settings_toggle(
 }
 
 /// Opens or closes Settings, refreshing its reads when it opens.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn toggle_settings(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -5799,6 +5984,38 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// Reads a GNOME/Cinnamon/MATE `enable-animations` answer: animations off means reduced motion.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn reduced_from_animations_flag(answer: &str) -> Option<bool> {
+    parse_bool_flag(answer).map(|enabled| !enabled)
+}
+
+/// Reads a KDE `AnimationDurationFactor`: zero means animations are off.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn reduced_from_kde_factor(answer: &str) -> Option<bool> {
+    answer
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|factor| factor == 0.0)
+}
+
+/// Reads the macOS `com.apple.universalaccess reduceMotion` flag.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[allow(dead_code)]
+fn reduced_from_macos_flag(answer: &str) -> Option<bool> {
+    parse_bool_flag(answer)
+}
+
+/// Reads a Windows `MinAnimate` registry answer: zero means animations are off.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[allow(dead_code)]
+fn reduced_from_windows_minanimate(answer: &str) -> Option<bool> {
+    let index = answer.to_ascii_lowercase().find("minanimate")?;
+    let value = answer[index..].trim().split_whitespace().last()?;
+    parse_bool_flag(value).map(|enabled| !enabled)
+}
+
 /// The platform's own reduced-motion preference, best effort.
 ///
 /// An explicit `AERIE_REDUCED_MOTION` value wins, which keeps a test or a walkthrough honest on a
@@ -5820,18 +6037,18 @@ fn platform_reduced_motion() -> bool {
             "org.mate.interface",
         ] {
             if let Some(answer) = command_output("gsettings", &["get", schema, "enable-animations"])
-                && let Some(enabled) = parse_bool_flag(&answer)
+                && let Some(reduced) = reduced_from_animations_flag(&answer)
             {
-                return !enabled;
+                return reduced;
             }
         }
         for tool in ["kreadconfig6", "kreadconfig5"] {
             if let Some(answer) = command_output(
                 tool,
                 &["--group", "KDE", "--key", "AnimationDurationFactor"],
-            ) && let Ok(factor) = answer.trim().parse::<f64>()
+            ) && let Some(reduced) = reduced_from_kde_factor(&answer)
             {
-                return factor == 0.0;
+                return reduced;
             }
         }
     }
@@ -5840,7 +6057,7 @@ fn platform_reduced_motion() -> bool {
         if let Some(answer) = command_output(
             "defaults",
             &["read", "com.apple.universalaccess", "reduceMotion"],
-        ) && let Some(reduced) = parse_bool_flag(&answer)
+        ) && let Some(reduced) = reduced_from_macos_flag(&answer)
         {
             return reduced;
         }
@@ -5855,14 +6072,9 @@ fn platform_reduced_motion() -> bool {
                 "/v",
                 "MinAnimate",
             ],
-        ) && let Some(index) = answer.to_ascii_lowercase().find("minanimate")
+        ) && let Some(reduced) = reduced_from_windows_minanimate(&answer)
         {
-            let tail = answer[index..].trim();
-            if let Some(value) = tail.split_whitespace().last()
-                && let Some(enabled) = parse_bool_flag(value)
-            {
-                return !enabled;
-            }
+            return reduced;
         }
     }
     false
@@ -5928,6 +6140,7 @@ fn wire_ui_preferences(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
 }
 
 /// Everything Settings reads on one open.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct SettingsReads {
     listed: std::result::Result<Vec<hub::ProviderInfo>, aerie_core::AerieError>,
     security: std::result::Result<Vec<PanelRow>, aerie_core::AerieError>,
@@ -5952,6 +6165,7 @@ struct SettingsReads {
 }
 
 /// Reads the Settings surfaces on a worker thread.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn read_settings(address: &str, key_provider: String) -> SettingsReads {
     // The provider list is read here as well as on Reload: opening Settings is the moment a person
     // expects to see what is configured, and a list that only appeared after pressing a button said
@@ -6044,6 +6258,7 @@ fn apply_connectors(
 }
 
 /// Puts the Settings reads on the window, keeping the page usable when one read failed.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_settings_reads(
     window: &AppWindow,
     reads: SettingsReads,
@@ -6129,6 +6344,7 @@ fn apply_settings_reads(
 }
 
 /// Paints the management, limit, and key reads at the end of the settings page.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_settings_tail(
     window: &AppWindow,
     management: std::result::Result<hub::ManagementState, aerie_core::AerieError>,
@@ -6156,6 +6372,7 @@ fn apply_settings_tail(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_bot_chosen(
     window: &AppWindow,
     data_dir: &Path,
@@ -6194,6 +6411,7 @@ fn wire_workspace_bot_chosen(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_bot_icon_clicked(
     window: &AppWindow,
     data_dir: &Path,
@@ -6228,6 +6446,7 @@ fn wire_workspace_bot_icon_clicked(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_customize_close(
     window: &AppWindow,
     data_dir: &Path,
@@ -6248,6 +6467,7 @@ fn wire_workspace_customize_close(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_customize_save(
     window: &AppWindow,
     data_dir: &Path,
@@ -6299,6 +6519,7 @@ fn wire_workspace_customize_save(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_customize_workspace_save(
     window: &AppWindow,
     data_dir: &Path,
@@ -6353,6 +6574,7 @@ fn wire_workspace_customize_workspace_save(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_customize_network_save(
     window: &AppWindow,
     data_dir: &Path,
@@ -6410,6 +6632,7 @@ fn wire_workspace_customize_network_save(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_customize_image_save(
     window: &AppWindow,
     data_dir: &Path,
@@ -6462,6 +6685,7 @@ fn wire_workspace_customize_image_save(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_grant_revoke(
     window: &AppWindow,
     data_dir: &Path,
@@ -6493,6 +6717,7 @@ fn wire_workspace_grant_revoke(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_bot_new(
     window: &AppWindow,
     data_dir: &Path,
@@ -6544,6 +6769,7 @@ fn wire_workspace_bot_new(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_chat_attach(
     window: &AppWindow,
     data_dir: &Path,
@@ -6575,6 +6801,7 @@ fn wire_workspace_chat_attach(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_chat_attach_path(
     window: &AppWindow,
     data_dir: &Path,
@@ -6600,6 +6827,7 @@ fn wire_workspace_chat_attach_path(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_chat_detach(
     window: &AppWindow,
     data_dir: &Path,
@@ -6630,6 +6858,7 @@ fn wire_workspace_chat_detach(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_chat_model_chosen(
     window: &AppWindow,
     data_dir: &Path,
@@ -6652,6 +6881,7 @@ fn wire_workspace_chat_model_chosen(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_chat_suggestion_use(
     window: &AppWindow,
     data_dir: &Path,
@@ -6709,6 +6939,7 @@ fn wire_workspace_chat_suggestion_use(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_chat_suggestion_dismiss(
     window: &AppWindow,
     data_dir: &Path,
@@ -6726,6 +6957,7 @@ fn wire_workspace_chat_suggestion_dismiss(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_chat_suggestion_never(
     window: &AppWindow,
     data_dir: &Path,
@@ -6751,6 +6983,7 @@ fn wire_workspace_chat_suggestion_never(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_steps_toggle(
     window: &AppWindow,
     data_dir: &Path,
@@ -6781,6 +7014,7 @@ fn wire_workspace_steps_toggle(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_step_toggle(
     window: &AppWindow,
     data_dir: &Path,
@@ -6811,6 +7045,7 @@ fn wire_workspace_step_toggle(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_computer_start(
     window: &AppWindow,
     data_dir: &Path,
@@ -6865,6 +7100,7 @@ fn wire_workspace_computer_start(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_computer_stop(
     window: &AppWindow,
     data_dir: &Path,
@@ -6914,6 +7150,7 @@ fn wire_workspace_computer_stop(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_project_fit_answer(
     window: &AppWindow,
     data_dir: &Path,
@@ -6959,6 +7196,7 @@ fn wire_workspace_project_fit_answer(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_privilege_answer(
     window: &AppWindow,
     data_dir: &Path,
@@ -7003,6 +7241,7 @@ fn wire_workspace_privilege_answer(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_schedule_toggle(
     window: &AppWindow,
     data_dir: &Path,
@@ -7050,6 +7289,7 @@ fn wire_workspace_schedule_toggle(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_routine_toggle(
     window: &AppWindow,
     data_dir: &Path,
@@ -7090,6 +7330,7 @@ fn wire_workspace_routine_toggle(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_routine_run(
     window: &AppWindow,
     data_dir: &Path,
@@ -7122,6 +7363,7 @@ fn wire_workspace_routine_run(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_routine_add(
     window: &AppWindow,
     data_dir: &Path,
@@ -7315,6 +7557,7 @@ fn wire_workspace_routine_add(
 }
 
 /// Formats a micro-unit cap as dollars for the routine form.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn dollars_from_micros(micros: i64) -> String {
     let whole = micros / 1_000_000;
     let fraction = micros % 1_000_000;
@@ -7326,6 +7569,7 @@ fn dollars_from_micros(micros: i64) -> String {
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_permissions_toggle(
     window: &AppWindow,
     data_dir: &Path,
@@ -7378,6 +7622,7 @@ fn wire_workspace_permissions_toggle(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_network_save(
     window: &AppWindow,
     data_dir: &Path,
@@ -7438,6 +7683,7 @@ fn wire_workspace_network_save(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_network_discover(
     window: &AppWindow,
     data_dir: &Path,
@@ -7454,6 +7700,7 @@ fn wire_workspace_network_discover(
 }
 
 /// Asks Tailscale which machines are on the network, then draws them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn discover_network(weak: slint::Weak<AppWindow>, slot: Arc<Mutex<Embedded>>) {
     let Some(window) = weak.upgrade() else {
         return;
@@ -7487,6 +7734,7 @@ fn discover_network(weak: slint::Weak<AppWindow>, slot: Arc<Mutex<Embedded>>) {
 }
 
 /// Draws the machines a discovery found and the sentence that explains the result.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_network_discovery(window: &AppWindow, changed: hub::NetworkChange) {
     let rows: Vec<MachineRow> = changed
         .machines
@@ -7530,6 +7778,7 @@ fn apply_network_discovery(window: &AppWindow, changed: hub::NetworkChange) {
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_network_code(
     window: &AppWindow,
     data_dir: &Path,
@@ -7585,6 +7834,7 @@ fn wire_workspace_network_code(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_create(
     window: &AppWindow,
     data_dir: &Path,
@@ -7604,6 +7854,7 @@ fn wire_workspace_team_create(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_chosen(
     window: &AppWindow,
     data_dir: &Path,
@@ -7630,6 +7881,7 @@ fn wire_workspace_team_chosen(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_add_member(
     window: &AppWindow,
     data_dir: &Path,
@@ -7657,6 +7909,7 @@ fn wire_workspace_team_add_member(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_invite(
     window: &AppWindow,
     data_dir: &Path,
@@ -7702,6 +7955,7 @@ fn wire_workspace_team_invite(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_accept(
     window: &AppWindow,
     data_dir: &Path,
@@ -7746,6 +8000,7 @@ fn wire_workspace_team_accept(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_revoke(
     window: &AppWindow,
     data_dir: &Path,
@@ -7788,6 +8043,7 @@ fn wire_workspace_team_revoke(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_remove_member(
     window: &AppWindow,
     data_dir: &Path,
@@ -7815,6 +8071,7 @@ fn wire_workspace_team_remove_member(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_set_node(
     window: &AppWindow,
     data_dir: &Path,
@@ -7842,6 +8099,7 @@ fn wire_workspace_team_set_node(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_share(
     window: &AppWindow,
     data_dir: &Path,
@@ -7868,6 +8126,7 @@ fn wire_workspace_team_share(
     });
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn save_network_change(
     weak: &slint::Weak<AppWindow>,
     slot: &Arc<Mutex<Embedded>>,
@@ -7979,6 +8238,7 @@ fn save_team(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_grant_role(
     window: &AppWindow,
     data_dir: &Path,
@@ -8008,6 +8268,7 @@ fn wire_workspace_team_grant_role(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_workspace_team_revoke_role(
     window: &AppWindow,
     data_dir: &Path,
@@ -8038,6 +8299,7 @@ fn wire_workspace_team_revoke_role(
 
 /// Grants or revokes one role binding and repaints the selected team.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn save_team_role(
     weak: &slint::Weak<AppWindow>,
     slot: &Arc<Mutex<Embedded>>,
@@ -8215,6 +8477,7 @@ fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
 }
 
 /// One row of the team list: the name and a summary of who is in it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn team_row(team: &hub::TeamInfo) -> TeamRow {
     TeamRow {
         name: team.name.clone().into(),
@@ -8223,6 +8486,7 @@ fn team_row(team: &hub::TeamInfo) -> TeamRow {
 }
 
 /// The team's summary line: its slug, its network, and its two counts.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn team_detail(team: &hub::TeamInfo) -> String {
     let active = team
         .members
@@ -8239,6 +8503,7 @@ fn team_detail(team: &hub::TeamInfo) -> String {
 }
 
 /// "1 member" or "N members", the way the row reads.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn members_label(active: usize) -> String {
     if active == 1 {
         "1 member".to_owned()
@@ -8248,6 +8513,7 @@ fn members_label(active: usize) -> String {
 }
 
 /// "1 invitation" or "N invitations", the way the row reads.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn invitations_label(count: usize) -> String {
     if count == 1 {
         "1 invitation".to_owned()
@@ -8257,6 +8523,7 @@ fn invitations_label(count: usize) -> String {
 }
 
 /// The members of the chosen team, as the list draws them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn team_members(team: &hub::TeamInfo) -> Vec<MemberRow> {
     team.members
         .iter()
@@ -8268,6 +8535,7 @@ fn team_members(team: &hub::TeamInfo) -> Vec<MemberRow> {
 }
 
 /// The invitations of the chosen team, as the list draws them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn team_invitations(team: &hub::TeamInfo) -> Vec<PanelRow> {
     let now = aerie_core::now_unix();
     team.invitations
@@ -8277,6 +8545,7 @@ fn team_invitations(team: &hub::TeamInfo) -> Vec<PanelRow> {
 }
 
 /// One invitation: its role, how long it still works, and the identifier a revoke sends.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn invitation_row(role: &str, id: &str, expires_at: i64, now: i64) -> PanelRow {
     // How long it still works, in the largest unit that is still useful: a person deciding whether
     // to send a link cares whether it is days or minutes.
@@ -8290,6 +8559,7 @@ fn invitation_row(role: &str, id: &str, expires_at: i64, now: i64) -> PanelRow {
 }
 
 /// How long an invitation has left, in the largest unit that is still useful.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn invitation_when(left: i64) -> String {
     if left >= 172_800 {
         format!("{} days", left / 86_400)
@@ -8301,6 +8571,7 @@ fn invitation_when(left: i64) -> String {
 }
 
 /// One share of the team's node, which is either an address or a link.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn share_row(email: &str, accepted: bool) -> PanelRow {
     PanelRow {
         // A share with no address is a link: Tailscale emailed nobody, and the link was shown once
@@ -8319,6 +8590,7 @@ fn share_row(email: &str, accepted: bool) -> PanelRow {
 }
 
 /// The names a member picker offers, which is everyone who has not left.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn team_member_names(team: &hub::TeamInfo) -> Vec<slint::SharedString> {
     team.members
         .iter()
@@ -8328,6 +8600,7 @@ fn team_member_names(team: &hub::TeamInfo) -> Vec<slint::SharedString> {
 }
 
 /// The role bindings of the chosen team, as the list draws them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn team_bindings(team: &hub::TeamInfo) -> Vec<TeamBindingRow> {
     team.bindings
         .iter()
@@ -9859,6 +10132,7 @@ fn hub_metric(node: &hub_view::NodeData) -> String {
 }
 
 /// The machines on the map: this window's own machine, then the tailnet's.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hub_client_data(machines: &[MachineRow], machine_line: &str) -> Vec<hub_view::NodeData> {
     // The local machine is always on the map: it is where this window runs, even when the tailnet
     // has not been asked for anything.
@@ -9890,6 +10164,7 @@ fn hub_client_data(machines: &[MachineRow], machine_line: &str) -> Vec<hub_view:
     client_data
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let machines: Vec<MachineRow> = window.get_machines().iter().collect();
     let address = window.get_hub_loopback().to_string();
@@ -10069,6 +10344,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 }
 
 /// Applies the manager's usage to one bot node: its hourly total, or its running calls.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_hub_usage(
     node: &mut hub_view::NodeData,
     usage: Option<&hub::UsageOverview>,
@@ -10108,6 +10384,7 @@ fn apply_hub_usage(
 }
 
 /// The selection a rebuilt map keeps: the bot, then its identifier, then any bot, then the hub.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hub_selection(data: &[(hub_view::NodeData, hub_view::Vec3)], selected_bot: usize) -> String {
     let fallback = format!("bot-{selected_bot}");
     if data.iter().any(|(node, _)| node.id == fallback) {
@@ -10119,6 +10396,7 @@ fn hub_selection(data: &[(hub_view::NodeData, hub_view::Vec3)], selected_bot: us
 }
 
 /// One drawn node: its place, size, colour, and the metric the card shows.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hub_node(
     node: &hub_view::NodeData,
     projected: hub_view::Projection,
@@ -10184,6 +10462,7 @@ fn hub_node(
 }
 
 /// The colour a node is drawn in.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hub_node_accent(node: &hub_view::NodeData) -> slint::Color {
     if node.kind == "bot" {
         hub_colour(&icon::colour_of(&node.color))
@@ -10193,6 +10472,7 @@ fn hub_node_accent(node: &hub_view::NodeData) -> slint::Color {
 }
 
 /// The line from the hub to one node, or nothing for the hub itself.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hub_edge(
     node: &hub_view::NodeData,
     projected: hub_view::Projection,
@@ -10225,6 +10505,7 @@ fn hub_edge(
 }
 
 /// The recent-message dots, their status line, and how long the frame loop must keep running.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hub_dots(
     recent: &[hub::MessageInfo],
     bots: &[hub::BotInfo],
@@ -10384,6 +10665,7 @@ fn paint_handoffs(window: &AppWindow, board: &hub::HandoffBoard) {
 
 /// Wires the board's history button and the handoff form.
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_board_handoffs(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -10760,13 +11042,17 @@ fn wire_threads(
             let Some(window) = weak.upgrade() else {
                 return;
             };
+            let next = id.to_string();
             {
                 let mut state = workspace.lock().expect("the workspace lock");
-                let next = id.to_string();
                 if state.mailbox_thread != next {
                     state.mailbox_expanded_thread.clear();
                 }
-                state.mailbox_thread = next;
+                state.mailbox_thread = next.clone();
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if !address.is_empty() {
+                load_thread_history(&address, &workspace, &next);
             }
             paint_messages(&window, &workspace);
             mark_active_thread_read(&window, &slot, &workspace);
@@ -10935,7 +11221,7 @@ fn thread_review_line(group: &thread::Thread) -> String {
         .iter()
         .filter(|message| thread::needs_decision(message))
         .count();
-    let mut line = format!("Read-only review · {count} {noun}");
+    let mut line = format!("Full history · {count} {noun}");
     if handoffs > 0 {
         let word = if handoffs == 1 { "handoff" } else { "handoffs" };
         line.push_str(&format!(" · {handoffs} {word}"));
@@ -10951,12 +11237,39 @@ fn thread_review_line(group: &thread::Thread) -> String {
     line
 }
 
-/// Draws the messages addressed to the selected bot.
+/// Replaces one thread's rows in the window's mailbox with its complete history from the hub.
+///
+/// The hub's thread read returns every stored message, oldest first, including rows older than the
+/// recent-traffic window. Other threads in the local mailbox stay as they were.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn merge_thread_history(
+    mailbox: &mut Vec<hub::MessageInfo>,
+    thread_id: &str,
+    history: Vec<hub::MessageInfo>,
+) {
+    mailbox.retain(|message| message.thread_id != thread_id);
+    mailbox.extend(history);
+}
+
+/// Reads one thread's complete history and merges it into the mailbox on screen.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_thread_history(address: &str, workspace: &Arc<Mutex<Workspace>>, thread_id: &str) {
+    if address.is_empty() || thread_id.trim().is_empty() {
+        return;
+    }
+    if let Ok(history) = block_on(hub::message_thread(address, thread_id)) {
+        let mut state = workspace.lock().expect("the workspace lock");
+        merge_thread_history(&mut state.mailbox, thread_id, history);
+    }
+}
+
+/// Draws the messages the selected bot is part of.
 ///
 /// A thread is the mailbox grouped by `thread_id`, newest conversation first. Inside a thread the
-/// messages read forwards, and each bubble carries the sender, recipient, kind, origin, and time as
-/// words. A handoff is a capsule between the two ends; an escalation carries the word `decision`
-/// rather than only a colour.
+/// messages read forwards, and each bubble carries the sender, recipient, kind, origin, delivery
+/// state, routing supervisor, and time as words. A handoff is a capsule between the two ends; an
+/// escalation carries the word `decision` rather than only a colour. Bot-to-bot traffic is shown in
+/// full; the history read returns every stored message, not only the recent window.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let (messages, selected_bot, chosen, bot_names, roles, was_expanded, expanded_thread) = {
@@ -11042,6 +11355,8 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                     handoff: message.kind == "handoff",
                     decision: thread::needs_decision(message),
                     urgent: message.is_urgent(),
+                    via: message.via.clone().into(),
+                    state: message.state().into(),
                     newest: index == newest,
                 })
                 .collect()
@@ -11168,11 +11483,12 @@ fn mark_active_thread_read(
     }
 }
 
-/// Reads recent traffic and paints the Messages tab.
+/// Reads the complete thread histories and paints the Messages tab.
 ///
 /// The read spans every mailbox at the window's loopback peer, then keeps the threads the selected
-/// bot is in. That is what makes a two-bot exchange read in both directions: a message the selected
-/// bot sent is not in its own mailbox, but it is in the recent traffic.
+/// bot is in. That is what makes a two-bot exchange read in both directions and transparent: a
+/// message the selected bot sent is not in its own mailbox, but it is in the stored thread, and the
+/// history read includes every stored message rather than only the recent-traffic window.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn load_messages(
     window: &AppWindow,
@@ -11191,8 +11507,7 @@ fn load_messages(
             .map(|bot| bot.name.clone())
             .unwrap_or_default()
     };
-    let since = aerie_core::now_unix().saturating_sub(86_400);
-    match block_on(hub::recent(&address, since, 200)) {
+    match block_on(hub::message_threads(&address, 1000)) {
         Ok(list) => {
             let relevant: Vec<hub::MessageInfo> = list
                 .into_iter()
@@ -11479,6 +11794,7 @@ fn wire_watch(slot: &Arc<Mutex<Embedded>>) {
 }
 
 /// The watcher's loop: the first pass is the baseline, and every pass after it says what changed.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn watch_loop(slot: &Arc<Mutex<Embedded>>) {
     let mut seen: Option<watch::Snapshot> = None;
     // The rows a `desktop` channel delivered are announced once each and then forgotten by this
@@ -11510,6 +11826,7 @@ fn watch_loop(slot: &Arc<Mutex<Embedded>>) {
 ///
 /// A refused read is not news and not an error worth a message: the hub may be restarting, and the
 /// next pass will say whether anything changed.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn watch_read(
     address: &str,
     announced: &mut std::collections::HashSet<String>,
@@ -11530,6 +11847,7 @@ fn watch_read(
 }
 
 /// Announces each delivered row once, remembering the ones already said.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn announce(delivered: &serde_json::Value, announced: &mut std::collections::HashSet<String>) {
     for (id, title, body) in watch::delivered(delivered) {
         if announced.insert(id) {
@@ -11548,6 +11866,7 @@ fn announce(delivered: &serde_json::Value, announced: &mut std::collections::Has
 /// slept a minute first would have no snapshot at the moment a request arrived, and would learn
 /// about it only by never reporting it.
 #[must_use]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const fn watch_interval(seen: bool) -> std::time::Duration {
     if seen {
         WATCH_INTERVAL
@@ -11557,9 +11876,11 @@ const fn watch_interval(seen: bool) -> std::time::Duration {
 }
 
 /// The wait before the watcher has its baseline.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const WATCH_FIRST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The wait between polls once it has one.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Reads the providers and draws them, keeping the values a clicked row fills in.
@@ -11666,22 +11987,45 @@ fn provider_preset_row(name: &str, base_url: &str, needs_key: bool) -> ProviderP
     }
 }
 
+/// Puts local loopback presets first, remote presets next, and the empty Custom card last.
+///
+/// The installation is local-first and often air-gapped: a person opening Models should see the
+/// endpoints that need no internet before the hosted ones, not have to scroll past them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn local_presets_first(mut rows: Vec<ProviderPresetRow>) -> Vec<ProviderPresetRow> {
+    let rank = |row: &ProviderPresetRow| {
+        if row.base_url.is_empty() {
+            2
+        } else if aerie_store::routing::is_loopback(row.base_url.as_str()) {
+            0
+        } else {
+            1
+        }
+    };
+    rows.sort_by_key(rank);
+    rows
+}
+
 /// The store's own presets, in card order for the wizard and Settings.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn store_preset_rows() -> Vec<ProviderPresetRow> {
-    aerie_store::providers::PRESETS
-        .iter()
-        .map(|preset| provider_preset_row(preset.name, preset.base_url, preset.needs_key))
-        .collect()
+    local_presets_first(
+        aerie_store::providers::PRESETS
+            .iter()
+            .map(|preset| provider_preset_row(preset.name, preset.base_url, preset.needs_key))
+            .collect(),
+    )
 }
 
 /// The hub's presets, in card order for the Settings provider card.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hub_preset_rows(presets: &[hub::ProviderPreset]) -> Vec<ProviderPresetRow> {
-    presets
-        .iter()
-        .map(|preset| provider_preset_row(&preset.name, &preset.base_url, preset.needs_key))
-        .collect()
+    local_presets_first(
+        presets
+            .iter()
+            .map(|preset| provider_preset_row(&preset.name, &preset.base_url, preset.needs_key))
+            .collect(),
+    )
 }
 
 /// One model's price in words, never inventing a zero for an unpriced model.
@@ -12069,6 +12413,7 @@ fn paint_keys(window: &AppWindow, keys: &hub::ProviderKeys) {
 }
 
 /// Draws one key's state, caps, usage, and today's model split.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn key_row(key: &hub::ProviderKey, now: i64) -> KeyRow {
     let status = match key.status.as_str() {
         "disabled" => "Disabled",
@@ -12146,6 +12491,7 @@ fn key_row(key: &hub::ProviderKey, now: i64) -> KeyRow {
 }
 
 /// The one line a person reads without opening the drawer: counts and the next key.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn key_summary(keys: &[hub::ProviderKey]) -> String {
     if keys.is_empty() {
         return String::new();
@@ -12175,6 +12521,7 @@ fn key_summary(keys: &[hub::ProviderKey]) -> String {
     parts.join(" · ")
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_providers(
     window: &AppWindow,
     cache: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
@@ -12299,6 +12646,7 @@ fn wire_settings(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_provider_chosen(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -12341,6 +12689,7 @@ fn wire_settings_provider_chosen(
 }
 
 /// Fills the provider card from one preset; writes nothing, like the wizard's preset cards.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_settings_preset(window: &AppWindow) {
     window.on_settings_preset({
         let weak = window.as_weak();
@@ -12377,6 +12726,7 @@ fn wire_settings_settings_preset(window: &AppWindow) {
 }
 
 /// Filters the Settings groups and fields as a person types.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_search(window: &AppWindow) {
     window.on_settings_search_changed({
         let weak = window.as_weak();
@@ -12391,6 +12741,7 @@ fn wire_settings_search(window: &AppWindow) {
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_provider_save(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -12476,6 +12827,7 @@ fn wire_settings_provider_save(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_roles_save(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -12501,6 +12853,7 @@ fn wire_settings_roles_save(
 }
 
 /// Writes the three model roles, or reports the first one that is not `provider/model`.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn save_roles(
     weak: slint::Weak<AppWindow>,
     address: String,
@@ -12555,6 +12908,7 @@ fn save_roles(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_pack_action(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -12593,6 +12947,7 @@ fn wire_settings_pack_action(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_settings_discover(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -12641,6 +12996,7 @@ fn wire_settings_settings_discover(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_key_pool_refresh(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -12675,6 +13031,7 @@ fn wire_settings_key_pool_refresh(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_key_pool_add(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -12743,6 +13100,7 @@ fn wire_settings_key_pool_add(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_key_pool_details(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -12798,6 +13156,7 @@ fn wire_settings_key_pool_details(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_key_pool_caps(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -12846,6 +13205,7 @@ fn wire_settings_key_pool_caps(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_key_pool_rate(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -12890,6 +13250,7 @@ fn wire_settings_key_pool_rate(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_key_pool_pause(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -12917,6 +13278,7 @@ fn wire_settings_key_pool_pause(
 }
 
 /// Pauses one key for the stated number of minutes, with an optional reason.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn pause_key(
     weak: slint::Weak<AppWindow>,
     address: String,
@@ -12967,6 +13329,7 @@ fn pause_key(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_key_pool_action(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -13004,6 +13367,7 @@ fn wire_settings_key_pool_action(
 }
 
 /// Sends one key action and paints the pool it answers with.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn change_key(
     weak: slint::Weak<AppWindow>,
     address: String,
@@ -13034,6 +13398,7 @@ fn change_key(
 }
 
 #[allow(unused_variables)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_settings_settings_refresh(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
@@ -13051,6 +13416,7 @@ fn wire_settings_settings_refresh(
     });
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn manage_range_key(range: &str) -> &'static str {
     match range {
         "24h" => "24h",
@@ -13298,6 +13664,7 @@ fn paint_manage_overview(
 }
 
 /// The five headline numbers of the Overview.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn manage_kpis(overview: &hub::UsageOverview, range: &str) -> Vec<ManageKpi> {
     let totals = overview.totals;
     let active_agents: std::collections::BTreeSet<&str> = overview
@@ -13378,6 +13745,7 @@ fn manage_kpis(overview: &hub::UsageOverview, range: &str) -> Vec<ManageKpi> {
 }
 
 /// The hourly spend bars.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn manage_hours(overview: &hub::UsageOverview, range: &str) -> Vec<ManageHour> {
     manage_buckets(&overview.hours, range)
         .into_iter()
@@ -13391,6 +13759,7 @@ fn manage_hours(overview: &hub::UsageOverview, range: &str) -> Vec<ManageHour> {
 }
 
 /// One row per bot, then any ledger group whose bot the window cannot resolve.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn manage_agent_rows(overview: &hub::UsageOverview, bots: &[hub::BotInfo]) -> Vec<ManageAgentRow> {
     let mut rows: Vec<(i64, String, ManageAgentRow)> = Vec::new();
     let mut matched = std::collections::BTreeSet::new();
@@ -13434,6 +13803,7 @@ fn manage_agent_rows(overview: &hub::UsageOverview, bots: &[hub::BotInfo]) -> Ve
 }
 
 /// One bot's row in the Team table.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn manage_agent_for_bot(
     bot: &hub::BotInfo,
     totals: hub::UsageTotals,
@@ -13482,6 +13852,7 @@ fn manage_agent_for_bot(
 }
 
 /// A ledger group whose bot the window cannot resolve.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn manage_agent_for_unlisted(group: &hub::UsageGroup, bots: &[hub::BotInfo]) -> ManageAgentRow {
     let name = manage_bot_name(&group.key, bots);
     ManageAgentRow {
@@ -13501,6 +13872,7 @@ fn manage_agent_for_unlisted(group: &hub::UsageGroup, bots: &[hub::BotInfo]) -> 
 }
 
 /// The short "how many calls, and were any unpriced" line.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn manage_calls_detail(totals: hub::UsageTotals) -> String {
     if totals.calls == 0 {
         return "no calls in this range".to_owned();
@@ -13514,6 +13886,7 @@ fn manage_calls_detail(totals: hub::UsageTotals) -> String {
 }
 
 /// The calls running right now.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn manage_active_rows(
     overview: &hub::UsageOverview,
     bots: &[hub::BotInfo],
@@ -13566,6 +13939,7 @@ fn manage_active_rows(
 }
 
 /// The things a manager should look at now.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn manage_attention(
     overview: &hub::UsageOverview,
     bots: &[hub::BotInfo],
@@ -13736,6 +14110,7 @@ fn paint_manage_runs(window: &AppWindow, runs: &hub::UsageRuns, bots: &[hub::Bot
 }
 
 /// One row of the run history: what ran, for how long, and what it cost.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn manage_run_row(run: &hub::UsageRun, bots: &[hub::BotInfo], now: i64) -> ManageRunRow {
     let name = if run.synthetic {
         "single call".to_owned()
@@ -14187,6 +14562,7 @@ fn load_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<
 }
 
 /// Reads the three ledger views on a thread, then applies them on the window's thread.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn spawn_manage_read(
     weak: slint::Weak<AppWindow>,
     address: String,
@@ -14210,6 +14586,7 @@ fn spawn_manage_read(
 }
 
 /// Puts the four reads on the screen, each keeping the last good view when it fails.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_manage_read(
     weak: &slint::Weak<AppWindow>,
     overview: std::result::Result<hub::UsageOverview, aerie_core::AerieError>,
@@ -14232,6 +14609,7 @@ fn apply_manage_read(
 }
 
 /// Draws the Overview, or empties it so a failed read does not leave yesterday's numbers.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_manage_overview(
     window: &AppWindow,
     overview: std::result::Result<hub::UsageOverview, aerie_core::AerieError>,
@@ -14248,6 +14626,7 @@ fn apply_manage_overview(
 }
 
 /// Draws the Costs view, or clears it and keeps any earlier message.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_manage_costs(
     window: &AppWindow,
     costs: std::result::Result<hub::UsageGrouped, aerie_core::AerieError>,
@@ -14271,6 +14650,7 @@ fn apply_manage_costs(
 }
 
 /// Draws the run history, or clears it and keeps any earlier message.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_manage_runs(
     window: &AppWindow,
     runs: std::result::Result<hub::UsageRuns, aerie_core::AerieError>,
@@ -14292,6 +14672,7 @@ fn apply_manage_runs(
 }
 
 /// Draws the Team tab from the hub's read, or clears the team cards and keeps the installation rows.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_manage_team(
     window: &AppWindow,
     team: std::result::Result<hub::UsageTeamRead, aerie_core::AerieError>,
@@ -14640,6 +15021,7 @@ fn wire_management(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
 }
 
 /// Saves the broadcast process's address, so the next open starts with it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_management_url(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_management_broadcast_url_save({
         let weak = window.as_weak();
@@ -14674,6 +15056,7 @@ fn wire_management_url(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     });
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn submit_management(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -15064,12 +15447,14 @@ fn spawn_hub_dots(
 }
 
 /// Whether the map is still the same open view that started this watcher.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hub_dots_open(workspace: &Arc<Mutex<Workspace>>, generation: i64) -> bool {
     let state = workspace.lock().expect("the workspace lock");
     state.hub.open && state.hub.open_generation == generation
 }
 
 /// One loopback read of recent traffic, applied only when the dots changed.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn poll_hub_dots(
     weak: &slint::Weak<AppWindow>,
     slot: &Arc<Mutex<Embedded>>,
@@ -15232,6 +15617,7 @@ fn wire_hub(
 }
 
 /// Opens the hub map and starts the reads that decorate it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn open_hub(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -15261,6 +15647,7 @@ fn open_hub(
 }
 
 /// Closes the hub map. The conversation behind it was never unmounted.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn close_hub(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>) {
     let Some(window) = weak.upgrade() else {
         return;
@@ -15273,6 +15660,7 @@ fn close_hub(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>) {
 }
 
 /// Selects one node on the map, and the bot it stands for when it stands for one.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn pick_hub_node(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>, index: i32) {
     let Ok(index) = usize::try_from(index) else {
         return;
@@ -15299,6 +15687,7 @@ fn pick_hub_node(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>,
 }
 
 /// Leaves the map for the conversation of the selected bot.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn open_hub_conversation(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -15340,6 +15729,7 @@ fn open_hub_conversation(
 }
 
 /// Switches the map between its 2D and 3D projection.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn set_hub_mode(
     weak: slint::Weak<AppWindow>,
     workspace: Arc<Mutex<Workspace>>,
@@ -15358,6 +15748,7 @@ fn set_hub_mode(
 }
 
 /// Pauses or resumes the orbit's motion.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn toggle_hub_motion(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>) {
     let Some(window) = weak.upgrade() else {
         return;
@@ -15373,6 +15764,7 @@ fn toggle_hub_motion(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspac
 }
 
 /// Turns the orbit.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn orbit_hub(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>, dx: f32, dy: f32) {
     let Some(window) = weak.upgrade() else {
         return;
@@ -15385,6 +15777,7 @@ fn orbit_hub(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>, dx:
 }
 
 /// Zooms the orbit.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn zoom_hub(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>, delta: f32) {
     let Some(window) = weak.upgrade() else {
         return;
@@ -15397,6 +15790,7 @@ fn zoom_hub(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>, delt
 }
 
 /// Reads the manager's hourly ledger into the map's cost overlay.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn refresh_hub_usage(
     weak: slint::Weak<AppWindow>,
     workspace: Arc<Mutex<Workspace>>,
@@ -15418,6 +15812,7 @@ fn refresh_hub_usage(
 }
 
 /// The five-second ledger read, only while the map is open and the hub has an address.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn tick_hub_usage(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -16207,18 +16602,18 @@ mod usability_tests {
         let group = thread::groups(&rows).remove(0);
         assert_eq!(
             thread_review_line(&group),
-            "Read-only review · 2 messages · 1 handoff · 1 needs decision"
+            "Full history · 2 messages · 1 handoff · 1 needs decision"
         );
         rows.truncate(1);
         let folded = thread::groups(&rows).remove(0);
         assert_eq!(
             thread_review_line(&folded),
-            "Read-only review · 1 message · 1 handoff"
+            "Full history · 1 message · 1 handoff"
         );
         let mut plain = rows;
         plain[0].kind = "inform".to_owned();
         let quiet = thread::groups(&plain).remove(0);
-        assert_eq!(thread_review_line(&quiet), "Read-only review · 1 message");
+        assert_eq!(thread_review_line(&quiet), "Full history · 1 message");
     }
 
     #[test]
@@ -16233,6 +16628,9 @@ mod usability_tests {
             priority: "normal".to_owned(),
             origin: "bot".to_owned(),
             body: "look".to_owned(),
+            reply_to: String::new(),
+            via: String::new(),
+            visibility: "private".to_owned(),
             created_at: 1,
             delivered_at: 0,
             read_at: 0,
@@ -16270,6 +16668,86 @@ mod usability_tests {
             mailbox_thread_for_bot(&workspace, "Other"),
             "",
             "a bot outside the active thread carries no thread id"
+        );
+    }
+
+    #[test]
+    fn thread_history_replacement_keeps_other_threads_and_bot_to_bot_rows() {
+        let mut mailbox = vec![
+            hub::MessageInfo {
+                message_id: "old".to_owned(),
+                thread_id: "t-1".to_owned(),
+                from: "Planner".to_owned(),
+                to: "Builder".to_owned(),
+                kind: "request".to_owned(),
+                origin: "bot".to_owned(),
+                body: "old row".to_owned(),
+                ..hub::MessageInfo::default()
+            },
+            hub::MessageInfo {
+                message_id: "other".to_owned(),
+                thread_id: "t-2".to_owned(),
+                from: "Aerie".to_owned(),
+                to: aerie_store::mailbox::HUMAN.to_owned(),
+                kind: "inform".to_owned(),
+                origin: "bot".to_owned(),
+                body: "another thread".to_owned(),
+                ..hub::MessageInfo::default()
+            },
+        ];
+        let history = vec![
+            hub::MessageInfo {
+                message_id: "m-1".to_owned(),
+                thread_id: "t-1".to_owned(),
+                from: "Planner".to_owned(),
+                to: "Builder".to_owned(),
+                kind: "handoff".to_owned(),
+                origin: "bot".to_owned(),
+                body: "first".to_owned(),
+                via: String::new(),
+                delivered_at: 10,
+                read_at: 11,
+                ..hub::MessageInfo::default()
+            },
+            hub::MessageInfo {
+                message_id: "m-2".to_owned(),
+                thread_id: "t-1".to_owned(),
+                from: "Builder".to_owned(),
+                to: "Planner".to_owned(),
+                kind: "response".to_owned(),
+                origin: "bot".to_owned(),
+                body: "second".to_owned(),
+                via: "Supervisor".to_owned(),
+                delivered_at: 12,
+                ..hub::MessageInfo::default()
+            },
+        ];
+        merge_thread_history(&mut mailbox, "t-1", history);
+        assert_eq!(
+            mailbox
+                .iter()
+                .filter(|message| message.thread_id == "t-1")
+                .count(),
+            2,
+            "the old row was replaced by the complete thread"
+        );
+        assert!(
+            mailbox.iter().any(|message| message.message_id == "other"),
+            "another thread was not touched"
+        );
+        let bot = mailbox
+            .iter()
+            .find(|message| message.message_id == "m-2")
+            .unwrap();
+        assert_eq!(bot.via, "Supervisor");
+        assert_eq!(bot.state(), "delivered");
+        assert_eq!(
+            mailbox
+                .iter()
+                .find(|message| message.message_id == "m-1")
+                .unwrap()
+                .state(),
+            "read"
         );
     }
 
@@ -16527,6 +17005,75 @@ mod usability_tests {
     }
 
     #[test]
+    fn a_populated_team_read_from_the_hub_becomes_csv_rows() {
+        // The hub's Team view shape, including a visible member spend, a hidden team, a binding,
+        // an invitation, and a refused member row, reaches the CSV with the same rows.
+        let read = hub::usage_team_of(
+            &serde_json::json!({
+                "range": "24h",
+                "totals": {"calls": 2, "input_tokens": 10, "output_tokens": 5, "cost_micros": 20, "unpriced_calls": 0},
+                "teams": [{
+                    "id": "team-1",
+                    "name": "Lab, \"Crew\"",
+                    "slug": "lab-crew",
+                    "per_person": true,
+                    "members": [
+                        {"name": "ada", "status": "active", "spend": {"calls": 2, "input_tokens": 10, "output_tokens": 5, "cost_micros": 20, "unpriced_calls": 0}},
+                        {"name": "bob", "status": "refused"}
+                    ],
+                    "bindings": [{"member": "ada", "role": "reviewer", "scope_type": "team", "scope_name": "Lab Crew"}],
+                    "invitations": [{"role": "contributor", "scope_type": "team", "scope_id": "team-1", "scope_name": "Lab Crew", "email": "", "expires_at": 500, "accepted": false, "revoked": false}]
+                }]
+            }),
+            "24h",
+        );
+        let csv = team_csv(&read, 200);
+        let lines = csv.lines().collect::<Vec<_>>();
+        assert!(lines[0].starts_with("team_id,team_name,"));
+        assert_eq!(
+            lines.len(),
+            6,
+            "header, team, 2 members, binding, invitation"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"Lab, \"\"Crew\"\"\""))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(",member,ada,active,")
+                    && line.contains(",2,10,5,15,20,0,"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(",member,bob,refused,") && !line.contains(",20,"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(",binding,ada,,reviewer,team,Lab Crew,"))
+        );
+        assert!(
+            lines.iter().any(|line| {
+                line.contains(",invitation,link,") && line.contains(",link,open,500")
+            })
+        );
+    }
+
+    #[test]
+    fn provider_presets_put_local_endpoints_before_hosted_ones() {
+        let rows = store_preset_rows();
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names.first().copied(), Some("Ollama"), "{names:?}");
+        assert_eq!(names.get(1).copied(), Some("vLLM"), "{names:?}");
+        assert_eq!(names.last().copied(), Some("Custom"), "{names:?}");
+        assert!(rows[0].detail.contains("Local"), "{}", rows[0].detail);
+    }
+
+    #[test]
     fn byte_sizes_and_flag_parsing_are_readable() {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(1023), "1023 B");
@@ -16536,5 +17083,29 @@ mod usability_tests {
         assert_eq!(parse_bool_flag("OFF"), Some(false));
         assert_eq!(parse_bool_flag("false"), Some(false));
         assert_eq!(parse_bool_flag("maybe"), None);
+    }
+
+    #[test]
+    fn every_platform_reduced_motion_answer_is_read_as_words() {
+        assert_eq!(reduced_from_animations_flag("true"), Some(false));
+        assert_eq!(reduced_from_animations_flag("false"), Some(true));
+        assert_eq!(reduced_from_animations_flag("garbage"), None);
+        assert_eq!(reduced_from_kde_factor("0"), Some(true));
+        assert_eq!(reduced_from_kde_factor("0.0"), Some(true));
+        assert_eq!(reduced_from_kde_factor("1"), Some(false));
+        assert_eq!(reduced_from_kde_factor("fast"), None);
+        assert_eq!(reduced_from_macos_flag("1"), Some(true));
+        assert_eq!(reduced_from_macos_flag("0"), Some(false));
+        assert_eq!(
+            reduced_from_windows_minanimate(
+                "\r\nHKEY_CURRENT_USER\\Control Panel\\Desktop\\WindowMetrics\r\n    MinAnimate    REG_SZ    0\r\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            reduced_from_windows_minanimate("MinAnimate    REG_SZ    1"),
+            Some(false)
+        );
+        assert_eq!(reduced_from_windows_minanimate("another value"), None);
     }
 }

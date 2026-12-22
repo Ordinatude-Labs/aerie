@@ -82,10 +82,11 @@ pub fn run_with_secret(
             "an injection needs a program to run".to_owned(),
         ));
     }
-    // `pipe_with` and no `PipeFlags::CLOEXEC`: the descriptor has to survive the
-    // exec, which is the whole mechanism. Both ends are owned descriptors, so they
-    // cannot leak past this function.
-    let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::empty())
+    // A plain `pipe()` leaves the descriptors inheritable, which the exec needs:
+    // the child reads the secret from its descriptor number. Both ends are owned
+    // descriptors, so they cannot leak past this function. macOS has no `pipe2`,
+    // so this is the one call every Unix shares.
+    let (reader, writer) = rustix::pipe::pipe()
         .map_err(|e| AerieError::Storage(format!("create the secret pipe: {e}")))?;
     // The owned descriptor is turned into a file so the write is a plain one.
     let mut sink = std::fs::File::from(writer);

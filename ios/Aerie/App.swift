@@ -1,5 +1,5 @@
-// The whole iOS entry point. Configured, not executed: no host in this workspace has Xcode
-// (ADR 0031).
+// The whole iOS entry point. Verified in the iOS simulator on 2026-12-21 (Xcode 27.3); the
+// signed device build is still unverified (ADR 0031).
 //
 // The Rust function must run before UIKit starts, because the window's event loop calls
 // `UIApplicationMain` itself. A `@main` type with a `main()` is that place, and an

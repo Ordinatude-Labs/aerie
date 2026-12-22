@@ -23,6 +23,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Build
         run: ./installer/macos/build-pkg.sh
+      - name: Build desktop application
+        run: ./installer/macos/build-app.sh
       - name: Upload
         uses: actions/upload-artifact@v4
         with:

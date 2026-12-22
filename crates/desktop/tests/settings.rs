@@ -751,6 +751,116 @@ async fn sharing_a_team_node_needs_a_credential_and_says_so() {
     );
 }
 
+/// A loopback endpoint that lists two chat models with published prices and records the key it
+/// was sent, like a provider card's Fetch models path.
+async fn start_models_provider() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a provider port");
+    let address = listener.local_addr().expect("the provider address");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt as _;
+                let request = read_request(&mut stream).await;
+                let authorization = request
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':').and_then(|(name, value)| {
+                            name.eq_ignore_ascii_case("authorization")
+                                .then(|| value.trim().to_owned())
+                        })
+                    })
+                    .unwrap_or_default();
+                recorded.lock().unwrap().push(authorization);
+                let body = serde_json::json!({
+                    "data": [
+                        {
+                            "id": "small",
+                            "metadata": {
+                                "capabilities": {"streaming": true, "tools": true},
+                                "pricing": {
+                                    "input_per_million": 0.06,
+                                    "output_per_million": 0.36,
+                                    "currency": "USD",
+                                    "pricing_tbd": false
+                                }
+                            }
+                        },
+                        {
+                            "id": "big",
+                            "metadata": {
+                                "capabilities": {"streaming": true, "reasoning": true},
+                                "pricing": {
+                                    "input_per_million": 0.18,
+                                    "output_per_million": 0.9,
+                                    "currency": "USD",
+                                    "pricing_tbd": false
+                                }
+                            }
+                        }
+                    ]
+                })
+                .to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (format!("http://{address}/v1"), seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_models_uses_the_stored_key_and_lists_prices() {
+    let scratch = Scratch::new("models-price");
+    let (base_url, seen) = start_models_provider().await;
+    let running = started(&scratch, &base_url, "sk-stored").await;
+
+    let discovered = hub::discover_catalog(&running.address, "default", &base_url, "")
+        .await
+        .expect("the provider card fetched its models with the stored key");
+    assert_eq!(discovered.models, vec!["small", "big"]);
+    let small = discovered
+        .details
+        .iter()
+        .find(|model| model.id == "small")
+        .expect("the price detail travel with the model");
+    assert_eq!(small.input_micros_per_million, Some(60_000));
+    assert_eq!(small.output_micros_per_million, Some(360_000));
+    assert_eq!(small.capabilities, vec!["streaming", "tools"]);
+    let sent = seen.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|header| header.ends_with("sk-stored")),
+        "the stored key was not opened for discovery: {sent:?}"
+    );
+
+    let providers = hub::providers(&running.address)
+        .await
+        .expect("Settings reads the provider card");
+    let provider = providers
+        .iter()
+        .find(|provider| provider.name == "default")
+        .expect("the provider is listed");
+    assert_eq!(provider.models, vec!["small", "big"]);
+    let price = provider
+        .prices
+        .iter()
+        .find(|price| price.model == "small")
+        .expect("discovery persisted the published price");
+    assert_eq!(price.input_micros_per_million, 60_000);
+    assert_eq!(price.output_micros_per_million, 360_000);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_code_with_no_credential_is_refused_and_says_why() {
     let scratch = Scratch::new("network-code");

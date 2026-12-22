@@ -1371,7 +1371,12 @@ pub async fn conversation(address: &str, id: &str) -> Result<StoredConversation>
 /// # Errors
 ///
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
-pub async fn append_turn(address: &str, id: &str, role: &str, content: &str) -> Result<()> {
+pub async fn append_turn(
+    address: &str,
+    id: &str,
+    role: &str,
+    content: &str,
+) -> Result<Option<String>> {
     append_turn_with(address, id, role, content, "", "").await
 }
 
@@ -1390,9 +1395,9 @@ pub async fn append_turn_with(
     content: &str,
     sender: &str,
     thread_id: &str,
-) -> Result<()> {
-    post_turn(address, id, false, role, content, sender, thread_id).await?;
-    Ok(())
+) -> Result<Option<String>> {
+    let answer = post_turn(address, id, false, role, content, sender, thread_id).await?;
+    Ok(answer["conversation"]["title"].as_str().map(str::to_owned))
 }
 
 /// Replaces the newest stored answer with another one.
@@ -2330,12 +2335,19 @@ mod tests {
             "priority": "normal",
             "origin": "bot",
             "body": "hello",
+            "reply_to": "m-0",
+            "via": "Supervisor",
+            "visibility": "private",
             "created_at": 10,
             "delivered_at": null,
             "read_at": null,
         }));
         assert_eq!(unread.delivered_at, 0);
         assert_eq!(unread.read_at, 0);
+        assert_eq!(unread.reply_to, "m-0");
+        assert_eq!(unread.via, "Supervisor");
+        assert_eq!(unread.visibility, "private");
+        assert_eq!(unread.state(), "waiting");
         assert!(unread.is_unread_for_person());
         assert!(!unread.is_undelivered_for("Aerie"));
 
@@ -2354,6 +2366,7 @@ mod tests {
         }));
         assert_eq!(delivered.delivered_at, 25);
         assert_eq!(delivered.read_at, 26);
+        assert_eq!(delivered.state(), "read");
         assert!(!delivered.is_unread_for_person());
         assert!(!delivered.is_undelivered_for("Aerie"));
     }
@@ -3941,6 +3954,12 @@ pub struct MessageInfo {
     pub origin: String,
     /// What it says.
     pub body: String,
+    /// The message it answers, when it answers one.
+    pub reply_to: String,
+    /// The supervisor the hub relayed it through, or empty for a direct message.
+    pub via: String,
+    /// `private`, `squad`, or `human_visible`.
+    pub visibility: String,
     /// When the hub received it.
     pub created_at: i64,
     /// When the hub delivered it, or `0` when it is still waiting.
@@ -3954,6 +3973,18 @@ impl MessageInfo {
     #[must_use]
     pub fn is_for_a_person(&self) -> bool {
         self.to == aerie_store::mailbox::HUMAN
+    }
+
+    /// The delivery state as the hub recorded it, in one word.
+    #[must_use]
+    pub fn state(&self) -> &'static str {
+        if self.read_at > 0 {
+            "read"
+        } else if self.delivered_at > 0 {
+            "delivered"
+        } else {
+            "waiting"
+        }
     }
 
     /// True when it wants attention before ordinary work.
@@ -4034,6 +4065,55 @@ pub async fn recent(address: &str, since: i64, limit: i64) -> Result<Vec<Message
     Ok(message_rows(&parsed))
 }
 
+/// Reads the complete history of the newest mailbox threads, oldest first.
+///
+/// The window uses this for the Context → Messages view so bot-to-bot collaboration is transparent
+/// and a thread older than the recent-traffic window is still readable. No key, no write.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn message_threads(address: &str, limit: i64) -> Result<Vec<MessageInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!(
+        "{}?limit={}",
+        aerie_hub::workspace::MESSAGE_THREADS,
+        limit.clamp(1, 1000)
+    );
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the thread list: {e}")))?;
+    Ok(message_rows(&parsed))
+}
+
+/// Reads every stored message of one mailbox thread, oldest first.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn message_thread(address: &str, thread_id: &str) -> Result<Vec<MessageInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!(
+        "{}?thread_id={}",
+        aerie_hub::workspace::MESSAGE_THREAD,
+        thread_id.replace(' ', "%20")
+    );
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the thread history: {e}")))?;
+    Ok(message_rows(&parsed))
+}
+
 /// Builds the message rows from a `messages` array.
 fn message_rows(parsed: &serde_json::Value) -> Vec<MessageInfo> {
     parsed["messages"]
@@ -4052,6 +4132,9 @@ fn message_info(row: &serde_json::Value) -> MessageInfo {
         priority: row["priority"].as_str().unwrap_or_default().to_owned(),
         origin: row["origin"].as_str().unwrap_or_default().to_owned(),
         body: row["body"].as_str().unwrap_or_default().to_owned(),
+        reply_to: row["reply_to"].as_str().unwrap_or_default().to_owned(),
+        via: row["via"].as_str().unwrap_or_default().to_owned(),
+        visibility: row["visibility"].as_str().unwrap_or_default().to_owned(),
         created_at: row["created_at"].as_i64().unwrap_or(0),
         delivered_at: row["delivered_at"].as_i64().unwrap_or(0),
         read_at: row["read_at"].as_i64().unwrap_or(0),
@@ -5072,7 +5155,7 @@ pub async fn usage_team(address: &str, range: &str) -> Result<UsageTeamRead> {
     Ok(usage_team_of(&parsed, range))
 }
 
-fn usage_team_of(parsed: &serde_json::Value, range: &str) -> UsageTeamRead {
+pub(crate) fn usage_team_of(parsed: &serde_json::Value, range: &str) -> UsageTeamRead {
     UsageTeamRead {
         range: parsed["range"].as_str().unwrap_or(range).to_owned(),
         from: parsed["from"].as_i64().unwrap_or(0),

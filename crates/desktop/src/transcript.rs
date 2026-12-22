@@ -575,6 +575,94 @@ pub fn clock(created_at: i64) -> String {
     })
 }
 
+/// Renders a conversation as a self-contained Markdown document.
+///
+/// The export carries what the transcript showed: the title, the bot and its role, every said
+/// message with its sender and time, and tool calls as compact notes. It never includes hub
+/// secrets, prompts, or hidden instructions because those are not in the history it is given.
+#[must_use]
+pub fn conversation_markdown(
+    title: &str,
+    bot: &str,
+    bot_role: &str,
+    history: &[ChatMessage],
+) -> String {
+    let mut out = String::new();
+    let title = title.trim();
+    out.push_str("# ");
+    out.push_str(if title.is_empty() {
+        "Conversation"
+    } else {
+        title
+    });
+    out.push_str("\n\n");
+    if !bot.trim().is_empty() {
+        out.push_str("- Bot: ");
+        out.push_str(bot.trim());
+        if !bot_role.trim().is_empty() {
+            out.push_str(" (");
+            out.push_str(bot_role.trim());
+            out.push(')');
+        }
+        out.push('\n');
+    }
+    out.push('\n');
+    for message in history {
+        if message.role == CALL_ROLE {
+            let step = decode(&message.content);
+            let tool = if step.tool.trim().is_empty() {
+                "tool"
+            } else {
+                step.tool.trim()
+            };
+            let action = step.action.trim();
+            let decision = if step.decision.trim().is_empty() {
+                "unknown"
+            } else {
+                step.decision.trim()
+            };
+            out.push_str(&format!("- `{tool}` {action} ({decision})\n"));
+            continue;
+        }
+        if message.role != "user" && message.role != "assistant" {
+            continue;
+        }
+        let speaker = if message.role == "user" {
+            "You".to_owned()
+        } else {
+            let sender = message.sender.trim();
+            if sender.is_empty() {
+                if bot.trim().is_empty() {
+                    "Assistant".to_owned()
+                } else {
+                    bot.trim().to_owned()
+                }
+            } else {
+                sender.to_owned()
+            }
+        };
+        let time = clock(message.created_at);
+        out.push_str("## ");
+        out.push_str(&speaker);
+        if message.role == "assistant"
+            && !bot_role.trim().is_empty()
+            && (message.sender.trim().is_empty() || message.sender.trim() == bot.trim())
+        {
+            out.push_str(" (");
+            out.push_str(bot_role.trim());
+            out.push(')');
+        }
+        if !time.is_empty() {
+            out.push_str(" · ");
+            out.push_str(&time);
+        }
+        out.push_str("\n\n");
+        out.push_str(message.content.trim_end());
+        out.push_str("\n\n");
+    }
+    out.trim_end().to_owned() + "\n"
+}
+
 /// Searches the current transcript for a case-insensitive query.
 #[must_use]
 pub fn search_messages(messages: &[ChatMessage], query: &str) -> Vec<SearchMatch> {
@@ -1452,6 +1540,39 @@ mod tests {
                 .any(|block| matches!(block, Block::Link { .. })),
             "{prose:#?}"
         );
+    }
+
+    #[test]
+    fn a_conversation_exports_as_readable_markdown_with_steps_and_roles() {
+        let mut question = said("user", "Why did the build fail?");
+        question.created_at = 1_700_000_000;
+        let mut answer = said("assistant", "The test read one socket segment.");
+        answer.created_at = 1_700_000_060;
+        let history = [
+            question,
+            step("run", "cargo test --test settings", "allowed"),
+            answer,
+        ];
+        let markdown = conversation_markdown("Build failure", "Reviewer", "Planner", &history);
+        assert!(markdown.starts_with("# Build failure\n\n- Bot: Reviewer (Planner)\n\n"));
+        assert!(markdown.contains("## You · "), "{markdown}");
+        assert!(markdown.contains("Why did the build fail?"), "{markdown}");
+        assert!(
+            markdown.contains("- `run` cargo test --test settings (allowed)"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("## Reviewer (Planner) · "),
+            "the bot role and time are named: {markdown}"
+        );
+        assert!(
+            markdown.contains("The test read one socket segment."),
+            "{markdown}"
+        );
+        assert!(markdown.ends_with('\n'));
+
+        let unnamed = conversation_markdown("", "", "", &[]);
+        assert_eq!(unnamed, "# Conversation\n");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 name: Aerie
 
-# The iOS application. Configured, not executed: no host in this workspace has macOS, Xcode, or
-# the iOS SDK, so no .app or .ipa has been built or run (ADR 0031).
+# The iOS application. Verified in the simulator on 2026-12-21 on a Mac (macOS 27.3.1 arm64,
+# Xcode 27.3, iOS 27.3 Simulator runtime, XcodeGen 2.49.1): the arm64 simulator .app built and
+# launched on an iPhone 18 Pro simulator. No signed device .ipa exists yet (ADR 0031).
 #
 # XcodeGen turns this file into Aerie.xcodeproj. The Rust side is a static library that Xcode
 # links; see installer/mobile/README.md for the command that writes it.
@@ -15,13 +16,23 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
+    # Build only the host's simulator architecture, matching the single Rust
+    # library the README's simulator command produces.
+    ONLY_ACTIVE_ARCH: true
     # The Rust library exports `aerie_ios_main`, which the Swift `main` calls.
     SWIFT_OBJC_BRIDGING_HEADER: Aerie/BridgingHeader.h
+    # The Keychain item needs an access group. Simulator builds sign ad-hoc with these
+    # entitlements; a device build uses the team's identity and provisioning profile.
+    CODE_SIGN_ENTITLEMENTS: Aerie/Aerie.entitlements
+    CODE_SIGN_IDENTITY[sdk=iphonesimulator*]: "-"
     # `cargo build --target aarch64-apple-ios --release -p aerie-desktop --no-default-features`
     # writes the library here. The flag drops the desktop's `keystore` feature, which links D-Bus
     # for the platform credential store and iOS has none (ADR 0033).
-    LIBRARY_SEARCH_PATHS:
+    LIBRARY_SEARCH_PATHS[sdk=iphoneos*]:
       - $(SRCROOT)/../target/aarch64-apple-ios/release
+    LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]:
+      - $(SRCROOT)/../target/aarch64-apple-ios-sim/release
+      - $(SRCROOT)/../target/x86_64-apple-ios/release
     OTHER_LDFLAGS:
       - -laerie_desktop
       # Slint renders with Skia on iOS, so the C++ runtime and the system frameworks the Skia
@@ -42,6 +53,8 @@ settings:
       - Foundation
       - -framework
       - Security
+      - -framework
+      - LocalAuthentication
 
 targets:
   Aerie:
@@ -53,6 +66,9 @@ targets:
           - Info.plist
     settings:
       base:
+        PRODUCT_NAME: Aerie
+        MARKETING_VERSION: 0.0.0
+        CURRENT_PROJECT_VERSION: 1
         PRODUCT_BUNDLE_IDENTIFIER: dev.aerie.client
         GENERATE_INFOPLIST_FILE: false
         INFOPLIST_FILE: Aerie/Info.plist

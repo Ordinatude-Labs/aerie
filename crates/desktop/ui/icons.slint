@@ -29,6 +29,7 @@ export component Icon inherits Rectangle {
             : root.kind == "stop" ? "M 6 6 H 18 V 18 H 6 Z"
             : root.kind == "close" ? "M 6 6 L 18 18 M 18 6 L 6 18"
             : root.kind == "copy" ? "M 9 9 H 19 V 19 H 9 Z M 15 5 H 5 V 15"
+            : root.kind == "download" ? "M 12 4 V 15 M 7 10 L 12 15 L 17 10 M 5 19 H 19"
             : root.kind == "history" ? "M 4 12 A 8 8 0 1 1 6.34 6.34 M 4 5 V 10 H 9 M 12 8 V 12 L 15 14"
             : root.kind == "plus" ? "M 12 5 V 19 M 5 12 H 19"
             : root.kind == "chevron-down" ? "M 6 9 L 12 15 L 18 9"
