@@ -1,10 +1,10 @@
 # The Aerie mobile clients
 
-Status: **iOS simulator built and run; Android not executed.** On 2026-12-21 on
-`Ryans-Mac-mini.local` (macOS 27.3.1 arm64) with Xcode 27.3, XcodeGen 2.49.1, and the iOS 27.3
+Status: **iOS simulator built, run, and wired to a remote hub; Android not executed.** On 2026-12-21
+on `Ryans-Mac-mini.local` (macOS 27.3.1 arm64) with Xcode 27.3, XcodeGen 2.49.1, and the iOS 27.3
 simulator runtime, the iOS simulator build produced `Aerie.app` and launched it on an iPhone 18 Pro
-simulator. No APK, signed device `.app`/`.ipa`, store submission, or mobile remote-hub wiring exists
-yet.
+simulator. The window's Settings → Hub card and remote chat path are wired to the hub's
+OpenAI-compatible API. No APK, signed device `.app`/`.ipa`, or store submission exists yet.
 
 The original Linux host had no Android SDK and no macOS. The checks that led to ADR 0031 were:
 
@@ -42,13 +42,19 @@ hub address that a person types into the window:
 
 - A hub on another machine, with a listener the phone can reach. The hub refuses a non-loopback
   bind without an explicit flag and without TLS, so an operator must start it that way.
-- The address in the field on the Status surface, for example `https://hub.example.lan:8443`.
-- An API key for that hub, once the client stores one.
+- The address in the **Hub address** field of Settings → Hub, for example
+  `https://hub.example.lan:8443`.
+- An API key for that hub, issued with `aerie-hub apikey new`, pasted into the **API key** field.
 
-**Not built yet:** the shared window opens in the iOS simulator, but the mobile entry point does
-not wire the window's callbacks or connect to a hub. The address field is present in the UI, and
-the status line still reads `Connecting to the hub…`; the mobile client's networking, keychain
-token, device capabilities, push, biometrics, and offline queue remain open under ADR 0031.
+The mobile entry point (`crates/desktop/src/mobile.rs`) wires the shared window's callbacks to
+`crates/desktop/src/remote.rs`. It checks the connection with `GET /v1/models`, saves the address and
+key in the app's data directory as `remote.json` (mode `0600`), and sends each chat turn to
+`POST /v1/chat/completions` with the bearer key. The address parser accepts `https://host[:port]` or
+a bare host (HTTPS by default); plain `http://` is accepted only for `localhost`, loopback IPs, and
+`[::1]` so a key does not cross a network in the clear. The phone keeps the current conversation in
+memory; stored conversation history, attachments, Keychain/Keystore token storage, device
+capabilities, push, biometrics, and an offline queue remain open under ADR 0031. TLS checks the
+bundled public roots only, so a private-CA or self-signed certificate is not accepted yet.
 
 The Android manifest sets `usesCleartextTraffic="true"` because a self-hosted hub on a local
 network may speak HTTP. An operator who runs the hub with TLS should set it to `false`.
@@ -184,14 +190,32 @@ Rust 1.99.1 pinned by `rust-toolchain.toml`):
   and `ONLY_ACTIVE_ARCH` in `project.yml`; a mobile timer that follows the platform window's
   logical size; compact toolbar/composer widths; and safe-area padding in `app.slint`.
 
+### Remote hub wiring verified (2026-12-21)
+
+On commit `35baab4` the simulator library and `Aerie.app` rebuilt with the same commands and
+installed on the booted iPhone 18 Pro simulator.
+
+- With no saved `remote.json`, OCR of the simulator screenshot showed the Hub settings card:
+  `Hub`, `Remote hub`, `Hub address`, `API key`, `Save and connect`, and the status `No hub
+  configured`.
+- With `remote.json` holding `{"address":"http://127.0.0.1:18888","api_key":"test-key"}` (mode
+  `0600`) and a loopback HTTP mock hub, relaunching restored the connection: OCR showed
+  `Connected to a remote hub`, `Remote hub • http://127.0.0.1:18888`, and `Connected •
+  http://127.0.0.1:18888`. The mock logged `GET /v1/models` with `Authorization: Bearer test-key`.
+  The mock was stopped and the test `remote.json` removed afterwards.
+- This run exercised the saved-connection restore and the models check. Sending a chat turn through
+  the simulator UI was not automated; the `POST /v1/chat/completions` path is covered by the
+  loopback mock test in `crates/desktop/src/remote.rs`.
+
 ## What has not happened
 
 - No APK was built, signed, installed, or run. The Gradle files and `AndroidManifest.xml` have not
   been read by their tools.
 - No signed device `.app` or `.ipa` was built; the simulator `.app` was built and run. No signing
   identity or provisioning profile exists.
-- The app does not connect to a hub yet: Android and iOS only open the shared window, with no
-  mobile callback wiring, remote-hub connection, address/API-key flow, or token storage.
+- The remote-hub wiring is built in both mobile entry points, but it has been exercised in the iOS
+  simulator only; Android has no build, and no real device has run against a hub. The key is stored
+  in a mode-`0600` file, not Keychain/Keystore.
 - No store submission exists, and the mobile capabilities in ADR 0031 are not built:
   certificate pinning, Keychain/Keystore tokens, biometrics, device capabilities, consent screens,
   push, offline queue, and rooted/jailbroken-device policy.

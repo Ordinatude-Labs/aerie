@@ -208,6 +208,7 @@ fn wire_settings(window: &AppWindow, state: &Arc<PhoneState>) {
                 return;
             };
             window.set_settings_section(0);
+            window.set_settings_last_section(0);
             window.set_settings_open(true);
         }
     });
@@ -307,10 +308,10 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
                 *generation = generation.wrapping_add(1);
             }
             window.set_chat_busy(false);
-            window.set_chat_retry_available(false);
             window.set_chat_message(
                 "Stopped waiting for the hub. The request may still finish on the hub.".into(),
             );
+            paint_chat(&window, &state);
         }
     });
     window.on_chat_attach({
@@ -388,7 +389,7 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
                     Vec::<crate::ConversationRow>::new(),
                 )));
                 window.set_chat_history_message(if open {
-                    "Conversation history is stored on the hub; this phone client keeps the current conversation in memory.".into()
+                    "The phone client keeps the current conversation in memory and does not list stored conversations yet.".into()
                 } else {
                     "".into()
                 });
@@ -544,9 +545,7 @@ fn paint_chat(window: &AppWindow, state: &PhoneState) {
             }
         })
         .collect();
-    let retry = messages
-        .last()
-        .is_some_and(|message| message.role == "assistant");
+    let retry = !window.get_chat_busy() && !messages.is_empty();
     window.set_chat_rows(ModelRc::new(VecModel::from(rows)));
     window.set_chat_retry_available(retry);
 }

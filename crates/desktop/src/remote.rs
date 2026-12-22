@@ -81,6 +81,12 @@ pub fn save_config(data_dir: &Path, config: &RemoteConfig) -> Result<()> {
     let mut file = options
         .open(&path)
         .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| AerieError::Storage(format!("protect {}: {e}", path.display())))?;
+    }
     use std::io::Write as _;
     file.write_all(&bytes)
         .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
