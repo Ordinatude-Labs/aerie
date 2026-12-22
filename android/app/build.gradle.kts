@@ -1,5 +1,5 @@
-// The Android application. Configured, not executed: no host in this workspace has the Android
-// SDK, a JDK, or Gradle, so no APK has been built or run (ADR 0031).
+// The Android application. A debug APK was built on the macOS test host on 2026-12-22; no host
+// has installed or run it, and the release build is not executed (ADR 0031).
 //
 // `src/main/jniLibs/<abi>/libaerie_desktop.so` is not in the repository. `cargo ndk` writes it;
 // see installer/mobile/README.md for the command. That command passes `--no-default-features`,
@@ -31,7 +31,7 @@ android {
         release {
             // R8 renames and removes code in a release build. The native activity and the Rust
             // library's JNI entry points are looked up by name, so they are kept in
-            // proguard-rules.pro. Configured, not executed: no host builds an APK (ADR 0031).
+            // proguard-rules.pro. Not executed: only the debug build has run (ADR 0031).
             isMinifyEnabled = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

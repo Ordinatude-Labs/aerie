@@ -1,5 +1,5 @@
-// The Aerie Android application. Configured, not executed: no host in this workspace has the
-// Android SDK or a JDK, so no APK has been built (ADR 0031).
+// The Aerie Android application. The debug build ran on the macOS test host on 2026-12-22; no
+// host has installed or run the APK, and the release build is not executed (ADR 0031).
 
 pluginManagement {
     repositories {
