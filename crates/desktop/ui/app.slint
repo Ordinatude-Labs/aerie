@@ -2162,11 +2162,30 @@ export component AppWindow inherits Window {
     in-out property <bool> chat-stick-bottom: true;
     property <bool> chat-scroll-pending: false;
     changed chat-rows => {
+        if root.chat-rows.length == 0 {
+            root.chat-stick-bottom = true;
+        }
         root.chat-scroll-pending = root.chat-stick-bottom;
     }
     // The stored conversation's subject, so the header names what is open and "+ New" starts
     // another one under the same bot.
     in-out property <string> chat-title: "";
+    changed chat-title => {
+        root.chat-stick-bottom = true;
+        root.chat-scroll-pending = root.chat-rows.length > 0;
+    }
+    // The empty conversation's starter prompts. Clicking Edit fills the composer; clicking Ask
+    // sends that exact prompt with the same visible model and cost context.
+    property <[string]> chat-starter-prompts: [
+        "What can you help me do right now?",
+        "Explain what this installation can do on this machine.",
+        "Draft a short plan for a task I describe."
+    ];
+    // Export the current conversation as Markdown to a named local file. The file is written from
+    // the transcript the window holds; it never carries hidden instructions or secrets.
+    in-out property <bool> chat-export-open: false;
+    in-out property <string> chat-export-path: "aerie-conversation.md";
+    in-out property <string> chat-export-message: "";
     // The history panel: recent stored conversations with this bot, newest first. Opening it is a
     // read; choosing a row replaces the transcript and leaves the old one stored.
     in-out property <bool> chat-history-open: false;
@@ -2182,6 +2201,7 @@ export component AppWindow inherits Window {
     in-out property <int> chat-filter-index: -1;
     in-out property <string> chat-filter-label: "";
     callback chat-new();
+    callback chat-export(path: string);
     callback chat-history-toggle();
     callback chat-history-chosen(id: string);
     callback chat-search-requested(query: string);
@@ -6380,6 +6400,37 @@ export component AppWindow inherits Window {
                     Rectangle {
                         height: root.touch-target;
                         border-radius: AerieTheme.radius-chip;
+                        background: export-area.has-hover ? AerieTheme.surface-3 : transparent;
+                        border-width: 1px;
+                        border-color: root.chat-export-open ? AerieTheme.selected-border : transparent;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            alignment: center;
+                            Icon { kind: "download"; icon-size: 16px; tint: AerieTheme.text-secondary; }
+                            Text {
+                                text: "Export";
+                                color: AerieTheme.text-secondary;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        export-area := TouchArea {
+                            clicked => {
+                                root.chat-export-open = !root.chat-export-open;
+                                root.chat-history-open = false;
+                                root.chat-export-message = "";
+                            }
+                            accessible-role: button;
+                            accessible-label: "Export conversation as Markdown";
+                            accessible-checkable: true;
+                            accessible-checked: root.chat-export-open;
+                        }
+                    }
+                    Rectangle {
+                        height: root.touch-target;
+                        border-radius: AerieTheme.radius-chip;
                         background: history-area.has-hover ? AerieTheme.surface-3 : transparent;
                         HorizontalLayout {
                             padding-left: 10px;
@@ -6422,6 +6473,55 @@ export component AppWindow inherits Window {
                             clicked => { root.chat-new(); }
                             accessible-role: button;
                             accessible-label: "New conversation";
+                        }
+                    }
+                }
+
+                if root.chat-export-open : Rectangle {
+                    height: root.chat-export-message == "" ? 96px : 120px;
+                    border-radius: 10px;
+                    background: AerieTheme.surface-1;
+                    border-width: 1px;
+                    border-color: AerieTheme.border;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 4px;
+                        Text {
+                            text: "Export conversation";
+                            color: AerieTheme.text-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "Writes the title, bot, role, messages, times, and tool steps as Markdown. Hidden instructions and secrets stay out.";
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            LineEdit {
+                                text <=> root.chat-export-path;
+                                min-height: root.field-height;
+                                horizontal-stretch: 1;
+                                placeholder-text: "aerie-conversation.md";
+                                accessible-label: "Markdown export file path";
+                            }
+                            Button {
+                                text: "Save Markdown";
+                                enabled: root.chat-export-path != "" && root.chat-rows.length > 0;
+                                clicked => { root.chat-export(root.chat-export-path); }
+                            }
+                            Button {
+                                text: "Close";
+                                clicked => { root.chat-export-open = false; }
+                            }
+                        }
+                        if root.chat-export-message != "" : Text {
+                            text: root.chat-export-message;
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
                         }
                     }
                 }
@@ -6713,8 +6813,152 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                transcript-scroll := ScrollView {
-                    // The transcript takes what is left of the column after the composer.
+                if root.chat-rows.length == 0 : Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 12px;
+                    background: AerieTheme.surface-1;
+                    border-width: 1px;
+                    border-color: AerieTheme.border;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 8px;
+                        if !root.chat-model-ready : Text {
+                            text: "Connect a model to start";
+                            color: AerieTheme.text-primary;
+                            font-size: 18px;
+                            font-weight: 600;
+                        }
+                        if root.chat-model-ready : Text {
+                            text: "Send your first question";
+                            color: AerieTheme.text-primary;
+                            font-size: 18px;
+                            font-weight: 600;
+                        }
+                        if !root.chat-model-ready : Text {
+                            text: "No model is connected yet. Chat stays stored on this machine; connect a model in Settings → Models when you are ready.";
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if !root.chat-model-ready && root.chat-model-reason != "" : Text {
+                            text: root.chat-model-reason;
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if !root.chat-model-ready : HorizontalLayout {
+                            alignment: start;
+                            PrimaryButton {
+                                text: "Connect a model";
+                                clicked => {
+                                    root.settings-section = 0;
+                                    root.settings-last-section = 0;
+                                    root.settings-section-changed(0);
+                                    root.settings-toggle();
+                                }
+                            }
+                        }
+                        if root.chat-model-ready : Text {
+                            text: "Describe the outcome, not the steps. Aerie plans the work and asks before it does anything destructive.";
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if root.chat-model-ready && root.chat-model-reason != "" : Text {
+                            text: "Model and cost: " + root.chat-model-reason;
+                            color: #8fb7e8;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if root.chat-model-ready && root.chat-first-cue != "" : Text {
+                            text: root.chat-first-cue;
+                            color: #f5b74e;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if root.chat-model-ready : Rectangle { height: 4px; }
+                        if root.chat-model-ready : Text {
+                            text: "Start with one of these, or type your own below:";
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                        }
+                        if root.chat-model-ready : VerticalLayout {
+                            spacing: 6px;
+                            for prompt in root.chat-starter-prompts : Rectangle {
+                                border-radius: 8px;
+                                background: AerieTheme.surface-inset;
+                                border-width: 1px;
+                                border-color: AerieTheme.border;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 4px;
+                                    padding-top: 2px;
+                                    padding-bottom: 2px;
+                                    spacing: 4px;
+                                    alignment: start;
+                                    Text {
+                                        text: prompt;
+                                        color: AerieTheme.text-primary;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: left;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        height: root.touch-target;
+                                        border-radius: AerieTheme.radius-chip;
+                                        background: prompt-edit-area.has-hover ? AerieTheme.surface-3 : AerieTheme.surface-2;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            alignment: center;
+                                            Text {
+                                                text: "Edit";
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        prompt-edit-area := TouchArea {
+                                            clicked => { root.chat-prompt = prompt; }
+                                            accessible-role: button;
+                                            accessible-label: "Put this prompt in the composer: " + prompt;
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: root.touch-target;
+                                        border-radius: AerieTheme.radius-chip;
+                                        background: prompt-ask-area.has-hover ? AerieTheme.selected-fill : AerieTheme.surface-2;
+                                        border-width: 1px;
+                                        border-color: AerieTheme.border;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            alignment: center;
+                                            Text {
+                                                text: "Ask";
+                                                color: AerieTheme.accent-strong;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        prompt-ask-area := TouchArea {
+                                            clicked => { root.chat-prompt = prompt; root.chat-send(prompt); }
+                                            accessible-role: button;
+                                            accessible-label: "Send this prompt: " + prompt;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.chat-rows.length > 0 : transcript-scroll := ScrollView {
+                    // The transcript takes what is left of the column after the composer. With no
+                    // rows, the empty card above owns the space and the scroll view is not laid out.
                     vertical-stretch: 1;
                     min-height: 160px;
                     scrolled => {
@@ -6724,76 +6968,6 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         alignment: start;
                         spacing: 8px;
-                        if root.chat-rows.length == 0 : Rectangle {
-                            horizontal-stretch: 1;
-                            border-radius: 12px;
-                            background: AerieTheme.surface-1;
-                            border-width: 1px;
-                            border-color: AerieTheme.border;
-                            VerticalLayout {
-                                padding: 18px;
-                                spacing: 8px;
-                                if !root.chat-model-ready : Text {
-                                    text: "Connect a model to start";
-                                    color: AerieTheme.text-primary;
-                                    font-size: 18px;
-                                    font-weight: 600;
-                                }
-                                if root.chat-model-ready : Text {
-                                    text: "Send your first question";
-                                    color: AerieTheme.text-primary;
-                                    font-size: 18px;
-                                    font-weight: 600;
-                                }
-                                if !root.chat-model-ready : Text {
-                                    text: "No model is connected yet. Chat stays stored on this machine; connect a model in Settings → Models when you are ready.";
-                                    color: AerieTheme.text-secondary;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                                if !root.chat-model-ready && root.chat-model-reason != "" : Text {
-                                    text: root.chat-model-reason;
-                                    color: AerieTheme.text-secondary;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                                if !root.chat-model-ready : HorizontalLayout {
-                                    alignment: start;
-                                    PrimaryButton {
-                                        text: "Connect a model";
-                                        clicked => {
-                                            root.settings-section = 0;
-                                            root.settings-last-section = 0;
-                                            root.settings-section-changed(0);
-                                            root.settings-toggle();
-                                        }
-                                    }
-                                }
-                                if root.chat-model-ready : Text {
-                                    text: "Describe the outcome, not the steps. Aerie plans the work and asks before it does anything destructive.";
-                                    color: AerieTheme.text-secondary;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                                if root.chat-model-ready && root.chat-model-reason != "" : Text {
-                                    text: "Model and cost: " + root.chat-model-reason;
-                                    color: #8fb7e8;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                                if root.chat-model-ready && root.chat-first-cue != "" : Text {
-                                    text: root.chat-first-cue;
-                                    color: #f5b74e;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                                if root.chat-model-ready : Rectangle { height: 4px; }
-                                if root.chat-model-ready : Button {
-                                    text: "What can you help me do right now?";
-                                    clicked => { root.chat-prompt = "What can you help me do right now?"; }
-                                }
-                            }
-                        }
                         for row[i] in root.chat-rows : Rectangle {
                             border-radius: 8px;
                             // A header and a step are lines, not turns: they get no bubble, so the
@@ -7104,7 +7278,9 @@ export component AppWindow inherits Window {
                             interval: 30ms;
                             running: root.chat-scroll-pending;
                             triggered => {
-                                transcript-scroll.content-y = min(0px, transcript-scroll.visible-height - transcript-scroll.content-height);
+                                transcript-scroll.content-y = root.chat-rows.length == 0
+                                    ? 0px
+                                    : min(0px, transcript-scroll.visible-height - transcript-scroll.content-height);
                                 root.chat-scroll-pending = false;
                             }
                         }
@@ -7141,6 +7317,39 @@ export component AppWindow inherits Window {
                                 wrap: word-wrap;
                                 horizontal-stretch: 1;
                             }
+                        }
+                    }
+                }
+
+                if !root.chat-stick-bottom && root.chat-rows.length > 0 : HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: root.touch-target;
+                        border-radius: AerieTheme.radius-chip;
+                        background: jump-latest-area.has-hover ? AerieTheme.surface-3 : AerieTheme.surface-2;
+                        border-width: 1px;
+                        border-color: AerieTheme.border;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 6px;
+                            alignment: center;
+                            Icon { kind: "chevron-down"; icon-size: 15px; tint: AerieTheme.accent-strong; }
+                            Text {
+                                text: "Jump to latest";
+                                color: AerieTheme.accent-strong;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        jump-latest-area := TouchArea {
+                            clicked => {
+                                root.chat-stick-bottom = true;
+                                root.chat-scroll-pending = true;
+                            }
+                            accessible-role: button;
+                            accessible-label: "Jump to latest message";
                         }
                     }
                 }

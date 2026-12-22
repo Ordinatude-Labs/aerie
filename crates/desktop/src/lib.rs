@@ -1736,6 +1736,7 @@ fn open_conversation(
 fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
     wire_chat_chat_send(window, slot, workspace);
     wire_chat_chat_new(window, slot, workspace);
+    wire_chat_chat_export(window, workspace);
     wire_chat_chat_history_toggle(window, slot, workspace);
     wire_chat_chat_history_chosen(window, slot, workspace);
     wire_chat_chat_stop(window, slot, workspace);
@@ -2061,6 +2062,70 @@ fn wire_chat_chat_copy_link(window: &AppWindow) {
                     window.set_chat_action_message(format!("Could not copy: {error}").into());
                 }
             }
+        }
+    });
+}
+
+/// Wires Export conversation: writes the transcript the window holds as Markdown to a named file.
+///
+/// The export is a local file write of what the person can already read. It carries no hidden
+/// instruction, no secret, and no tool result body: only the title, bot, role, messages, times,
+/// and the compact tool steps.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat_chat_export(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    window.on_chat_export({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |path| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let path = path.trim().to_owned();
+            if path.is_empty() {
+                window
+                    .set_chat_export_message("Name a file to write the Markdown export to.".into());
+                return;
+            }
+            let (bot, role, history) = {
+                let state = workspace.lock().expect("the workspace lock");
+                let bot = conversation_name(&state);
+                let role = state
+                    .bots
+                    .get(state.selected)
+                    .map(|bot| bot.role.clone())
+                    .unwrap_or_default();
+                let key = history_key(&state, &bot);
+                let history = state.histories.get(&key).cloned().unwrap_or_default();
+                (bot, role, history)
+            };
+            let said = history
+                .iter()
+                .filter(|message| message.role == "user" || message.role == "assistant")
+                .count();
+            if said == 0 {
+                window.set_chat_export_message("Nothing to export yet.".into());
+                return;
+            }
+            let title = window.get_chat_title().to_string();
+            let markdown = transcript::conversation_markdown(&title, &bot, &role, &history);
+            window.set_chat_export_message("Saving…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = std::fs::write(&path, markdown.as_bytes()).map_err(|error| {
+                    aerie_core::AerieError::Invalid(format!("cannot write {path}: {error}"))
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(()) => window.set_chat_export_message(
+                            format!("Exported {said} message(s) to {path}").into(),
+                        ),
+                        Err(error) => window.set_chat_export_message(error.message().into()),
+                    }
+                });
+            });
         }
     });
 }
@@ -3070,6 +3135,7 @@ fn run_chat_turn(turn: ChatTurn) {
     ));
     // A finished exchange is the stored turn, and only a finished one. A provider failure leaves
     // nothing here to be read back as an answer the model never gave.
+    let mut stored_title: Option<String> = None;
     if let (Ok(reply), Some(id)) = (&outcome, turn.stored.as_deref()) {
         if turn.retry {
             // The stored answer takes the new one's place. A conversation whose answer the hub no
@@ -3094,20 +3160,41 @@ fn run_chat_turn(turn: ChatTurn) {
             {
                 tracing::warn!(%error, "cannot store the reply");
             }
-        } else if let Err(error) =
-            block_on(hub::append_turn(&turn.address, id, "user", &turn.shown))
-        {
-            tracing::warn!(%error, "cannot store the question");
-        } else if let Err(error) = block_on(hub::append_turn_with(
-            &turn.address,
-            id,
-            "assistant",
-            &reply.content,
-            &turn.bot,
-            &turn.thread_id,
-        )) {
-            tracing::warn!(%error, "cannot store the reply");
+        } else {
+            let mut question_stored = false;
+            match block_on(hub::append_turn_with(
+                &turn.address,
+                id,
+                "user",
+                &turn.shown,
+                "",
+                "",
+            )) {
+                Ok(title) => {
+                    question_stored = true;
+                    stored_title = title;
+                }
+                Err(error) => tracing::warn!(%error, "cannot store the question"),
+            }
+            if question_stored {
+                match block_on(hub::append_turn_with(
+                    &turn.address,
+                    id,
+                    "assistant",
+                    &reply.content,
+                    &turn.bot,
+                    &turn.thread_id,
+                )) {
+                    Ok(Some(title)) if stored_title.is_none() => stored_title = Some(title),
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, "cannot store the reply"),
+                }
+            }
         }
+    }
+    if let (Some(id), Some(title)) = (turn.stored.as_deref(), stored_title) {
+        let mut state = turn.workspace.lock().expect("the workspace lock");
+        state.titles.insert(id.to_owned(), title);
     }
     let weak = turn.weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
@@ -11666,22 +11753,45 @@ fn provider_preset_row(name: &str, base_url: &str, needs_key: bool) -> ProviderP
     }
 }
 
+/// Puts local loopback presets first, remote presets next, and the empty Custom card last.
+///
+/// The installation is local-first and often air-gapped: a person opening Models should see the
+/// endpoints that need no internet before the hosted ones, not have to scroll past them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn local_presets_first(mut rows: Vec<ProviderPresetRow>) -> Vec<ProviderPresetRow> {
+    let rank = |row: &ProviderPresetRow| {
+        if row.base_url.is_empty() {
+            2
+        } else if aerie_store::routing::is_loopback(row.base_url.as_str()) {
+            0
+        } else {
+            1
+        }
+    };
+    rows.sort_by_key(rank);
+    rows
+}
+
 /// The store's own presets, in card order for the wizard and Settings.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn store_preset_rows() -> Vec<ProviderPresetRow> {
-    aerie_store::providers::PRESETS
-        .iter()
-        .map(|preset| provider_preset_row(preset.name, preset.base_url, preset.needs_key))
-        .collect()
+    local_presets_first(
+        aerie_store::providers::PRESETS
+            .iter()
+            .map(|preset| provider_preset_row(preset.name, preset.base_url, preset.needs_key))
+            .collect(),
+    )
 }
 
 /// The hub's presets, in card order for the Settings provider card.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn hub_preset_rows(presets: &[hub::ProviderPreset]) -> Vec<ProviderPresetRow> {
-    presets
-        .iter()
-        .map(|preset| provider_preset_row(&preset.name, &preset.base_url, preset.needs_key))
-        .collect()
+    local_presets_first(
+        presets
+            .iter()
+            .map(|preset| provider_preset_row(&preset.name, &preset.base_url, preset.needs_key))
+            .collect(),
+    )
 }
 
 /// One model's price in words, never inventing a zero for an unpriced model.
@@ -16524,6 +16634,16 @@ mod usability_tests {
                 .iter()
                 .any(|line| line.contains(",binding,ada,,reviewer,project,release,"))
         );
+    }
+
+    #[test]
+    fn provider_presets_put_local_endpoints_before_hosted_ones() {
+        let rows = store_preset_rows();
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names.first().copied(), Some("Ollama"), "{names:?}");
+        assert_eq!(names.get(1).copied(), Some("vLLM"), "{names:?}");
+        assert_eq!(names.last().copied(), Some("Custom"), "{names:?}");
+        assert!(rows[0].detail.contains("Local"), "{}", rows[0].detail);
     }
 
     #[test]

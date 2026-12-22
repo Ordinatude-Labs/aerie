@@ -1371,7 +1371,12 @@ pub async fn conversation(address: &str, id: &str) -> Result<StoredConversation>
 /// # Errors
 ///
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
-pub async fn append_turn(address: &str, id: &str, role: &str, content: &str) -> Result<()> {
+pub async fn append_turn(
+    address: &str,
+    id: &str,
+    role: &str,
+    content: &str,
+) -> Result<Option<String>> {
     append_turn_with(address, id, role, content, "", "").await
 }
 
@@ -1390,9 +1395,9 @@ pub async fn append_turn_with(
     content: &str,
     sender: &str,
     thread_id: &str,
-) -> Result<()> {
-    post_turn(address, id, false, role, content, sender, thread_id).await?;
-    Ok(())
+) -> Result<Option<String>> {
+    let answer = post_turn(address, id, false, role, content, sender, thread_id).await?;
+    Ok(answer["conversation"]["title"].as_str().map(str::to_owned))
 }
 
 /// Replaces the newest stored answer with another one.

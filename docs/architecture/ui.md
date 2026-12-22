@@ -123,8 +123,12 @@ composer, and **Open bot thread** opens the filtered thread expanded. The thread
 read-only review line with real message, handoff, and decision counts; each row names the sender,
 role where known, and origin, and a handoff capsule names both ends and the task. An approval card is
 still human-owned and names the requesting bot, role, action, and grant scope. The conversation
-header keeps **History** and **+ New** and adds a Rust-backed conversation search and a compact
-outline of the person's turns that filters the transcript without inventing matches.
+header keeps **History** and **+ New** and adds a Rust-backed conversation search, a compact
+outline of the person's turns that filters the transcript without inventing matches, and an
+**Export** panel that writes the title, bot, role, messages, times, and compact tool steps as
+Markdown to a named local file. The first question updates the conversation title in the header
+immediately. When the person scrolls up, a **Jump to latest** control returns to the newest block
+and resumes follow-bottom scrolling.
 
 ### The wizard
 
@@ -133,17 +137,20 @@ and “Step N of 7” in the head. The body is content-height up to 620 px, with
 a bottom pad so the last row is never clipped. The primary action is the accent; Skip is a text
 action; Back is secondary. The model step shows provider presets as readable choice cards rather than
 small chips, and **Continue without a model** is always visible while a provider is chosen instead of
-appearing only after a failed Next. A loopback provider says it needs no internet and may have no
-API key. The summary uses human labels and offers Edit on each row.
+appearing only after a failed Next. Local loopback presets (Ollama and vLLM) are shown before the
+hosted presets, and a loopback provider says it needs no internet and may have no API key. The
+summary uses human labels and offers Edit on each row.
 
 ### The empty conversation
 
 The empty conversation uses the real model state, not a guessed task. When a model can answer it
-shows **Send your first question**, one clear starter prompt, and the current model and cost context.
-When no model is connected it shows the reason and one **Connect a model** action that opens
-Settings → Models; it does not offer a starter task that would fail. After first-run setup with a
-model, the window leaves a starter question in the composer and says to send it, but never sends a
-call automatically.
+shows **Send your first question**, the current model and cost context, and three starter prompt
+cards. Each card has **Edit** (put the prompt in the composer) and **Ask** (send that explicit
+prompt); the model and cost stay visible above them. When no model is connected it shows the reason
+and one **Connect a model** action that opens Settings → Models; it does not offer a starter task
+that would fail. After first-run setup with a model, the window leaves a starter question in the
+composer and says to send it, but never sends a call automatically. The first question updates the
+conversation title from “New conversation” to the question's subject as soon as the turn is stored.
 
 ## Bot-to-bot communication
 
@@ -248,9 +255,9 @@ roles and bindings, provider grants, requests, reviews, peers, and audit export.
 the checklist, standing grants, budgets, project/tool narrowing, and squad pools. **Advanced** holds
 the installation identity, manager dashboard, and live broadcast.
 
-The provider connection card shows presets as choice cards, then name, base URL, and API key. Raw
-model lists, reasoning dialect, extra headers, and the enabled switch live behind the
-`settings-provider-advanced` disclosure. **Fetch models** persists and displays the chat-capable
+The provider connection card shows presets as choice cards, with local loopback presets first, then
+name, base URL, and API key. Raw model lists, reasoning dialect, extra headers, and the enabled
+switch live behind the `settings-provider-advanced` disclosure. **Fetch models** persists and displays the chat-capable
 models with their prices through the existing discovery and price store. A loopback provider is
 labelled as local: no internet and no key required. Settings search is a real filter over groups and
 fields; choosing a result jumps to its group. Settings keeps the 680 px content cap, named Close,

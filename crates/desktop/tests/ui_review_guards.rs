@@ -529,6 +529,43 @@ fn window_preferences_are_persisted_from_settings() {
 }
 
 #[test]
+fn empty_conversation_offers_starter_cards_with_edit_and_ask() {
+    let app = without_comments(APP);
+    assert!(
+        app.contains("chat-starter-prompts") && app.contains("Start with one of these"),
+        "the empty conversation has no starter prompt cards"
+    );
+    assert!(
+        app.contains("text: \"Edit\"")
+            && app.contains("text: \"Ask\"")
+            && app.contains("Send this prompt: ")
+            && app.contains("Put this prompt in the composer: "),
+        "a starter prompt does not offer explicit Edit and Ask actions"
+    );
+}
+
+#[test]
+fn conversation_has_markdown_export_and_jump_to_latest() {
+    let app = without_comments(APP);
+    assert!(
+        app.contains("callback chat-export(path: string)")
+            && app.contains("Export conversation as Markdown")
+            && app.contains("text: \"Save Markdown\""),
+        "the conversation header has no Markdown export"
+    );
+    assert!(
+        app.contains("text: \"Jump to latest\"")
+            && app.contains("Jump to latest message")
+            && app.contains("root.chat-stick-bottom = true;"),
+        "a scrolled-up transcript has no Jump to latest action"
+    );
+    assert!(
+        ICONS.contains("\"download\""),
+        "the shared icon set has no download vector"
+    );
+}
+
+#[test]
 fn transcript_follows_new_rows_and_stops_when_scrolled_up() {
     let app = without_comments(APP);
     assert!(

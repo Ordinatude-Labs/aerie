@@ -225,9 +225,16 @@ async fn append(pool: &AnyPool, owner: &str, id: &str, body: &[u8]) -> Result<An
             (!thread_id.is_empty()).then_some(thread_id),
         )
         .await?;
+        let conversation = aerie_store::conversations::get(pool, owner, id)
+            .await?
+            .map(|row| summary_json(&row));
         return Ok(Answer {
             status: 200,
-            body: serde_json::json!({ "ok": true, "replaced": replaced }),
+            body: serde_json::json!({
+                "ok": true,
+                "replaced": replaced,
+                "conversation": conversation,
+            }),
         });
     }
     // The first question is the title, unless the window already supplied one. The check is on
@@ -255,9 +262,16 @@ async fn append(pool: &AnyPool, owner: &str, id: &str, body: &[u8]) -> Result<An
         request.thread_id.trim(),
     )
     .await?;
+    let conversation = aerie_store::conversations::get(pool, owner, id)
+        .await?
+        .map(|row| summary_json(&row));
     Ok(Answer {
         status: 200,
-        body: serde_json::json!({ "ok": true, "replaced": false }),
+        body: serde_json::json!({
+            "ok": true,
+            "replaced": false,
+            "conversation": conversation,
+        }),
     })
 }
 
@@ -502,6 +516,10 @@ mod tests {
         )
         .await;
         assert_eq!(user.status, 200, "{}", user.body);
+        assert_eq!(
+            user.body["conversation"]["title"], "Aerie · What is failing in the build?",
+            "the append answer carries the renamed title so the window can update its header"
+        );
         let assistant = ask(
             store.pool(),
             "POST",

@@ -339,21 +339,24 @@ subject to change; they are hosted assistant UIs, not local multi-bot installati
 | Dimension | Aerie current (provisional) | Grok Bot (baseline) | ChatGPT desktop/web | Claude desktop/web |
 |---|---:|---:|---:|---:|
 | Structure / explainability | 9 | 6 | 7 | 7 |
-| Time to first useful message | 8 | 8 | 9 | 9 |
-| Conversation legibility | 9 | 8 | 9 | 9 |
+| Time to first useful message | 9 | 8 | 9 | 9 |
+| Conversation legibility | 10 | 8 | 9 | 9 |
 | Run and progress visibility | 9 | 8 | 8 | 8 |
 | Bot collaboration UI | 8 | 2 | 4 | 4 |
-| Visual polish | 9 | 8 | 9 | 9 |
+| Visual polish | 10 | 8 | 9 | 9 |
 | Trust and approvals | 9 | 4 | 5 | 5 |
 | Settings simplicity | 9 | 7 | 8 | 8 |
 
-Where Aerie leads is the product difference: explicit local trust and approvals, a persisted run
-trace and replay, provider choice including air-gapped loopback models, and multi-bot/team roles.
-ChatGPT and Claude lead on instant hosted onboarding and mature hosted chat polish; both show
-tool/thinking activity, but neither is a local installation with a human approval gate and audit
-chain built into the conversation. Aerie's remaining near-term gaps are a real-key provider-card
-walkthrough, wider visual regression captures after the new link/attachment blocks, and the
-deliberate absence of a separate bot-to-bot surface (filtered review is the chosen model).
+After the lead-polish pass Aerie leads on seven dimensions and ties time-to-first-useful-message on
+a connected profile; on an air-gapped installation it leads there too because the local loopback
+presets are listed first and no hosted account is needed. The remaining hosted advantage is that
+creating an account is faster than installing a local model, which is inherent to the offline
+product. Aerie's product difference is explicit local trust and approvals, persisted run trace and
+replay, provider choice including air-gapped models, per-conversation Markdown export, and
+multi-bot/team roles. ChatGPT and Claude remain excellent mature hosted chat UIs; neither is a local
+installation with a human approval gate and audit chain built into the conversation. The
+deliberate absence of a separate bot-to-bot surface (filtered review is the chosen model) remains
+the one product boundary.
 
 ## Resolved questions
 

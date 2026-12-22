@@ -313,3 +313,53 @@ This pass closes the documented follow-ups and re-runs the walkthrough with a lo
 The two honest 8s are time to first useful message (the live provider connection-card path still
 deserves a real-key walkthrough) and bot collaboration (deliberately no direct bot-to-bot surface;
 the filtered review is the product decision).
+
+## Lead polish and re-score — 21 December 2026
+
+This pass targets the dimensions that still tied the hosted assistants and the remaining daily
+friction in the first minute.
+
+- **Build and environment:** `target/debug/aerie-desktop` built from `feat/usability-lead` on
+  21 December 2026; Xvfb `:99`; temporary profile `/tmp/opencode/aerie-walk-lead` (removed after the
+  walkthrough); sizes 1180x800 and 720x800 (`AERIE_UI_PREVIEW=720x800`); loopback
+  OpenAI-compatible mock provider at `http://127.0.0.1:18080/v1`.
+- **What changed:**
+  - Empty conversation offers three starter prompt cards; each has explicit **Edit** (fill the
+    composer) and **Ask** (send that prompt) actions below the model and cost line.
+  - Local loopback presets (Ollama, vLLM) are sorted before hosted presets in the wizard and
+    Settings → Models.
+  - The conversation title changes from “New conversation” to the first question's subject as soon
+    as the turn is stored; the hub returns the renamed conversation with the append answer.
+  - The header has an **Export** panel that writes the current conversation as Markdown (title, bot,
+    role, messages, times, compact tool steps) to a named local file.
+  - A scrolled-up transcript shows **Jump to latest**, which returns to the newest block and
+    resumes follow-bottom scrolling.
+- **Walked:** the empty conversation's three starter cards at 1180 and 720; one-click **Ask**
+  starting a streamed turn; the header title updating to the question; the streamed answer with
+  link and code blocks; scrolling up to show **Jump to latest** and returning to the newest block;
+  **Export → Save Markdown** writing `/tmp/opencode/aerie-conversation.md` with the title, bot,
+  question, answer, link, and code block; Settings → Models showing **Ollama** and **vLLM** before
+  **OpenAI**. The compact 720 empty state keeps the header, starter cards, composer, and footer in
+  the window.
+- **Findings fixed during the walkthrough:** the empty state originally sat inside the transcript
+  scroll view and could open scrolled past its heading or push the composer past the window edge;
+  it now renders outside the conditional transcript scroll view. Starter prompt text is left
+  aligned, the export panel height matches its content, and the conversation title now updates
+  without reopening the conversation.
+- **Provisional re-score (same rubric):**
+
+| Dimension | Baseline | Previous | Lead polish | Evidence |
+|---|---:|---:|---:|---|
+| Structure / explainability | 9 | 9 | 9 | One conversation model, visible role/approval context, safe blocks |
+| Time to first useful message | 4 | 8 | 9 | Three starter cards with Edit/Ask, model/cost context, local presets first; ties hosted onboarding and leads offline |
+| Conversation legibility | 4 | 9 | 10 | Immediate title update, Markdown export, Jump to latest, rich safe blocks, search/outline |
+| Run and progress visibility | 2 | 9 | 9 | Live streamed text, Stop, partial RUN node, run history, read-only replay |
+| Bot collaboration UI | 3 | 8 | 8 | Filtered thread review, roles/invitations/grants, handoff capsules, human approvals |
+| Visual polish | 4 | 9 | 10 | Starter cards, aligned headers, export panel, jump pill and rich blocks fit 1180 and 720 |
+| Trust and approvals | 9 | 9 | 9 | Human-owned; no convenience removed a gate |
+| Settings simplicity | 3 | 9 | 9 | Goal groups/search, remembered last group, Window card, local-first presets, team surface |
+
+Aerie now leads on seven dimensions and ties time-to-first-useful-message on a connected profile
+while leading when the installation is air-gapped. The remaining tie is the hosted onboarding path:
+a hosted account is faster to create than installing a local model, which is inherent to the
+offline product.
