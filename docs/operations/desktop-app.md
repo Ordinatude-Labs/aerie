@@ -21,6 +21,13 @@ hub and shows the first-run window; the embedded admin channel and job execution
 as [the Windows installer note](windows-installer.md) says. The packaged builds are produced by
 `installer/desktop/build.sh`, which writes `SHA256SUMS` and signs it when `AERIE_RELEASE_KEY` is set.
 
+On macOS, `cargo build --release -p aerie-desktop -p aerie-agent` builds the same binary. It was
+verified on `Ryans-Mac-mini.local` (macOS 27.3.1, arm64) on 2026-12-21: the release binary opened
+one onscreen window at 1180x800 and started the embedded hub API and admin socket. The file dialog
+uses the native macOS dialog; tray and desktop notifications are not wired on macOS yet. The
+master key uses the Keychain when the login keychain is available and falls back to `master.key`
+when it is not — a synthetic `HOME` with no `Library/Keychains` reproduces the file fallback.
+
 The window keeps its data in `~/.local/share/aerie`. Nothing is written beside the binary, and no
 path has to be chosen before the first run.
 
