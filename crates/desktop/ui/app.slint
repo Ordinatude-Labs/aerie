@@ -1906,8 +1906,13 @@ export component AppWindow inherits Window {
     // The machine this window runs on, as the agent supervising it reports: enrolling, connected, or
     // the reason it is neither. Empty until the agent port is bound.
     in-out property <string> machine-line: "";
-    // A phone reaches a hub on another machine, so the person types its address here.
+    // A phone reaches a hub on another machine, so the person types its address and API key here.
     in-out property <string> hub-address: "";
+    in-out property <string> hub-key: "";
+    in-out property <bool> hub-key-stored: false;
+    in-out property <bool> hub-busy: false;
+    in-out property <string> hub-message: "";
+    callback hub-connect(address: string, api_key: string);
     // True until an owner exists, which is when the first-run form is the way in.
     in-out property <bool> needs-setup: true;
     // A line under the form: a refusal from the hub, or what happened.
@@ -2048,14 +2053,16 @@ export component AppWindow inherits Window {
     callback settings-toggle();
     // The settings sections, in the goal-based order the left navigation draws them. The chosen one
     // is view state: it decides which group of the same page is shown, and never what is written.
-    property <[string]> settings-sections: [
+    property <[string]> settings-sections: root.phone ? ["Hub"] : [
         "Models",
         "Work",
         "Teams",
         "Security",
         "Advanced"
     ];
-    property <[string]> settings-section-notes: [
+    property <[string]> settings-section-notes: root.phone ? [
+        "Connect this phone to an Aerie hub over HTTPS."
+    ] : [
         "Connect a model provider, see its chat models and prices, and choose which model plans, works, and does utility calls.",
         "The profile, the surfaces the window draws, domain packs, memory, deferred work, connectors, and glossary.",
         "The Tailscale network, teams and members, provider grants, access requests, reviews, peer requests, and audit export.",
@@ -3441,7 +3448,7 @@ export component AppWindow inherits Window {
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
-                    if compact : LineEdit {
+                    if compact && !root.phone : LineEdit {
                         text <=> root.settings-search;
                         min-height: root.field-height;
                         placeholder-text: "Search settings";
@@ -3449,7 +3456,7 @@ export component AppWindow inherits Window {
                         edited(text) => { root.settings-search-changed(text); }
                         accepted(text) => { root.settings-search-changed(text); }
                     }
-                    if compact && root.settings-search != "" : VerticalLayout {
+                    if compact && !root.phone && root.settings-search != "" : VerticalLayout {
                         spacing: 4px;
                         if root.settings-search-results.length == 0 : Text {
                             text: "No setting matches “" + root.settings-search + "”.";
@@ -3508,7 +3515,7 @@ export component AppWindow inherits Window {
                         font-size: 13px;
                         wrap: word-wrap;
                     }
-                    if compact : ComboBox {
+                    if compact && !root.phone : ComboBox {
                         model: root.settings-sections;
                         current-index <=> root.settings-section;
                         selected(value) => {
@@ -3526,9 +3533,69 @@ export component AppWindow inherits Window {
                                 alignment: start;
                                 spacing: 12px;
 
+                            // The phone is a remote client: it connects to a hub, while models,
+                            // providers, and the rest of the installation stay on the hub's own
+                            // machine and are configured there.
+                            if root.settings-section == 0 && root.phone : VerticalLayout {
+                                spacing: 12px;
+                                SettingsCard {
+                                    title: "Remote hub";
+                                    detail: "Enter the address of an Aerie hub and an API key issued for this phone. The hub keeps the models, keys, and conversations; the phone sends prompts to its OpenAI-compatible API over TLS.";
+                                    Text { text: "Hub address"; color: AerieTheme.text-secondary; font-size: 13px; }
+                                    LineEdit {
+                                        text <=> root.hub-address;
+                                        min-height: root.field-height;
+                                        placeholder-text: "https://hub.example.lan:8443";
+                                        accessible-label: "Hub address";
+                                    }
+                                    Text {
+                                        text: root.hub-key-stored
+                                            ? "API key (stored; leave empty to keep it)"
+                                            : "API key";
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 13px;
+                                    }
+                                    LineEdit {
+                                        text <=> root.hub-key;
+                                        min-height: root.field-height;
+                                        input-type: password;
+                                        placeholder-text: "aer_…";
+                                        accessible-label: "Hub API key";
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        PrimaryButton {
+                                            text: root.hub-busy ? "Connecting…" : "Save and connect";
+                                            enabled: !root.hub-busy;
+                                            height: root.touch-target;
+                                            clicked => { root.hub-connect(root.hub-address, root.hub-key); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    if root.hub-message != "" : Text {
+                                        text: root.hub-message;
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                SettingsCard {
+                                    title: "Connection";
+                                    detail: "The hub is reached by its API address. The address and key are stored in this app's data directory; the key is never shown back.";
+                                    Text { text: root.status-line; color: AerieTheme.text-primary; font-size: 14px; wrap: word-wrap; }
+                                    if root.status-detail != "" : Text {
+                                        text: root.status-detail;
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
                             // Models: connect a provider, see its chat models and prices, keep the
                             // raw controls behind Advanced, then pick the model roles.
-                            if root.settings-section == 0 : VerticalLayout {
+                            if root.settings-section == 0 && !root.phone : VerticalLayout {
                                 spacing: 12px;
                                 SettingsCard {
                                     title: "Connect a model";
@@ -6838,7 +6905,7 @@ export component AppWindow inherits Window {
                         padding: 18px;
                         spacing: 8px;
                         if !root.chat-model-ready : Text {
-                            text: "Connect a model to start";
+                            text: root.phone ? "Connect to a hub" : "Connect a model to start";
                             color: AerieTheme.text-primary;
                             font-size: 18px;
                             font-weight: 600;
@@ -6850,7 +6917,9 @@ export component AppWindow inherits Window {
                             font-weight: 600;
                         }
                         if !root.chat-model-ready : Text {
-                            text: "No model is connected yet. Chat stays stored on this machine; connect a model in Settings → Models when you are ready.";
+                            text: root.phone
+                                ? "No hub is connected yet. Open Settings, enter a hub address and API key, and choose Save and connect."
+                                : "No model is connected yet. Chat stays stored on this machine; connect a model in Settings → Models when you are ready.";
                             color: AerieTheme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -6864,7 +6933,7 @@ export component AppWindow inherits Window {
                         if !root.chat-model-ready : HorizontalLayout {
                             alignment: start;
                             PrimaryButton {
-                                text: "Connect a model";
+                                text: root.phone ? "Connect a hub" : "Connect a model";
                                 height: compact ? root.touch-target : 32px;
                                 clicked => {
                                     root.settings-section = 0;
@@ -6875,13 +6944,15 @@ export component AppWindow inherits Window {
                             }
                         }
                         if root.chat-model-ready : Text {
-                            text: "Describe the outcome, not the steps. Aerie plans the work and asks before it does anything destructive.";
+                            text: root.phone
+                                ? "Connected to a remote hub. Type a message below or choose one of the starters."
+                                : "Describe the outcome, not the steps. Aerie plans the work and asks before it does anything destructive.";
                             color: AerieTheme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
                         }
                         if root.chat-model-ready && root.chat-model-reason != "" : Text {
-                            text: "Model and cost: " + root.chat-model-reason;
+                            text: root.phone ? root.chat-model-reason : "Model and cost: " + root.chat-model-reason;
                             color: #8fb7e8;
                             font-size: 12px;
                             wrap: word-wrap;

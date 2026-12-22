@@ -25,14 +25,16 @@ mod gl_orbit;
 pub mod hub;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod hub_view;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod icon;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod machine;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod mobile;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod notify;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod qr;
+pub mod remote;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod surfaces;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -522,6 +524,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let _size_sync = follow_platform_window_size(&window);
+        mobile::wire(&window);
         window.run()
     }
 }
