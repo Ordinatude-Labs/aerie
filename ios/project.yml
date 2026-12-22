@@ -20,8 +20,11 @@ settings:
     # `cargo build --target aarch64-apple-ios --release -p aerie-desktop --no-default-features`
     # writes the library here. The flag drops the desktop's `keystore` feature, which links D-Bus
     # for the platform credential store and iOS has none (ADR 0033).
-    LIBRARY_SEARCH_PATHS:
+    LIBRARY_SEARCH_PATHS[sdk=iphoneos*]:
       - $(SRCROOT)/../target/aarch64-apple-ios/release
+    LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]:
+      - $(SRCROOT)/../target/aarch64-apple-ios-sim/release
+      - $(SRCROOT)/../target/x86_64-apple-ios/release
     OTHER_LDFLAGS:
       - -laerie_desktop
       # Slint renders with Skia on iOS, so the C++ runtime and the system frameworks the Skia
