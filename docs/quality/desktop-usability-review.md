@@ -1,6 +1,6 @@
 # Desktop usability review
 
-Status: draft.
+Status: current as of 21 December 2026.
 
 This is a usability and visual review of the desktop window, with a remediation plan. It is not a
 security review and it does not reopen a settled decision. The acceptance criteria for the work are
@@ -194,7 +194,7 @@ whole review is closed.
 | Audit-backed run trace | Done (tool calls only; the event stream is Phase D) |
 | New conversation, history, Stop/retry | New conversation, history, Stop/cancel, and Retry landed |
 | Settings drawer, context tabs | Landed in Wave 2 |
-| Bot-to-bot thread, live trace, event stream | Phase D |
+| Bot-to-bot thread, live trace, event stream | Bot-to-bot threads are transparent with complete readable history in Context → Messages; live trace and event stream landed in Wave 2 |
 
 Landed:
 
@@ -336,27 +336,111 @@ loopback walkthrough; Grok Bot is the September baseline and was not re-tested. 
 are external references from their public desktop/web products, not tested in this environment and
 subject to change; they are hosted assistant UIs, not local multi-bot installations.
 
-| Dimension | Aerie current (provisional) | Grok Bot (baseline) | ChatGPT desktop/web | Claude desktop/web |
-|---|---:|---:|---:|---:|
-| Structure / explainability | 9 | 6 | 7 | 7 |
-| Time to first useful message | 9 | 8 | 9 | 9 |
-| Conversation legibility | 10 | 8 | 9 | 9 |
-| Run and progress visibility | 9 | 8 | 8 | 8 |
-| Bot collaboration UI | 8 | 2 | 4 | 4 |
-| Visual polish | 10 | 8 | 9 | 9 |
-| Trust and approvals | 9 | 4 | 5 | 5 |
-| Settings simplicity | 9 | 7 | 8 | 8 |
+<table>
+  <thead>
+    <tr>
+      <th align="left">Dimension</th>
+      <th align="right">Aerie current (provisional)</th>
+      <th align="right">Grok Bot (baseline)</th>
+      <th align="right">ChatGPT desktop/web</th>
+      <th align="right">Claude desktop/web</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Structure / explainability</strong></td>
+      <td align="right">9</td>
+      <td align="right">6</td>
+      <td align="right">7</td>
+      <td align="right">7</td>
+    </tr>
+    <tr>
+      <td colspan="5"><small>Can a person explain how the assistant reached an answer — who acted, which model or route answered, what tools ran, and why a policy or approval applies?</small></td>
+    </tr>
+    <tr>
+      <td><strong>Time to first useful message</strong></td>
+      <td align="right">9</td>
+      <td align="right">8</td>
+      <td align="right">9</td>
+      <td align="right">9</td>
+    </tr>
+    <tr>
+      <td colspan="5"><small>Steps from opening the app to a useful first question and answer — provider or model setup, visible model and cost context, and starter guidance.</small></td>
+    </tr>
+    <tr>
+      <td><strong>Conversation legibility</strong></td>
+      <td align="right">10</td>
+      <td align="right">8</td>
+      <td align="right">9</td>
+      <td align="right">9</td>
+    </tr>
+    <tr>
+      <td colspan="5"><small>How easily a person reads who said what and when — sender identity, timestamps, safe rich text or code or links or attachments, search, outline, title, export, and scroll navigation.</small></td>
+    </tr>
+    <tr>
+      <td><strong>Run and progress visibility</strong></td>
+      <td align="right">9</td>
+      <td align="right">8</td>
+      <td align="right">8</td>
+      <td align="right">8</td>
+    </tr>
+    <tr>
+      <td colspan="5"><small>Whether a running turn is visibly alive — streaming text, elapsed state, current step or tool, stop, failure wording, persisted run history, and read-only replay.</small></td>
+    </tr>
+    <tr>
+      <td><strong>Bot collaboration UI</strong></td>
+      <td align="right">9</td>
+      <td align="right">2</td>
+      <td align="right">4</td>
+      <td align="right">4</td>
+    </tr>
+    <tr>
+      <td colspan="5"><small>How well multi-bot and team work is surfaced — roles, handoffs, approvals, transparent bot-to-bot threads with complete readable history, members, invitations, grants, and per-person spend.</small></td>
+    </tr>
+    <tr>
+      <td><strong>Visual polish</strong></td>
+      <td align="right">10</td>
+      <td align="right">8</td>
+      <td align="right">9</td>
+      <td align="right">9</td>
+    </tr>
+    <tr>
+      <td colspan="5"><small>Whether the interface feels like one product — consistent tokens, typography, contrast, icons, chrome, density, restrained motion, and desktop or compact layouts.</small></td>
+    </tr>
+    <tr>
+      <td><strong>Trust and approvals</strong></td>
+      <td align="right">9</td>
+      <td align="right">4</td>
+      <td align="right">5</td>
+      <td align="right">5</td>
+    </tr>
+    <tr>
+      <td colspan="5"><small>Whether human decisions stay explicit and safe — permission scopes, human-owned approvals, auditability, local or air-gapped boundaries, and no bot approving its own work.</small></td>
+    </tr>
+    <tr>
+      <td><strong>Settings simplicity</strong></td>
+      <td align="right">9</td>
+      <td align="right">7</td>
+      <td align="right">8</td>
+      <td align="right">8</td>
+    </tr>
+    <tr>
+      <td colspan="5"><small>How quickly everyday configuration is found and changed — goal-based groups, search, provider shortcut, remembered contexts, local-first defaults, and team or role setup.</small></td>
+    </tr>
+  </tbody>
+</table>
 
-After the lead-polish pass Aerie leads on seven dimensions and ties time-to-first-useful-message on
-a connected profile; on an air-gapped installation it leads there too because the local loopback
-presets are listed first and no hosted account is needed. The remaining hosted advantage is that
-creating an account is faster than installing a local model, which is inherent to the offline
-product. Aerie's product difference is explicit local trust and approvals, persisted run trace and
-replay, provider choice including air-gapped models, per-conversation Markdown export, and
-multi-bot/team roles. ChatGPT and Claude remain excellent mature hosted chat UIs; neither is a local
-installation with a human approval gate and audit chain built into the conversation. The
-deliberate absence of a separate bot-to-bot surface (filtered review is the chosen model) remains
-the one product boundary.
+After the lead-polish and collaboration pass Aerie leads on seven dimensions and ties
+time-to-first-useful-message on a connected profile; on an air-gapped installation it leads there
+too because the local loopback presets are listed first and no hosted account is needed. The
+remaining hosted advantage is that creating an account is faster than installing a local model,
+which is inherent to the offline product. Aerie's product difference is explicit local trust and
+approvals, persisted run trace and replay, provider choice including air-gapped models,
+per-conversation Markdown export, multi-bot/team roles, and transparent bot-to-bot collaboration
+whose complete stored history is readable in Context → Messages (sender, recipient, role, kind,
+origin, delivery state, and routing supervisor). ChatGPT and Claude remain excellent mature hosted
+chat UIs; neither is a local installation with a human approval gate and audit chain built into the
+conversation.
 
 ## Resolved questions
 
@@ -369,9 +453,11 @@ the one product boundary.
 - **A password is not required at first run on the local desktop.** The platform key store holds
   the installation key, so the local wizard creates the owner without a password gate. The
   separate account and API-key boundary remains for the command line and remote clients.
-- **A filtered view of a bot thread is enough.** A person does not need a separate direct
-  bot-to-bot thread surface. Clicking a conversation or message tied to a bot thread opens that
-  thread in **Context → Messages**, where the exchange can be reviewed read-only for transparency.
+- **Bot-to-bot collaboration is allowed and transparent.** A person can read every stored message
+  of a bot thread in **Context → Messages** and open it from a transcript row. The history is the
+  complete stored thread rather than a recent sample; every row names its sender, recipient, role,
+  kind, origin, delivery state, and routing supervisor. A reply is composed as the person, and the
+  hub's permission gate still governs bot-to-bot sends.
 
 ## Walkthrough — 21 December 2026
 

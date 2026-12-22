@@ -48,20 +48,59 @@ pub const REQUIREMENT_PATH: &str = "/providers/requirement";
 /// would be a guess.
 pub const DEFAULT_KIND: &str = "openai-compatible";
 
+/// The account the Settings page acts for, or `None` when the hub has no owner yet.
+async fn settings_owner(pool: &AnyPool) -> Option<String> {
+    aerie_store::bootstrap::current_owner(pool)
+        .await
+        .ok()
+        .map(|owner| owner.user_id.to_string())
+}
+
+/// Resolves one provider the Settings page can see, preferring the account's own row over the
+/// installation's row of the same name.
+async fn settings_provider(pool: &AnyPool, name: &str) -> Result<aerie_store::providers::Provider> {
+    let owner = settings_owner(pool).await;
+    aerie_store::providers::resolve(pool, owner.as_deref(), name).await
+}
+
 /// What one provider is, as the settings surface draws it.
 ///
 /// There is no credential here and no length: whether one is stored is the whole of what a person
 /// can act on, and a page that could show the value would be a page worth stealing.
 pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
-    let active = aerie_store::providers::active(pool)
-        .await?
-        .map(|provider| provider.name);
-    let providers = aerie_store::providers::list(pool, None).await?;
+    let owner = settings_owner(pool).await;
+    let mut providers = aerie_store::providers::list(pool, owner.as_deref()).await?;
+    // A provider the command line added is owned by the acting account; the installation's own row
+    // has no owner. One name should draw one row, and the account's own row wins over an older
+    // installation row with the same name.
+    providers.sort_by(|left, right| {
+        left.name.cmp(&right.name).then_with(|| {
+            left.owner_user_id
+                .is_none()
+                .cmp(&right.owner_user_id.is_none())
+        })
+    });
+    providers.dedup_by(|later, earlier| later.name == earlier.name);
+    let chosen = aerie_store::settings::provider_choice(pool).await?;
+    let chosen_row = (!chosen.is_empty())
+        .then(|| {
+            providers
+                .iter()
+                .find(|provider| provider.name == chosen && provider.enabled)
+                .map(|provider| provider.name.clone())
+        })
+        .flatten();
+    let active = match chosen_row {
+        Some(name) => Some(name),
+        None => aerie_store::providers::active(pool)
+            .await?
+            .map(|provider| provider.name),
+    };
     let mut rows = Vec::with_capacity(providers.len());
     for provider in providers {
         // A provider with no sealed credential is a real one: a local endpoint serves without a
         // key, so absent and unreadable are told apart by the empty string.
-        let sealed = aerie_store::providers::sealed_credential(pool, None, &provider.name)
+        let sealed = aerie_store::providers::sealed_credential_of(pool, &provider.id)
             .await
             .ok()
             .flatten()
@@ -280,7 +319,7 @@ async fn read_keys(pool: &sqlx::AnyPool, provider_name: &str) -> Result<Answer> 
     let day = crate::cli::utc_day(aerie_core::now_unix());
     let month = day.chars().take(7).collect::<String>();
     let now = aerie_core::now_unix();
-    let provider = aerie_store::providers::resolve(pool, None, provider_name).await?;
+    let provider = settings_provider(pool, provider_name).await?;
     let keys = aerie_store::provider_keys::list(pool, &provider.id).await?;
     let next = aerie_store::provider_keys::next(pool, &provider.id, &day, now).await?;
     let next_id = next.as_ref().map(|key| key.id.as_str());
@@ -343,7 +382,7 @@ pub async fn keys(
             "a key action names a provider".to_owned(),
         ));
     }
-    let provider = aerie_store::providers::resolve(pool, None, name).await?;
+    let provider = settings_provider(pool, name).await?;
     let answer = apply_key_action(pool, data_dir, &provider, action, &request).await?;
     if let Some(answer) = answer {
         return Ok(answer);
@@ -665,8 +704,16 @@ pub async fn update_role(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
             body: serde_json::json!({ "role": role.as_str(), "cleared": cleared }),
         });
     }
-    aerie_store::model_roles::set(pool, role, &request.provider, &request.model).await?;
     let owner = aerie_store::bootstrap::current_owner(pool).await.ok();
+    let owner_id = owner.as_ref().map(|owner| owner.user_id.to_string());
+    aerie_store::model_roles::set_for(
+        pool,
+        owner_id.as_deref(),
+        role,
+        &request.provider,
+        &request.model,
+    )
+    .await?;
     if let Some(owner) = owner {
         let owner_id = owner.user_id.to_string();
         aerie_store::append_audit(
@@ -838,14 +885,25 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
     let reasoning = read_reasoning(&request.reasoning)?;
     aerie_store::providers::validate(&name, &base_url, &models)?;
 
-    let stored = aerie_store::providers::list(pool, None).await?;
-    let known = stored.iter().any(|provider| provider.name == name);
+    let owner = settings_owner(pool).await;
+    let stored = aerie_store::providers::list(pool, owner.as_deref()).await?;
+    // A provider the command line added is owned by the acting account; editing it from Settings
+    // must change that row, not create or edit a second installation row with the same name.
+    let existing = stored
+        .iter()
+        .find(|provider| provider.name == name && provider.owner_user_id.is_some())
+        .or_else(|| stored.iter().find(|provider| provider.name == name));
+    let known = existing.is_some();
+    let row_owner = existing.and_then(|provider| provider.owner_user_id.clone());
     let typed = request.api_key.trim();
-    let sealed_before = aerie_store::providers::sealed_credential(pool, None, &name)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let sealed_before = match existing {
+        Some(provider) => aerie_store::providers::sealed_credential_of(pool, &provider.id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        None => String::new(),
+    };
     // The key the edit would leave behind, so the check covers "kept" as well as "typed": a
     // provider whose stored key is empty cannot be moved to a remote endpoint either.
     let key_after = if typed.is_empty() {
@@ -894,7 +952,7 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
     if known {
         aerie_store::providers::update(
             pool,
-            None,
+            row_owner.as_deref(),
             &name,
             reasoning,
             &base_url,
@@ -916,7 +974,7 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
         )
         .await?;
     }
-    aerie_store::providers::set_enabled(pool, None, &name, request.enabled).await?;
+    aerie_store::providers::set_enabled(pool, row_owner.as_deref(), &name, request.enabled).await?;
     // The headers are a whole set when the request names any: each value is sealed before the row is
     // written, and an empty map keeps what is stored, so opening the form cannot erase a header the
     // page never showed a value for.
@@ -926,7 +984,7 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
         for (header, value) in &request.headers {
             sealed.push((header.clone(), sealer.seal(value)?));
         }
-        let provider = aerie_store::providers::resolve(pool, None, &name).await?;
+        let provider = settings_provider(pool, &name).await?;
         aerie_store::provider_headers::replace(pool, &provider.id, &sealed).await?;
     }
     // Saving a provider is choosing it: the one a person just configured is the one that answers.
@@ -1038,6 +1096,79 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!sealed.contains("sk-secret"));
+    }
+
+    #[tokio::test]
+    async fn an_owner_provider_added_by_the_cli_is_listed_and_edited_by_settings() {
+        // The command line adds a provider owned by the acting account, while setup adds the
+        // installation's. Settings must show both and edit the row that is actually there, rather
+        // than saying "No provider yet" while chat uses it.
+        let (store, dir) = store().await;
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let owner_id = owner.user_id.to_string();
+        let id = aerie_store::providers::add(
+            store.pool(),
+            Some(&owner_id),
+            "cli",
+            aerie_store::providers::Kind::OpenAICompatible,
+            aerie_store::providers::ReasoningDialect::OpenAi,
+            "http://127.0.0.1:11434/v1",
+            "",
+            &["model-a".to_owned()],
+        )
+        .await
+        .unwrap();
+
+        let listed = snapshot(store.pool()).await.unwrap();
+        assert_eq!(listed["providers"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["providers"][0]["name"], "cli");
+        assert_eq!(
+            listed["providers"][0]["base_url"],
+            "http://127.0.0.1:11434/v1"
+        );
+
+        aerie_store::settings::set_provider(store.pool(), "cli")
+            .await
+            .unwrap();
+        let listed = snapshot(store.pool()).await.unwrap();
+        assert_eq!(listed["providers"][0]["active"], true);
+
+        update(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "cli",
+                "base_url": "http://127.0.0.1:8000/v1",
+                "models": ["model-b"],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let rows = aerie_store::providers::all(store.pool()).await.unwrap();
+        assert_eq!(rows.len(), 1, "the edit did not create a second row");
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].owner_user_id.as_deref(), Some(owner_id.as_str()));
+        assert_eq!(rows[0].base_url, "http://127.0.0.1:8000/v1");
+        assert_eq!(rows[0].models, vec!["model-b".to_owned()]);
+
+        update_role(
+            store.pool(),
+            &serde_json::to_vec(&serde_json::json!({
+                "role": "planner",
+                "provider": "cli",
+                "model": "model-b",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let keys = read_keys(store.pool(), "cli").await.unwrap();
+        assert_eq!(keys.status, 200);
+        store.close().await;
     }
 
     #[tokio::test]
@@ -1706,17 +1837,31 @@ pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             "a base URL is needed to find its models".to_owned(),
         ));
     }
+    // A discovery names a saved provider when it can, so the stored key and the row the metadata
+    // belongs to come from the same record. The Settings page lists providers the acting account
+    // owns as well as the installation's, and Fetch models must open the key for either.
+    let provider = if !request.name.trim().is_empty() {
+        settings_provider(pool, request.name.trim()).await.ok()
+    } else {
+        aerie_store::providers::by_base_url(pool, &base_url)
+            .await
+            .ok()
+            .flatten()
+    };
     let typed = request.api_key.trim();
     let api_key = if !typed.is_empty() {
         typed.to_owned()
     } else {
         // The stored credential, which is what makes this button work on a provider somebody has
         // already saved. An empty one is a real case: a local endpoint serves without a key.
-        let sealed = aerie_store::providers::sealed_credential(pool, None, request.name.trim())
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let sealed = match &provider {
+            Some(provider) => aerie_store::providers::sealed_credential_of(pool, &provider.id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            None => String::new(),
+        };
         if sealed.is_empty() {
             String::new()
         } else {
@@ -1730,16 +1875,6 @@ pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
     let discovery = crate::provider::discover_catalog_at(&base_url, &api_key).await?;
     // A discovery writes a row only when the endpoint sent metadata. An endpoint that sends none
     // writes nothing, so the shipped catalog or a person's row still decides the level.
-    let provider = if !request.name.trim().is_empty() {
-        aerie_store::providers::resolve(pool, None, request.name.trim())
-            .await
-            .ok()
-    } else {
-        aerie_store::providers::by_base_url(pool, &base_url)
-            .await
-            .ok()
-            .flatten()
-    };
     let models: Vec<String> = discovery
         .models
         .iter()

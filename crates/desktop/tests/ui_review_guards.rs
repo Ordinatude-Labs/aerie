@@ -490,7 +490,7 @@ fn bot_collaboration_words_survive_in_the_ui() {
     for phrase in [
         "Squad · ",
         "Role · ",
-        "Read-only review",
+        "Full history",
         "Approval needed",
         "handoff · ",
         "Needs decision",

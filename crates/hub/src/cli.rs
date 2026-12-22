@@ -7357,7 +7357,7 @@ async fn provider_rows_role_set(
             "{role:?} is not a role; use planner, worker, or utility"
         ))
     })?;
-    aerie_store::model_roles::set(ctx.pool, role, &provider, &model).await?;
+    aerie_store::model_roles::set_for(ctx.pool, Some(ctx.actor), role, &provider, &model).await?;
     println!("{} is {provider}/{model}", role.as_str());
     Ok(())
 }

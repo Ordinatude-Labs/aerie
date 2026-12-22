@@ -254,6 +254,9 @@ mod tests {
                 "bot".to_owned()
             },
             body: format!("body of {id}"),
+            reply_to: String::new(),
+            via: String::new(),
+            visibility: "private".to_owned(),
             created_at: at,
             delivered_at: 0,
             read_at: 0,

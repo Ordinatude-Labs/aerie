@@ -70,6 +70,22 @@ pub struct Assignment {
 /// provider is not there, and [`AerieError::PolicyDenied`] when it is disabled or does not list the
 /// model.
 pub async fn set(pool: &AnyPool, role: Role, provider: &str, model: &str) -> Result<()> {
+    set_for(pool, None, role, provider, model).await
+}
+
+/// Stores the model one role uses for an account, accepting both the account's providers and the
+/// installation's.
+///
+/// # Errors
+///
+/// The same refusals as [`set`].
+pub async fn set_for(
+    pool: &AnyPool,
+    owner: Option<&str>,
+    role: Role,
+    provider: &str,
+    model: &str,
+) -> Result<()> {
     let provider = provider.trim();
     let model = model.trim();
     if provider.is_empty() || model.is_empty() {
@@ -77,7 +93,7 @@ pub async fn set(pool: &AnyPool, role: Role, provider: &str, model: &str) -> Res
             "a role names a provider and a model".to_owned(),
         ));
     }
-    let row = crate::providers::resolve(pool, None, provider).await?;
+    let row = crate::providers::resolve(pool, owner, provider).await?;
     if !row.enabled {
         return Err(AerieError::PolicyDenied(format!(
             "the provider {provider:?} is disabled"

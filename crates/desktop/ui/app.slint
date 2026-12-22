@@ -462,6 +462,10 @@ export struct MessageRow {
     handoff: bool,
     decision: bool,
     urgent: bool,
+    // The supervisor that routed this message through its mailbox (`via`), or empty.
+    via: string,
+    // The hub's delivery state for this row: waiting, delivered, or read.
+    state: string,
     // True for the newest row in the active thread, so a live handoff can be marked without
     // animating older rows.
     newest: bool,
@@ -9288,7 +9292,7 @@ export component AppWindow inherits Window {
                                     wrap: word-wrap;
                                 }
                                 if root.message-threads.length > 0 : Text {
-                                    text: "Threads this bot is part of. Choose one to review it.";
+                                    text: "Threads this bot is part of. Choose one to read its full history.";
                                     color: AerieTheme.text-secondary;
                                     font-size: 12px;
                                     wrap: word-wrap;
@@ -9301,7 +9305,7 @@ export component AppWindow inherits Window {
                                     wrap: word-wrap;
                                 }
                                 if root.message-threads.length > 0 : Text {
-                                    text: "Read-only review: rows come from the hub. A reply below is sent as you; an approval stays on its human card.";
+                                    text: "Full history: every stored message in the thread comes from the hub. A reply below is sent as you; an approval stays on its human card.";
                                     color: AerieTheme.text-muted;
                                     font-size: 12px;
                                     wrap: word-wrap;
@@ -9497,7 +9501,13 @@ export component AppWindow inherits Window {
                                                     wrap: word-wrap;
                                                 }
                                                 Text {
-                                                    text: message.origin + " · " + message.kind + " · " + message.time;
+                                                    text: message.origin + " · " + message.kind + " · " + message.state + " · " + message.time;
+                                                    color: AerieTheme.text-secondary;
+                                                    font-size: 12px;
+                                                    horizontal-alignment: center;
+                                                }
+                                                if message.via != "" : Text {
+                                                    text: "via " + message.via;
                                                     color: AerieTheme.text-secondary;
                                                     font-size: 12px;
                                                     horizontal-alignment: center;
@@ -9560,7 +9570,8 @@ export component AppWindow inherits Window {
                                                     HorizontalLayout {
                                                         spacing: 6px;
                                                         Text {
-                                                            text: "to " + message.to + " · " + message.kind;
+                                                            text: "to " + message.to + " · " + message.kind + " · " + message.state
+                                                                + (message.via != "" ? " · via " + message.via : "");
                                                             color: AerieTheme.text-secondary;
                                                             font-size: 12px;
                                                             overflow: elide;

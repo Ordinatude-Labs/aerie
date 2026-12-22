@@ -2401,8 +2401,9 @@ fn wire_chat_chat_quote(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 /// Wires "Open bot thread" on a transcript row: select its sender and show that mailbox thread.
 ///
 /// The row only offers the action when its sender and thread map to a real loaded thread. The
-/// callback selects the bot, opens Context -> Messages, and asks that thread to be the active one;
-/// the existing mailbox view remains the read surface.
+/// callback selects the bot, opens Context -> Messages, fetches the thread's complete history, and
+/// makes that thread active. The thread is transparent and readable in full; a reply is composed as
+/// the person.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_chat_chat_open_thread(
     window: &AppWindow,
@@ -2451,6 +2452,10 @@ fn wire_chat_chat_open_thread(
                     .any(|message| message.thread_id == thread);
                 if present {
                     drop(state);
+                    let address = slot.lock().expect("the address lock").address.clone();
+                    if !address.is_empty() {
+                        load_thread_history(&address, &workspace, &thread);
+                    }
                     let mut state = workspace.lock().expect("the workspace lock");
                     state.mailbox_thread = thread.clone();
                     state.mailbox_expanded_thread = thread;
@@ -5886,6 +5891,38 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// Reads a GNOME/Cinnamon/MATE `enable-animations` answer: animations off means reduced motion.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn reduced_from_animations_flag(answer: &str) -> Option<bool> {
+    parse_bool_flag(answer).map(|enabled| !enabled)
+}
+
+/// Reads a KDE `AnimationDurationFactor`: zero means animations are off.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn reduced_from_kde_factor(answer: &str) -> Option<bool> {
+    answer
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|factor| factor == 0.0)
+}
+
+/// Reads the macOS `com.apple.universalaccess reduceMotion` flag.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[allow(dead_code)]
+fn reduced_from_macos_flag(answer: &str) -> Option<bool> {
+    parse_bool_flag(answer)
+}
+
+/// Reads a Windows `MinAnimate` registry answer: zero means animations are off.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[allow(dead_code)]
+fn reduced_from_windows_minanimate(answer: &str) -> Option<bool> {
+    let index = answer.to_ascii_lowercase().find("minanimate")?;
+    let value = answer[index..].trim().split_whitespace().last()?;
+    parse_bool_flag(value).map(|enabled| !enabled)
+}
+
 /// The platform's own reduced-motion preference, best effort.
 ///
 /// An explicit `AERIE_REDUCED_MOTION` value wins, which keeps a test or a walkthrough honest on a
@@ -5907,18 +5944,18 @@ fn platform_reduced_motion() -> bool {
             "org.mate.interface",
         ] {
             if let Some(answer) = command_output("gsettings", &["get", schema, "enable-animations"])
-                && let Some(enabled) = parse_bool_flag(&answer)
+                && let Some(reduced) = reduced_from_animations_flag(&answer)
             {
-                return !enabled;
+                return reduced;
             }
         }
         for tool in ["kreadconfig6", "kreadconfig5"] {
             if let Some(answer) = command_output(
                 tool,
                 &["--group", "KDE", "--key", "AnimationDurationFactor"],
-            ) && let Ok(factor) = answer.trim().parse::<f64>()
+            ) && let Some(reduced) = reduced_from_kde_factor(&answer)
             {
-                return factor == 0.0;
+                return reduced;
             }
         }
     }
@@ -5927,7 +5964,7 @@ fn platform_reduced_motion() -> bool {
         if let Some(answer) = command_output(
             "defaults",
             &["read", "com.apple.universalaccess", "reduceMotion"],
-        ) && let Some(reduced) = parse_bool_flag(&answer)
+        ) && let Some(reduced) = reduced_from_macos_flag(&answer)
         {
             return reduced;
         }
@@ -5942,14 +5979,9 @@ fn platform_reduced_motion() -> bool {
                 "/v",
                 "MinAnimate",
             ],
-        ) && let Some(index) = answer.to_ascii_lowercase().find("minanimate")
+        ) && let Some(reduced) = reduced_from_windows_minanimate(&answer)
         {
-            let tail = answer[index..].trim();
-            if let Some(value) = tail.split_whitespace().last()
-                && let Some(enabled) = parse_bool_flag(value)
-            {
-                return !enabled;
-            }
+            return reduced;
         }
     }
     false
@@ -10847,13 +10879,17 @@ fn wire_threads(
             let Some(window) = weak.upgrade() else {
                 return;
             };
+            let next = id.to_string();
             {
                 let mut state = workspace.lock().expect("the workspace lock");
-                let next = id.to_string();
                 if state.mailbox_thread != next {
                     state.mailbox_expanded_thread.clear();
                 }
-                state.mailbox_thread = next;
+                state.mailbox_thread = next.clone();
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if !address.is_empty() {
+                load_thread_history(&address, &workspace, &next);
             }
             paint_messages(&window, &workspace);
             mark_active_thread_read(&window, &slot, &workspace);
@@ -11022,7 +11058,7 @@ fn thread_review_line(group: &thread::Thread) -> String {
         .iter()
         .filter(|message| thread::needs_decision(message))
         .count();
-    let mut line = format!("Read-only review · {count} {noun}");
+    let mut line = format!("Full history · {count} {noun}");
     if handoffs > 0 {
         let word = if handoffs == 1 { "handoff" } else { "handoffs" };
         line.push_str(&format!(" · {handoffs} {word}"));
@@ -11038,12 +11074,39 @@ fn thread_review_line(group: &thread::Thread) -> String {
     line
 }
 
-/// Draws the messages addressed to the selected bot.
+/// Replaces one thread's rows in the window's mailbox with its complete history from the hub.
+///
+/// The hub's thread read returns every stored message, oldest first, including rows older than the
+/// recent-traffic window. Other threads in the local mailbox stay as they were.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn merge_thread_history(
+    mailbox: &mut Vec<hub::MessageInfo>,
+    thread_id: &str,
+    history: Vec<hub::MessageInfo>,
+) {
+    mailbox.retain(|message| message.thread_id != thread_id);
+    mailbox.extend(history);
+}
+
+/// Reads one thread's complete history and merges it into the mailbox on screen.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_thread_history(address: &str, workspace: &Arc<Mutex<Workspace>>, thread_id: &str) {
+    if address.is_empty() || thread_id.trim().is_empty() {
+        return;
+    }
+    if let Ok(history) = block_on(hub::message_thread(address, thread_id)) {
+        let mut state = workspace.lock().expect("the workspace lock");
+        merge_thread_history(&mut state.mailbox, thread_id, history);
+    }
+}
+
+/// Draws the messages the selected bot is part of.
 ///
 /// A thread is the mailbox grouped by `thread_id`, newest conversation first. Inside a thread the
-/// messages read forwards, and each bubble carries the sender, recipient, kind, origin, and time as
-/// words. A handoff is a capsule between the two ends; an escalation carries the word `decision`
-/// rather than only a colour.
+/// messages read forwards, and each bubble carries the sender, recipient, kind, origin, delivery
+/// state, routing supervisor, and time as words. A handoff is a capsule between the two ends; an
+/// escalation carries the word `decision` rather than only a colour. Bot-to-bot traffic is shown in
+/// full; the history read returns every stored message, not only the recent window.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let (messages, selected_bot, chosen, bot_names, roles, was_expanded, expanded_thread) = {
@@ -11129,6 +11192,8 @@ fn paint_messages(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                     handoff: message.kind == "handoff",
                     decision: thread::needs_decision(message),
                     urgent: message.is_urgent(),
+                    via: message.via.clone().into(),
+                    state: message.state().into(),
                     newest: index == newest,
                 })
                 .collect()
@@ -11255,11 +11320,12 @@ fn mark_active_thread_read(
     }
 }
 
-/// Reads recent traffic and paints the Messages tab.
+/// Reads the complete thread histories and paints the Messages tab.
 ///
 /// The read spans every mailbox at the window's loopback peer, then keeps the threads the selected
-/// bot is in. That is what makes a two-bot exchange read in both directions: a message the selected
-/// bot sent is not in its own mailbox, but it is in the recent traffic.
+/// bot is in. That is what makes a two-bot exchange read in both directions and transparent: a
+/// message the selected bot sent is not in its own mailbox, but it is in the stored thread, and the
+/// history read includes every stored message rather than only the recent-traffic window.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn load_messages(
     window: &AppWindow,
@@ -11278,8 +11344,7 @@ fn load_messages(
             .map(|bot| bot.name.clone())
             .unwrap_or_default()
     };
-    let since = aerie_core::now_unix().saturating_sub(86_400);
-    match block_on(hub::recent(&address, since, 200)) {
+    match block_on(hub::message_threads(&address, 1000)) {
         Ok(list) => {
             let relevant: Vec<hub::MessageInfo> = list
                 .into_iter()
@@ -16317,18 +16382,18 @@ mod usability_tests {
         let group = thread::groups(&rows).remove(0);
         assert_eq!(
             thread_review_line(&group),
-            "Read-only review · 2 messages · 1 handoff · 1 needs decision"
+            "Full history · 2 messages · 1 handoff · 1 needs decision"
         );
         rows.truncate(1);
         let folded = thread::groups(&rows).remove(0);
         assert_eq!(
             thread_review_line(&folded),
-            "Read-only review · 1 message · 1 handoff"
+            "Full history · 1 message · 1 handoff"
         );
         let mut plain = rows;
         plain[0].kind = "inform".to_owned();
         let quiet = thread::groups(&plain).remove(0);
-        assert_eq!(thread_review_line(&quiet), "Read-only review · 1 message");
+        assert_eq!(thread_review_line(&quiet), "Full history · 1 message");
     }
 
     #[test]
@@ -16343,6 +16408,9 @@ mod usability_tests {
             priority: "normal".to_owned(),
             origin: "bot".to_owned(),
             body: "look".to_owned(),
+            reply_to: String::new(),
+            via: String::new(),
+            visibility: "private".to_owned(),
             created_at: 1,
             delivered_at: 0,
             read_at: 0,
@@ -16380,6 +16448,86 @@ mod usability_tests {
             mailbox_thread_for_bot(&workspace, "Other"),
             "",
             "a bot outside the active thread carries no thread id"
+        );
+    }
+
+    #[test]
+    fn thread_history_replacement_keeps_other_threads_and_bot_to_bot_rows() {
+        let mut mailbox = vec![
+            hub::MessageInfo {
+                message_id: "old".to_owned(),
+                thread_id: "t-1".to_owned(),
+                from: "Planner".to_owned(),
+                to: "Builder".to_owned(),
+                kind: "request".to_owned(),
+                origin: "bot".to_owned(),
+                body: "old row".to_owned(),
+                ..hub::MessageInfo::default()
+            },
+            hub::MessageInfo {
+                message_id: "other".to_owned(),
+                thread_id: "t-2".to_owned(),
+                from: "Aerie".to_owned(),
+                to: aerie_store::mailbox::HUMAN.to_owned(),
+                kind: "inform".to_owned(),
+                origin: "bot".to_owned(),
+                body: "another thread".to_owned(),
+                ..hub::MessageInfo::default()
+            },
+        ];
+        let history = vec![
+            hub::MessageInfo {
+                message_id: "m-1".to_owned(),
+                thread_id: "t-1".to_owned(),
+                from: "Planner".to_owned(),
+                to: "Builder".to_owned(),
+                kind: "handoff".to_owned(),
+                origin: "bot".to_owned(),
+                body: "first".to_owned(),
+                via: String::new(),
+                delivered_at: 10,
+                read_at: 11,
+                ..hub::MessageInfo::default()
+            },
+            hub::MessageInfo {
+                message_id: "m-2".to_owned(),
+                thread_id: "t-1".to_owned(),
+                from: "Builder".to_owned(),
+                to: "Planner".to_owned(),
+                kind: "response".to_owned(),
+                origin: "bot".to_owned(),
+                body: "second".to_owned(),
+                via: "Supervisor".to_owned(),
+                delivered_at: 12,
+                ..hub::MessageInfo::default()
+            },
+        ];
+        merge_thread_history(&mut mailbox, "t-1", history);
+        assert_eq!(
+            mailbox
+                .iter()
+                .filter(|message| message.thread_id == "t-1")
+                .count(),
+            2,
+            "the old row was replaced by the complete thread"
+        );
+        assert!(
+            mailbox.iter().any(|message| message.message_id == "other"),
+            "another thread was not touched"
+        );
+        let bot = mailbox
+            .iter()
+            .find(|message| message.message_id == "m-2")
+            .unwrap();
+        assert_eq!(bot.via, "Supervisor");
+        assert_eq!(bot.state(), "delivered");
+        assert_eq!(
+            mailbox
+                .iter()
+                .find(|message| message.message_id == "m-1")
+                .unwrap()
+                .state(),
+            "read"
         );
     }
 
@@ -16637,6 +16785,65 @@ mod usability_tests {
     }
 
     #[test]
+    fn a_populated_team_read_from_the_hub_becomes_csv_rows() {
+        // The hub's Team view shape, including a visible member spend, a hidden team, a binding,
+        // an invitation, and a refused member row, reaches the CSV with the same rows.
+        let read = hub::usage_team_of(
+            &serde_json::json!({
+                "range": "24h",
+                "totals": {"calls": 2, "input_tokens": 10, "output_tokens": 5, "cost_micros": 20, "unpriced_calls": 0},
+                "teams": [{
+                    "id": "team-1",
+                    "name": "Lab, \"Crew\"",
+                    "slug": "lab-crew",
+                    "per_person": true,
+                    "members": [
+                        {"name": "ada", "status": "active", "spend": {"calls": 2, "input_tokens": 10, "output_tokens": 5, "cost_micros": 20, "unpriced_calls": 0}},
+                        {"name": "bob", "status": "refused"}
+                    ],
+                    "bindings": [{"member": "ada", "role": "reviewer", "scope_type": "team", "scope_name": "Lab Crew"}],
+                    "invitations": [{"role": "contributor", "scope_type": "team", "scope_id": "team-1", "scope_name": "Lab Crew", "email": "", "expires_at": 500, "accepted": false, "revoked": false}]
+                }]
+            }),
+            "24h",
+        );
+        let csv = team_csv(&read, 200);
+        let lines = csv.lines().collect::<Vec<_>>();
+        assert!(lines[0].starts_with("team_id,team_name,"));
+        assert_eq!(
+            lines.len(),
+            6,
+            "header, team, 2 members, binding, invitation"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"Lab, \"\"Crew\"\"\""))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(",member,ada,active,")
+                    && line.contains(",2,10,5,15,20,0,"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(",member,bob,refused,") && !line.contains(",20,"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(",binding,ada,,reviewer,team,Lab Crew,"))
+        );
+        assert!(
+            lines.iter().any(|line| {
+                line.contains(",invitation,link,") && line.contains(",link,open,500")
+            })
+        );
+    }
+
+    #[test]
     fn provider_presets_put_local_endpoints_before_hosted_ones() {
         let rows = store_preset_rows();
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
@@ -16656,5 +16863,29 @@ mod usability_tests {
         assert_eq!(parse_bool_flag("OFF"), Some(false));
         assert_eq!(parse_bool_flag("false"), Some(false));
         assert_eq!(parse_bool_flag("maybe"), None);
+    }
+
+    #[test]
+    fn every_platform_reduced_motion_answer_is_read_as_words() {
+        assert_eq!(reduced_from_animations_flag("true"), Some(false));
+        assert_eq!(reduced_from_animations_flag("false"), Some(true));
+        assert_eq!(reduced_from_animations_flag("garbage"), None);
+        assert_eq!(reduced_from_kde_factor("0"), Some(true));
+        assert_eq!(reduced_from_kde_factor("0.0"), Some(true));
+        assert_eq!(reduced_from_kde_factor("1"), Some(false));
+        assert_eq!(reduced_from_kde_factor("fast"), None);
+        assert_eq!(reduced_from_macos_flag("1"), Some(true));
+        assert_eq!(reduced_from_macos_flag("0"), Some(false));
+        assert_eq!(
+            reduced_from_windows_minanimate(
+                "\r\nHKEY_CURRENT_USER\\Control Panel\\Desktop\\WindowMetrics\r\n    MinAnimate    REG_SZ    0\r\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            reduced_from_windows_minanimate("MinAnimate    REG_SZ    1"),
+            Some(false)
+        );
+        assert_eq!(reduced_from_windows_minanimate("another value"), None);
     }
 }

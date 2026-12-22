@@ -422,6 +422,18 @@ pub const MESSAGES: &str = "/messages";
 /// minute) and `limit`, and it never delivers, marks, or writes anything.
 pub const RECENT_MESSAGES: &str = "/messages/recent";
 
+/// The path that lists the complete history of the newest mailbox threads.
+///
+/// It is the human's transparent collaboration view: every stored message of up to `limit`
+/// threads (default 500), including messages older than the recent-traffic window, oldest first.
+pub const MESSAGE_THREADS: &str = "/messages/threads";
+
+/// The path that reads one mailbox thread's complete history.
+///
+/// `?thread_id=<id>` returns every message the hub stored for that thread, oldest first, including
+/// old rows. It is loopback-only like `/messages`, and it never delivers, marks, or writes.
+pub const MESSAGE_THREAD: &str = "/messages/thread";
+
 /// The path where the person's window marks a mailbox thread read.
 ///
 /// It takes `{ "thread_id": "...", "bot": "..." }` and marks the messages addressed to `human` in
@@ -703,6 +715,55 @@ pub async fn recent_messages(pool: &AnyPool, query: &str) -> Result<Answer> {
     Ok(Answer {
         status: 200,
         body: serde_json::json!({
+            "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
+        }),
+    })
+}
+
+/// Answers the complete-history read across the newest threads.
+///
+/// This is a window read for the person at the hub: it returns every stored message of the newest
+/// `limit` threads, oldest first, so bot-to-bot collaboration is transparent and a thread older
+/// than the recent-traffic window is still readable. It cannot send or mark anything read.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn message_threads(pool: &AnyPool, query: &str) -> Result<Answer> {
+    let limit = value_of(query, "limit")
+        .and_then(|text| text.parse::<i64>().ok())
+        .unwrap_or(500)
+        .clamp(1, 1000);
+    let rows = aerie_store::mailbox::threads(pool, limit).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
+        }),
+    })
+}
+
+/// Answers one thread's complete history, oldest first, including old or expired rows.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when no thread identifier is named, and [`AerieError::Storage`]
+/// when the rows cannot be read.
+pub async fn message_thread(pool: &AnyPool, query: &str) -> Result<Answer> {
+    let thread = value_of(query, "thread_id")
+        .or_else(|| value_of(query, "thread"))
+        .unwrap_or_default();
+    let thread = thread.trim();
+    if thread.is_empty() {
+        return Err(AerieError::Invalid(
+            "a thread read names a thread_id".to_owned(),
+        ));
+    }
+    let rows = aerie_store::mailbox::thread(pool, thread).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "thread_id": thread,
             "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
         }),
     })
@@ -2572,6 +2633,97 @@ mod tests {
             .unwrap();
         assert!(human_json["read_at"].is_i64(), "{human_json}");
         assert!(human_json["delivered_at"].is_i64(), "{human_json}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn thread_reads_return_complete_bot_to_bot_history_beyond_recent() {
+        // Bot-to-bot collaboration is transparent: the window can read every stored message of a
+        // thread, including rows older than the recent-traffic window, with the supervisor and
+        // delivery state the hub recorded.
+        let (store, _dir) = store().await;
+        let _ = bots(store.pool(), None, None).await.unwrap();
+        for (id, from, to, kind, via, delivered, read) in [
+            (
+                "m-1",
+                "Planner",
+                "Builder",
+                "handoff",
+                "",
+                Some(100_i64),
+                Some(101_i64),
+            ),
+            (
+                "m-2",
+                "Builder",
+                "Planner",
+                "response",
+                "Supervisor",
+                Some(102_i64),
+                None,
+            ),
+        ] {
+            aerie_store::mailbox::send(
+                store.pool(),
+                &aerie_store::mailbox::New {
+                    message_id: id,
+                    thread_id: "thread-bots",
+                    from,
+                    to,
+                    kind,
+                    priority: "normal",
+                    reply_to: None,
+                    correlation_id: None,
+                    origin: aerie_store::mailbox::Origin::Bot,
+                    deadline: None,
+                    ttl: None,
+                    visibility: "private",
+                    body: "x",
+                    attachments: &[],
+                    via,
+                    grant_id: "",
+                    relay_request: false,
+                    relay_target: "",
+                },
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE mailbox_messages SET created_at = $1, delivered_at = $2, read_at = $3 \
+                 WHERE message_id = $4",
+            )
+            .bind(aerie_core::now_unix() - 200 * 86_400)
+            .bind(delivered)
+            .bind(read)
+            .bind(id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+
+        let now = aerie_core::now_unix();
+        let recent = recent_messages(store.pool(), &format!("since={}", now.saturating_sub(60)))
+            .await
+            .unwrap();
+        assert!(
+            recent.body["messages"].as_array().unwrap().is_empty(),
+            "the history is older than the recent window"
+        );
+
+        let thread = message_thread(store.pool(), "thread_id=thread-bots")
+            .await
+            .unwrap();
+        let rows = thread.body["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "both messages are readable");
+        assert_eq!(rows[0]["message_id"], "m-1");
+        assert_eq!(rows[1]["message_id"], "m-2");
+        assert_eq!(rows[1]["via"], "Supervisor");
+        assert_eq!(rows[0]["read_at"], 101);
+        assert_eq!(rows[1]["delivered_at"], 102);
+
+        let all = message_threads(store.pool(), "limit=10").await.unwrap();
+        assert_eq!(all.body["messages"].as_array().unwrap().len(), 2);
+        assert!(message_thread(store.pool(), "").await.is_err());
         store.close().await;
     }
 
