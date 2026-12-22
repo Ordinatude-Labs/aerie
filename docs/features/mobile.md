@@ -1,11 +1,15 @@
 # Mobile
 
-Status: not built. The mobile track is dropped for version 1.0 by
-[ADR 0029](../decisions/0029-mobile-track-dropped.md).
+Status: the shared iOS window builds and runs in the iOS simulator; the native mobile client is not
+connected to a hub yet, and Android is still not built. See
+[`installer/mobile/README.md`](../../installer/mobile/README.md) for the simulator evidence and the
+remaining work under [ADR 0031](../decisions/0031-mobile-clients-are-unverified.md).
 
 The supported way to use Aerie from a phone is the hub's own web page in the phone browser. Open the
 hub address, sign in with the hub API key, and use `/chat`. The hub serves the page, so the phone
-needs no store, no install, and no second token. A phone performs no device action.
+needs no store, no install, and no second token. A phone performs no device action. The native
+mobile clients remain unbuilt beyond the shared window: no remote-hub connection, cryptographic
+token storage, push, biometrics, or device capability exists.
 
 What a phone does not get in this version:
 

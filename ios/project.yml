@@ -1,7 +1,8 @@
 name: Aerie
 
-# The iOS application. Configured, not executed: no host in this workspace has macOS, Xcode, or
-# the iOS SDK, so no .app or .ipa has been built or run (ADR 0031).
+# The iOS application. Verified in the simulator on 2026-12-21 on a Mac (macOS 27.3.1 arm64,
+# Xcode 27.3, iOS 27.3 Simulator runtime, XcodeGen 2.49.1): the arm64 simulator .app built and
+# launched on an iPhone 18 Pro simulator. No signed device .ipa exists yet (ADR 0031).
 #
 # XcodeGen turns this file into Aerie.xcodeproj. The Rust side is a static library that Xcode
 # links; see installer/mobile/README.md for the command that writes it.

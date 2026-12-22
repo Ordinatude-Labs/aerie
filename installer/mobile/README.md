@@ -1,10 +1,12 @@
 # The Aerie mobile clients
 
-Status: **configured, not executed.** This page describes two build configurations. No APK and no
-`.app` or `.ipa` exists, and neither application has been run.
+Status: **iOS simulator built and run; Android not executed.** On 2026-12-21 on
+`Ryans-Mac-mini.local` (macOS 27.3.1 arm64) with Xcode 27.3, XcodeGen 2.49.1, and the iOS 27.3
+simulator runtime, the iOS simulator build produced `Aerie.app` and launched it on an iPhone 18 Pro
+simulator. No APK, signed device `.app`/`.ipa`, store submission, or mobile remote-hub wiring exists
+yet.
 
-The reason is the host. It has Linux, no Android SDK, and no macOS. The checks that follow were run
-on the host that wrote this page:
+The original Linux host had no Android SDK and no macOS. The checks that led to ADR 0031 were:
 
 ```
 $ command -v sdkmanager adb ndk-build aapt2   -> nothing
@@ -20,9 +22,9 @@ each target needs, what to run, and what has not happened.
 ## One interface, two packagings
 
 The five surfaces live in `crates/desktop/ui/app.slint`. The same file draws the desktop window and
-the phone window. Below 600 logical pixels the header's row of surfaces becomes a bottom bar, the
-padding and the type shrink, and a hub address field appears. Every surface button is at least
-48 pixels high, and no element has a fixed width.
+the phone window. Below 1024 logical pixels the bot and context columns fold away; below 600 the
+toolbar sheds desktop-only controls and the action buttons become icon-only, and safe-area insets
+keep the window clear of the phone's system UI. Every surface button is at least 44 pixels high.
 
 `crates/desktop/src/lib.rs` holds the window and the entry points:
 
@@ -42,6 +44,11 @@ hub address that a person types into the window:
   bind without an explicit flag and without TLS, so an operator must start it that way.
 - The address in the field on the Status surface, for example `https://hub.example.lan:8443`.
 - An API key for that hub, once the client stores one.
+
+**Not built yet:** the shared window opens in the iOS simulator, but the mobile entry point does
+not wire the window's callbacks or connect to a hub. The address field is present in the UI, and
+the status line still reads `Connecting to the hub…`; the mobile client's networking, keychain
+token, device capabilities, push, biometrics, and offline queue remain open under ADR 0031.
 
 The Android manifest sets `usesCleartextTraffic="true"` because a self-hosted hub on a local
 network may speak HTTP. An operator who runs the hub with TLS should set it to `false`.
@@ -97,19 +104,26 @@ Code and configuration: `ios/`, with `crates/desktop` for the static library.
 
 ### Toolchain
 
-- macOS 14 or newer, and Xcode 16 or newer with the iOS 17 SDK or newer.
-- `xcodegen`, to turn `ios/project.yml` into `ios/Aerie.xcodeproj`.
-- Rust targets `aarch64-apple-ios` (device) and `aarch64-apple-ios-sim` (simulator).
+- macOS 14 or newer, and Xcode 16 or newer with the iOS 17 SDK or newer (verified with Xcode 27.3
+  and the iOS 27.3 SDK/simulator runtime on macOS 27.3.1).
+- `xcodegen` (2.49.1 was used), to turn `ios/project.yml` into `ios/Aerie.xcodeproj`.
+- Rust targets `aarch64-apple-ios` (device), `aarch64-apple-ios-sim`, and `x86_64-apple-ios`.
 - The `slint` crate builds with `backend-winit` and `renderer-skia` on this target. Slint 1.18 has
   no iOS entry point of its own: the winit backend starts UIKit, and it renders with Skia. The
   software renderer is not available on iOS in this version.
 - The Skia build needs its own tools. `skia-bindings` uses a prebuilt binary when one matches, and
   otherwise builds Skia with clang, python3, and ninja.
+- A fresh Xcode needs the license accepted (`sudo xcodebuild -license accept`) and simulator
+  runtime installed (`sudo xcodebuild -downloadPlatform iOS`) before `xcodebuild` and `simctl`
+  have a device to target.
 
 ### Commands
 
 ```sh
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+# rust-toolchain.toml pins 1.99.1; run xcodegen/cargo inside the repository so that toolchain is
+# used, and install the iOS targets on it as well when needed:
+rustup target add --toolchain 1.99.1-aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
 
 # `--no-default-features` drops the desktop's `keystore` feature: it links D-Bus for the platform
 # credential store, which iOS does not have (ADR 0033).
@@ -121,16 +135,22 @@ xcodebuild -project Aerie.xcodeproj -scheme Aerie \
   -sdk iphoneos -configuration Release \
   -derivedDataPath build
 
-# The simulator, which links the simulator library instead.
+# The simulator links the simulator library on the host architecture.
 cargo build --release --target aarch64-apple-ios-sim -p aerie-desktop --no-default-features
 xcodebuild -project Aerie.xcodeproj -scheme Aerie \
-  -sdk iphonesimulator -configuration Release
+  -configuration Release \
+  -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
+  -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+xcrun simctl boot 'iPhone 18 Pro'
+xcrun simctl install booted build/Build/Products/Release-iphonesimulator/Aerie.app
+xcrun simctl launch booted dev.aerie.client
 ```
 
 `project.yml` names the device path `target/aarch64-apple-ios/release`, and the simulator paths
 `target/aarch64-apple-ios-sim/release` and `target/x86_64-apple-ios/release`, which is where Cargo
-writes `libaerie_desktop.a` for each target. Both libraries still need to be built before Xcode
-links an application.
+writes `libaerie_desktop.a` for each target. `ONLY_ACTIVE_ARCH` is true so the simulator build uses
+the single host-architecture library the command above produces. `PRODUCT_NAME`,
+`MARKETING_VERSION`, and `CURRENT_PROJECT_VERSION` feed the values in `Aerie/Info.plist`.
 
 `ios/Aerie/Info.plist` names `SlintWindowSceneDelegate` in `UIApplicationSceneManifest`. UIKit
 reads the manifest before any code runs. A delegate installed later is too late, and iOS 27 aborts
@@ -139,19 +159,45 @@ an application that connects a scene without adopting the scene lifecycle.
 `ios/Aerie/App.swift` calls `aerie_ios_main()` from a `@main` `main()`. The call must come before
 UIKit starts, because the window's event loop calls `UIApplicationMain` itself.
 
-The link flags in `project.yml` are a minimum. Nothing has linked them, and the Skia build may name
-more frameworks.
+The simulator link succeeded on Xcode 27.3 with these flags. A device build using the `iphoneos`
+SDK and `target/aarch64-apple-ios/release/libaerie_desktop.a` has not been attempted.
+
+### Verified on the simulator (2026-12-21)
+
+On `Ryans-Mac-mini.local` (macOS 27.3.1 arm64, Xcode 27.3, iOS 27.3 Simulator runtime 24C64,
+Rust 1.99.1 pinned by `rust-toolchain.toml`):
+
+- `rustc` and `cargo` built `target/aarch64-apple-ios-sim/release/libaerie_desktop.a` (151 MB,
+  arm64 archive) with `cargo build --release --target aarch64-apple-ios-sim -p aerie-desktop
+  --no-default-features`. The first attempt failed because 175 desktop-only items in
+  `crates/desktop/src/lib.rs` lacked the mobile `cfg` gate; all are gated now.
+- `xcodegen generate` produced `ios/Aerie.xcodeproj`. `xcodebuild -project Aerie.xcodeproj
+  -scheme Aerie -configuration Release -destination 'platform=iOS Simulator,name=iPhone 18 Pro'
+  -derivedDataPath build CODE_SIGNING_ALLOWED=NO build` succeeded and produced
+  `ios/build/Build/Products/Release-iphonesimulator/Aerie.app` (Mach-O arm64).
+- The app installed and launched as `dev.aerie.client` on iPhone 18 Pro simulator
+  `8D476F1B-6D86-4236-9E19-FAB81AD9FFC9`; `launchctl list` showed the running process and no crash
+  appeared in the simulator log. Vision OCR of the simulator screenshot showed the compact header,
+  search/outline row, empty-state card, composer (`Auto`, `Ask`, send), and footer all inside the
+  phone safe area with no clipped text.
+- The fixes found by the run: mobile compile gating in `lib.rs`; `PRODUCT_NAME`, version settings,
+  and `ONLY_ACTIVE_ARCH` in `project.yml`; a mobile timer that follows the platform window's
+  logical size; compact toolbar/composer widths; and safe-area padding in `app.slint`.
 
 ## What has not happened
 
-- No APK was built, signed, installed, or run.
-- No `.app`, `.ipa`, or simulator build was produced.
-- The Gradle files, the Xcode project description, the manifest, and the plist have never been
-  read by their tools.
-- No store submission, no signing identity, and no provisioning profile exists.
+- No APK was built, signed, installed, or run. The Gradle files and `AndroidManifest.xml` have not
+  been read by their tools.
+- No signed device `.app` or `.ipa` was built; the simulator `.app` was built and run. No signing
+  identity or provisioning profile exists.
+- The app does not connect to a hub yet: Android and iOS only open the shared window, with no
+  mobile callback wiring, remote-hub connection, address/API-key flow, or token storage.
+- No store submission exists, and the mobile capabilities in ADR 0031 are not built:
+  certificate pinning, Keychain/Keystore tokens, biometrics, device capabilities, consent screens,
+  push, offline queue, and rooted/jailbroken-device policy.
 
-Do not call either client done until a host with the toolchain builds the artefact, runs it against
-a hub, and records the result. ADR 0031 holds the decision and the reason.
+Do not call either client done until a host builds the device artefact, runs it against a hub, and
+records the result. ADR 0031 holds the decision and the reason.
 
 ## A phone-width preview without a phone
 
