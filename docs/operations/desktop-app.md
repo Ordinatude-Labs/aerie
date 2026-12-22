@@ -27,6 +27,8 @@ one onscreen window at 1180x800 and started the embedded hub API and admin socke
 uses the native macOS dialog; tray and desktop notifications are not wired on macOS yet. The
 master key uses the Keychain when the login keychain is available and falls back to `master.key`
 when it is not — a synthetic `HOME` with no `Library/Keychains` reproduces the file fallback.
+`installer/macos/build-app.sh` packages the window as `Aerie.app` and a drag-to-Applications
+`.dmg`; see [macOS package](macos-package.md#the-desktop-application-bundle).
 
 The window keeps its data in `~/.local/share/aerie`. Nothing is written beside the binary, and no
 path has to be chosen before the first run.

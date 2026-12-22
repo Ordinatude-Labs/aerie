@@ -24,6 +24,23 @@ A `.dmg` becomes relevant when the desktop app exists, because a Tauri or an Xco
 build produces an `.app` bundle that a person expects to drag. Phase 10 adds that
 and can wrap the `.pkg` and the `.app` in one `.dmg` if that is the shape we want.
 
+## The desktop application bundle
+
+The desktop window is a separate application from the launchd package. It starts its own hub on
+loopback and keeps its data in `~/.local/share/aerie`, so it can sit beside the `.pkg` without
+sharing `/usr/local/var/aerie`. On a macOS host:
+
+```bash
+./installer/macos/build-app.sh
+# writes dist/macos/Aerie.app, dist/macos/aerie-desktop-<version>.dmg, and their SHA-256 files
+```
+
+The script builds `aerie-desktop` for the host architecture, assembles the bundle with the version
+from `Cargo.toml`, turns `crates/desktop/ui/aerie.svg` into the Finder icon when `qlmanage`,
+`sips`, and `iconutil` are available, and signs the bundle ad-hoc (`codesign --sign -`). The disk
+image holds `Aerie.app` and an `Applications` link. Neither the bundle nor the image is signed with
+a Developer ID, notarised, or stapled; a downloaded copy is still refused by Gatekeeper.
+
 ## What the package installs
 
 | Path | What |
@@ -93,8 +110,10 @@ pipeline in Phase 10. They are not in this repository, and they should not be.
 
 ## Open items
 
-- No universal binary; the package is built for the host architecture.
-- No signature, no notarisation, no stapling. The package is unsigned, and the
-  checksum file is unsigned too.
+- No universal binary; the package and application bundle are built for the host architecture.
+- No signature, no notarisation, no stapling. The package is unsigned, the application bundle is
+  ad-hoc signed at best, and the checksum files are unsigned too.
 - No upgrade or uninstall test. `pkgutil --forget com.ordinatude.aerie` is the
   only removal path for the receipts, and the data directory stays.
+- The macOS desktop window has no native tray or notification integration yet; both remain
+  Linux-only.
