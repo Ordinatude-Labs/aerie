@@ -1882,12 +1882,9 @@ export component AppWindow inherits Window {
     // and `close()`. The border stays resizable through `resize-border-width`.
     no-frame: root.window-controls;
     resize-border-width: 6px;
-    // The window size. Rust sets it before the window is shown: the desktop size, or the phone
-    // preview size. On a phone the platform resizes the window, which replaces this binding.
-    in-out property <length> window-width: 1180px;
-    in-out property <length> window-height: 800px;
-    width: window-width;
-    height: window-height;
+    // The window size comes from the host. On desktop, `run` sets the initial size through the
+    // window API (the desktop size or the phone preview); on a phone the platform owns the frame
+    // and reports its size to the window, which the layout follows.
     background: AerieTheme.surface-0;
     // Turn the custom controls off on mobile, where the platform owns the frame.
     in-out property <bool> window-controls: true;

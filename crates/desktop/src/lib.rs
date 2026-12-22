@@ -454,8 +454,6 @@ pub fn run() -> Result<(), slint::PlatformError> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     window.set_window_controls(false);
     if let Some((width, height)) = window_size() {
-        window.set_window_width(width);
-        window.set_window_height(height);
         window
             .window()
             .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
