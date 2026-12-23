@@ -9129,180 +9129,248 @@ fn load_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<M
 /// the panel is rather than swallowed.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
-    // One shape for the four callbacks: send the action, then redraw what depends on membership.
-    let report = {
-        let weak = window.as_weak();
-        let slot = Arc::clone(slot);
-        let workspace = Arc::clone(workspace);
-        move |action: &'static str, bot: String, role: String| {
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let squad = {
-                let state = workspace.lock().expect("the workspace lock");
-                state.squad.id.clone()
-            };
-            let weak = weak.clone();
-            let slot = Arc::clone(&slot);
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::save_squad(&address, &squad, action, &bot, &role));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(squad) => {
-                            window.set_squad_message(squad.message.clone().into());
-                            {
-                                let mut state = workspace.lock().expect("the workspace lock");
-                                state.squad = squad.clone();
-                            }
-                            paint_squad(&window, &squad);
-                            // The column and the board are the squad's, so both are re-read from
-                            // the same answer the change came from.
-                            load_bots(&window, &slot, &workspace);
-                            load_board(&window, &slot, &workspace);
-                            load_shared_workspace(&window, &slot, &workspace);
-                        }
-                        Err(error) => window.set_squad_message(error.message().into()),
-                    }
-                });
-            });
-        }
-    };
-
     window.on_squad_chosen({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |index| {
-            let Ok(index) = usize::try_from(index) else {
-                return;
-            };
-            let selected = {
-                let state = workspace.lock().expect("the workspace lock");
-                state.squad.squads.get(index).map(|squad| squad.id.clone())
-            };
-            let Some(selected) = selected else {
-                return;
-            };
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                state.squad.id = selected;
-            }
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            load_squad(&window, &slot, &workspace);
-            load_board(&window, &slot, &workspace);
-            load_shared_workspace(&window, &slot, &workspace);
-            load_bots(&window, &slot, &workspace);
-        }
+        move |index| choose_squad(weak.clone(), &slot, &workspace, index)
     });
-
     window.on_squad_create({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
-        move |name| {
-            let name = name.trim().to_owned();
-            if name.is_empty() {
-                return;
-            }
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let weak = weak.clone();
-            let slot = Arc::clone(&slot);
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::create_squad(&address, &name));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(squad) => {
-                            window.set_squad_message(squad.message.clone().into());
-                            window.set_squad_name("".into());
-                            {
-                                let mut state = workspace.lock().expect("the workspace lock");
-                                state.squad = squad.clone();
-                            }
-                            paint_squad(&window, &squad);
-                            // The new squad is selected, so the column, the board, and the shared
-                            // workspace all change with it.
-                            load_bots(&window, &slot, &workspace);
-                            load_board(&window, &slot, &workspace);
-                            load_shared_workspace(&window, &slot, &workspace);
-                        }
-                        Err(error) => window.set_squad_message(error.message().into()),
-                    }
-                });
-            });
-        }
+        move |name| create_squad(weak.clone(), &slot, &workspace, name)
     });
-
     window.on_squad_create_role({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let workspace = Arc::clone(workspace);
+        move |name| create_squad_role(weak.clone(), &slot, &workspace, name)
+    });
+    window.on_squad_add({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
         move |name| {
-            let name = name.trim().to_owned();
-            if name.is_empty() {
-                return;
-            }
-            let address = slot.lock().expect("the address lock").address.clone();
-            if address.is_empty() {
-                return;
-            }
-            let squad = {
-                let state = workspace.lock().expect("the workspace lock");
-                state.squad.id.clone()
-            };
-            let weak = weak.clone();
-            let workspace = Arc::clone(&workspace);
-            std::thread::spawn(move || {
-                let outcome = block_on(hub::create_squad_role(&address, &squad, &name));
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    match outcome {
-                        Ok(squad) => {
-                            window.set_squad_message(squad.message.clone().into());
-                            window.set_squad_role_name("".into());
-                            {
-                                let mut state = workspace.lock().expect("the workspace lock");
-                                state.squad = squad.clone();
-                            }
-                            paint_squad(&window, &squad);
-                        }
-                        Err(error) => window.set_squad_message(error.message().into()),
-                    }
-                });
-            });
+            report_squad_action(
+                weak.clone(),
+                &slot,
+                &workspace,
+                "join",
+                name.to_string(),
+                String::new(),
+            )
         }
     });
-
-    window.on_squad_add({
-        let report = report.clone();
-        move |name| report("join", name.to_string(), String::new())
-    });
     window.on_squad_set_role({
-        let report = report.clone();
-        move |name, role| report("role", name.to_string(), role.to_string())
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name, role| {
+            report_squad_action(
+                weak.clone(),
+                &slot,
+                &workspace,
+                "role",
+                name.to_string(),
+                role.to_string(),
+            )
+        }
     });
     window.on_squad_supervisor({
-        let report = report.clone();
-        move |name| report("supervisor", name.to_string(), String::new())
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name| {
+            report_squad_action(
+                weak.clone(),
+                &slot,
+                &workspace,
+                "supervisor",
+                name.to_string(),
+                String::new(),
+            )
+        }
     });
     window.on_squad_remove({
-        let report = report;
-        move |name| report("remove", name.to_string(), String::new())
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name| {
+            report_squad_action(
+                weak.clone(),
+                &slot,
+                &workspace,
+                "remove",
+                name.to_string(),
+                String::new(),
+            )
+        }
+    });
+}
+
+/// Selects one squad from the picker and redraws every surface that depends on it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn choose_squad(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    index: i32,
+) {
+    let Ok(index) = usize::try_from(index) else {
+        return;
+    };
+    let selected = {
+        let state = workspace.lock().expect("the workspace lock");
+        state.squad.squads.get(index).map(|squad| squad.id.clone())
+    };
+    let Some(selected) = selected else {
+        return;
+    };
+    {
+        let mut state = workspace.lock().expect("the workspace lock");
+        state.squad.id = selected;
+    }
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    load_squad(&window, slot, workspace);
+    load_board(&window, slot, workspace);
+    load_shared_workspace(&window, slot, workspace);
+    load_bots(&window, slot, workspace);
+}
+
+/// Creates a squad from the panel's name field.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn create_squad(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    name: slint::SharedString,
+) {
+    let name = name.trim().to_owned();
+    if name.is_empty() {
+        return;
+    }
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let slot = Arc::clone(slot);
+    let workspace = Arc::clone(workspace);
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::create_squad(&address, &name));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(squad) => {
+                    window.set_squad_message(squad.message.clone().into());
+                    window.set_squad_name("".into());
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        state.squad = squad.clone();
+                    }
+                    paint_squad(&window, &squad);
+                    // The new squad is selected, so the column, the board, and the shared
+                    // workspace all change with it.
+                    load_bots(&window, &slot, &workspace);
+                    load_board(&window, &slot, &workspace);
+                    load_shared_workspace(&window, &slot, &workspace);
+                }
+                Err(error) => window.set_squad_message(error.message().into()),
+            }
+        });
+    });
+}
+
+/// Defines a custom role from the panel's role name field.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn create_squad_role(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    name: slint::SharedString,
+) {
+    let name = name.trim().to_owned();
+    if name.is_empty() {
+        return;
+    }
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let squad = {
+        let state = workspace.lock().expect("the workspace lock");
+        state.squad.id.clone()
+    };
+    let workspace = Arc::clone(workspace);
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::create_squad_role(&address, &squad, &name));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(squad) => {
+                    window.set_squad_message(squad.message.clone().into());
+                    window.set_squad_role_name("".into());
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        state.squad = squad.clone();
+                    }
+                    paint_squad(&window, &squad);
+                }
+                Err(error) => window.set_squad_message(error.message().into()),
+            }
+        });
+    });
+}
+
+/// Sends one membership action for the selected squad and redraws from the answer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn report_squad_action(
+    weak: slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+    action: &'static str,
+    bot: String,
+    role: String,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let squad = {
+        let state = workspace.lock().expect("the workspace lock");
+        state.squad.id.clone()
+    };
+    let slot = Arc::clone(slot);
+    let workspace = Arc::clone(workspace);
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::save_squad(&address, &squad, action, &bot, &role));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(squad) => {
+                    window.set_squad_message(squad.message.clone().into());
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        state.squad = squad.clone();
+                    }
+                    paint_squad(&window, &squad);
+                    // The column and the board are the squad's, so both are re-read from
+                    // the same answer the change came from.
+                    load_bots(&window, &slot, &workspace);
+                    load_board(&window, &slot, &workspace);
+                    load_shared_workspace(&window, &slot, &workspace);
+                }
+                Err(error) => window.set_squad_message(error.message().into()),
+            }
+        });
     });
 }
 
