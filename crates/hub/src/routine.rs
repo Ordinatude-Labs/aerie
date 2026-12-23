@@ -705,143 +705,178 @@ pub const PATH: &str = "/routines";
 pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_api::Answer> {
     let profile = aerie_store::profiles::current(pool).await?;
     if let Some(body) = body {
-        let Ok(request) = serde_json::from_slice::<Request>(body) else {
-            return Err(AerieError::Invalid(
-                "the body is not a routine action: it needs a name and an action".to_owned(),
-            ));
-        };
-        let name = request.name.trim();
-        if name.is_empty() {
-            return Err(AerieError::Invalid("the body names no routine".to_owned()));
-        }
-        match request.action.trim() {
-            // Pause and resume need no next time from the caller: a pause keeps the stored window,
-            // and a resume reads its next one from the engine, exactly as the command line does.
-            "pause" => {
-                aerie_store::routines::set_state(pool, name, "paused", 0).await?;
-            }
-            "resume" => {
-                let routine = aerie_store::routines::get(pool, name).await?;
-                let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
-                let next = crate::scheduler::next_window(&schedule, now_unix())?;
-                aerie_store::routines::set_state(pool, name, "active", next).await?;
-            }
-            "run-now" => {
-                aerie_store::routines::run_now(pool, name).await?;
-            }
-            // A window adds one, and the scheduler computes the first due time the way the command
-            // line does, so two surfaces cannot disagree about when it starts.
-            "add" => {
-                let owner = aerie_store::bootstrap::current_owner(pool).await?;
-                let spec = routine_spec(&request)?;
-                let window = aerie_store::schedules::Window {
-                    start_minute: None,
-                    end_minute: None,
-                    days: Vec::new(),
-                    jitter_secs: 0,
-                };
-                let next_run_at =
-                    crate::scheduler::next_due(&spec, &window, now_unix()).map_err(|error| {
-                        AerieError::Invalid(format!(
-                            "the routine needs a positive interval in seconds or a valid cron                              expression: {}",
-                            error.message()
-                        ))
-                    })?;
-                let routine = aerie_store::routines::add(
-                    pool,
-                    &aerie_store::routines::NewRoutine {
-                        name,
-                        owner: &owner.user_id.to_string(),
-                        bot: request.bot.trim(),
-                        prompt: request.prompt.trim(),
-                        scope: request.scope.trim(),
-                        write_scope: request.write_scope.trim(),
-                        reasoning_effort: request.reasoning_effort.trim(),
-                        deliver: request.deliver.trim(),
-                        budget_micros: request.budget_micros,
-                        spec,
-                        window,
-                        missed_run: if request.missed_run.trim().is_empty() {
-                            "skip"
-                        } else {
-                            request.missed_run.trim()
-                        },
-                        next_run_at,
-                    },
-                )
-                .await?;
-                aerie_store::append_audit(
-                    pool,
-                    Some(&owner.user_id.to_string()),
-                    None,
-                    "routine.created",
-                    &serde_json::json!({
-                        "routine": routine.name,
-                        "routine_id": routine.id,
-                        "bot": routine.bot,
-                    }),
-                )
-                .await?;
-            }
-            // Editing replaces the fields and timing a form sends, keeping the routine's name,
-            // owner, state, failure count, and any window the command line gave the schedule.
-            "edit" => {
-                let routine = aerie_store::routines::get(pool, name).await?;
-                let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
-                let spec = routine_spec(&request)?;
-                let next_run_at = crate::scheduler::next_due(&spec, &schedule.window, now_unix())
-                    .map_err(|error| {
-                        AerieError::Invalid(format!(
-                            "the routine needs a positive interval in seconds or a valid cron                              expression: {}",
-                            error.message()
-                        ))
-                    })?;
-                let missed_run = if request.missed_run.trim().is_empty() {
-                    schedule.missed_run.as_str()
-                } else {
-                    request.missed_run.trim()
-                };
-                let updated = aerie_store::routines::update(
-                    pool,
-                    name,
-                    &aerie_store::routines::UpdateRoutine {
-                        bot: request.bot.trim(),
-                        prompt: request.prompt.trim(),
-                        scope: request.scope.trim(),
-                        write_scope: request.write_scope.trim(),
-                        reasoning_effort: request.reasoning_effort.trim(),
-                        deliver: request.deliver.trim(),
-                        budget_micros: request.budget_micros,
-                        spec: spec.clone(),
-                        window: schedule.window.clone(),
-                        missed_run,
-                        next_run_at,
-                    },
-                )
-                .await?;
-                aerie_store::append_audit(
-                    pool,
-                    Some(&routine.owner),
-                    None,
-                    "routine.updated",
-                    &serde_json::json!({
-                        "routine": updated.name,
-                        "routine_id": updated.id,
-                        "bot": updated.bot,
-                        "spec": spec_text(&spec),
-                    }),
-                )
-                .await?;
-            }
-            other => {
-                return Err(AerieError::Invalid(format!(
-                    "{other} is not a routine action; use pause, resume, run-now, add, or edit"
-                )));
-            }
-        }
+        apply_action(pool, body).await?;
     }
+    let rows = list_rows(pool, profile.routines).await?;
+    Ok(crate::admin_api::Answer {
+        status: 200,
+        body: serde_json::json!({
+            "routines": rows,
+            "hidden": !profile.routines,
+            "message": if profile.routines {
+                ""
+            } else {
+                "the usage profile hides routines; turn Routines on in Settings → How you work"
+            },
+        }),
+    })
+}
+
+/// Applies one routine action from the window.
+async fn apply_action(pool: &AnyPool, body: &[u8]) -> Result<()> {
+    let Ok(request) = serde_json::from_slice::<Request>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a routine action: it needs a name and an action".to_owned(),
+        ));
+    };
+    let name = request.name.trim();
+    if name.is_empty() {
+        return Err(AerieError::Invalid("the body names no routine".to_owned()));
+    }
+    match request.action.trim() {
+        // Pause and resume need no next time from the caller: a pause keeps the stored window,
+        // and a resume reads its next one from the engine, exactly as the command line does.
+        "pause" => {
+            aerie_store::routines::set_state(pool, name, "paused", 0).await?;
+            Ok(())
+        }
+        "resume" => resume(pool, name).await,
+        "run-now" => {
+            aerie_store::routines::run_now(pool, name).await?;
+            Ok(())
+        }
+        // A window adds one, and the scheduler computes the first due time the way the command
+        // line does, so two surfaces cannot disagree about when it starts.
+        "add" => add(pool, name, &request).await,
+        // Editing replaces the fields and timing a form sends, keeping the routine's name,
+        // owner, state, failure count, and any window the command line gave the schedule.
+        "edit" => edit(pool, name, &request).await,
+        other => Err(AerieError::Invalid(format!(
+            "{other} is not a routine action; use pause, resume, run-now, add, or edit"
+        ))),
+    }
+}
+
+/// Resumes a routine at its next schedule window.
+async fn resume(pool: &AnyPool, name: &str) -> Result<()> {
+    let routine = aerie_store::routines::get(pool, name).await?;
+    let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
+    let next = crate::scheduler::next_window(&schedule, now_unix())?;
+    aerie_store::routines::set_state(pool, name, "active", next).await?;
+    Ok(())
+}
+
+/// Adds a routine from the window and records the audit row.
+async fn add(pool: &AnyPool, name: &str, request: &Request) -> Result<()> {
+    let owner = aerie_store::bootstrap::current_owner(pool).await?;
+    let spec = routine_spec(request)?;
+    let window = aerie_store::schedules::Window {
+        start_minute: None,
+        end_minute: None,
+        days: Vec::new(),
+        jitter_secs: 0,
+    };
+    let next_run_at = next_due_time(&spec, &window)?;
+    let routine = aerie_store::routines::add(
+        pool,
+        &aerie_store::routines::NewRoutine {
+            name,
+            owner: &owner.user_id.to_string(),
+            bot: request.bot.trim(),
+            prompt: request.prompt.trim(),
+            scope: request.scope.trim(),
+            write_scope: request.write_scope.trim(),
+            reasoning_effort: request.reasoning_effort.trim(),
+            deliver: request.deliver.trim(),
+            budget_micros: request.budget_micros,
+            spec,
+            window,
+            missed_run: if request.missed_run.trim().is_empty() {
+                "skip"
+            } else {
+                request.missed_run.trim()
+            },
+            next_run_at,
+        },
+    )
+    .await?;
+    aerie_store::append_audit(
+        pool,
+        Some(&owner.user_id.to_string()),
+        None,
+        "routine.created",
+        &serde_json::json!({
+            "routine": routine.name,
+            "routine_id": routine.id,
+            "bot": routine.bot,
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Updates a routine from the window, keeping its name, owner, state, and schedule window.
+async fn edit(pool: &AnyPool, name: &str, request: &Request) -> Result<()> {
+    let routine = aerie_store::routines::get(pool, name).await?;
+    let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
+    let spec = routine_spec(request)?;
+    let next_run_at = next_due_time(&spec, &schedule.window)?;
+    let missed_run = if request.missed_run.trim().is_empty() {
+        schedule.missed_run.as_str()
+    } else {
+        request.missed_run.trim()
+    };
+    let updated = aerie_store::routines::update(
+        pool,
+        name,
+        &aerie_store::routines::UpdateRoutine {
+            bot: request.bot.trim(),
+            prompt: request.prompt.trim(),
+            scope: request.scope.trim(),
+            write_scope: request.write_scope.trim(),
+            reasoning_effort: request.reasoning_effort.trim(),
+            deliver: request.deliver.trim(),
+            budget_micros: request.budget_micros,
+            spec: spec.clone(),
+            window: schedule.window.clone(),
+            missed_run,
+            next_run_at,
+        },
+    )
+    .await?;
+    aerie_store::append_audit(
+        pool,
+        Some(&routine.owner),
+        None,
+        "routine.updated",
+        &serde_json::json!({
+            "routine": updated.name,
+            "routine_id": updated.id,
+            "bot": updated.bot,
+            "spec": spec_text(&spec),
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Computes the first due time for a routine, with the route's refusal sentence.
+fn next_due_time(
+    spec: &aerie_store::schedules::Spec,
+    window: &aerie_store::schedules::Window,
+) -> Result<i64> {
+    crate::scheduler::next_due(spec, window, now_unix()).map_err(|error| {
+        AerieError::Invalid(format!(
+            "the routine needs a positive interval in seconds or a valid cron                              expression: {}",
+            error.message()
+        ))
+    })
+}
+
+/// Builds the rows the window draws, or none while the profile hides routines.
+async fn list_rows(pool: &AnyPool, on: bool) -> Result<Vec<serde_json::Value>> {
     let mut rows = Vec::new();
-    if profile.routines {
+    if on {
         for routine in aerie_store::routines::list(pool).await? {
             let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
             let last = aerie_store::routines::runs(pool, &routine.id, 1).await?;
@@ -886,18 +921,7 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
             }));
         }
     }
-    Ok(crate::admin_api::Answer {
-        status: 200,
-        body: serde_json::json!({
-            "routines": rows,
-            "hidden": !profile.routines,
-            "message": if profile.routines {
-                ""
-            } else {
-                "the usage profile hides routines; turn Routines on in Settings → How you work"
-            },
-        }),
-    })
+    Ok(rows)
 }
 
 /// One action the window asks for.

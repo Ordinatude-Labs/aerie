@@ -43,32 +43,12 @@ pub const HIDDEN: &str = "The usage profile hides squads; Settings → How you w
 pub async fn answer(pool: &AnyPool, target: &str, body: Option<&[u8]>) -> Result<Answer> {
     let on = aerie_store::profiles::current(pool).await?.squads;
     if !on {
-        if body.is_some() {
-            return Err(AerieError::PolicyDenied(HIDDEN.to_owned()));
-        }
-        return Ok(Answer {
-            status: 200,
-            body: serde_json::json!({
-                "on": false,
-                "hidden": true,
-                "squads": Vec::<serde_json::Value>::new(),
-                "squad": serde_json::Value::Null,
-                "members": Vec::<serde_json::Value>::new(),
-                "roles": aerie_store::bots::all_roles(pool).await?,
-                "message": HIDDEN,
-            }),
-        });
+        return hidden(pool, body).await;
     }
-    let query = target.split_once('?').map_or("", |(_, query)| query);
-    let named = query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find(|(key, _)| *key == "squad")
-        .map(|(_, value)| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
+    let named = named_squad(target);
     let Some(body) = body else {
-        let squad = match named {
-            Some(named) => Some(exists(pool, &named).await?),
+        let squad = match named.as_deref() {
+            Some(named) => Some(exists(pool, named).await?),
             None => aerie_store::squads::first(pool).await?,
         };
         return read(pool, squad.as_deref(), "", on).await;
@@ -81,97 +61,165 @@ pub async fn answer(pool: &AnyPool, target: &str, body: Option<&[u8]>) -> Result
     let action = request.action.trim();
     // A squad that does not exist yet cannot be resolved, so create comes before the resolvers.
     if action == "create" {
-        let name = request
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| AerieError::Invalid("create needs `name`".to_owned()))?;
-        let owner = aerie_store::current_owner(pool).await?.user_id.to_string();
-        let created = aerie_store::squads::add(pool, &owner, name).await?;
-        // A squad made in the window gets the board it is for, through the same store call the
-        // empty board's add action and the command line use. A squad from the command line keeps
-        // the board it already has, and no second writer is introduced.
-        aerie_store::board::create_board(pool, &created, "Board").await?;
-        return read(pool, Some(&created), &format!("{name:?} is a squad."), on).await;
+        return create(pool, &request, on).await;
     }
     // A role is installation-wide and needs no squad to exist first.
     if action == "role-create" {
-        let name = request
-            .name
-            .as_deref()
-            .or(request.role.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| AerieError::Invalid("role-create needs `name`".to_owned()))?;
-        let role = aerie_store::bots::add_custom_role(pool, name).await?;
-        let selected = match request.squad.as_deref().map(str::trim) {
-            Some(named) if !named.is_empty() => Some(exists(pool, named).await?),
-            _ => match named.as_deref() {
-                Some(named) if !named.is_empty() => Some(exists(pool, named).await?),
-                _ => aerie_store::squads::first(pool).await?,
-            },
-        };
-        return read(
-            pool,
-            selected.as_deref(),
-            &format!("{role:?} is a role."),
-            on,
-        )
-        .await;
+        return create_role(pool, &request, named.as_deref(), on).await;
     }
-    let squad = match request.squad.as_deref().map(str::trim) {
-        Some(named) if !named.is_empty() => exists(pool, named).await?,
+    let squad = selected_squad(pool, &request, named.as_deref()).await?;
+    let said = apply(pool, &squad, action, &request).await?;
+    read(pool, Some(&squad), &said, on).await
+}
+
+/// Answers a read or write while the profile hides squads.
+async fn hidden(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
+    if body.is_some() {
+        return Err(AerieError::PolicyDenied(HIDDEN.to_owned()));
+    }
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "on": false,
+            "hidden": true,
+            "squads": Vec::<serde_json::Value>::new(),
+            "squad": serde_json::Value::Null,
+            "members": Vec::<serde_json::Value>::new(),
+            "roles": aerie_store::bots::all_roles(pool).await?,
+            "message": HIDDEN,
+        }),
+    })
+}
+
+/// The `squad` query value, when the route target carries one.
+fn named_squad(target: &str) -> Option<String> {
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "squad")
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// The squad named by the request body or query, or the installation's first squad.
+async fn chosen_squad(
+    pool: &AnyPool,
+    request: &Request,
+    named: Option<&str>,
+) -> Result<Option<String>> {
+    match request.squad.as_deref().map(str::trim) {
+        Some(named) if !named.is_empty() => Ok(Some(exists(pool, named).await?)),
         _ => match named {
-            Some(named) => exists(pool, &named).await?,
-            None => aerie_store::squads::first(pool).await?.ok_or_else(|| {
-                AerieError::Invalid(
-                    "there is no squad yet; create one, or a profile with squads on makes one"
-                        .to_owned(),
-                )
-            })?,
+            Some(named) if !named.is_empty() => Ok(Some(exists(pool, named).await?)),
+            _ => aerie_store::squads::first(pool).await,
         },
-    };
-    let said = match action {
+    }
+}
+
+/// The resolved squad for an action, or the refusal when no squad exists yet.
+async fn selected_squad(pool: &AnyPool, request: &Request, named: Option<&str>) -> Result<String> {
+    chosen_squad(pool, request, named).await?.ok_or_else(|| {
+        AerieError::Invalid(
+            "there is no squad yet; create one, or a profile with squads on makes one".to_owned(),
+        )
+    })
+}
+
+/// The `name` field one action needs.
+fn required_name<'a>(request: &'a Request, action: &str) -> Result<&'a str> {
+    request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AerieError::Invalid(format!("{action} needs `name`")))
+}
+
+/// The role name a `role-create` request carries, from `name` or the older `role` key.
+fn role_create_name(request: &Request) -> Result<&str> {
+    request
+        .name
+        .as_deref()
+        .or(request.role.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AerieError::Invalid("role-create needs `name`".to_owned()))
+}
+
+/// Creates a squad and its board from the window.
+async fn create(pool: &AnyPool, request: &Request, on: bool) -> Result<Answer> {
+    let name = required_name(request, "create")?;
+    let owner = aerie_store::current_owner(pool).await?.user_id.to_string();
+    let created = aerie_store::squads::add(pool, &owner, name).await?;
+    // A squad made in the window gets the board it is for, through the same store call the
+    // empty board's add action and the command line use. A squad from the command line keeps
+    // the board it already has, and no second writer is introduced.
+    aerie_store::board::create_board(pool, &created, "Board").await?;
+    read(pool, Some(&created), &format!("{name:?} is a squad."), on).await
+}
+
+/// Defines a custom role and answers the squad surface.
+async fn create_role(
+    pool: &AnyPool,
+    request: &Request,
+    named: Option<&str>,
+    on: bool,
+) -> Result<Answer> {
+    let name = role_create_name(request)?;
+    let role = aerie_store::bots::add_custom_role(pool, name).await?;
+    let selected = chosen_squad(pool, request, named).await?;
+    read(
+        pool,
+        selected.as_deref(),
+        &format!("{role:?} is a role."),
+        on,
+    )
+    .await
+}
+
+/// Applies one membership action to the squad and returns the sentence for the surface.
+async fn apply(pool: &AnyPool, squad: &str, action: &str, request: &Request) -> Result<String> {
+    match action {
         "join" => {
             let bot = required(&request.bot, "join")?;
-            let member = aerie_store::membership::join(pool, &squad, bot).await?;
-            format!("{} is in the squad.", member.name)
+            let member = aerie_store::membership::join(pool, squad, bot).await?;
+            Ok(format!("{} is in the squad.", member.name))
         }
-        "role" => {
-            let bot = required(&request.bot, "role")?;
-            let role = required_role(&request.role)?;
-            aerie_store::membership::set_role(pool, &squad, bot, role).await?;
-            let member = aerie_store::membership::members(pool, &squad)
-                .await?
-                .into_iter()
-                .find(|member| member.name == bot.trim() || member.id == bot.trim());
-            match member {
-                Some(member) => format!(
-                    "{} is the squad's {}.",
-                    member.name,
-                    role_name(&member.role)
-                ),
-                None => "The role was changed.".to_owned(),
-            }
-        }
+        "role" => set_role(pool, squad, request).await,
         "supervisor" => {
             let bot = required(&request.bot, "supervisor")?;
-            let member = aerie_store::membership::set_supervisor(pool, &squad, bot).await?;
-            format!("{} supervises the squad.", member.name)
+            let member = aerie_store::membership::set_supervisor(pool, squad, bot).await?;
+            Ok(format!("{} supervises the squad.", member.name))
         }
         "remove" => {
             let bot = required(&request.bot, "remove")?;
-            aerie_store::membership::remove(pool, &squad, bot).await?
+            Ok(aerie_store::membership::remove(pool, squad, bot).await?)
         }
-        other => {
-            return Err(AerieError::Invalid(format!(
-                "{other:?} is not a squad action; the actions are create, join, role, role-create, \
-                 supervisor, and remove"
-            )));
-        }
-    };
-    read(pool, Some(&squad), &said, on).await
+        other => Err(AerieError::Invalid(format!(
+            "{other:?} is not a squad action; the actions are create, join, role, role-create, \
+             supervisor, and remove"
+        ))),
+    }
+}
+
+/// Changes one member's role and names the result.
+async fn set_role(pool: &AnyPool, squad: &str, request: &Request) -> Result<String> {
+    let bot = required(&request.bot, "role")?;
+    let role = required_role(&request.role)?;
+    aerie_store::membership::set_role(pool, squad, bot, role).await?;
+    let member = aerie_store::membership::members(pool, squad)
+        .await?
+        .into_iter()
+        .find(|member| member.name == bot.trim() || member.id == bot.trim());
+    Ok(match member {
+        Some(member) => format!(
+            "{} is the squad's {}.",
+            member.name,
+            role_name(&member.role)
+        ),
+        None => "The role was changed.".to_owned(),
+    })
 }
 
 /// The role's name in a sentence, or the stored value when it is empty.
