@@ -633,6 +633,21 @@ fn env_wrapped(argv: &[String]) -> EnvWrapped<'_> {
 /// though the command only prints that text.
 fn env_tail_hard_deny(tail: &[String]) -> Option<String> {
     let words: Vec<&str> = tail.iter().flat_map(|arg| env_tail_words(arg)).collect();
+    if let Some(hit) = suffix_hard_deny(&words) {
+        return Some(hit);
+    }
+    // Unfold `=` too so a value attached to any option, such as
+    // `--anything=rm -rf /`, exposes the trailing command words.
+    let unfolded: Vec<&str> = tail
+        .iter()
+        .flat_map(|arg| arg.split(|ch: char| ch.is_whitespace() || ch == '='))
+        .filter(|word| !word.is_empty())
+        .collect();
+    suffix_hard_deny(&unfolded)
+}
+
+/// Returns the hard deny rule that a suffix of the word list names.
+fn suffix_hard_deny(words: &[&str]) -> Option<String> {
     for start in 0..words.len() {
         if let Some(hit) = hard_deny_match(&words[start..].join(" ")) {
             return Some(hit);
@@ -644,12 +659,16 @@ fn env_tail_hard_deny(tail: &[String]) -> Option<String> {
 /// Returns the words that one refused `env` tail argument contributes to the
 /// hard-deny scan.
 ///
-/// The `-S` command string can be attached to its option as `-S<value>`,
-/// `--split-string=<value>`, or after a short cluster of no-argument options
-/// such as `-iS<value>`. The value is split on whitespace so the command it
-/// names is checked like any other command line.
+/// The `-S` command string can be attached to its option as `-S<value>`, a
+/// unique long-option prefix such as `--split=<value>` or `--s=<value>`, or
+/// after a short cluster of no-argument options such as `-iS<value>`. The
+/// value is split on whitespace so the command it names is checked like any
+/// other command line.
 fn env_tail_words(arg: &str) -> Vec<&str> {
-    if let Some(value) = arg.strip_prefix("--split-string=") {
+    if let Some((option, value)) = arg.split_once('=')
+        && option.starts_with("--")
+        && "--split-string".starts_with(option)
+    {
         return value.split_whitespace().collect();
     }
     if let Some(value) = arg.strip_prefix("-S") {
@@ -1473,6 +1492,10 @@ mod tests {
             &["env", "-S", "rm -rf /"][..],
             &["env", "-Srm -rf /"][..],
             &["env", "--split-string=rm -rf /"][..],
+            &["env", "--split=rm -rf /"][..],
+            &["env", "--s=rm -rf /"][..],
+            &["env", "--s", "rm -rf /"][..],
+            &["env", "--anything=rm -rf /"][..],
             &["env", "-iSrm -rf /"][..],
             &["env", "-Srm", "-rf", "/"][..],
             &["env", "--unknown", "rm", "-rf", "/"][..],
