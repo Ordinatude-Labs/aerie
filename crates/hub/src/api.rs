@@ -6579,6 +6579,7 @@ async fn pass_through<A: Api>(
 /// caller is authenticated exactly as the chat route authenticates one (ADR 0032), so a queued
 /// message is attributed to the account that will spend the tokens, and a key that may not ask for
 /// a model is refused here for the same reason it is refused there.
+#[allow(clippy::too_many_arguments)]
 async fn queue<A: Api>(
     state: &A,
     method: &str,
@@ -13788,18 +13789,69 @@ mod tests {
         assert_eq!(saved["providers"][0]["has_key"], true);
         assert!(!saved.to_string().contains("sk-typed-in-the-window"));
 
-        // A second save that names no key keeps the one that is stored, which is what lets a
-        // person correct the endpoint without hunting for the key first.
+        // A second same-host save that names no key keeps the one that is stored, which is what
+        // lets a person correct a path or model list without hunting for the key first. Moving to
+        // another host without the key is refused (ADR 0070).
+        let same_host = serde_json::to_vec(&serde_json::json!({
+            "name": "default",
+            "base_url": "https://example.test/v2",
+            "models": ["model-b"],
+        }))
+        .unwrap();
+        let (status, same_host_answer) = send(
+            address,
+            &owner_head(
+                address,
+                "POST",
+                crate::provider_config::PATH,
+                same_host.len(),
+            ),
+            &same_host,
+        )
+        .await;
+        assert_eq!(status, 200, "{same_host_answer}");
+        assert_eq!(
+            same_host_answer["providers"][0]["base_url"],
+            "https://example.test/v2"
+        );
+        assert_eq!(same_host_answer["providers"][0]["models"][0], "model-b");
+        assert_eq!(same_host_answer["providers"][0]["has_key"], true);
         let moved = serde_json::to_vec(&serde_json::json!({
             "name": "default",
             "base_url": "https://other.test/v1",
             "models": ["model-b"],
         }))
         .unwrap();
-        let (status, moved_answer) = send(
+        let (status, refused_move) = send(
             address,
             &owner_head(address, "POST", crate::provider_config::PATH, moved.len()),
             &moved,
+        )
+        .await;
+        assert_eq!(status, 400, "{refused_move}");
+        assert!(
+            refused_move["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("host"),
+            "{refused_move}"
+        );
+        let moved_with_key = serde_json::to_vec(&serde_json::json!({
+            "name": "default",
+            "base_url": "https://other.test/v1",
+            "models": ["model-b"],
+            "api_key": "sk-typed-again",
+        }))
+        .unwrap();
+        let (status, moved_answer) = send(
+            address,
+            &owner_head(
+                address,
+                "POST",
+                crate::provider_config::PATH,
+                moved_with_key.len(),
+            ),
+            &moved_with_key,
         )
         .await;
         assert_eq!(status, 200, "{moved_answer}");
@@ -13807,7 +13859,6 @@ mod tests {
             moved_answer["providers"][0]["base_url"],
             "https://other.test/v1"
         );
-        assert_eq!(moved_answer["providers"][0]["models"][0], "model-b");
         assert_eq!(moved_answer["providers"][0]["has_key"], true);
         // Saving a provider is choosing it: the answer says which one this installation answers
         // with, so a window opening afresh can show it instead of an empty form.
