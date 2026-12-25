@@ -115,6 +115,10 @@ The hub view must not become the reason a laptop cannot run a local model.
   cargo build -p aerie-orbit --features gl
   ```
 
+  Started by hand against a hub without a window secret the scene read is refused; run it from
+  the desktop's **GL orbit** action or set `AERIE_OWNER_SECRET` from a desktop-started hub
+  (broadcast-token support is not implemented in `aerie-orbit`).
+
   The first GL slice draws the constellation, not the labels and terminal cards; those stay in the
   desktop's software view. The screenshot is [here](../architecture/assets/hub-orbit-gl.png).
 

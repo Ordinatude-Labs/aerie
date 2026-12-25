@@ -925,6 +925,211 @@ fn default_reasoning() -> String {
     "openai".to_owned()
 }
 
+/// Trims the model names and drops empty entries.
+fn clean_models(models: &[String]) -> Vec<String> {
+    models
+        .iter()
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty())
+        .collect()
+}
+
+/// Validates the provider name, address and model list, and requires a parsed host.
+fn validate_provider_target(name: &str, base_url: &str, models: &[String]) -> Result<()> {
+    aerie_store::providers::validate(name, base_url, models)?;
+    if url_host(base_url).is_none() {
+        return Err(AerieError::Invalid(
+            "the provider base URL has no usable host".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves the row an edit names, preferring the account's own row over the installation's.
+async fn find_existing_provider(
+    pool: &AnyPool,
+    name: &str,
+) -> Result<Option<aerie_store::providers::Provider>> {
+    let owner = settings_owner(pool).await;
+    let stored = aerie_store::providers::list(pool, owner.as_deref()).await?;
+    // A provider the command line added is owned by the acting account; editing it from Settings
+    // must change that row, not create or edit a second installation row with the same name.
+    Ok(stored
+        .iter()
+        .find(|provider| provider.name == name && provider.owner_user_id.is_some())
+        .or_else(|| stored.iter().find(|provider| provider.name == name))
+        .cloned())
+}
+
+/// Reads the sealed key an edit would replace, or the empty string when there is none.
+async fn sealed_credential_before(
+    pool: &AnyPool,
+    existing: Option<&aerie_store::providers::Provider>,
+) -> String {
+    let Some(provider) = existing else {
+        return String::new();
+    };
+    aerie_store::providers::sealed_credential_of(pool, &provider.id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// True when an edit moves the provider to another host or downgrades https to http.
+fn provider_host_moved(
+    existing: Option<&aerie_store::providers::Provider>,
+    base_url: &str,
+) -> bool {
+    existing.is_some_and(|provider| {
+        !same_host(&provider.base_url, base_url) || scheme_downgraded(&provider.base_url, base_url)
+    })
+}
+
+/// Refuses a host move that names no new key while a stored key exists.
+fn refuse_host_move(host_moved: bool, typed: &str, sealed_before: &str) -> Result<()> {
+    if host_moved && typed.is_empty() && !sealed_before.is_empty() {
+        return Err(AerieError::Invalid(
+            "moving a provider to a different host needs its API key again; the stored key is not \
+             sent to a new host"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The key the edit would leave behind, for the config validation before anything is written.
+async fn key_after_edit(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    typed: &str,
+    sealed_before: &str,
+) -> Result<String> {
+    if !typed.is_empty() {
+        return Ok(typed.to_owned());
+    }
+    if sealed_before.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(crate::secrets::sealer_for(pool, data_dir)
+        .await?
+        .open(sealed_before)?
+        .expose()
+        .to_owned())
+}
+
+/// Runs the same config rule the first-run form runs on the state an edit would leave.
+fn validate_edit(
+    base_url: &str,
+    key_after: String,
+    reasoning: aerie_store::providers::ReasoningDialect,
+    models: &[String],
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    aerie_llm::Config {
+        base_url: base_url.to_owned(),
+        api_key: aerie_llm::SecretKey::new(key_after),
+        model: models
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "unset".to_owned()),
+        reasoning_effort: None,
+        reasoning_dialect: client_dialect(reasoning),
+        tools: Vec::new(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+    }
+    .validate()
+}
+
+/// Seals a typed key, or keeps the stored one when no key was typed.
+async fn seal_typed_key(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    typed: &str,
+) -> Result<Option<String>> {
+    if typed.is_empty() {
+        // `None` keeps the stored value: an edit that names no key must not silently drop one.
+        return Ok(None);
+    }
+    Ok(Some(
+        crate::secrets::sealer_for(pool, data_dir)
+            .await?
+            .seal(typed)?,
+    ))
+}
+
+/// Writes the new or existing provider row.
+#[allow(clippy::too_many_arguments)]
+async fn upsert_provider(
+    pool: &AnyPool,
+    existing: Option<&aerie_store::providers::Provider>,
+    kind: &str,
+    name: &str,
+    reasoning: aerie_store::providers::ReasoningDialect,
+    base_url: &str,
+    sealed: Option<&str>,
+    models: &[String],
+) -> Result<()> {
+    match existing {
+        Some(provider) => {
+            aerie_store::providers::update(
+                pool,
+                provider.owner_user_id.as_deref(),
+                name,
+                reasoning,
+                base_url,
+                sealed,
+                models,
+            )
+            .await?;
+        }
+        None => {
+            let kind = read_kind(kind)?;
+            aerie_store::providers::add(
+                pool,
+                None,
+                name,
+                kind,
+                reasoning,
+                base_url,
+                sealed.unwrap_or_default(),
+                models,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Replaces or clears the stored provider headers for one edit.
+async fn save_provider_headers(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    name: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    host_moved: bool,
+) -> Result<()> {
+    if headers.is_empty() && !host_moved {
+        return Ok(());
+    }
+    let provider = settings_provider(pool, name).await?;
+    if headers.is_empty() {
+        // A host move clears the old host's headers unless the request names a new set.
+        aerie_store::provider_headers::clear(pool, &provider.id).await?;
+        return Ok(());
+    }
+    let sealer = crate::secrets::sealer_for(pool, data_dir).await?;
+    let mut sealed = Vec::with_capacity(headers.len());
+    for (header, value) in headers {
+        sealed.push((header.clone(), sealer.seal(value)?));
+    }
+    aerie_store::provider_headers::replace(pool, &provider.id, &sealed).await?;
+    Ok(())
+}
+
 /// Writes one provider: a new row, or the one already named.
 ///
 /// Every refusal that does not need a write happens first, including the chat path's own rule that
@@ -943,140 +1148,36 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
         ));
     };
     let name = request.name.trim().to_owned();
-    let models: Vec<String> = request
-        .models
-        .iter()
-        .map(|model| model.trim().to_owned())
-        .filter(|model| !model.is_empty())
-        .collect();
+    let models = clean_models(&request.models);
     // One stored shape: the base is what the client appends to, not the URL its documentation shows
     // for one request.
     let base_url = aerie_store::providers::clean_base_url(&request.base_url);
     let reasoning = read_reasoning(&request.reasoning)?;
-    aerie_store::providers::validate(&name, &base_url, &models)?;
-    if url_host(&base_url).is_none() {
-        return Err(AerieError::Invalid(
-            "the provider base URL has no usable host".to_owned(),
-        ));
-    }
-
-    let owner = settings_owner(pool).await;
-    let stored = aerie_store::providers::list(pool, owner.as_deref()).await?;
-    // A provider the command line added is owned by the acting account; editing it from Settings
-    // must change that row, not create or edit a second installation row with the same name.
-    let existing = stored
-        .iter()
-        .find(|provider| provider.name == name && provider.owner_user_id.is_some())
-        .or_else(|| stored.iter().find(|provider| provider.name == name));
-    let known = existing.is_some();
-    let row_owner = existing.and_then(|provider| provider.owner_user_id.clone());
+    validate_provider_target(&name, &base_url, &models)?;
+    let existing = find_existing_provider(pool, &name).await?;
     let typed = request.api_key.trim();
-    let sealed_before = match existing {
-        Some(provider) => aerie_store::providers::sealed_credential_of(pool, &provider.id)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
-        None => String::new(),
-    };
-    let host_moved = existing.is_some_and(|provider| {
-        !same_host(&provider.base_url, &base_url)
-            || scheme_downgraded(&provider.base_url, &base_url)
-    });
-    if host_moved && typed.is_empty() && !sealed_before.is_empty() {
-        return Err(AerieError::Invalid(
-            "moving a provider to a different host needs its API key again; the stored key is not \
-             sent to a new host"
-                .to_owned(),
-        ));
-    }
-    // The key the edit would leave behind, so the check covers "kept" as well as "typed": a
-    // provider whose stored key is empty cannot be moved to a remote endpoint either.
-    let key_after = if typed.is_empty() {
-        if sealed_before.is_empty() {
-            String::new()
-        } else {
-            crate::secrets::sealer_for(pool, data_dir)
-                .await?
-                .open(&sealed_before)?
-                .expose()
-                .to_owned()
-        }
-    } else {
-        typed.to_owned()
-    };
-    // The same rule the first-run form runs ([`crate::setup::check`]), on the state this edit would
-    // leave: https or loopback, and a key whenever the endpoint is remote.
-    aerie_llm::Config {
-        base_url: base_url.clone(),
-        api_key: aerie_llm::SecretKey::new(key_after),
-        model: models
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "unset".to_owned()),
-        reasoning_effort: None,
-        reasoning_dialect: client_dialect(reasoning),
-        tools: Vec::new(),
-        headers: request
-            .headers
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect(),
-    }
-    .validate()?;
-
-    let sealed = if typed.is_empty() {
-        // `None` keeps the stored value: an edit that names no key must not silently drop one.
-        None
-    } else {
-        Some(
-            crate::secrets::sealer_for(pool, data_dir)
-                .await?
-                .seal(typed)?,
-        )
-    };
-    if known {
-        aerie_store::providers::update(
-            pool,
-            row_owner.as_deref(),
-            &name,
-            reasoning,
-            &base_url,
-            sealed.as_deref(),
-            &models,
-        )
-        .await?;
-    } else {
-        let kind = read_kind(&request.kind)?;
-        aerie_store::providers::add(
-            pool,
-            None,
-            &name,
-            kind,
-            reasoning,
-            &base_url,
-            sealed.as_deref().unwrap_or_default(),
-            &models,
-        )
-        .await?;
-    }
-    aerie_store::providers::set_enabled(pool, row_owner.as_deref(), &name, request.enabled).await?;
-    // The headers are a whole set when the request names any: each value is sealed before the row is
-    // written, and an empty map keeps what is stored on a same-host edit, so opening the form cannot
-    // erase a header the page never showed a value for. A host move clears them unless a new set is
-    // named, so a header credential cannot follow the endpoint to a new host.
-    if !request.headers.is_empty() {
-        let sealer = crate::secrets::sealer_for(pool, data_dir).await?;
-        let mut sealed = Vec::with_capacity(request.headers.len());
-        for (header, value) in &request.headers {
-            sealed.push((header.clone(), sealer.seal(value)?));
-        }
-        let provider = settings_provider(pool, &name).await?;
-        aerie_store::provider_headers::replace(pool, &provider.id, &sealed).await?;
-    } else if host_moved {
-        let provider = settings_provider(pool, &name).await?;
-        aerie_store::provider_headers::clear(pool, &provider.id).await?;
-    }
+    let sealed_before = sealed_credential_before(pool, existing.as_ref()).await;
+    let host_moved = provider_host_moved(existing.as_ref(), &base_url);
+    refuse_host_move(host_moved, typed, &sealed_before)?;
+    let key_after = key_after_edit(pool, data_dir, typed, &sealed_before).await?;
+    validate_edit(&base_url, key_after, reasoning, &models, &request.headers)?;
+    let sealed = seal_typed_key(pool, data_dir, typed).await?;
+    upsert_provider(
+        pool,
+        existing.as_ref(),
+        &request.kind,
+        &name,
+        reasoning,
+        &base_url,
+        sealed.as_deref(),
+        &models,
+    )
+    .await?;
+    let row_owner = existing
+        .as_ref()
+        .and_then(|provider| provider.owner_user_id.as_deref());
+    aerie_store::providers::set_enabled(pool, row_owner, &name, request.enabled).await?;
+    save_provider_headers(pool, data_dir, &name, &request.headers, host_moved).await?;
     // Saving a provider is choosing it: the one a person just configured is the one that answers.
     // A provider saved disabled is not a choice, so it clears the choice rather than shadowing it.
     aerie_store::settings::set_provider(pool, if request.enabled { &name } else { "" }).await?;

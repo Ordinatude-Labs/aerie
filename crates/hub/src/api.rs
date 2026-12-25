@@ -1580,17 +1580,24 @@ fn loopback_owner(headers: &[&str], options: &Options, peer: SocketAddr) -> bool
 }
 
 /// True when the Host header names the loopback authority this listener is bound to.
+///
+/// A wildcard-bound listener (`0.0.0.0` or `::`) is also reachable on this machine through a
+/// loopback host with its port, so a local broadcast process connecting that way is accepted.
 fn host_is_bound_loopback_authority(headers: &[&str], local: SocketAddr) -> bool {
-    if !local.ip().is_loopback() {
-        return false;
-    }
     let Some(host) = single_header_value(headers, "host") else {
         return false;
     };
-    host.trim().eq_ignore_ascii_case(&local.to_string())
-        || host
-            .trim()
-            .eq_ignore_ascii_case(&format!("localhost:{}", local.port()))
+    let host = host.trim();
+    if host.eq_ignore_ascii_case(&local.to_string()) {
+        return true;
+    }
+    if !local.ip().is_loopback() && !local.ip().is_unspecified() {
+        return false;
+    }
+    let port = local.port();
+    host.eq_ignore_ascii_case(&format!("127.0.0.1:{port}"))
+        || host.eq_ignore_ascii_case(&format!("localhost:{port}"))
+        || host.eq_ignore_ascii_case(&format!("[::1]:{port}"))
 }
 
 /// True when the Origin header is the window's own loopback origin or an allowed origin.
@@ -2507,60 +2514,96 @@ async fn window_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respo
 
 /// The window control, admin, hook, and health routes.
 async fn window_control_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
-    if request.path == CANCEL_PATH {
-        if request.method != "POST" {
-            return Some(method_not_allowed("use POST to stop a turn"));
-        }
-        return Some(cancel_turn(state, request.raw, request.end, request.peer).await);
+    if let Some(response) = cancel_route(state, request).await {
+        return Some(response);
     }
-    if request.path == crate::management::CLAIM_PATH {
-        if request.method != "POST" {
-            return Some(method_not_allowed(
-                "use POST to claim a rotated broadcast token",
-            ));
-        }
-        let answer = crate::management::claim(
-            request.peer,
-            request.raw.get(request.end..).unwrap_or_default(),
-        );
-        return Some(json_response(answer.status, &answer.body));
+    if let Some(response) = claim_route(request) {
+        return Some(response);
     }
-    if request.path == crate::management::VERIFY_PATH {
-        if request.method != "POST" {
-            return Some(method_not_allowed("use POST to check a broadcast token"));
-        }
-        let Some(pool) = state.pool() else {
-            return Some(error_response(
-                ApiErrorCode::NotFound,
-                "this hub has no management settings",
-            ));
-        };
-        let answer = crate::management::verify(
-            pool,
-            request.peer,
-            request.raw.get(request.end..).unwrap_or_default(),
-        )
-        .await;
-        return Some(json_response(answer.status, &answer.body));
+    if let Some(response) = verify_route(state, request).await {
+        return Some(response);
     }
-    if request.path == SCENE_PATH {
-        if request.method != "GET" {
-            return Some(method_not_allowed("use GET for the broadcast scene"));
-        }
-        return Some(
-            window_scene_route(state, request.headers, request.peer, request.options).await,
-        );
+    if let Some(response) = scene_route(state, request).await {
+        return Some(response);
     }
-    if let Some(name) = request.path.strip_prefix(WINDOW_PATH_PREFIX) {
-        if request.method != "GET" {
-            return Some(method_not_allowed("the window's view is read only"));
-        }
-        return Some(window_view(state, name, request.target, request.peer).await);
+    if let Some(response) = window_read_route(state, request).await {
+        return Some(response);
     }
     if request.path.starts_with("/admin/") {
         return Some(admin_route(state, request).await);
     }
     hook_route(state, request).await
+}
+
+/// Answers `POST /window/cancel`.
+async fn cancel_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path != CANCEL_PATH {
+        return None;
+    }
+    if request.method != "POST" {
+        return Some(method_not_allowed("use POST to stop a turn"));
+    }
+    Some(cancel_turn(state, request.raw, request.end, request.peer).await)
+}
+
+/// Answers the broadcast process's rotation claim.
+fn claim_route(request: &Incoming<'_>) -> Option<Response> {
+    if request.path != crate::management::CLAIM_PATH {
+        return None;
+    }
+    if request.method != "POST" {
+        return Some(method_not_allowed(
+            "use POST to claim a rotated broadcast token",
+        ));
+    }
+    let answer = crate::management::claim(
+        request.peer,
+        request.raw.get(request.end..).unwrap_or_default(),
+    );
+    Some(json_response(answer.status, &answer.body))
+}
+
+/// Answers the broadcast process's token verification.
+async fn verify_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path != crate::management::VERIFY_PATH {
+        return None;
+    }
+    if request.method != "POST" {
+        return Some(method_not_allowed("use POST to check a broadcast token"));
+    }
+    let Some(pool) = state.pool() else {
+        return Some(error_response(
+            ApiErrorCode::NotFound,
+            "this hub has no management settings",
+        ));
+    };
+    let answer = crate::management::verify(
+        pool,
+        request.peer,
+        request.raw.get(request.end..).unwrap_or_default(),
+    )
+    .await;
+    Some(json_response(answer.status, &answer.body))
+}
+
+/// Answers the read-only scene for the broadcast token or the window secret.
+async fn scene_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path != SCENE_PATH {
+        return None;
+    }
+    if request.method != "GET" {
+        return Some(method_not_allowed("use GET for the broadcast scene"));
+    }
+    Some(window_scene_route(state, request.headers, request.peer, request.options).await)
+}
+
+/// Answers one `/window/<surface>` read.
+async fn window_read_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    let name = request.path.strip_prefix(WINDOW_PATH_PREFIX)?;
+    if request.method != "GET" {
+        return Some(method_not_allowed("the window's view is read only"));
+    }
+    Some(window_view(state, name, request.target, request.peer).await)
 }
 
 /// The hook and health routes.
@@ -12123,6 +12166,48 @@ mod tests {
         )
         .await;
         assert_eq!(status, 403);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_wildcard_bound_listener_accepts_a_loopback_broadcast_host() {
+        let store = Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let enabled = aerie_store::management::change(
+            store.pool(),
+            aerie_store::management::Action::BroadcastOn,
+            Some("lan"),
+            &owner.user_id.to_string(),
+        )
+        .await
+        .unwrap();
+        let token = enabled.broadcast_token.expect("a broadcast token");
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        assert!(bound.ip().is_unspecified());
+        let connect: SocketAddr = format!("127.0.0.1:{}", bound.port()).parse().unwrap();
+        let mut fake = Fake::with_reply("unused");
+        fake.pool = Some(store.pool().clone());
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::new(fake),
+            None,
+            Arc::new(canonical_options(owner_options()).await.unwrap()),
+        ));
+        let host = format!("127.0.0.1:{}", bound.port());
+        let request = format!(
+            "GET {SCENE_PATH} HTTP/1.1\r\nHost: {host}\r\n{BROADCAST_TOKEN_HEADER}: {token}\r\n\r\n"
+        );
+        let (status, _, body) = raw(connect, &request).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let request = format!(
+            "GET {SCENE_PATH} HTTP/1.1\r\nHost: {host}\r\n{OWNER_SECRET_HEADER}: {OWNER_SECRET}\r\n\r\n"
+        );
+        let (status, _, body) = raw(connect, &request).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         store.close().await;
     }
 

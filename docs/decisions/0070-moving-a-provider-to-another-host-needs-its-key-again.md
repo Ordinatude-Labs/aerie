@@ -23,11 +23,12 @@ move would carry an old `api-key` or gateway token to the new endpoint.
 **An empty key keeps the stored one only when the host stays the same.** The comparison is the
 parsed host, not the raw URL string: scheme, port, path, query and fragment are ignored, host names
 are compared case-insensitively, and IPv6 literals are parsed so compressed and expanded spellings
-match. A scheme change on the same host (for example `http` to `https`) is a same-host edit, but the
-transport rule remains: a plaintext `http` endpoint is refused unless its host is loopback, and model
-discovery validates that transport rule before it opens a stored credential, so an `https` to `http`
-downgrade to a remote host cannot send the sealed key in clear. URLs with userinfo, a backslash,
-whitespace or a control character have no comparable host and fail closed.
+match. An http to https change on the same host is a same-host edit that keeps the stored
+credential. An https to http downgrade is treated as a host move and requires the key again, and a
+plaintext http endpoint is refused unless its host is loopback; model discovery validates the
+transport rule before it opens a stored credential, so a downgrade cannot send a sealed key in
+clear. URLs with userinfo, a backslash, whitespace or a control character have no comparable host
+and fail closed.
 
 - If an edit changes the host of an existing provider that has a stored credential and names no
   key, it is refused with a sentence telling the person to enter the key again. Nothing is written.
@@ -73,4 +74,5 @@ whitespace or a control character have no comparable host and fail closed.
   amends.
 - [ADR 0069](0069-the-window-that-started-this-hub-is-the-owner.md): the window secret that stops
   a forged caller from making the edit in the first place.
-- `crates/hub/src/provider_config.rs` (`url_host`, `same_host`, `update`, `models`).
+- `crates/hub/src/provider_config.rs` (`url_host`, `same_host`, `scheme_downgraded`, `update`,
+  `models`) and `crates/hub/src/provider.rs` (`models_target`).

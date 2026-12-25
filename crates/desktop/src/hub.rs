@@ -80,8 +80,14 @@ static WINDOW_SECRETS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, String>>,
 > = std::sync::OnceLock::new();
 
-fn secrets() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
-    WINDOW_SECRETS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn secrets_guard()
+-> Result<std::sync::MutexGuard<'static, std::collections::HashMap<String, String>>> {
+    WINDOW_SECRETS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .map_err(|_| {
+            aerie_core::AerieError::Storage("the window secret lock is poisoned".to_owned())
+        })
 }
 
 /// The registry key for one hub target: its lower-case host and port.
@@ -91,10 +97,7 @@ fn authority_key(target: &aerie_hub::http::Target) -> String {
 
 fn remember_window_secret(address: &str, secret: &str) -> Result<()> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let mut held = secrets().lock().map_err(|_| {
-        aerie_core::AerieError::Storage("the window secret lock is poisoned".to_owned())
-    })?;
-    held.insert(authority_key(&target), secret.to_owned());
+    secrets_guard()?.insert(authority_key(&target), secret.to_owned());
     Ok(())
 }
 
@@ -105,15 +108,15 @@ fn remember_window_secret(address: &str, secret: &str) -> Result<()> {
 /// Returns [`aerie_core::AerieError`] when the address is not a hub target this process started.
 pub fn owner_secret_for(address: &str) -> Result<String> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let held = secrets().lock().map_err(|_| {
-        aerie_core::AerieError::Storage("the window secret lock is poisoned".to_owned())
-    })?;
-    held.get(&authority_key(&target)).cloned().ok_or_else(|| {
-        aerie_core::AerieError::Config(format!(
-            "no window secret is registered for {}",
-            target.host
-        ))
-    })
+    secrets_guard()?
+        .get(&authority_key(&target))
+        .cloned()
+        .ok_or_else(|| {
+            aerie_core::AerieError::Config(format!(
+                "no window secret is registered for {}",
+                target.host
+            ))
+        })
 }
 
 /// Builds the command that launches the optional `aerie-orbit` child for a running hub.
@@ -171,12 +174,9 @@ impl HubClient {
     ///
     /// Returns [`aerie_core::AerieError`] when the secret registry lock is poisoned.
     pub fn for_target(target: &aerie_hub::http::Target) -> Result<Self> {
-        let held = secrets().lock().map_err(|_| {
-            aerie_core::AerieError::Storage("the window secret lock is poisoned".to_owned())
-        })?;
         Ok(Self {
             target: target.clone(),
-            secret: held.get(&authority_key(target)).cloned(),
+            secret: secrets_guard()?.get(&authority_key(target)).cloned(),
         })
     }
 

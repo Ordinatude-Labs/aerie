@@ -14,7 +14,10 @@
 //! ```
 //!
 //! The desktop passes the window secret to the child in `AERIE_OWNER_SECRET`, never on the
-//! command line, and the orbit sends it as `x-aerie-owner-secret` (ADR 0069).
+//! command line, and the orbit sends it as `x-aerie-owner-secret` (ADR 0069). Started by hand
+//! against a hub without a window secret the scene read is refused; run it from the desktop's GL
+//! orbit action or set `AERIE_OWNER_SECRET` from a desktop-started hub (broadcast-token support is
+//! not implemented in `aerie-orbit`).
 
 use std::process::ExitCode;
 
