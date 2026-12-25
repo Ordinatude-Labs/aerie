@@ -12043,9 +12043,9 @@ mod tests {
         store.close().await;
     }
 
-    #[test]
-    fn every_window_route_is_classified_for_the_gate() {
-        let window_paths = [
+    /// Every route the window owns, for the classification and negative-gate tests.
+    fn window_route_paths() -> Vec<&'static str> {
+        vec![
             "/window/status",
             "/window/approvals",
             "/window/notifications",
@@ -12053,12 +12053,6 @@ mod tests {
             "/window/trace",
             "/window/trace/runs",
             crate::management::PATH,
-        ];
-        for path in window_paths {
-            assert_eq!(route_class("GET", path), RouteClass::Window, "{path}");
-            assert_eq!(route_class("POST", path), RouteClass::Window, "{path}");
-        }
-        let more_window_paths = [
             CANCEL_PATH,
             RENAME_PATH,
             crate::provider_config::PATH,
@@ -12105,8 +12099,12 @@ mod tests {
             crate::memory_panel::PATH,
             crate::reviews::PATH,
             crate::limits::PATH,
-        ];
-        for path in more_window_paths {
+        ]
+    }
+
+    #[test]
+    fn every_window_route_is_classified_for_the_gate() {
+        for path in window_route_paths() {
             assert_eq!(route_class("GET", path), RouteClass::Window, "{path}");
             assert_eq!(route_class("POST", path), RouteClass::Window, "{path}");
         }
@@ -12133,6 +12131,81 @@ mod tests {
         // Default deny: a new route that is not classified is a window route unless it is a read.
         assert_eq!(route_class("POST", "/new-route"), RouteClass::Window);
         assert!(Options::default().owner_secret.is_none());
+    }
+
+    #[tokio::test]
+    async fn every_window_route_refuses_missing_or_wrong_credentials_and_foreign_headers() {
+        let (address, _) = start_with(owner_options()).await;
+        let origin = format!("http://{address}");
+        let body = b"{}";
+        for path in window_route_paths() {
+            let cases = [
+                (
+                    owner_request_head(
+                        &address.to_string(),
+                        "POST",
+                        path,
+                        body.len(),
+                        Some(&origin),
+                        None,
+                        Some("application/json"),
+                    ),
+                    "missing secret",
+                ),
+                (
+                    owner_request_head(
+                        &address.to_string(),
+                        "POST",
+                        path,
+                        body.len(),
+                        Some(&origin),
+                        Some("wrong-secret"),
+                        Some("application/json"),
+                    ),
+                    "wrong secret",
+                ),
+                (
+                    owner_request_head(
+                        "evil.example",
+                        "POST",
+                        path,
+                        body.len(),
+                        Some(&origin),
+                        Some(OWNER_SECRET),
+                        Some("application/json"),
+                    ),
+                    "foreign host",
+                ),
+                (
+                    owner_request_head(
+                        &address.to_string(),
+                        "POST",
+                        path,
+                        body.len(),
+                        Some("http://evil.example"),
+                        Some(OWNER_SECRET),
+                        Some("application/json"),
+                    ),
+                    "foreign origin",
+                ),
+                (
+                    owner_request_head(
+                        &address.to_string(),
+                        "POST",
+                        path,
+                        body.len(),
+                        None,
+                        Some(OWNER_SECRET),
+                        Some("application/json"),
+                    ),
+                    "missing origin",
+                ),
+            ];
+            for (head, why) in cases {
+                let (status, refused) = send(address, &head, body).await;
+                assert_eq!(status, 403, "{path} ({why}): {refused}");
+            }
+        }
     }
 
     #[tokio::test]
