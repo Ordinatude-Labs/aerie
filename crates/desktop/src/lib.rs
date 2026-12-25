@@ -15586,11 +15586,11 @@ fn wire_hub(
                     );
                     return;
                 };
-                match std::process::Command::new(binary)
-                    .arg("--hub")
-                    .arg(format!("http://{address}"))
-                    .spawn()
-                {
+                match hub::orbit_command(&binary, &address).and_then(|mut command| {
+                    command.spawn().map_err(|error| {
+                        aerie_core::AerieError::Config(format!("spawn aerie-orbit: {error}"))
+                    })
+                }) {
                     Ok(_) => window.set_hub_gl_message("GL orbit opened in its own window".into()),
                     Err(error) => window
                         .set_hub_gl_message(format!("the GL orbit did not start: {error}").into()),

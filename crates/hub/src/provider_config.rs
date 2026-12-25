@@ -820,22 +820,39 @@ pub async fn list(pool: &AnyPool) -> Result<Answer> {
 
 /// Returns the parsed host of a base URL, normalized for comparison.
 ///
-/// The comparison ignores the scheme, port, path, query, fragment and userinfo; host names are
-/// compared case-insensitively and IPv6 literals are parsed so compressed and expanded spellings
-/// match. A URL that cannot be parsed has no host and is never considered the same host.
+/// The comparison ignores the scheme, port, path, query and fragment; host names are compared
+/// case-insensitively and IPv6 literals are parsed so compressed and expanded spellings match. A
+/// URL with userinfo, a backslash, whitespace or a control character has no host and is never
+/// considered the same host.
 fn url_host(base_url: &str) -> Option<String> {
+    if base_url
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+        || base_url.contains('\\')
+    {
+        return None;
+    }
     let rest = base_url.trim().split_once("://")?.1;
     let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
-        let end = after_bracket.find(']')?;
-        &after_bracket[..end]
-    } else if let Some((host, _port)) = host_port.split_once(':') {
+    if authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (inside, remainder) = after_bracket.split_once(']')?;
+        if !remainder.is_empty() {
+            let port = remainder.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+        }
+        inside
+    } else if let Some((host, port)) = authority.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
         host
     } else {
-        host_port
+        authority
     };
     let host = host.trim_end_matches('.');
     if host.is_empty() {
@@ -856,6 +873,16 @@ fn same_host(left: &str, right: &str) -> bool {
         (Some(left), Some(right)) => left == right,
         _ => false,
     }
+}
+
+/// True when a stored `https` base URL is downgraded to plaintext `http` on the same host.
+fn scheme_downgraded(previous: &str, next: &str) -> bool {
+    let scheme = |url: &str| {
+        url.trim()
+            .split_once("://")
+            .map(|(scheme, _)| scheme.to_ascii_lowercase())
+    };
+    matches!((scheme(previous), scheme(next)), (Some(previous), Some(next)) if previous == "https" && next == "http")
 }
 
 /// One edit, as the window sends it.
@@ -927,6 +954,11 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
     let base_url = aerie_store::providers::clean_base_url(&request.base_url);
     let reasoning = read_reasoning(&request.reasoning)?;
     aerie_store::providers::validate(&name, &base_url, &models)?;
+    if url_host(&base_url).is_none() {
+        return Err(AerieError::Invalid(
+            "the provider base URL has no usable host".to_owned(),
+        ));
+    }
 
     let owner = settings_owner(pool).await;
     let stored = aerie_store::providers::list(pool, owner.as_deref()).await?;
@@ -947,7 +979,10 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             .unwrap_or_default(),
         None => String::new(),
     };
-    let host_moved = existing.is_some_and(|provider| !same_host(&provider.base_url, &base_url));
+    let host_moved = existing.is_some_and(|provider| {
+        !same_host(&provider.base_url, &base_url)
+            || scheme_downgraded(&provider.base_url, &base_url)
+    });
     if host_moved && typed.is_empty() && !sealed_before.is_empty() {
         return Err(AerieError::Invalid(
             "moving a provider to a different host needs its API key again; the stored key is not \
@@ -1716,7 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn the_host_comparison_ignores_scheme_port_path_userinfo_and_case() {
+    fn the_host_comparison_ignores_scheme_port_path_and_case() {
         assert!(same_host(
             "https://Example.Test/v1",
             "https://example.test:443/other/v2"
@@ -1726,7 +1761,7 @@ mod tests {
             "https://127.0.0.1/v1"
         ));
         assert!(same_host(
-            "https://user:pass@Example.Test:8443/v1?x=1",
+            "https://example.test/v1?x=1",
             "https://example.test/v1#fragment"
         ));
         assert!(same_host(
@@ -1738,6 +1773,117 @@ mod tests {
             "https://other.test/v1"
         ));
         assert!(!same_host("https://example.test/v1", "not a url"));
+        // Crafted URLs are not a host match at all: userinfo, backslash, whitespace and controls.
+        assert!(!same_host(
+            "https://user:pass@example.test/v1",
+            "https://example.test/v1"
+        ));
+        assert!(!same_host(
+            "https://example.test\\@evil.test/v1",
+            "https://example.test/v1"
+        ));
+        assert!(!same_host(
+            "https://example.test /v1",
+            "https://example.test/v1"
+        ));
+        assert!(!same_host(
+            "https://example.test\u{7f}/v1",
+            "https://example.test/v1"
+        ));
+        assert!(!same_host("https://[::1].evil.test/v1", "https://[::1]/v1"));
+        assert!(!same_host("https://[::1]x/v1", "https://[::1]/v1"));
+    }
+
+    #[tokio::test]
+    async fn model_discovery_treats_https_to_http_same_host_as_a_host_move() {
+        let (store, dir) = store().await;
+        update(
+            store.pool(),
+            dir.path(),
+            &body("default", "https://127.0.0.1:11434/v1", "sk-secret"),
+        )
+        .await
+        .unwrap();
+        let refused = models(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "http://127.0.0.1:11434/v1",
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect_err("an https to http downgrade reused the stored key");
+        assert!(refused.message().contains("host"), "{refused}");
+        // The save path applies the same rule: a scheme downgrade needs the key again.
+        let refused = update(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "models": ["model-a"],
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect_err("an https to http downgrade saved without the key");
+        assert!(refused.message().contains("host"), "{refused}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_provider_base_url_with_userinfo_or_a_backslash_is_refused() {
+        let (store, dir) = store().await;
+        for base_url in [
+            "https://user:pass@example.test/v1",
+            "https://example.test\\@evil.test/v1",
+        ] {
+            let refused = update(
+                store.pool(),
+                dir.path(),
+                &body("default", base_url, "sk-secret"),
+            )
+            .await
+            .expect_err("a crafted base URL was accepted");
+            assert!(refused.message().contains("host"), "{refused}");
+        }
+        assert!(
+            aerie_store::providers::list(store.pool(), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn model_discovery_refuses_a_same_host_scheme_downgrade_with_a_stored_key() {
+        let (store, dir) = store().await;
+        update(
+            store.pool(),
+            dir.path(),
+            &body("default", "https://example.test/v1", "sk-secret"),
+        )
+        .await
+        .unwrap();
+        let refused = models(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "http://example.test/v1",
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect_err("a same-host scheme downgrade opened the stored key");
+        assert!(
+            refused.message().contains("plaintext") || refused.message().contains("loopback"),
+            "{refused}"
+        );
+        store.close().await;
     }
 
     #[tokio::test]
@@ -2116,6 +2262,9 @@ pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             "a base URL is needed to find its models".to_owned(),
         ));
     }
+    // Validate the transport before opening any stored credential: a same-host scheme downgrade to
+    // plaintext http must not open the sealed key or send it in clear (ADR 0070).
+    crate::provider::models_target(&base_url)?;
     // A discovery names a saved provider when it can, so the stored key and the row the metadata
     // belongs to come from the same record. The Settings page lists providers the acting account
     // owns as well as the installation's, and Fetch models must open the key for either.
@@ -2136,9 +2285,10 @@ pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             .unwrap_or_default(),
         None => String::new(),
     };
-    let host_moved = provider
-        .as_ref()
-        .is_some_and(|provider| !same_host(&provider.base_url, &base_url));
+    let host_moved = provider.as_ref().is_some_and(|provider| {
+        !same_host(&provider.base_url, &base_url)
+            || scheme_downgraded(&provider.base_url, &base_url)
+    });
     if host_moved && typed.is_empty() && !sealed.is_empty() {
         return Err(AerieError::Invalid(
             "moving a provider to a different host needs its API key again; the stored key is not \

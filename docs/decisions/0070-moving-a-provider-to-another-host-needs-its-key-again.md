@@ -21,10 +21,13 @@ move would carry an old `api-key` or gateway token to the new endpoint.
 ## Decision
 
 **An empty key keeps the stored one only when the host stays the same.** The comparison is the
-parsed host, not the raw URL string: scheme, port, path, query, fragment and userinfo are ignored,
-host names are compared case-insensitively, and IPv6 literals are parsed so compressed and
-expanded spellings match. A scheme change on the same host (for example `http` to `https`) is a
-same-host edit.
+parsed host, not the raw URL string: scheme, port, path, query and fragment are ignored, host names
+are compared case-insensitively, and IPv6 literals are parsed so compressed and expanded spellings
+match. A scheme change on the same host (for example `http` to `https`) is a same-host edit, but the
+transport rule remains: a plaintext `http` endpoint is refused unless its host is loopback, and model
+discovery validates that transport rule before it opens a stored credential, so an `https` to `http`
+downgrade to a remote host cannot send the sealed key in clear. URLs with userinfo, a backslash,
+whitespace or a control character have no comparable host and fail closed.
 
 - If an edit changes the host of an existing provider that has a stored credential and names no
   key, it is refused with a sentence telling the person to enter the key again. Nothing is written.

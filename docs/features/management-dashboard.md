@@ -196,7 +196,7 @@ owner opens Settings → Management.
   revoked state; never a token or token hash). Per-person spend is attached to a member only when
   the viewer may read it; otherwise member rows carry no spend field and the desktop card shows the
   aggregate-only note. No agents are invented as members.
-- All loopback reads, the same rule as the other window surfaces. No write route is added.
+- All window reads (loopback plus the per-launch secret, ADR 0069), the same rule as the other window surfaces. No write route is added.
 - A team role decides whether a person may see another person's spend. The installation owner may;
   otherwise the viewer needs an active membership and a bound grant on the team scope: a
   `team_owner` binding, or a role carrying `usage.read` (seeded on `team_owner` by migration 0177)

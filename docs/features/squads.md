@@ -65,7 +65,7 @@ card, and the window draws the board. See [the board](../operations/board.md).
 
 **Membership: who is in a squad.** A bot belongs to **one** squad and carries **one** role in it
 (§7.15), so membership is `bots.squad_id` (migration `0120`) and the role is `bots.role`. A bot in
-no squad is the solo planner and keeps working. `GET`/`POST /squad` on the loopback prefix reads the
+no squad is the solo planner and keeps working. `GET`/`POST /squad` on the window prefix (loopback plus the per-launch secret, ADR 0069) reads the
 squads, the selected one, and its members, and reports one action — `join` (moving a bot when it was
 in another squad), `role`, `role-create`, `supervisor`, or `remove`. The profile's `squads` toggle hides the surface
 and refuses a write, deleting nothing.

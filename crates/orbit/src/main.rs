@@ -12,6 +12,9 @@
 //! ```text
 //! cargo run -p aerie-orbit --features gl -- --hub http://127.0.0.1:8787
 //! ```
+//!
+//! The desktop passes the window secret to the child in `AERIE_OWNER_SECRET`, never on the
+//! command line, and the orbit sends it as `x-aerie-owner-secret` (ADR 0069).
 
 use std::process::ExitCode;
 
@@ -35,9 +38,13 @@ fn main() -> ExitCode {
         )
         .init();
     let args = Args::parse();
+    // The window secret travels only in the environment, never in argv (ADR 0069).
+    let owner_secret = std::env::var("AERIE_OWNER_SECRET")
+        .ok()
+        .filter(|value| !value.is_empty());
     #[cfg(feature = "gl")]
     {
-        match gl::run(&args.hub) {
+        match gl::run(&args.hub, owner_secret.as_deref()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 tracing::error!(%error, "the GL orbit stopped");
@@ -47,7 +54,7 @@ fn main() -> ExitCode {
     }
     #[cfg(not(feature = "gl"))]
     {
-        let _ = args;
+        let _ = (args, owner_secret);
         eprintln!("aerie-orbit was built without the GL backend; rebuild with --features gl");
         ExitCode::FAILURE
     }
@@ -78,12 +85,13 @@ mod gl {
     use winit::window::{Window, WindowId};
 
     #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-    pub fn run(hub: &str) -> Result<(), Box<dyn Error>> {
+    pub fn run(hub: &str, owner_secret: Option<&str>) -> Result<(), Box<dyn Error>> {
         let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
         event_loop.set_control_flow(ControlFlow::Wait);
         let proxy = event_loop.create_proxy();
         let hub = hub.to_owned();
-        std::thread::spawn(move || poll(hub, proxy));
+        let owner_secret = owner_secret.map(str::to_owned);
+        std::thread::spawn(move || poll(hub, owner_secret, proxy));
         let mut app = App::new();
         event_loop.run_app(&mut app)?;
         Ok(())
@@ -93,7 +101,7 @@ mod gl {
         Scene(Vec<Bot>),
     }
 
-    fn poll(hub: String, proxy: EventLoopProxy<UserEvent>) {
+    fn poll(hub: String, owner_secret: Option<String>, proxy: EventLoopProxy<UserEvent>) {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -105,7 +113,7 @@ mod gl {
             }
         };
         loop {
-            match runtime.block_on(fetch(&hub)) {
+            match runtime.block_on(fetch(&hub, owner_secret.as_deref())) {
                 Ok(bots) => {
                     let _ = proxy.send_event(UserEvent::Scene(bots));
                 }
@@ -115,14 +123,20 @@ mod gl {
         }
     }
 
-    async fn fetch(hub: &str) -> Result<Vec<Bot>, Box<dyn Error + Send + Sync>> {
+    async fn fetch(
+        hub: &str,
+        owner_secret: Option<&str>,
+    ) -> Result<Vec<Bot>, Box<dyn Error + Send + Sync>> {
         let address = hub
             .trim()
             .strip_prefix("http://")
             .or_else(|| hub.trim().strip_prefix("https://"))
             .unwrap_or(hub.trim());
         let target = Target::parse(address)?;
-        let request = get_request(&target, "/window/scene", &[])?;
+        let headers: Vec<(&str, &str)> = owner_secret
+            .map(|secret| vec![(aerie_hub::api::OWNER_SECRET_HEADER, secret)])
+            .unwrap_or_default();
+        let request = get_request(&target, aerie_hub::api::SCENE_PATH, &headers)?;
         let answer = exchange(&target, &Limits::default(), &request).await?;
         if answer.status != 200 {
             return Err(format!("the hub answered {}", answer.status).into());

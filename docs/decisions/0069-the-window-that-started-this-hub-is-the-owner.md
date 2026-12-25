@@ -64,14 +64,18 @@ proves it is that window.
   have no window secret, so arriving from 127.0.0.1 grants nothing: `/v1/chat/completions` needs
   an API key, and the owner routes are off. A local reverse proxy (Tailscale Serve, nginx, SSH
   forward) therefore gets no owner authority from the loopback hop. A browser preview served from
-  `--ui-dir` is not given the secret and is not desktop-only: it can still read public assets, and
-  owner-only views need a real API/admin key or the desktop window.
-- **The broadcast process is not the window.** `/window/scene`,
-  `/window/broadcast/verify` and `/window/broadcast/rotate-claim` are the explicit exception to the
-  `/window/` prefix. They stay loopback-only and are authenticated by the broadcast process's own
-  token (a header on the scene read, the token in the body for verification and rotation), checked
-  against the stored token. Revoking or rotating the token takes effect at once, and they grant no
-  owner authority.
+  `--ui-dir` is not given the secret: it can still read public assets, but an owner-only window
+  route is reachable only from the desktop window (an API or admin key does not unlock it at the
+  gate), so a browser preview loses those views.
+- **The broadcast process is not the window.** `/window/broadcast/verify` and
+  `/window/broadcast/rotate-claim` (the token in the body) and `/window/scene` (the
+  `x-aerie-broadcast-token` header) are the explicit exception to the `/window/` prefix. They stay
+  loopback-only and apply the bound loopback `Host` rule and refuse a foreign `Origin`; the
+  broadcast token is checked against the stored token, so revoking or rotating it takes effect at
+  once and it grants no owner authority. `/window/scene` also accepts the window secret from the
+  desktop's optional `aerie-orbit` child, which is the window's own process and inherits the secret
+  in its environment, never on its command line; that path gets the same `Host` and `Origin` rules
+  as any window request.
 - The first-run `/setup` flow is unchanged: `GET /setup` is public and `POST /setup` still needs
   the single-use setup token. A standalone listener without a window secret still serves it.
 
@@ -116,5 +120,5 @@ proves it is that window.
 - [ADR 0002](0002-outbound-websocket-transport.md): Tailscale Serve terminates TLS on the tailnet
   while the hub binds loopback.
 - `crates/hub/src/api.rs` (`gate_request`, `route_class`, `loopback_owner`, `window_scene_route`),
-  `crates/desktop/src/hub.rs` (`HubClient`, `Running::owner_secret`),
-  `crates/broadcast/src/lib.rs`.
+  `crates/desktop/src/hub.rs` (`HubClient`, `Running::owner_secret`, `orbit_command`),
+  `crates/broadcast/src/lib.rs`, `crates/orbit/src/main.rs`.

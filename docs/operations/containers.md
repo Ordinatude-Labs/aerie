@@ -207,11 +207,13 @@ that stopped before the answer becomes `asleep`, because nothing will ever answe
 it. The write is conditioned on the state and identifier that were checked, so a
 computer started while the check was in flight is not stopped by a stale answer.
 
-`scripts/container-lifecycle.sh` proves the whole path on a real machine: it starts
-a hub and an agent, starts the assistant's computer through `POST /bots/computer`,
-asks the runtime whether the container is running, then stops it and asks again.
-Like `scripts/container-network.sh` it skips, loudly, when the runtime or the image
-is not there.
+`scripts/container-lifecycle.sh` proves the machine path on a real machine: it
+starts a hub and an agent, asserts the standalone listener refuses the keyless
+window routes, then sends the same `container_start` and `container_stop` requests
+the window route sends on the admin channel, asks the runtime whether the
+container is running, then stops it and asks again. The `POST /bots/computer`
+row handling is covered by the hub tests. Like `scripts/container-network.sh` it
+skips, loudly, when the runtime or the image is not there.
 
 ## What is not built
 

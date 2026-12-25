@@ -3,7 +3,8 @@
 //! The window proves it started the hub with `x-aerie-owner-secret`; a loopback request without
 //! that secret gets no owner authority (ADR 0069).
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use aerie_desktop::hub::{self, HubClient, SetupForm};
 
@@ -134,4 +135,27 @@ async fn the_window_secret_is_required_for_owner_routes() {
         .await
         .expect("the hub answers");
     assert_eq!(answer.status, 403);
+}
+
+#[test]
+fn the_orbit_child_gets_the_window_secret_in_its_environment_not_argv() {
+    let scratch = Scratch::new("orbit");
+    let running = hub::start(&scratch.0).expect("the embedded hub starts");
+    let expected_hub = format!("http://{}", running.address);
+    let command =
+        hub::orbit_command(Path::new("aerie-orbit"), &running.address).expect("the orbit command");
+    let args: Vec<&OsStr> = command.get_args().collect();
+    assert_eq!(args, vec![OsStr::new("--hub"), OsStr::new(&expected_hub)]);
+    assert!(
+        args.iter()
+            .all(|arg| !arg.to_string_lossy().contains(&running.owner_secret)),
+        "the secret must never be on the command line"
+    );
+    assert!(
+        command
+            .get_envs()
+            .any(|(name, value)| name == "AERIE_OWNER_SECRET"
+                && value == Some(OsStr::new(&running.owner_secret))),
+        "the secret must travel in AERIE_OWNER_SECRET"
+    );
 }

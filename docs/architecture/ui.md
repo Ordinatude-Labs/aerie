@@ -171,7 +171,7 @@ The envelope in §7.26 is the source. The UI does not invent a message shape.
 - **Secrecy:** a message never carries a value. It may carry a reference.
 - **Full history:** `GET /messages/threads` returns the complete stored messages of the newest
   threads and `GET /messages/thread?thread_id=<id>` returns one thread's complete history, oldest
-  first, including rows older than the recent-traffic window. Both are loopback-only reads; opening
+  first, including rows older than the recent-traffic window. Both are window-only reads (ADR 0069); opening
   a thread in Context → Messages fetches its full history directly.
 - **Long threads:** collapse into “N messages between A and B”, expandable to the complete history.
 - **The same component** draws the thread, the mailbox, and the trace's message node.
@@ -275,7 +275,7 @@ labelled as local: no internet and no key required. Settings search is a real fi
 fields; choosing a result jumps to its group. Settings keeps the 680 px content cap, named Close,
 sticky dirty bar, accessible labels, and 12 px minimum text, and does not draw a panel whose route is
 not available. Settings opens on the last group the person visited; the group is stored as a window
-preference (`GET`/`POST /ui-preferences`, loopback only). **Work** also has a **Window** card with
+preference (`GET`/`POST /ui-preferences`, window only, ADR 0069). **Work** also has a **Window** card with
 **Reduce motion**, which is stored and shown in every surface; a fresh profile with no stored choice
 follows the platform preference (`AERIE_REDUCED_MOTION` overrides it for tests, then GNOME/Cinnamon/
 MATE/KDE, macOS `reduceMotion`, or Windows `MinAnimate`). Turning reduced motion on locks the hub
@@ -290,7 +290,8 @@ disable, clear, test, remove (two-step), edit caps, set a rolling rate, pause wi
 Expanding a row shows per-model usage today and the last refusal.
 
 The hub view has a **GL orbit** action in 3D mode. It starts the optional `aerie-orbit` binary
-(glutin + glow) in its own window; a build without that binary says so in the status line.
+(glutin + glow) in its own window; the desktop passes the window secret in its environment so its
+`/window/scene` read is trusted (ADR 0069). A build without that binary says so in the status line.
 
 The Messages tab has a **Reply to {bot}** composer. The text is kept when the send fails, one
 automatic retry runs first, and a **Retry** button sends the same text again. Settings → Teams lists

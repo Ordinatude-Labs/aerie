@@ -82,7 +82,7 @@ nothing that runs while nobody watches.
   `verify`, or `complete`. Every write that acts for a bot names it (`bot`, or `by` and `to` for an
   assignment), because the route has no session.
 
-Both are loopback-only, on the same prefix and in the same shape as `GET`/`POST /profile`.
+Both are window-only (loopback plus the per-launch secret, ADR 0069), on the same prefix and in the same shape as `GET`/`POST /profile`.
 
 **The profile's `board` toggle bounds the surface.** With it off, a read answers no tasks and the
 sentence *"The usage profile hides the board; Settings → How you work turns it back on. Nothing was

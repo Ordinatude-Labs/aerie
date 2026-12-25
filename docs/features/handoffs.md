@@ -27,7 +27,7 @@ state, in time order. It is assembled on read from the task row, `board_reassign
 ## The surfaces
 
 - `GET /handoffs?task=<id>` answers the records and the timeline; `POST /handoffs` records one. The
-  route is loopback, like the board it moves.
+  route is the window's (loopback plus the per-launch secret, ADR 0069), like the board it moves.
 - `aerie-hub handoff add|list|timeline` is the command line.
 - The window's board row has a **history** button: it draws the timeline and the handoff form, and a
   recorded handoff redraws the board because the owner changed.

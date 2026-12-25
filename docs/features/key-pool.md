@@ -1,6 +1,6 @@
 # Key pool
 
-Status: built. The loopback route, the store cap/per-model/rate reads, automatic quarantine, per-key rate limits, key testing, a live Settings → Providers → Key pool summary, and a Manage keys drawer with expanded rows, cap editing, rate editing, pause-with-reason, and per-model usage are in the window.
+Status: built. The window route (ADR 0069), the store cap/per-model/rate reads, automatic quarantine, per-key rate limits, key testing, a live Settings → Providers → Key pool summary, and a Manage keys drawer with expanded rows, cap editing, rate editing, pause-with-reason, and per-model usage are in the window.
 
 A provider has one credential by default. A **key pool** adds more credentials for the same
 endpoint, so a rate limit, a rotation, or one bad key does not stop the whole installation. The pool
@@ -147,7 +147,7 @@ The read returns:
 
 Rules:
 
-- Loopback and owner only, like the other provider settings.
+- Window and owner only (loopback plus the per-launch secret, ADR 0069), like the other provider settings.
 - No credential or sealed value is ever returned.
 - Every write is audited as `provider.key.add`, `provider.key.enable`, `provider.key.disable`,
   `provider.key.clear`, `provider.key.pause`, `provider.key.remove`, or `provider.key.caps`, with

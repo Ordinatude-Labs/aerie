@@ -185,15 +185,15 @@ With a secret, it is one model call plus one job in the bot's container (see bel
 it cannot approve anything, change policy, write outside its container, or delegate further.
 
 **The conversation's tree.** The window's right rail has a **Subtasks** tab for the stored conversation
-that is open. It reads `GET /window/subtasks?conversation=<id>`, which is the same loopback read-only
+that is open. It reads `GET /window/subtasks?conversation=<id>`, which is the same window-only read-only
 prefix the other window surfaces use. Each row carries its parent, depth, kind, state, provider, model,
 tokens, cost, and a result sentence, so a child is drawn under the subtask that asked for it. The input
 and answer are **not** sent whole: the hub runs both through the same redactor it uses before storing a
 memory or a trace and clips each to one short line. The tree is for reading what happened and what it
 cost, not for replaying the text the child was given.
 
-The conversation identifier travels in `x-aerie-conversation`, honoured only from loopback, beside the
-existing bot header. A subtask started by a turn is filed under that conversation. A turn with no stored
+The conversation identifier travels in `x-aerie-conversation`, honoured only from the window (loopback
+plus its per-launch secret, ADR 0069), beside the existing bot header. A subtask started by a turn is filed under that conversation. A turn with no stored
 conversation still runs the subtask, but the row has no conversation to appear under. Each row also
 names the machine and job when the subtask had a process, so the tree and the secret card can be read
 together.

@@ -72,6 +72,10 @@ impl std::fmt::Debug for Running {
 ///
 /// It lives in process memory only. The window is the only holder: the embedded hub received its
 /// copy through `Options::owner_secret`, and nothing writes the value to disk or to the UI.
+///
+/// In the application one hub is started per process, so this holds one entry for its lifetime.
+/// The integration tests start several hubs in one process, so entries are keyed by address and
+/// kept for the life of the test binary; re-registering the same address replaces its entry.
 static WINDOW_SECRETS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, String>>,
 > = std::sync::OnceLock::new();
@@ -92,6 +96,39 @@ fn remember_window_secret(address: &str, secret: &str) -> Result<()> {
     })?;
     held.insert(authority_key(&target), secret.to_owned());
     Ok(())
+}
+
+/// Returns the window secret registered for one running hub address.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the address is not a hub target this process started.
+pub fn owner_secret_for(address: &str) -> Result<String> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let held = secrets().lock().map_err(|_| {
+        aerie_core::AerieError::Storage("the window secret lock is poisoned".to_owned())
+    })?;
+    held.get(&authority_key(&target)).cloned().ok_or_else(|| {
+        aerie_core::AerieError::Config(format!(
+            "no window secret is registered for {}",
+            target.host
+        ))
+    })
+}
+
+/// Builds the command that launches the optional `aerie-orbit` child for a running hub.
+///
+/// The window secret travels only in the child's environment (`AERIE_OWNER_SECRET`), never in
+/// argv, and the child presents it as `x-aerie-owner-secret` on `/window/scene` (ADR 0069).
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the address is not a hub target this process started.
+pub fn orbit_command(binary: &std::path::Path, address: &str) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(binary);
+    command.arg("--hub").arg(format!("http://{address}"));
+    command.env("AERIE_OWNER_SECRET", owner_secret_for(address)?);
+    Ok(command)
 }
 
 /// The window's client for the hub it started: its loopback address and per-launch secret.

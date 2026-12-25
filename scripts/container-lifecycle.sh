@@ -124,74 +124,103 @@ done
   exit 1
 }
 
-# The bot the window shows is created by the list route; the computer route needs one to exist.
-step "read the bot list, which creates the installation's assistant"
-curl -s --max-time 30 -o "$dir/bots.json" -w '%{http_code}' \
-  "http://127.0.0.1:$api_port/bots" >"$dir/bots.code" || true
-[ "$(cat "$dir/bots.code")" = 200 ] || {
-  echo "$prog: the bot list answered $(cat "$dir/bots.code")" >&2
-  exit 1
+# The standalone listener has no window secret: loopback owner routes are refused (ADR 0069).
+step "the standalone listener refuses the keyless window routes"
+for path in /bots /bots/computer; do
+  code=$(curl -s --max-time 30 -o "$dir/refused.json" -w '%{http_code}' \
+    -H 'Content-Type: application/json' \
+    --data '{"name":"Aerie","action":"stop"}' \
+    "http://127.0.0.1:$api_port$path" || true)
+  [ "$code" = 403 ] || {
+    echo "$prog: $path answered $code, not 403, without the window secret" >&2
+    cat "$dir/refused.json" >&2
+    exit 1
+  }
+done
+
+# The container lifecycle lives on the hub's admin channel on this machine. The window's
+# `/bots/computer` route wraps these requests and owns the row; this proof drives the machine
+# half directly with the same admin request the route sends, without reopening loopback trust.
+workspace="$dir/workspaces/aerie"
+mkdir -p "$workspace"
+
+admin_call() {
+  python3 - "$dir/admin.sock" "$@" <<'PY'
+import json, socket, sys
+sock_path, kind, machine, extra = sys.argv[1:5]
+if kind == "start":
+    request = {
+        "request": "container_start",
+        "machine": machine,
+        "bot": "Aerie",
+        "network": "none",
+        "workspace": extra,
+    }
+else:
+    request = {"request": "container_stop", "machine": machine, "container": extra}
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(120)
+s.connect(sock_path)
+s.sendall((json.dumps(request) + "\n").encode())
+data = b""
+while not data.endswith(b"\n"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    data += chunk
+s.close()
+sys.stdout.write(data.decode())
+PY
 }
 
-step "start the bot's computer through the lifecycle"
-curl -s --max-time 120 -o "$dir/start.json" -w '%{http_code}' \
-  -H 'Content-Type: application/json' \
-  --data '{"name":"Aerie","action":"start"}' \
-  "http://127.0.0.1:$api_port/bots/computer" >"$dir/start.code" || true
-[ "$(cat "$dir/start.code")" = 200 ] || {
-  echo "$prog: the start answered $(cat "$dir/start.code")" >&2
-  sed -n '1,20p' "$dir/start.json" >&2
+step "start the bot's computer through the admin channel"
+start_json=$(admin_call start "$active" "$workspace")
+printf '%s\n' "$start_json" >"$dir/start.json"
+if ! python3 - "$dir/start.json" <<'PY'
+import json, sys
+answer = json.load(open(sys.argv[1]))
+if (
+    answer.get("response") != "container"
+    or answer.get("running") is not True
+    or not answer.get("container_id")
+):
+    print(f"the admin start did not answer a running container: {answer}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+then
   exit 1
-}
+fi
 container_id=$(python3 -c 'import json,sys
-answer = json.load(open(sys.argv[1]))
-print(answer.get("computer", {}).get("container_id", ""))' "$dir/start.json")
-state=$(python3 -c 'import json,sys
-answer = json.load(open(sys.argv[1]))
-print(answer.get("computer", {}).get("state", ""))' "$dir/start.json")
-[ "$state" = awake ] || {
-  echo "$prog: the start left the computer $state, not awake" >&2
-  cat "$dir/start.json" >&2
-  exit 1
-}
-[ -n "$container_id" ] || {
-  echo "$prog: the start wrote no container identifier" >&2
-  cat "$dir/start.json" >&2
-  exit 1
-}
-step "the row says awake and names $container_id"
+print(json.load(open(sys.argv[1]))["container_id"])' "$dir/start.json")
+step "the admin channel answered a running container $container_id"
 
 # The observation, not the intent: the runtime itself says the container is running.
 running=$("$runtime" inspect --format '{{.State.Running}}' "$container_id" 2>"$dir/inspect.err" || true)
 [ "$running" = true ] || {
-  echo "$prog: the machine does not have the container the row names" >&2
+  echo "$prog: the machine does not have the container the admin start named" >&2
   sed -n '1,20p' "$dir/inspect.err" >&2
   exit 1
 }
 step "the container exists and is running"
 
-step "stop the bot's computer through the lifecycle"
-curl -s --max-time 120 -o "$dir/stop.json" -w '%{http_code}' \
-  -H 'Content-Type: application/json' \
-  --data '{"name":"Aerie","action":"stop"}' \
-  "http://127.0.0.1:$api_port/bots/computer" >"$dir/stop.code" || true
-[ "$(cat "$dir/stop.code")" = 200 ] || {
-  echo "$prog: the stop answered $(cat "$dir/stop.code")" >&2
-  sed -n '1,20p' "$dir/stop.json" >&2
-  exit 1
-}
-left=$(python3 -c 'import json,sys
+step "stop the bot's computer through the admin channel"
+stop_json=$(admin_call stop "$active" "$container_id")
+printf '%s\n' "$stop_json" >"$dir/stop.json"
+if ! python3 - "$dir/stop.json" <<'PY'
+import json, sys
 answer = json.load(open(sys.argv[1]))
-print(answer.get("computer", {}).get("container_id", ""))' "$dir/stop.json")
-[ "$left" = "" ] || {
-  echo "$prog: the stopped row still names $left" >&2
+if answer.get("response") != "container" or answer.get("running") is not False:
+    print(f"the admin stop did not confirm the container stopped: {answer}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+then
   exit 1
-}
+fi
 if "$runtime" inspect "$container_id" >/dev/null 2>&1; then
   echo "$prog: the container is still there after a stop" >&2
   exit 1
 fi
 container_id=""
-step "the container is gone and the row keeps no identifier"
+step "the container is gone"
 
 step "the computer lifecycle is proved on this machine"

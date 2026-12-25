@@ -31,7 +31,11 @@ when the hub does not accept that token.
 
 The hub's loopback `POST /window/broadcast/verify` answers `valid` and the stored `scope`, so the
 broadcast's `/health` reflects the same scope the Settings card shows without a second management
-read. The hub's `/window/management` verify path is loopback only, like the token check itself.
+read. The verify and rotate-claim routes and the `/window/scene` read are the explicit exception to
+the window-secret route class (ADR 0069): they are loopback only, refuse a foreign `Origin`, and use
+the broadcast token (in the body for verify/claim, in `x-aerie-broadcast-token` for the scene),
+checked against the stored token. `/window/management` itself is a window route and needs the
+window secret.
 
 Every request checks the token against the hub, so turning the broadcast off revokes a running
 process without restarting it. Discovery, the lineup, and the guide also return not-found while the
@@ -53,7 +57,8 @@ The first slice uses **one** ffmpeg encoder: it writes HLS segments, and the HDH
 OpenGL context and does not link ffmpeg.
 
 The scene comes from one loopback read, `GET /window/scene`, which carries bots and recent message
-endpoints without bodies. SSDP answers `M-SEARCH` and points at `/device.xml`; when port 1900 is
+endpoints without bodies; the broadcast presents its token there in `x-aerie-broadcast-token`, while
+the desktop's GL orbit child presents the window secret (ADR 0069). SSDP answers `M-SEARCH` and points at `/device.xml`; when port 1900 is
 already owned, the listener logs a sentence and manual IP entry still works. Settings → Management
 carries the broadcast address, saves it in the store, and **Check** reads `/health` for the bot
 count, TV viewers, HLS state, and ffmpeg version. The address is also written into discovery and

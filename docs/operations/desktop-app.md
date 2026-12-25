@@ -59,7 +59,7 @@ micro-unit cap, project allowlist, and tool allowlist, a squad selector with the
 the current spend beside each. Zero means no cap and an empty list means every project or every tool
 the bot was offered; that sentence sits under the controls rather than in a manual. The tool picker
 lists the catalogue's own names, so a person adds a tool the hub actually offers instead of guessing
-at a spelling. Every save is a loopback write to `GET/POST /window/limits`, and the page redraws from
+at a spelling. Every save is a window write to `GET/POST /window/limits` (loopback plus the per-launch secret), and the page redraws from
 the board the store returns. **Management** holds two independent options, both off by default: the
 **Manager dashboard**, with the cost overlay that follows it, and the **Live broadcast**. The manager
 is the installation's owner in v1, turning either on is audited, and turning the broadcast off revokes
@@ -195,9 +195,10 @@ records why.
    window cannot read back.
 5. **Save provider**.
 
-The save is a loopback write (`POST /providers`, ADR 0037). It is refused unless the caller is on the
-machine the hub runs on, which is the machine this window is on. The key is sealed with the
-installation's master key before the row is written and is never returned.
+The save is a window write (`POST /providers`, ADR 0037 and 0069). It is refused unless the caller is
+the window that started this hub (loopback plus its per-launch secret). The key is sealed with the
+installation's master key before the row is written and is never returned; moving to a different host
+requires the key again (ADR 0070).
 
 **Saving a provider is choosing it.** The installation answers with the provider you saved — recorded
 under the `provider` settings key and resolved by `aerie_store::providers::active` — so a second
@@ -244,7 +245,7 @@ A provider can hold more than one credential. The **Key pool** card on the provi
   the provider to its own credential.
 - **Save caps** and **Save rate** edit a key in place.
 
-The drawer is loopback only (`GET`/`POST /providers/keys`), like the provider form. Every write is
+The drawer is window only (`GET`/`POST /providers/keys`, ADR 0069), like the provider form. Every write is
 audited as a `provider.key.*` row naming the provider, the key's label or identifier, and the action,
 never the value. A non-empty pool whose every key is disabled, quarantined, or over a cap refuses the
 call with a sentence; it does not quietly fall back to the provider key above. The full design is in
@@ -301,7 +302,7 @@ The pool is checked across every bot in the squad, so per-bot budgets are alloca
 and cannot add up past it. `bot tools` is a narrowing allowlist: no `--tool` means every tool the bot
 already had, and a listed set refuses any other tool before the executor or the gate sees it. Neither
 ever grants more than the bot already had; a role still grants nothing. The squad cap and the tool
-list are also in **Settings → Budgets and permissions**. The whole route is loopback only, the read is
+list are also in **Settings → Budgets and permissions**. The whole route is window only (ADR 0069), the read is
 a `limits.read` audit row, and each change is audited as `squad.budget_changed` or
 `bot.tools_changed`.
 
@@ -490,8 +491,8 @@ is tracked in the plan.
 
 - [hub.md](../components/hub.md): the routes the window uses, including `/providers`.
 - [ADR 0030](../decisions/0030-native-desktop-app.md): why the window is native Rust.
-- [ADR 0032](../decisions/0032-a-loopback-peer-is-the-owner-on-the-chat-route.md): why the window
-  needs no key.
+- [ADR 0069](../decisions/0069-the-window-that-started-this-hub-is-the-owner.md): why the window
+  needs no key (the per-launch window secret supersedes ADR 0032).
 - [ADR 0033](../decisions/0033-the-master-key-lives-in-the-platform-store-when-one-can-hold-it.md):
   where the key lives.
 - [ADR 0037](../decisions/0037-the-window-changes-the-installations-provider.md): why Settings may

@@ -240,7 +240,9 @@ last column, and a key whose account was removed shows `-`. `aerie-hub api` serv
 OpenAI-compatible client, with `Authorization: ****** and `GET /healthz`
 without a key. The model name in the request is ignored and the configured
 provider model is used. The listener is loopback by default and needs the mutual
-TLS configuration to bind anywhere else. It serves the read surface and the chat
+TLS configuration to bind anywhere else. It has no window secret, so loopback
+grants no owner authority there: every `/v1` request needs its API key and the
+window-only routes are refused (ADR 0069). It serves the read surface and the chat
 endpoint from any process, because those read the store. A desktop stream is
 different: it needs `serve --api-bind`, because it writes to the live agent
 session, and the session belongs to the process that runs `serve`. A request that carries `tools` may be answered with one `aerie_run` tool call and
@@ -269,45 +271,46 @@ operator's key.
 
 ### The routes the window uses
 
-The native window is a client of this API on loopback, not a privileged back door (ADR 0030), and
-four routes exist for it:
+The native window is a client of this API on loopback, not a privileged back door (ADR 0030). Its
+own routes need loopback plus the per-launch `x-aerie-owner-secret` header (ADR 0069); `aerie-hub
+api` and `serve --api-bind` have no window secret, so loopback grants them no owner authority.
 
 | Route | Method | Who may call it | What it does |
 |---|---|---|---|
 | `/setup` | `GET`, `POST` | Any peer; `POST` needs the token the hub printed at startup | The first run: whether the wizard is open, and completing it (ADR 0022) |
-| `/rename` | `POST` | Loopback only | Names the installation |
-| `/window/{surface}` | `GET` | Loopback only | `status`, `secrets`, `teams`, `approvals`, `persist`, `notifications`, `team-audit` (the team's export; `?team=`) — reads, and only reads (ADR 0032) |
-| `/window/conversations` | `GET`, `POST` | Loopback only | The owner's stored conversations: a bounded list for one `bot`, or a new conversation |
-| `/window/conversations/{id}` | `GET`, `POST` | Loopback only | One conversation's messages, or a title update |
-| `/window/conversations/{id}/messages` | `POST` | Loopback only | Append one `user` or `assistant` turn, or replace the newest answer with `"replace": true`; a failed turn is not stored |
+| `/rename` | `POST` | The window secret (ADR 0069) | Names the installation |
+| `/window/{surface}` | `GET` | The window secret (ADR 0069) | `status`, `secrets`, `teams`, `approvals`, `persist`, `notifications`, `team-audit` (the team's export; `?team=`) — reads, and only reads |
+| `/window/conversations` | `GET`, `POST` | The window secret (ADR 0069) | The owner's stored conversations: a bounded list for one `bot`, or a new conversation |
+| `/window/conversations/{id}` | `GET`, `POST` | The window secret (ADR 0069) | One conversation's messages, or a title update |
+| `/window/conversations/{id}/messages` | `POST` | The window secret (ADR 0069) | Append one `user` or `assistant` turn, or replace the newest answer with `"replace": true`; a failed turn is not stored |
 | `/federation/provider` | `POST` | A paired peer, with a grant token | One forwarded model call under a peer grant (ADR 0050); no tools, no streaming, and the provider's credential never leaves this hub |
-| `/providers` | `GET`, `POST` | Loopback only | The installation's model providers: what is stored, and one save that seals a key, moves an endpoint, fixes a model list, or turns a provider off (ADR 0037) |
-| `/providers/grants` | `GET`, `POST` | Loopback only | The owner's provider grants with their caps, expiry, and usage, and one change: `grant` (provider, team or member, models, purposes, caps, days) or `revoke` |
-| `/connectors` | `GET`, `POST` | Loopback only | The connectors and the deny list, and one add, assign, or deny |
-| `/handoffs` | `GET`, `POST` | Loopback only | One task's handoff records and timeline (`?task=`), and one record that moves the task to the receiving bot |
-| `/window/deferred` | `GET`, `POST` | Loopback only | The deferred queue, and one enqueue, promote, cancel, or remove; a promotion runs the task now under its own ceiling |
-| `/window/memory` | `GET`, `POST` | Loopback only | The live memory entries (a `text` query filters), and one add, pin, unpin, edit, or forget |
-| `/window/reviews` | `GET`, `POST` | Loopback only | The review assignments waiting for the signed-in account, and one approve or changes decision; an approval cites the evidence hash |
-| `/collaboration/peer-requests` | `GET`, `POST` | Loopback only | The tokens this hub holds for paired installations, and one `ask` that signs an `access.request` to the peer named by fingerprint |
-| `/collaboration/requests` | `GET`, `POST` | Loopback only | The access requests an account asked for or was asked, and one change: `request` (kind, scope, summary, reason, provider/models for a provider) or `answer` (one of six decisions, with the caps and lifetime an allowance needs) |
-| `/bots` | `GET`, `POST` | Loopback only | The personas: name, model (empty means the router chooses), instructions, and the switch. The first read creates the installation's own assistant |
-| `/teams` | `GET`, `POST` | Loopback only | The teams and who is in them, and one change: `create` (the slug comes from the name), `add-member` (by account name), `remove-member`, `grant-role` (a role on the team, a project by name, or a machine), or `revoke-role`. An invitation stays on the command line, because it is an email |
-| `/vault` | `GET`, `POST` | Loopback only | What one bot may reach — its own vault, the installation's, and its teams' — and one change: `put` (sealed with the master key), `share` (a move that keeps the ciphertext), or `remove`. **No answer carries a value** (ADR 0038) |
+| `/providers` | `GET`, `POST` | The window secret (ADR 0069) | The installation's model providers: what is stored, and one save that seals a key, moves an endpoint, fixes a model list, or turns a provider off (ADR 0037) |
+| `/providers/grants` | `GET`, `POST` | The window secret (ADR 0069) | The owner's provider grants with their caps, expiry, and usage, and one change: `grant` (provider, team or member, models, purposes, caps, days) or `revoke` |
+| `/connectors` | `GET`, `POST` | The window secret (ADR 0069) | The connectors and the deny list, and one add, assign, or deny |
+| `/handoffs` | `GET`, `POST` | The window secret (ADR 0069) | One task's handoff records and timeline (`?task=`), and one record that moves the task to the receiving bot |
+| `/window/deferred` | `GET`, `POST` | The window secret (ADR 0069) | The deferred queue, and one enqueue, promote, cancel, or remove; a promotion runs the task now under its own ceiling |
+| `/window/memory` | `GET`, `POST` | The window secret (ADR 0069) | The live memory entries (a `text` query filters), and one add, pin, unpin, edit, or forget |
+| `/window/reviews` | `GET`, `POST` | The window secret (ADR 0069) | The review assignments waiting for the signed-in account, and one approve or changes decision; an approval cites the evidence hash |
+| `/collaboration/peer-requests` | `GET`, `POST` | The window secret (ADR 0069) | The tokens this hub holds for paired installations, and one `ask` that signs an `access.request` to the peer named by fingerprint |
+| `/collaboration/requests` | `GET`, `POST` | The window secret (ADR 0069) | The access requests an account asked for or was asked, and one change: `request` (kind, scope, summary, reason, provider/models for a provider) or `answer` (one of six decisions, with the caps and lifetime an allowance needs) |
+| `/bots` | `GET`, `POST` | The window secret (ADR 0069) | The personas: name, model (empty means the router chooses), instructions, and the switch. The first read creates the installation's own assistant |
+| `/teams` | `GET`, `POST` | The window secret (ADR 0069) | The teams and who is in them, and one change: `create` (the slug comes from the name), `add-member` (by account name), `remove-member`, `grant-role` (a role on the team, a project by name, or a machine), or `revoke-role`. An invitation stays on the command line, because it is an email |
+| `/vault` | `GET`, `POST` | The window secret (ADR 0069) | What one bot may reach — its own vault, the installation's, and its teams' — and one change: `put` (sealed with the master key), `share` (a move that keeps the ciphertext), or `remove`. **No answer carries a value** (ADR 0038) |
 
 `/providers` is the one write. The credential it takes is sealed with this installation's master key
 before the row is written — whichever method holds that key (ADR 0033) — and the answer carries
 `has_key` rather than a value or a length, so a page that could show a key does not exist. An empty
-`api_key` keeps the stored one, which is what lets a person correct a base URL without having the key
-to hand. A save is refused with the sentence the chat path would have given later: `https` or
-loopback, at least one model, and a key whenever the endpoint is remote.
+`api_key` keeps the stored one only on a same-host edit; moving to a different host requires the key
+again and clears stored headers (ADR 0070). A save is refused with the sentence the chat path would
+have given later: `https` or loopback, at least one model, and a key whenever the endpoint is remote.
 
 Nothing is restarted by a save. A chat request from the window names `auto`, and the router reads
 the provider rows for every such request (ADR 0036), so the next message uses what was saved.
 
-A model the window's picker chose travels in **`x-aerie-model`**, and is honoured only from a loopback
-peer: it is applied as a pin for that call and every other routing rule still runs, so it is a request
-and not a way around a grant, a residency requirement, or a budget. A model in the *body* still selects
-no destination (ADR 0013).
+A model the window's picker chose travels in **`x-aerie-model`**, and is honoured only from the window
+(loopback plus its per-launch secret, ADR 0069): it is applied as a pin for that call and every other
+routing rule still runs, so it is a request and not a way around a grant, a residency requirement, or
+a budget. A model in the *body* still selects no destination (ADR 0013).
 
 ## Capabilities per machine
 

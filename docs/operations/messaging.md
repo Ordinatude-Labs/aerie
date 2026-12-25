@@ -171,8 +171,7 @@ transcript read and leaves delivery state unchanged.
 
 ## The routes
 
-All are loopback only, and none needs an API key — the window's own hub trusts the machine it runs
-on (ADR 0032).
+All are window only (loopback plus the per-launch secret), and none needs an API key (ADR 0069).
 
 - `GET /messages?bot=NAME` returns `{"bot": …, "messages": […]}` including `delivered_at` and
   `read_at`.

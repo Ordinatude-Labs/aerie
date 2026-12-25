@@ -140,7 +140,8 @@ aerie-hub task account-scope task-1 --account mail:work@example.test
 An empty `--account` list clears the scope, which restores the project-wide mapping. A scope can
 only narrow the project mapping: setting an account no project maps is refused, and a scope row
 never admits an account the active project does not map. The chat route reads the bot from
-`x-aerie-bot` and the task from the loopback-only `x-aerie-task`; a mapped account outside either
+`x-aerie-bot` and the task from `x-aerie-task` (both window-only headers, honoured only with the
+per-launch window secret, ADR 0069); a mapped account outside either
 scope raises the same parking question, with the scope named in the reason. The question records the
 bot and task, so a switch must land on a project that both maps and permits the account. Every change
 is audited as `bot.account_scope_changed` or `task.account_scope_changed`.

@@ -305,14 +305,61 @@ pub fn models_target(base_url: &str) -> Result<(crate::http::Target, String)> {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, ""),
     };
+    if authority.contains('@')
+        || authority.contains('\\')
+        || authority
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL authority holds a character it cannot carry".to_owned(),
+        ));
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((_, remainder)) = after_bracket.split_once(']') else {
+            return Err(aerie_core::AerieError::Invalid(
+                "the base URL has an unclosed IPv6 host".to_owned(),
+            ));
+        };
+        if !remainder.is_empty() {
+            let Some(port) = remainder.strip_prefix(':') else {
+                return Err(aerie_core::AerieError::Invalid(
+                    "the base URL authority has characters after the IPv6 host".to_owned(),
+                ));
+            };
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(aerie_core::AerieError::Invalid(
+                    "the base URL port is not a number".to_owned(),
+                ));
+            }
+        }
+    } else if let Some((_, port)) = authority.split_once(':')
+        && (port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL port is not a number".to_owned(),
+        ));
+    }
     let port = if tls { 443 } else { 80 };
-    let authority = if authority.contains(':') {
+    let authority = if authority.starts_with('[') {
+        if authority.ends_with(']') {
+            format!("{authority}:{port}")
+        } else {
+            authority.to_owned()
+        }
+    } else if authority.contains(':') {
         authority.to_owned()
     } else {
         format!("{authority}:{port}")
     };
     let mut target = crate::http::Target::parse(&authority)?;
     target.tls = tls;
+    let host = target.host.trim_start_matches('[').trim_end_matches(']');
+    if !tls && !crate::http::is_loopback_host(host) {
+        return Err(aerie_core::AerieError::Invalid(
+            "a plaintext http base URL is allowed only to a loopback provider".to_owned(),
+        ));
+    }
     Ok((target, format!("{}/models", path.trim_end_matches('/'))))
 }
 
@@ -678,6 +725,21 @@ mod discovery_tests {
             models_target("api.example.com/v1").is_err(),
             "a scheme is required"
         );
+
+        // Plaintext http is permitted only to a loopback host, and the authority rejects userinfo,
+        // backslashes, whitespace and a lookalike host.
+        assert!(models_target("http://api.example.com/v1").is_err());
+        assert!(models_target("http://127.0.0.1.evil.test/v1").is_err());
+        assert!(models_target("http://user@127.0.0.1:11434/v1").is_err());
+        assert!(models_target("http://127.0.0.1\\@evil.test/v1").is_err());
+        assert!(models_target("http://127.0.0.1:11434 /v1").is_err());
+        assert!(models_target("http://[::1].evil.test/v1").is_err());
+        assert!(models_target("http://[::1]x/v1").is_err());
+        let (target, path) = models_target("http://[::1]:11434/v1").unwrap();
+        assert_eq!(target.host, "[::1]");
+        assert_eq!(target.port, 11434);
+        assert!(!target.tls);
+        assert_eq!(path, "/v1/models");
     }
 
     #[test]

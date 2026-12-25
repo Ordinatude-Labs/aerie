@@ -51,8 +51,9 @@ pub const OWNER_SECRET_HEADER: &str = "x-aerie-owner-secret";
 /// The header the broadcast process sends its read-only broadcast token with.
 ///
 /// The broadcast process is not the window and holds no owner authority: `/window/scene` accepts
-/// only this token, checked against the stored broadcast token, so revocation and rotation still
-/// apply (ADR 0069).
+/// this token, checked against the stored broadcast token, so revocation and rotation still
+/// apply. The desktop's optional GL orbit child is the window's child and presents the window
+/// secret instead (ADR 0069).
 pub const BROADCAST_TOKEN_HEADER: &str = "x-aerie-broadcast-token";
 
 /// The read-only scene the separate broadcast process polls.
@@ -1497,7 +1498,7 @@ fn is_window_path(path: &str) -> bool {
 /// Anything that is not an explicit public, API-key, signed or window route is treated as a window
 /// route when it is not a static UI read, so a new route cannot silently inherit the old loopback
 /// trust.
-fn route_class(method: &str, path: &str) -> RouteClass {
+fn route_class(method: &str, path: &str, ui_dir: bool) -> RouteClass {
     if path == HEALTH_PATH || path == crate::setup::PATH {
         return RouteClass::Public;
     }
@@ -1515,7 +1516,9 @@ fn route_class(method: &str, path: &str) -> RouteClass {
     if is_window_path(path) {
         return RouteClass::Window;
     }
-    if method == "GET" {
+    // Only the static UI served from `--ui-dir` is an unclassified public read; every other route
+    // -- including an unknown GET -- is a window route until it is explicitly classified.
+    if method == "GET" && ui_dir {
         RouteClass::Public
     } else {
         RouteClass::Window
@@ -1631,11 +1634,27 @@ fn gate_request(
     local: SocketAddr,
 ) -> Option<Response> {
     let local_owner = loopback_owner(headers, options, peer);
-    if route_class(method, path) == RouteClass::Window && !local_owner {
+    if route_class(method, path, options.ui_dir.is_some()) == RouteClass::Window && !local_owner {
         return Some(error_response(
             ApiErrorCode::PolicyDenied,
             "this route is reachable only by the window that started this hub",
         ));
+    }
+    if is_broadcast_path(path) {
+        if !host_is_bound_loopback_authority(headers, local) {
+            return Some(error_response(
+                ApiErrorCode::PolicyDenied,
+                "the request host is not this hub",
+            ));
+        }
+        if let Some(origin) = header_value(headers, "origin")
+            && !window_origin_allowed(origin, local, &options.allow_origins)
+        {
+            return Some(error_response(
+                ApiErrorCode::PolicyDenied,
+                "the request origin is not the window or an allowed origin",
+            ));
+        }
     }
     if !local_owner {
         return None;
@@ -2528,7 +2547,9 @@ async fn window_control_route<A: Api>(state: &A, request: &Incoming<'_>) -> Opti
         if request.method != "GET" {
             return Some(method_not_allowed("use GET for the broadcast scene"));
         }
-        return Some(window_scene_route(state, request.headers, request.peer).await);
+        return Some(
+            window_scene_route(state, request.headers, request.peer, request.options).await,
+        );
     }
     if let Some(name) = request.path.strip_prefix(WINDOW_PATH_PREFIX) {
         if request.method != "GET" {
@@ -3995,36 +4016,52 @@ async fn accept_access_request(
     Ok(serde_json::json!({ "request": id, "state": "open" }))
 }
 
-/// The read-only scene the broadcast and the orbit share: bots, and recent traffic without bodies.
-/// Answers the broadcast process's read-only scene read.
+/// Answers the read-only scene: bots, and recent traffic without bodies.
 ///
-/// This is not the window: it is loopback only and authenticated by the broadcast process's own
-/// token, checked against the stored token on every call so revoking or rotating the token takes
-/// effect at once (ADR 0069). No owner secret is accepted here, and no owner authority is granted.
-async fn window_scene_route<A: Api>(state: &A, headers: &[&str], peer: SocketAddr) -> Response {
+/// This route is the explicit exception to the `/window/` prefix (ADR 0069). It is loopback only
+/// and accepts either the window secret (`x-aerie-owner-secret`, for the desktop's optional GL
+/// orbit child, which inherits it in its environment) or the broadcast process's own token
+/// (`x-aerie-broadcast-token`, checked against the stored token on every call so revoking or
+/// rotating it takes effect at once). A window-secret request gets the same Host and Origin gate
+/// as any window request; a broadcast-token request gets the loopback Host check and no owner
+/// authority.
+async fn window_scene_route<A: Api>(
+    state: &A,
+    headers: &[&str],
+    peer: SocketAddr,
+    options: &Options,
+) -> Response {
     if !peer.ip().is_loopback() {
         return error_response(
             ApiErrorCode::PolicyDenied,
             "the broadcast scene is read by the process on the machine the hub runs on",
         );
     }
+    if !loopback_owner(headers, options, peer) {
+        let Some(token) = single_header_value(headers, BROADCAST_TOKEN_HEADER) else {
+            return error_response(ApiErrorCode::PolicyDenied, "the broadcast token is missing");
+        };
+        let Some(pool) = state.pool() else {
+            return error_response(ApiErrorCode::NotFound, "this hub has no scene");
+        };
+        match aerie_store::management::verify_token(pool, token).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return error_response(
+                    ApiErrorCode::PolicyDenied,
+                    "the broadcast token is not valid",
+                );
+            }
+            Err(error) => {
+                tracing::error!(%error, "the broadcast token check failed");
+                return error_response(ApiErrorCode::Internal, "the read failed");
+            }
+        }
+    }
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no scene");
     };
-    let Some(token) = single_header_value(headers, BROADCAST_TOKEN_HEADER) else {
-        return error_response(ApiErrorCode::PolicyDenied, "the broadcast token is missing");
-    };
-    match aerie_store::management::verify_token(pool, token).await {
-        Ok(true) => window_scene(pool).await,
-        Ok(false) => error_response(
-            ApiErrorCode::PolicyDenied,
-            "the broadcast token is not valid",
-        ),
-        Err(error) => {
-            tracing::error!(%error, "the broadcast token check failed");
-            error_response(ApiErrorCode::Internal, "the read failed")
-        }
-    }
+    window_scene(pool).await
 }
 
 async fn window_scene(pool: &sqlx::AnyPool) -> Response {
@@ -11792,7 +11829,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_standalone_listener_grants_no_loopback_trust_even_through_a_proxy() {
+    async fn a_standalone_listener_grants_no_loopback_trust_with_spoofed_proxy_headers() {
         // 5283: a local reverse proxy (tailscale serve, nginx, SSH forward) reaches the hub from
         // 127.0.0.1. A listener the command line started has no window secret, so the peer address,
         // a loopback Host and spoofed forwarding headers grant nothing (ADR 0069).
@@ -11813,6 +11850,7 @@ mod tests {
             crate::workspace::SCHEDULES,
             "/window/status",
             "/window/approvals",
+            SCENE_PATH,
         ] {
             let head = spoof_proxy_headers(owner_request_head(
                 &address.to_string(),
@@ -11848,7 +11886,8 @@ mod tests {
         assert!(state.prompts.lock().unwrap().is_empty());
     }
 
-    /// A local TCP proxy that mirrors `tailscale serve` forwarding to 127.0.0.1.
+    /// A raw local TCP relay that mirrors the loopback hop a reverse proxy such as `tailscale serve`
+    /// makes when it forwards to 127.0.0.1. It adds no headers and performs no TLS.
     async fn local_proxy(target: SocketAddr) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = listener.local_addr().unwrap();
@@ -11869,7 +11908,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_local_reverse_proxy_gets_no_owner_trust() {
+    async fn a_local_tcp_relay_gets_no_owner_trust() {
         // A hub started by the command line behind a proxy: the proxy is loopback, and still gets
         // nothing from /privileges or keyless chat.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -11935,7 +11974,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_broadcast_scene_uses_its_own_token_not_the_window_secret() {
+    async fn the_broadcast_scene_accepts_its_own_token_or_the_window_secret() {
         let store = Store::open_memory().await.unwrap();
         let owner =
             aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
@@ -11972,20 +12011,41 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(parsed["bots"].is_array());
 
-        let (status, _, _) = raw(address, &scene("")).await;
-        assert_eq!(status, 403, "the scene needs the broadcast token");
-        let (status, _, _) = raw(
+        // The desktop's GL orbit child presents the window secret from its environment.
+        let (status, _, body) = raw(
             address,
             &scene(&format!("{OWNER_SECRET_HEADER}: {OWNER_SECRET}\r\n")),
         )
         .await;
-        assert_eq!(status, 403, "the window secret is not the broadcast token");
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+
+        let (status, _, _) = raw(address, &scene("")).await;
+        assert_eq!(status, 403, "the scene needs one of the two credentials");
+        let (status, _, _) = raw(
+            address,
+            &scene(&format!("{OWNER_SECRET_HEADER}: wrong-secret\r\n")),
+        )
+        .await;
+        assert_eq!(status, 403);
         let (status, _, _) = raw(
             address,
             &scene(&format!("{BROADCAST_TOKEN_HEADER}: wrong\r\n")),
         )
         .await;
         assert_eq!(status, 403);
+
+        // A broadcast route still refuses a foreign Origin (even with its own token) and a
+        // foreign Host.
+        let foreign_origin = scene(&format!(
+            "Origin: http://evil.example\r\n{BROADCAST_TOKEN_HEADER}: {token}\r\n"
+        ));
+        let (status, _, _) = raw(address, &foreign_origin).await;
+        assert_eq!(status, 403, "a foreign Origin on the scene is refused");
+        let foreign_host = format!(
+            "GET {SCENE_PATH} HTTP/1.1\r\nHost: evil.example\r\n{BROADCAST_TOKEN_HEADER}: {token}\r\n\r\n"
+        );
+        let (status, _, _) = raw(address, &foreign_host).await;
+        assert_eq!(status, 403, "a foreign Host on the scene is refused");
 
         // Rotation revokes the old token at once.
         let rotated = aerie_store::management::change(
@@ -12024,6 +12084,29 @@ mod tests {
         let (status, answer) = send(address, &verify, &body).await;
         assert_eq!(status, 200, "{answer}");
         assert_eq!(answer["valid"], true);
+        // A foreign Origin is refused on the broadcast verify route too.
+        let foreign_verify = owner_request_head(
+            &address.to_string(),
+            "POST",
+            crate::management::VERIFY_PATH,
+            body.len(),
+            Some("http://evil.example"),
+            None,
+            Some("application/json"),
+        );
+        let (status, _) = send(address, &foreign_verify, &body).await;
+        assert_eq!(status, 403);
+        let foreign_claim = owner_request_head(
+            &address.to_string(),
+            "POST",
+            crate::management::CLAIM_PATH,
+            2,
+            Some("http://evil.example"),
+            None,
+            Some("application/json"),
+        );
+        let (status, _) = send(address, &foreign_claim, b"{}").await;
+        assert_eq!(status, 403);
 
         // Disabling the broadcast revokes the scene token too.
         aerie_store::management::change(
@@ -12043,13 +12126,24 @@ mod tests {
         store.close().await;
     }
 
-    /// Every route the window owns, for the classification and negative-gate tests.
+    /// The named window route constants and `/window/` surfaces the gate covers.
     fn window_route_paths() -> Vec<&'static str> {
         vec![
             "/window/status",
+            "/window/secrets",
+            "/window/teams",
             "/window/approvals",
+            "/window/persist",
             "/window/notifications",
+            "/window/audit",
+            "/window/overview",
+            "/window/usage",
+            "/window/runs",
+            "/window/subtasks",
+            "/window/machine",
+            "/window/checklist",
             "/window/team",
+            "/window/team-audit",
             "/window/trace",
             "/window/trace/runs",
             crate::management::PATH,
@@ -12103,10 +12197,18 @@ mod tests {
     }
 
     #[test]
-    fn every_window_route_is_classified_for_the_gate() {
+    fn every_listed_window_route_is_classified_for_the_gate() {
         for path in window_route_paths() {
-            assert_eq!(route_class("GET", path), RouteClass::Window, "{path}");
-            assert_eq!(route_class("POST", path), RouteClass::Window, "{path}");
+            assert_eq!(
+                route_class("GET", path, false),
+                RouteClass::Window,
+                "{path}"
+            );
+            assert_eq!(
+                route_class("POST", path, false),
+                RouteClass::Window,
+                "{path}"
+            );
         }
         // The broadcast routes are the explicit exception to the `/window/` prefix.
         for path in [
@@ -12114,27 +12216,60 @@ mod tests {
             crate::management::VERIFY_PATH,
             crate::management::CLAIM_PATH,
         ] {
-            assert_eq!(route_class("GET", path), RouteClass::Signed, "{path}");
-            assert_eq!(route_class("POST", path), RouteClass::Signed, "{path}");
+            assert_eq!(
+                route_class("GET", path, false),
+                RouteClass::Signed,
+                "{path}"
+            );
+            assert_eq!(
+                route_class("POST", path, false),
+                RouteClass::Signed,
+                "{path}"
+            );
         }
-        assert_eq!(route_class("GET", HEALTH_PATH), RouteClass::Public);
-        assert_eq!(route_class("GET", crate::setup::PATH), RouteClass::Public);
-        assert_eq!(route_class("POST", crate::setup::PATH), RouteClass::Public);
-        assert_eq!(route_class("POST", CHAT_PATH), RouteClass::ApiKey);
-        assert_eq!(route_class("GET", MODELS_PATH), RouteClass::ApiKey);
-        assert_eq!(route_class("GET", "/admin/status"), RouteClass::ApiKey);
-        assert_eq!(route_class("POST", FEDERATION_PATH), RouteClass::Signed);
+        assert_eq!(route_class("GET", HEALTH_PATH, false), RouteClass::Public);
         assert_eq!(
-            route_class("POST", &format!("{}hook", crate::hooks::PATH_PREFIX)),
+            route_class("GET", crate::setup::PATH, false),
+            RouteClass::Public
+        );
+        assert_eq!(
+            route_class("POST", crate::setup::PATH, false),
+            RouteClass::Public
+        );
+        assert_eq!(route_class("POST", CHAT_PATH, false), RouteClass::ApiKey);
+        assert_eq!(route_class("GET", MODELS_PATH, false), RouteClass::ApiKey);
+        assert_eq!(
+            route_class("GET", "/admin/status", false),
+            RouteClass::ApiKey
+        );
+        assert_eq!(
+            route_class("POST", FEDERATION_PATH, false),
             RouteClass::Signed
         );
-        // Default deny: a new route that is not classified is a window route unless it is a read.
-        assert_eq!(route_class("POST", "/new-route"), RouteClass::Window);
+        assert_eq!(
+            route_class("POST", &format!("{}hook", crate::hooks::PATH_PREFIX), false),
+            RouteClass::Signed
+        );
+        // Default deny: an unknown route is a window route, even a GET, unless it is a static read
+        // from a configured UI directory.
+        assert_eq!(route_class("POST", "/new-route", false), RouteClass::Window);
+        assert_eq!(route_class("GET", "/new-route", false), RouteClass::Window);
+        assert_eq!(
+            route_class("GET", "/window/anything-unlisted", false),
+            RouteClass::Window
+        );
+        assert_eq!(route_class("GET", "/", true), RouteClass::Public);
+        assert_eq!(
+            route_class("GET", "/assets/app.js", true),
+            RouteClass::Public
+        );
+        assert_eq!(route_class("GET", "/settings", true), RouteClass::Public);
+        assert_eq!(route_class("POST", "/", true), RouteClass::Window);
         assert!(Options::default().owner_secret.is_none());
     }
 
     #[tokio::test]
-    async fn every_window_route_refuses_missing_or_wrong_credentials_and_foreign_headers() {
+    async fn every_listed_window_route_refuses_missing_or_wrong_credentials_and_foreign_headers() {
         let (address, _) = start_with(owner_options()).await;
         let origin = format!("http://{address}");
         let body = b"{}";
@@ -12209,9 +12344,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_valid_key_through_a_loopback_proxy_cannot_use_window_headers() {
-        // The window-only headers are honoured only when the per-launch secret is present, not
-        // merely because the peer is loopback with a valid API key.
+    async fn window_headers_are_ignored_for_a_loopback_bearer_key_without_the_secret() {
+        // Unit-level check of the shared helpers: the window-only headers are honoured only when
+        // the per-launch secret is present, not merely because the peer is loopback with a valid
+        // API key through a proxy.
         let headers = [
             "authorization: bearer test-token",
             "x-aerie-bot: Builder",
@@ -15909,6 +16045,38 @@ mod tests {
         aerie_store::desktop::consume_ticket(store.pool(), &ticket.token, &session.id)
             .await
             .expect("a foreign origin does not consume the ticket");
+    }
+
+    #[tokio::test]
+    async fn the_desktop_stream_route_bypasses_the_window_gate_only_with_a_ticket_and_origin() {
+        // `/admin/desktop/<session>` is admitted before `handle()` because it takes the socket over
+        // for a WebSocket. It must keep its own Origin allow-list and one-time ticket gate, and an
+        // owner secret header must not stand in for either.
+        let (address, store) = desktop_listener().await;
+        let session = desktop_session(&store, "machine-1").await;
+        let ticket = aerie_store::desktop::issue_ticket(store.pool(), &session.id, "owner", 0)
+            .await
+            .unwrap();
+        let with_secret = format!(
+            "GET {DESKTOP_PATH_PREFIX}{} HTTP/1.1\r\nHost: test\r\nOrigin: http://evil.example\r\n\
+             {OWNER_SECRET_HEADER}: anything\r\nX-Desktop-Ticket: {}\r\n\r\n",
+            session.id, ticket.token
+        );
+        let (status, _, _) = raw(address, &with_secret).await;
+        assert_eq!(
+            status, 403,
+            "an owner secret does not replace the origin check"
+        );
+        let no_origin = format!(
+            "GET {DESKTOP_PATH_PREFIX}{} HTTP/1.1\r\nHost: test\r\n\
+             {OWNER_SECRET_HEADER}: anything\r\nX-Desktop-Ticket: {}\r\n\r\n",
+            session.id, ticket.token
+        );
+        let (status, _, _) = raw(address, &no_origin).await;
+        assert_eq!(status, 403, "a missing origin is still refused");
+        let accepted = desktop_head(&session.id, Some(DESKTOP_ORIGIN), Some(&ticket.token));
+        let (status, _, _) = raw(address, &accepted).await;
+        assert_ne!(status, 403, "the ticket and origin still admit the stream");
     }
 
     #[tokio::test]

@@ -97,7 +97,7 @@ both:
 | The profile and the bots | `crates/store/src/profiles.rs` |
 | The cap | `crates/store/src/squads.rs`, the `squad_cap` setting |
 | The bot's role | `bots.role` (migration `0117`), read and written by `crates/store/src/bots.rs` |
-| The route | `GET`/`POST /profile`, loopback only, `crates/hub/src/profile.rs` |
+| The route | `GET`/`POST /profile`, window only (ADR 0069), `crates/hub/src/profile.rs` |
 | The window | Settings → How you work, and the wizard's third step |
 
 `GET /profile` answers the stored answer, the four answers, the bots with their roles, and the cap.
