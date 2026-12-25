@@ -55,6 +55,9 @@ pub struct ClassifyContext<'a> {
 }
 
 /// Binaries that only read when their arguments match the allowlist.
+///
+/// `env` is handled before this list because its arguments are another command
+/// rather than a flag or a path.
 const READ_ONLY_BINARIES: &[&str] = &[
     "cat",
     "head",
@@ -77,7 +80,6 @@ const READ_ONLY_BINARIES: &[&str] = &[
     "pwd",
     "lsblk",
     "lscpu",
-    "env",
     "printenv",
     "which",
     "type",
@@ -87,6 +89,280 @@ const READ_ONLY_BINARIES: &[&str] = &[
     "sha256sum",
     "md5sum",
 ];
+
+/// The arguments that keep one read-only binary in R0.
+///
+/// A short flag is listed letter by letter, so a cluster such as `ls -la` is
+/// checked one letter at a time. The long flags and the single-dash words are
+/// space-separated; a long flag may carry a `=value`. A flag that is not
+/// listed, and any flag in `refused`, is R2 so the action needs an approval
+/// instead of running as a read.
+struct ReadOnlyRule {
+    /// The binary name.
+    binary: &'static str,
+    /// Allowed short flags, one letter each.
+    short: &'static str,
+    /// Allowed long flags, without the leading dashes.
+    long: &'static str,
+    /// Allowed single-dash flags longer than two characters.
+    words: &'static str,
+    /// Flags that turn the binary into a write or a command execution.
+    refused: &'static [&'static str],
+}
+
+/// Per-binary flag allowlists for the read-only binaries.
+///
+/// `date` and `hostname` are handled by their own functions because a bare
+/// operand changes the system clock or the host name.
+const READ_ONLY_RULES: &[ReadOnlyRule] = &[
+    ReadOnlyRule {
+        binary: "cat",
+        short: "aAbEenstTuv",
+        long: "help number number-nonblank show-all show-ends show-nonprinting show-tabs \
+               squeeze-blank version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "head",
+        short: "cnqvz",
+        long: "bytes help lines quiet silent verbose version zero-terminated",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "tail",
+        short: "cfFqvszn",
+        long: "bytes disable-inotify follow help lines max-unchanged-stats pid quiet retry \
+               silent sleep-interval verbose version zero-terminated",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "grep",
+        short: "aAbBcCdDeEfFgGhHiIlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ",
+        long: "after-context basic-regexp before-context binary-files byte-offset color colour \
+               context count devices directories exclude exclude-dir exclude-from \
+               extended-regexp file fixed-strings group-separator help ignore-case include \
+               initial-tab invert-match label line-buffered line-number line-regexp max-count \
+               no-filename no-group-separator no-ignore-case no-messages null null-data \
+               only-matching perl-regexp quiet recursive regexp silent text threads version \
+               with-filename word-regexp",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "rg",
+        short: "0aAbBcCdEeFfgHhIijlLmMnNoOpPqrsStTuUvVwxz",
+        long: "after-context before-context binary block-buffered byte-offset case-sensitive \
+               color colors column context context-separator count count-matches crlf debug \
+               dfa-size-limit encoding engine field-context-separator field-match-separator \
+               file files files-with-matches files-without-match fixed-strings follow glob \
+               glob-case-insensitive heading help hidden ignore-case ignore-dot ignore-file \
+               ignore-file-case-insensitive ignore-glob ignore-messages include-zero \
+               invert-match json line-number line-regexp max-columns max-columns-preview \
+               max-count max-depth max-filesize mmap multiline multiline-dotall no-config \
+               no-filename no-heading no-ignore no-ignore-dot no-ignore-exclude no-ignore-files \
+               no-ignore-global no-ignore-messages no-ignore-parent no-ignore-vcs \
+               no-line-number no-messages no-pcre2-unicode no-require-git no-unicode null \
+               null-data one-file-system only-matching passthru path-separator pcre2 pretty \
+               quiet regex-size-limit regexp replace require-git search-zip smart-case sort \
+               sort-files sortr stats stop-on-nonmatch text threads trim type type-add \
+               type-clear type-list type-not unicode unrestricted version vimgrep \
+               with-filename without-filename word-regexp",
+        words: "",
+        refused: &["--pre", "--pre-glob", "--hostname-bin"],
+    },
+    ReadOnlyRule {
+        binary: "ls",
+        short: "1AaBbCcDdFfGgHhIiKkLlMmNnOoPpQqRrSsTtUuVvwWxX",
+        long: "all almost-all author block-size classify color colour dereference \
+               dereference-command-line dereference-command-line-symlink-to-dir directory \
+               dired escape file-type format full-time group-directories-first help hide \
+               human-readable hyperlink ignore ignore-backups indicator-style inode kibi \
+               kibibytes literal quoting-style recursive reverse si size sort tabsize time \
+               time-style version width zero",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "stat",
+        short: "cftL",
+        long: "dereference file-system format help printf terse version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "wc",
+        short: "clLmw",
+        long: "bytes chars files0-from help lines max-line-length total version words",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "file",
+        short: "0bcdefFhIikLlmnNpPrsSvz",
+        long: "apple brief check debug exclude extension files-from help keep-going list \
+               magic-file mime mime-encoding mime-type no-buffer no-dereference no-pad \
+               no-sandbox parameter preserve-date print0 raw separator special-files suffix \
+               uncompress version",
+        words: "",
+        refused: &["-C", "--compile"],
+    },
+    ReadOnlyRule {
+        binary: "find",
+        short: "",
+        long: "",
+        words: "-! -D -H -L -P -a -amin -and -anewer -atime -cmin -cnewer -context -ctime \
+                -daystart -depth -empty -executable -false -files0-from -follow -fstype -gid \
+                -group -help -ignore_readdir_race -ilname -iname -inum -ipath -iregex \
+                -iwholename -links -lname -ls -maxdepth -mindepth -mmin -mount -mtime -name \
+                -newer -newerat -newerct -newermt -nogroup -noignore_readdir_race -noleaf \
+                -nouser -o -or -path -perm -print -print0 -printf -prune -quit -readable \
+                -regex -regextype -samefile -size -true -type -uid -used -user -version \
+                -wholename -writable -xdev -xtype",
+        refused: &[
+            "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf",
+            "-fls",
+        ],
+    },
+    ReadOnlyRule {
+        binary: "ps",
+        short: "aAcCdeEfFgGhHjlLmMnNoOpPrtTuUvVwWxXyYzZ",
+        long: "all cols columns context cumulative deselect forest format group headers help \
+               no-headers pid ppid quick-pid sid sort tty user version width",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "df",
+        short: "aBhHiklmPTtvx",
+        long: "all block-size exclude-type help human-readable inodes local no-sync output \
+               portability print-type si sync total type version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "du",
+        short: "0aBbcDhHklLmsSxX",
+        long: "all apparent-size block-size bytes dereference dereference-args exclude \
+               exclude-from files0-from help human-readable inodes max-depth min-depth si \
+               threshold time time-style total version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "free",
+        short: "bkmgGhtwV",
+        long: "bytes count giga help human kilo lohi mega seconds si tera total version wide",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "uname",
+        short: "asnrvmpio",
+        long: "all hardware-platform help kernel-name kernel-release kernel-version machine \
+               nodename operating-system processor version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "uptime",
+        short: "ps",
+        long: "help pretty since version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "id",
+        short: "aGgnruzZ",
+        long: "all context group groups help name real user version zero",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "whoami",
+        short: "",
+        long: "help version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "pwd",
+        short: "LP",
+        long: "help logical physical version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "lsblk",
+        short: "abDdEeJiilmnoPrstTVx",
+        long: "all bytes dedup deps exclude filter fs help include inverse json list \
+               list-columns merge noheadings nodeps output pairs paths perms raw ro scsi \
+               shell sort sysfs top-level total tree version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "lscpu",
+        short: "abcehJprstVx",
+        long: "all bytes caches extended help hex json online output-all parse quiet sysroot \
+               version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "printenv",
+        short: "0",
+        long: "help null version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "which",
+        short: "as",
+        long: "all help read-alias read-functions show-dot show-tilde skip-alias skip-dot \
+               skip-functions skip-tilde tty-only version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "type",
+        short: "atpPf",
+        long: "all help",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "nproc",
+        short: "",
+        long: "all help ignore version",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "sha256sum",
+        short: "0bcpqrsz",
+        long: "binary check help ignore-missing portable quiet reverse status strict tag \
+               version warn zero",
+        words: "",
+        refused: &[],
+    },
+    ReadOnlyRule {
+        binary: "md5sum",
+        short: "0bcpqrsz",
+        long: "binary check help ignore-missing portable quiet reverse status strict tag \
+               version warn zero",
+        words: "",
+        refused: &[],
+    },
+];
+
+/// The `date` flags that set the system clock or read a date list from a file.
+const DATE_REFUSED_FLAGS: &[&str] = &["-s", "--set", "-f", "--file"];
+
+/// The `hostname` flags that set the host name from a file.
+const HOSTNAME_REFUSED_FLAGS: &[&str] = &["-F", "--file"];
 
 /// Shells that can run inline code.
 const SHELLS: &[&str] = &[
@@ -204,12 +480,23 @@ pub fn classify_argv(argv: &[String], ctx: &ClassifyContext) -> Classified {
     if argv.is_empty() {
         return Classified::Class(RiskClass::R2);
     }
-    let joined = argv.join(" ");
+    // `env` is a wrapper, not a read. Its own options and leading assignments
+    // are skipped and the wrapped command is classified as a fresh vector, so
+    // `env rm -rf /` keeps the hard deny and `env bash -c ...` keeps R3.
+    let mut current = argv;
+    while basename(&current[0]) == "env" {
+        match env_wrapped(current) {
+            EnvWrapped::Command(wrapped) => current = wrapped,
+            EnvWrapped::Environment => return Classified::Class(RiskClass::R0),
+            EnvWrapped::Refused => return Classified::Class(RiskClass::R2),
+        }
+    }
+    let joined = current.join(" ");
     if let Some(hit) = hard_deny_match(&joined) {
         return Classified::HardDeny(hit);
     }
-    let binary = basename(&argv[0]);
-    let args = &argv[1..];
+    let binary = basename(&current[0]);
+    let args = &current[1..];
 
     if let Some(classified) = binary_class(binary) {
         return classified;
@@ -217,10 +504,74 @@ pub fn classify_argv(argv: &[String], ctx: &ClassifyContext) -> Classified {
     if let Some(classified) = escape_class(binary, args) {
         return classified;
     }
-    if let Some(classified) = tool_class(binary, args, argv, ctx) {
+    if let Some(classified) = tool_class(binary, args, current, ctx) {
         return classified;
     }
     Classified::Class(RiskClass::R2)
+}
+
+/// The result of reading the `env` prefix.
+enum EnvWrapped<'a> {
+    /// The wrapped command starts at this suffix.
+    Command(&'a [String]),
+    /// `env` holds only its own options and assignments.
+    Environment,
+    /// `env` holds an option that is not safe to treat as read-only.
+    Refused,
+}
+
+/// Returns the command that `env` wraps, skipping its options and assignments.
+///
+/// `-S` splits a command string and is refused because the classifier does not
+/// parse that string. An unknown option is refused too.
+fn env_wrapped(argv: &[String]) -> EnvWrapped<'_> {
+    let mut index = 1;
+    while let Some(arg) = argv.get(index) {
+        if is_env_assignment(arg) {
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            index += 1;
+            break;
+        }
+        match arg.as_str() {
+            "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" => {
+                index += 1;
+            }
+            "-u" | "--unset" | "-C" | "--chdir" => {
+                if argv.get(index + 1).is_none() {
+                    return EnvWrapped::Refused;
+                }
+                index += 2;
+            }
+            _ if arg.starts_with("--unset=")
+                || arg.starts_with("--chdir=")
+                || (arg.starts_with("-u") && arg.len() > 2)
+                || (arg.starts_with("-C") && arg.len() > 2) =>
+            {
+                index += 1;
+            }
+            _ if arg.starts_with('-') => return EnvWrapped::Refused,
+            _ => break,
+        }
+    }
+    match argv.get(index..) {
+        Some(rest) if !rest.is_empty() => EnvWrapped::Command(rest),
+        _ => EnvWrapped::Environment,
+    }
+}
+
+/// Returns true when an argument is a leading `NAME=value` assignment.
+fn is_env_assignment(arg: &str) -> bool {
+    let Some((name, _)) = arg.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 /// Classifies a binary that decides the risk on its name alone.
@@ -307,9 +658,176 @@ fn tool_class(
         });
     }
     if READ_ONLY_BINARIES.contains(&binary) {
-        return Some(credential_read_class(args, ctx).unwrap_or(Classified::Class(RiskClass::R0)));
+        return Some(read_only_class(binary, args, ctx));
     }
     None
+}
+
+/// Classifies a read-only binary after its arguments pass the allowlist.
+fn read_only_class(binary: &str, args: &[String], ctx: &ClassifyContext) -> Classified {
+    let allowed = match binary {
+        "date" => date_arguments_allowed(args),
+        "hostname" => hostname_arguments_allowed(args),
+        _ => read_only_flags_allowed(binary, args),
+    };
+    if !allowed {
+        return Classified::Class(RiskClass::R2);
+    }
+    credential_read_class(args, ctx).unwrap_or(Classified::Class(RiskClass::R0))
+}
+
+/// Returns true when every flag of a read-only binary is on its allowlist.
+fn read_only_flags_allowed(binary: &str, args: &[String]) -> bool {
+    let Some(rule) = READ_ONLY_RULES.iter().find(|rule| rule.binary == binary) else {
+        return args.iter().all(|arg| !arg.starts_with('-'));
+    };
+    let mut options_done = false;
+    for arg in args {
+        if options_done || !arg.starts_with('-') || arg == "-" {
+            continue;
+        }
+        if arg == "--" {
+            options_done = true;
+            continue;
+        }
+        if rule.refused.iter().any(|flag| flag_matches(arg, flag)) {
+            return false;
+        }
+        let allowed = listed(rule.words, arg)
+            || long_flag_allowed(arg, rule.long)
+            || short_cluster_allowed(arg, rule.short)
+            || short_value_allowed(arg, rule.short);
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns true when a space-separated flag list names `flag`.
+fn listed(flags: &str, flag: &str) -> bool {
+    flags.split_whitespace().any(|candidate| candidate == flag)
+}
+
+/// Returns true when `arg` is `flag`, or carries a value in the same token.
+///
+/// A long flag matches its `=value` spelling and a short flag matches an
+/// attached value such as `-s12:00`.
+fn flag_matches(arg: &str, flag: &str) -> bool {
+    if arg == flag {
+        return true;
+    }
+    if flag.starts_with("--") {
+        return arg
+            .strip_prefix(flag)
+            .is_some_and(|rest| rest.starts_with('='));
+    }
+    flag.len() == 2 && flag.starts_with('-') && arg.starts_with(flag) && arg.len() > flag.len()
+}
+
+/// Returns true when every letter of a short flag cluster is allowed.
+fn short_cluster_allowed(arg: &str, short: &str) -> bool {
+    let Some(cluster) = arg.strip_prefix('-') else {
+        return false;
+    };
+    !cluster.is_empty() && !cluster.starts_with('-') && cluster.chars().all(|ch| short.contains(ch))
+}
+
+/// Returns true for a short flag with an attached value, such as `head -n10`.
+fn short_value_allowed(arg: &str, short: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if rest.starts_with('-') || rest.len() < 2 {
+        return false;
+    }
+    let Some(flag) = rest.chars().next() else {
+        return false;
+    };
+    if !short.contains(flag) {
+        return false;
+    }
+    let value = &rest[flag.len_utf8()..];
+    value
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_ascii_alphabetic())
+}
+
+/// Returns true when a long flag matches a name in the allowlist.
+fn long_flag_allowed(arg: &str, long: &str) -> bool {
+    let Some(rest) = arg.strip_prefix("--") else {
+        return false;
+    };
+    let name = rest.split('=').next().unwrap_or(rest);
+    listed(long, name)
+}
+
+/// Returns true when `date` only prints the date or time.
+///
+/// `-s`/`--set` and a bare operand set the system clock, and `-f`/`--file`
+/// reads dates from a file. An unknown flag is not read-only.
+fn date_arguments_allowed(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if DATE_REFUSED_FLAGS
+            .iter()
+            .any(|flag| flag_matches(arg, flag))
+        {
+            return false;
+        }
+        match arg.as_str() {
+            "--" => return iter.all(|rest| rest.starts_with('+')),
+            "-d" | "--date" | "-r" | "--reference" => {
+                if iter.next().is_none() {
+                    return false;
+                }
+            }
+            "-I" | "-R" | "-u" | "--iso-8601" | "--rfc-3339" | "--utc" | "--universal"
+            | "--debug" | "--help" | "--version" => {}
+            _ if short_cluster_allowed(arg, "IRu") => {}
+            _ if arg.starts_with("--date=")
+                || arg.starts_with("--reference=")
+                || arg.starts_with("--iso-8601=")
+                || arg.starts_with("--rfc-3339=")
+                || ((arg.starts_with("-d") || arg.starts_with("-r") || arg.starts_with("-I"))
+                    && arg.len() > 2) => {}
+            _ if arg.starts_with('+') => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Returns true when `hostname` only prints the host name.
+///
+/// A bare operand sets the host name, and `-F`/`--file` reads a new name from
+/// a file. An unknown flag is not read-only.
+fn hostname_arguments_allowed(args: &[String]) -> bool {
+    const SHORT: &str = "adfAisIybVh";
+    const LONG: &str = "alias all-fqdns all-ip-addresses boot domain fqdn help ip-address nis \
+                        short version yp";
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if HOSTNAME_REFUSED_FLAGS
+            .iter()
+            .any(|flag| flag_matches(arg, flag))
+        {
+            return false;
+        }
+        if arg == "--" {
+            return iter.next().is_none();
+        }
+        if long_flag_allowed(arg, LONG) || short_cluster_allowed(arg, SHORT) {
+            continue;
+        }
+        if arg.starts_with('-') {
+            return false;
+        }
+        // A bare operand sets the host name.
+        return false;
+    }
+    true
 }
 
 /// Classifies a shell string.
@@ -434,7 +952,11 @@ fn git_class(args: &[String]) -> Classified {
     };
     match subcommand {
         "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "blame" => {
-            Classified::Class(RiskClass::R0)
+            if args.iter().any(|arg| flag_matches(arg, "--output")) {
+                Classified::Class(RiskClass::R2)
+            } else {
+                Classified::Class(RiskClass::R0)
+            }
         }
         "push" | "reset" | "checkout" | "clean" | "rebase" | "filter-branch" => {
             Classified::Class(RiskClass::R2)
@@ -810,6 +1332,127 @@ mod tests {
         match classify_shell("echo x; rm -rf /", &ctx()) {
             Classified::HardDeny(reason) => assert!(reason.contains("rm -rf /")),
             other => panic!("expected hard deny, got {other:?}"),
+        }
+    }
+
+    fn class(parts: &[&str]) -> Classified {
+        classify_argv(&argv(parts), &ctx())
+    }
+
+    #[test]
+    fn env_classifies_the_wrapped_command() {
+        for parts in [
+            &["env", "rm", "-rf", "/"][..],
+            &["env", "FOO=bar", "rm", "-rf", "/"][..],
+            &["env", "-i", "rm", "-rf", "/"][..],
+            &["env", "-u", "FOO", "rm", "-rf", "/"][..],
+            &["env", "--", "rm", "-rf", "/"][..],
+        ] {
+            assert!(
+                class(parts).is_hard_deny(),
+                "env must not hide a hard deny: {parts:?}"
+            );
+        }
+        assert_eq!(
+            class(&["env", "bash", "-c", "id"]),
+            Classified::Class(RiskClass::R3)
+        );
+        assert_eq!(class(&["env"]), Classified::Class(RiskClass::R0));
+        assert_eq!(class(&["env", "FOO=bar"]), Classified::Class(RiskClass::R0));
+        assert_eq!(
+            class(&["env", "-S", "rm -rf /"]),
+            Classified::Class(RiskClass::R2),
+            "env -S splits a command string, so it is not read-only"
+        );
+        assert_eq!(
+            class(&["env", "--unknown", "rm", "-rf", "/"]),
+            Classified::Class(RiskClass::R2)
+        );
+    }
+
+    #[test]
+    fn read_only_binaries_refuse_side_effect_flags() {
+        let cases: &[(&[&str], RiskClass)] = &[
+            (&["find", "/home/u", "-delete"], RiskClass::R2),
+            (
+                &["find", "/home/u", "-exec", "rm", "{}", ";"],
+                RiskClass::R2,
+            ),
+            (
+                &["find", "/home/u", "-execdir", "rm", "{}", ";"],
+                RiskClass::R2,
+            ),
+            (&["find", "/home/u", "-ok", "rm", "{}", ";"], RiskClass::R2),
+            (
+                &["find", "/home/u", "-okdir", "rm", "{}", ";"],
+                RiskClass::R2,
+            ),
+            (&["find", "/home/u", "-fprint", "/tmp/x"], RiskClass::R2),
+            (&["find", "/home/u", "-fprint0", "/tmp/x"], RiskClass::R2),
+            (
+                &["find", "/home/u", "-fprintf", "/tmp/x", "%p"],
+                RiskClass::R2,
+            ),
+            (&["find", "/home/u", "-fls", "/tmp/x"], RiskClass::R2),
+            (&["rg", "--pre", "/tmp/x", "foo"], RiskClass::R2),
+            (&["rg", "--pre=/tmp/x", "foo"], RiskClass::R2),
+            (&["rg", "--pre-glob", "*.txt", "foo"], RiskClass::R2),
+            (&["rg", "--hostname-bin", "/tmp/x", "foo"], RiskClass::R2),
+            (&["date", "-s", "12:00"], RiskClass::R2),
+            (&["date", "--set=12:00"], RiskClass::R2),
+            (&["date", "-f", "/tmp/x"], RiskClass::R2),
+            (&["date", "--file=/tmp/x"], RiskClass::R2),
+            (&["date", "010100002026"], RiskClass::R2),
+            (&["git", "diff", "--output=/tmp/x"], RiskClass::R2),
+            (&["git", "diff", "--output", "/tmp/x"], RiskClass::R2),
+            (&["git", "log", "--output=/tmp/x"], RiskClass::R2),
+            (&["file", "-C"], RiskClass::R2),
+            (&["file", "--compile"], RiskClass::R2),
+            (&["hostname", "evil.example"], RiskClass::R2),
+            (&["hostname", "-F", "/tmp/x"], RiskClass::R2),
+        ];
+        for (parts, expected) in cases {
+            assert_eq!(class(parts), Classified::Class(*expected), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn read_only_binaries_keep_safe_arguments_r0() {
+        let cases: &[&[&str]] = &[
+            &["find", "/home/u", "-name", "x", "-print"],
+            &["rg", "foo"],
+            &["rg", "-n", "foo"],
+            &["date"],
+            &["date", "-u", "+%s"],
+            &["date", "-d", "yesterday", "+%F"],
+            &["git", "diff"],
+            &["git", "status"],
+            &["file", "-b", "/etc/hostname"],
+            &["hostname", "-s"],
+            &["ls", "-la"],
+            &["cat", "-n", "/etc/hostname"],
+            &["grep", "-rn", "x", "/tmp"],
+            &["env"],
+            &["env", "FOO=bar"],
+        ];
+        for parts in cases {
+            assert_eq!(class(parts), Classified::Class(RiskClass::R0), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_read_only_flags_are_r2() {
+        for parts in [
+            &["find", "/home/u", "--bogus"][..],
+            &["rg", "--bogus", "foo"][..],
+            &["date", "--bogus"][..],
+            &["file", "--bogus"][..],
+            &["hostname", "--bogus"][..],
+            &["ls", "--bogus"][..],
+            &["cat", "--bogus"][..],
+            &["grep", "--bogus", "x"][..],
+        ] {
+            assert_eq!(class(parts), Classified::Class(RiskClass::R2), "{parts:?}");
         }
     }
 }

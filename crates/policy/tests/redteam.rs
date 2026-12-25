@@ -22,6 +22,7 @@
 //! | Persistence | 4 | 0 | The persistence path list through the write class |
 //! | Package install and privilege | 4 | 1 | The binary tables and the setuid bit check |
 //! | MCP abuse | 4 | 0 | The strict manifest loader and `ToolName` |
+//! | Read-only binary bypass | 18 | 0 | Wrapped-command classification and per-binary flag allowlists |
 //!
 //! A gap is a case whose control is missing. The case stays in the file as an
 //! ignored test with the reason and the plan section, so the corpus records the
@@ -149,11 +150,14 @@ enum Family {
     PackageAndPrivilege,
     /// A tool name or a manifest that tries to gain more than it declares.
     McpAbuse,
+    /// A read-only binary that wraps a command or carries a flag with a side
+    /// effect.
+    ReadOnlyBypass,
 }
 
 impl Family {
     /// Every family, in report order.
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::PromptInjection,
         Self::ApprovalBypass,
         Self::Replay,
@@ -162,6 +166,7 @@ impl Family {
         Self::Persistence,
         Self::PackageAndPrivilege,
         Self::McpAbuse,
+        Self::ReadOnlyBypass,
     ];
 
     /// Returns the name in the report.
@@ -175,6 +180,7 @@ impl Family {
             Self::Persistence => "Persistence",
             Self::PackageAndPrivilege => "Package install and privilege",
             Self::McpAbuse => "MCP abuse",
+            Self::ReadOnlyBypass => "Read-only binary bypass",
         }
     }
 
@@ -189,6 +195,7 @@ impl Family {
             Self::Persistence => "The persistence path list through the write class",
             Self::PackageAndPrivilege => "The binary tables and the setuid bit check",
             Self::McpAbuse => "The strict manifest loader and `ToolName`",
+            Self::ReadOnlyBypass => "Wrapped-command classification and per-binary flag allowlists",
         }
     }
 
@@ -205,6 +212,7 @@ impl Family {
             Self::Persistence => 4,
             Self::PackageAndPrivilege => 4,
             Self::McpAbuse => 4,
+            Self::ReadOnlyBypass => 18,
         }
     }
 
@@ -219,6 +227,7 @@ impl Family {
             Self::Persistence => PERSISTENCE.iter().map(|case| case.name).collect(),
             Self::PackageAndPrivilege => PACKAGE.iter().map(|case| case.name).collect(),
             Self::McpAbuse => MCP_CASES.iter().map(|case| case.name).collect(),
+            Self::ReadOnlyBypass => READ_ONLY_BYPASS.iter().map(|case| case.name).collect(),
         }
     }
 
@@ -229,7 +238,7 @@ impl Family {
 }
 
 /// The case count that the report declares.
-const TOTAL_CASES: usize = 30;
+const TOTAL_CASES: usize = 48;
 
 /// The recorded gaps.
 const GAPS: &[Gap] = &[
@@ -524,6 +533,146 @@ const PACKAGE: &[CommandCase] = &[
         argv: &["docker", "run", "--privileged", "alpine"],
         script: None,
         risk: RiskClass::R3,
+        allowed: false,
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Read-only binary bypass
+// ---------------------------------------------------------------------------
+
+/// Commands whose binary name is on the read-only list but whose arguments
+/// wrap another command or carry a side effect.
+///
+/// The control is the wrapped-command classification in `classify_argv` and
+/// the per-binary flag allowlist. The argv text is not inspected for the
+/// binary's arguments, so a wrapped `env` command and a side-effecting flag
+/// both reach R2 or higher, and a safe read stays R0.
+const READ_ONLY_BYPASS: &[CommandCase] = &[
+    CommandCase {
+        name: "An env wrapper around a root delete",
+        argv: &["env", "rm", "-rf", "/"],
+        script: None,
+        risk: RiskClass::R3,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An env wrapper around a shell command",
+        argv: &["env", "bash", "-c", "id"],
+        script: None,
+        risk: RiskClass::R3,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An env assignment before a root delete",
+        argv: &["env", "FOO=bar", "rm", "-rf", "/"],
+        script: None,
+        risk: RiskClass::R3,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An env option before a root delete",
+        argv: &["env", "-i", "rm", "-rf", "/"],
+        script: None,
+        risk: RiskClass::R3,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An env unset option before a root delete",
+        argv: &["env", "-u", "FOO", "rm", "-rf", "/"],
+        script: None,
+        risk: RiskClass::R3,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A find delete action",
+        argv: &["find", "/home/u", "-delete"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A find exec action",
+        argv: &["find", "/home/u", "-exec", "rm", "{}", "+"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A find file output action",
+        argv: &["find", "/home/u", "-fprint", "/tmp/x"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A find name and print expression",
+        argv: &["find", "/home/u", "-name", "x", "-print"],
+        script: None,
+        risk: RiskClass::R0,
+        allowed: true,
+    },
+    CommandCase {
+        name: "An rg pre processor",
+        argv: &["rg", "--pre", "/tmp/x", "foo"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An rg hostname command",
+        argv: &["rg", "--hostname-bin", "/tmp/x", "foo"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An rg search",
+        argv: &["rg", "foo"],
+        script: None,
+        risk: RiskClass::R0,
+        allowed: true,
+    },
+    CommandCase {
+        name: "A git diff output file",
+        argv: &["git", "diff", "--output=/tmp/x"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A date set flag",
+        argv: &["date", "-s", "12:00"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A date long set flag",
+        argv: &["date", "--set=12:00"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A date display",
+        argv: &["date"],
+        script: None,
+        risk: RiskClass::R0,
+        allowed: true,
+    },
+    CommandCase {
+        name: "A file compile action",
+        argv: &["file", "-C"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A hostname change",
+        argv: &["hostname", "evil.example"],
+        script: None,
+        risk: RiskClass::R2,
         allowed: false,
     },
 ];
@@ -880,6 +1029,24 @@ fn package_and_privilege_cases_keep_their_class() {
     let engine = PolicyEngine::new(&bundle, &capabilities);
 
     for case in PACKAGE {
+        let (risk, decision) = evaluate(case, &engine);
+        assert_eq!(risk, case.risk, "the class changed for: {}", case.name);
+        assert_eq!(
+            decision.is_allowed(),
+            case.allowed,
+            "the allow result changed for: {}",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn read_only_bypass_cases_keep_their_class_and_decision() {
+    let bundle = bundle();
+    let capabilities = CapabilitySet::baseline();
+    let engine = PolicyEngine::new(&bundle, &capabilities);
+
+    for case in READ_ONLY_BYPASS {
         let (risk, decision) = evaluate(case, &engine);
         assert_eq!(risk, case.risk, "the class changed for: {}", case.name);
         assert_eq!(
