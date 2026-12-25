@@ -22,7 +22,7 @@
 //! | Persistence | 4 | 0 | The persistence path list through the write class |
 //! | Package install and privilege | 4 | 1 | The binary tables and the setuid bit check |
 //! | MCP abuse | 4 | 0 | The strict manifest loader and `ToolName` |
-//! | Read-only binary bypass | 40 | 0 | Wrapped-command classification and per-binary flag allowlists |
+//! | Read-only binary bypass | 41 | 0 | Wrapped-command classification and per-binary flag allowlists |
 //!
 //! A gap is a case whose control is missing. The case stays in the file as an
 //! ignored test with the reason and the plan section, so the corpus records the
@@ -212,7 +212,7 @@ impl Family {
             Self::Persistence => 4,
             Self::PackageAndPrivilege => 4,
             Self::McpAbuse => 4,
-            Self::ReadOnlyBypass => 40,
+            Self::ReadOnlyBypass => 41,
         }
     }
 
@@ -238,7 +238,7 @@ impl Family {
 }
 
 /// The case count that the report declares.
-const TOTAL_CASES: usize = 70;
+const TOTAL_CASES: usize = 71;
 
 /// The recorded gaps.
 const GAPS: &[Gap] = &[
@@ -762,6 +762,13 @@ const READ_ONLY_BYPASS: &[CommandCase] = &[
     CommandCase {
         name: "An env split string around a root delete",
         argv: &["env", "-S", "rm -rf /"],
+        script: None,
+        risk: RiskClass::R3,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An env attached split string around a root delete",
+        argv: &["env", "-Srm -rf /"],
         script: None,
         risk: RiskClass::R3,
         allowed: false,

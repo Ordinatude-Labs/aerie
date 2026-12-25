@@ -628,15 +628,43 @@ fn env_wrapped(argv: &[String]) -> EnvWrapped<'_> {
 /// command names.
 ///
 /// The tail is split on whitespace, so the command string of `-S` is checked
-/// as a command too.
+/// as a command too. The scan is conservative: a refused `-S` string such as
+/// `echo rm -rf /` is HardDeny because a hard-deny suffix appears in it, even
+/// though the command only prints that text.
 fn env_tail_hard_deny(tail: &[String]) -> Option<String> {
-    let words: Vec<&str> = tail.iter().flat_map(|arg| arg.split_whitespace()).collect();
+    let words: Vec<&str> = tail.iter().flat_map(|arg| env_tail_words(arg)).collect();
     for start in 0..words.len() {
         if let Some(hit) = hard_deny_match(&words[start..].join(" ")) {
             return Some(hit);
         }
     }
     None
+}
+
+/// Returns the words that one refused `env` tail argument contributes to the
+/// hard-deny scan.
+///
+/// The `-S` command string can be attached to its option as `-S<value>`,
+/// `--split-string=<value>`, or after a short cluster of no-argument options
+/// such as `-iS<value>`. The value is split on whitespace so the command it
+/// names is checked like any other command line.
+fn env_tail_words(arg: &str) -> Vec<&str> {
+    if let Some(value) = arg.strip_prefix("--split-string=") {
+        return value.split_whitespace().collect();
+    }
+    if let Some(value) = arg.strip_prefix("-S") {
+        return value.split_whitespace().collect();
+    }
+    if let Some(rest) = arg.strip_prefix('-')
+        && !rest.starts_with('-')
+        && let Some(position) = rest.find('S')
+        && rest[..position]
+            .chars()
+            .all(|ch| matches!(ch, 'i' | '0' | 'v'))
+    {
+        return rest[position + 1..].split_whitespace().collect();
+    }
+    arg.split_whitespace().collect()
 }
 
 /// Returns true when an argument is a leading `NAME=value` assignment.
@@ -1443,6 +1471,10 @@ mod tests {
             &["env", "-", "rm", "-rf", "/"][..],
             &["env", "--", "FOO=bar", "rm", "-rf", "/"][..],
             &["env", "-S", "rm -rf /"][..],
+            &["env", "-Srm -rf /"][..],
+            &["env", "--split-string=rm -rf /"][..],
+            &["env", "-iSrm -rf /"][..],
+            &["env", "-Srm", "-rf", "/"][..],
             &["env", "--unknown", "rm", "-rf", "/"][..],
         ] {
             assert!(
@@ -1450,6 +1482,10 @@ mod tests {
                 "env must not hide a hard deny: {parts:?}"
             );
         }
+        assert!(
+            class(&["env", "-S", "echo rm -rf /"]).is_hard_deny(),
+            "the refused -S tail scan is conservative"
+        );
         assert_eq!(
             class(&["env", "bash", "-c", "id"]),
             Classified::Class(RiskClass::R3)

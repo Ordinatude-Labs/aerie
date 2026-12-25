@@ -60,7 +60,7 @@ The classifier is a first pass. The control is the mode plus the approval.
 - A service, firewall, power, disk, or persistence command is R3.
 - An unknown binary is R2.
 - A shell string with an operator is at least R2. A substitution or a redirection is R3.
-- A hard deny pattern stops the action and no approval overrides it.
+- A hard deny pattern stops the action and no approval overrides it. A refused `env -S` string is scanned for a hard-deny suffix, so `echo rm -rf /` is conservatively hard-denied even though it only prints the text.
 
 An uncertain classification goes to R2. The design never guesses in the unsafe direction.
 
