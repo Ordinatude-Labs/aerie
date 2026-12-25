@@ -98,8 +98,6 @@ const READ_ONLY_BINARIES: &[&str] = &[
 /// listed, and any flag in `refused`, is R2 so the action needs an approval
 /// instead of running as a read.
 struct ReadOnlyRule {
-    /// The binary name.
-    binary: &'static str,
     /// Allowed short flags, one letter each.
     short: &'static str,
     /// Allowed long flags, without the leading dashes.
@@ -107,264 +105,88 @@ struct ReadOnlyRule {
     /// Allowed single-dash flags longer than two characters.
     words: &'static str,
     /// Flags that turn the binary into a write or a command execution.
-    refused: &'static [&'static str],
+    refused: &'static str,
 }
 
 /// Per-binary flag allowlists for the read-only binaries.
 ///
-/// `date` and `hostname` are handled by their own functions because a bare
-/// operand changes the system clock or the host name.
-const READ_ONLY_RULES: &[ReadOnlyRule] = &[
-    ReadOnlyRule {
-        binary: "cat",
-        short: "aAbEenstTuv",
-        long: "help number number-nonblank show-all show-ends show-nonprinting show-tabs \
-               squeeze-blank version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "head",
-        short: "cnqvz",
-        long: "bytes help lines quiet silent verbose version zero-terminated",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "tail",
-        short: "cfFqvszn",
-        long: "bytes disable-inotify follow help lines max-unchanged-stats pid quiet retry \
-               silent sleep-interval verbose version zero-terminated",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "grep",
-        short: "aAbBcCdDeEfFgGhHiIlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ",
-        long: "after-context basic-regexp before-context binary-files byte-offset color colour \
-               context count devices directories exclude exclude-dir exclude-from \
-               extended-regexp file fixed-strings group-separator help ignore-case include \
-               initial-tab invert-match label line-buffered line-number line-regexp max-count \
-               no-filename no-group-separator no-ignore-case no-messages null null-data \
-               only-matching perl-regexp quiet recursive regexp silent text threads version \
-               with-filename word-regexp",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "rg",
-        short: "0aAbBcCdEeFfgHhIijlLmMnNoOpPqrsStTuUvVwx",
-        long: "after-context before-context binary block-buffered byte-offset case-sensitive \
-               color colors column context context-separator count count-matches crlf debug \
-               dfa-size-limit encoding engine field-context-separator field-match-separator \
-               file files files-with-matches files-without-match fixed-strings follow glob \
-               glob-case-insensitive heading help hidden ignore-case ignore-dot ignore-file \
-               ignore-file-case-insensitive ignore-glob ignore-messages include-zero \
-               invert-match json line-number line-regexp max-columns max-columns-preview \
-               max-count max-depth max-filesize mmap multiline multiline-dotall no-config \
-               no-filename no-heading no-ignore no-ignore-dot no-ignore-exclude no-ignore-files \
-               no-ignore-global no-ignore-messages no-ignore-parent no-ignore-vcs \
-               no-line-number no-messages no-pcre2-unicode no-require-git no-unicode null \
-               null-data one-file-system only-matching passthru path-separator pcre2 pretty \
-               quiet regex-size-limit regexp replace require-git smart-case sort \
-               sort-files sortr stats stop-on-nonmatch text threads trim type type-add \
-               type-clear type-list type-not unicode unrestricted version vimgrep \
-               with-filename without-filename word-regexp",
-        words: "",
-        refused: &[
-            "--pre",
-            "--pre-glob",
-            "--hostname-bin",
-            "-z",
-            "--search-zip",
-        ],
-    },
-    ReadOnlyRule {
-        binary: "ls",
-        short: "1AaBbCcDdFfGgHhIiKkLlMmNnOoPpQqRrSsTtUuVvwWxX",
-        long: "all almost-all author block-size classify color colour dereference \
-               dereference-command-line dereference-command-line-symlink-to-dir directory \
-               dired escape file-type format full-time group-directories-first help hide \
-               human-readable hyperlink ignore ignore-backups indicator-style inode kibi \
-               kibibytes literal quoting-style recursive reverse si size sort tabsize time \
-               time-style version width zero",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "stat",
-        short: "cftL",
-        long: "dereference file-system format help printf terse version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "wc",
-        short: "clLmw",
-        long: "bytes chars files0-from help lines max-line-length total version words",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "file",
-        short: "0bcdefFhIikLlmnNpPrsSvz",
-        long: "apple brief check debug exclude extension files-from help keep-going list \
-               magic-file mime mime-encoding mime-type no-buffer no-dereference no-pad \
-               no-sandbox parameter preserve-date print0 raw separator special-files suffix \
-               uncompress version",
-        words: "",
-        refused: &["-C", "--compile"],
-    },
-    ReadOnlyRule {
-        binary: "find",
-        short: "",
-        long: "",
-        words: "-! -D -H -L -O -O0 -O1 -O2 -O3 -P -a -amin -and -anewer -atime -cmin -cnewer \
-                -context -ctime -daystart -depth -empty -executable -false -files0-from \
-                -follow -fstype -gid -group -help -ignore_readdir_race -ilname -iname -inum \
-                -ipath -iregex -iwholename -links -lname -ls -maxdepth -mindepth -mmin -mount \
-                -mtime -name -newer -neweraa -neweraB -newerac -neweram -newerat -newerBa \
-                -newerBB -newerBc -newerBm -newerBt -newerca -newercB -newercc -newercm \
-                -newerct -newerma -newermB -newermc -newermm -newermt -nogroup -not \
-                -noignore_readdir_race -noleaf -nouser -o -or -path -perm -print -print0 \
-                -printf -prune -quit -readable -regex -regextype -samefile -size -true -type \
-                -uid -used -user -version -wholename -writable -xdev -xtype",
-        refused: &[
-            "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf",
-            "-fls",
-        ],
-    },
-    ReadOnlyRule {
-        binary: "ps",
-        short: "aAcCdeEfFgGhHjlLmMnNoOpPrtTuUvVwWxXyYzZ",
-        long: "all cols columns context cumulative deselect forest format group headers help \
-               no-headers pid ppid quick-pid sid sort tty user version width",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "df",
-        short: "aBhHiklmPTtvx",
-        long: "all block-size exclude-type help human-readable inodes local no-sync output \
-               portability print-type si sync total type version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "du",
-        short: "0aBbcDhHklLmsSxX",
-        long: "all apparent-size block-size bytes dereference dereference-args exclude \
-               exclude-from files0-from help human-readable inodes max-depth min-depth si \
-               threshold time time-style total version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "free",
-        short: "bkmgGhtwV",
-        long: "bytes count giga help human kilo lohi mega seconds si tera total version wide",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "uname",
-        short: "asnrvmpio",
-        long: "all hardware-platform help kernel-name kernel-release kernel-version machine \
-               nodename operating-system processor version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "uptime",
-        short: "ps",
-        long: "help pretty since version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "id",
-        short: "aGgnruzZ",
-        long: "all context group groups help name real user version zero",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "whoami",
-        short: "",
-        long: "help version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "pwd",
-        short: "LP",
-        long: "help logical physical version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "lsblk",
-        short: "abDdEeJiilmnoPrstTVx",
-        long: "all bytes dedup deps exclude filter fs help include inverse json list \
-               list-columns merge noheadings nodeps output pairs paths perms raw ro scsi \
-               shell sort sysfs top-level total tree version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "lscpu",
-        short: "abcehJprstVx",
-        long: "all bytes caches extended help hex json online output-all parse quiet sysroot \
-               version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "printenv",
-        short: "0",
-        long: "help null version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "which",
-        short: "as",
-        long: "all help read-alias read-functions show-dot show-tilde skip-alias skip-dot \
-               skip-functions skip-tilde tty-only version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "type",
-        short: "atpPf",
-        long: "all help",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "nproc",
-        short: "",
-        long: "all help ignore version",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "sha256sum",
-        short: "0bcpqrsz",
-        long: "binary check help ignore-missing portable quiet reverse status strict tag \
-               version warn zero",
-        words: "",
-        refused: &[],
-    },
-    ReadOnlyRule {
-        binary: "md5sum",
-        short: "0bcpqrsz",
-        long: "binary check help ignore-missing portable quiet reverse status strict tag \
-               version warn zero",
-        words: "",
-        refused: &[],
-    },
-];
+/// Each line is one record: `binary | short flags | long flags | single-dash
+/// words | refused flags`. `date` and `hostname` are handled by their own
+/// functions because a bare operand changes the system clock or the host name.
+const READ_ONLY_RULES: &str = "\
+cat|aAbEenstTuv|help number number-nonblank show-all show-ends show-nonprinting show-tabs squeeze-blank version||
+head|cnqvz|bytes help lines quiet silent verbose version zero-terminated||
+tail|cfFqvszn|bytes disable-inotify follow help lines max-unchanged-stats pid quiet retry silent sleep-interval verbose version zero-terminated||
+grep|aAbBcCdDeEfFgGhHiIlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ|after-context basic-regexp before-context binary-files byte-offset color colour context count devices directories exclude exclude-dir exclude-from extended-regexp file fixed-strings group-separator help ignore-case include initial-tab invert-match label line-buffered line-number line-regexp max-count no-filename no-group-separator no-ignore-case no-messages null null-data only-matching perl-regexp quiet recursive regexp silent text threads version with-filename word-regexp||
+rg|0aAbBcCdEeFfgHhIijlLmMnNoOpPqrsStTuUvVwx|after-context before-context binary block-buffered byte-offset case-sensitive \
+color colors column context context-separator count count-matches crlf debug dfa-size-limit encoding engine \
+field-context-separator field-match-separator file files files-with-matches files-without-match fixed-strings \
+follow glob glob-case-insensitive heading help hidden ignore-case ignore-dot ignore-file ignore-file-case-insensitive \
+ignore-glob ignore-messages include-zero invert-match json line-number line-regexp max-columns max-columns-preview \
+max-count max-depth max-filesize mmap multiline multiline-dotall no-config no-filename no-heading no-ignore \
+no-ignore-dot no-ignore-exclude no-ignore-files no-ignore-global no-ignore-messages no-ignore-parent \
+no-ignore-vcs no-line-number no-messages no-pcre2-unicode no-require-git no-unicode null null-data one-file-system \
+only-matching passthru path-separator pcre2 pretty quiet regex-size-limit regexp replace require-git smart-case \
+sort sort-files sortr stats stop-on-nonmatch text threads trim type type-add type-clear type-list type-not unicode \
+unrestricted version vimgrep with-filename without-filename word-regexp||--pre --pre-glob --hostname-bin -z --search-zip
+ls|1AaBbCcDdFfGgHhIiKkLlMmNnOoPpQqRrSsTtUuVvwWxX|all almost-all author block-size classify color colour dereference \
+dereference-command-line dereference-command-line-symlink-to-dir directory dired escape file-type format full-time \
+group-directories-first help hide human-readable hyperlink ignore ignore-backups indicator-style inode kibi \
+kibibytes literal quoting-style recursive reverse si size sort tabsize time time-style version width zero||
+stat|cftL|dereference file-system format help printf terse version||
+wc|clLmw|bytes chars files0-from help lines max-line-length total version words||
+file|0bcdefFhIikLlmnNpPrsSvz|apple brief check debug exclude extension files-from help keep-going list magic-file mime \
+mime-encoding mime-type no-buffer no-dereference no-pad no-sandbox parameter preserve-date print0 raw separator \
+special-files suffix uncompress version||-C --compile
+find|||-! -D -H -L -O -O0 -O1 -O2 -O3 -P -a -amin -and -anewer -atime -cmin -cnewer -context -ctime -daystart \
+-depth -empty -executable -false -files0-from -follow -fstype -gid -group -help -ignore_readdir_race -ilname -iname \
+-inum -ipath -iregex -iwholename -links -lname -ls -maxdepth -mindepth -mmin -mount -mtime -name -newer -neweraa \
+-neweraB -newerac -neweram -newerat -newerBa -newerBB -newerBc -newerBm -newerBt -newerca -newercB -newercc \
+-newercm -newerct -newerma -newermB -newermc -newermm -newermt -nogroup -not -noignore_readdir_race -noleaf \
+-nouser -o -or -path -perm -print -print0 -printf -prune -quit -readable -regex -regextype -samefile -size -true \
+-type -uid -used -user -version -wholename -writable -xdev -xtype|-delete -exec -execdir -ok -okdir -fprint \
+-fprint0 -fprintf -fls
+ps|aAcCdeEfFgGhHjlLmMnNoOpPrtTuUvVwWxXyYzZ|all cols columns context cumulative deselect forest format group headers \
+help no-headers pid ppid quick-pid sid sort tty user version width||
+df|aBhHiklmPTtvx|all block-size exclude-type help human-readable inodes local no-sync output portability print-type \
+si sync total type version||
+du|0aBbcDhHklLmsSxX|all apparent-size block-size bytes dereference dereference-args exclude exclude-from files0-from \
+help human-readable inodes max-depth min-depth si threshold time time-style total version||
+free|bkmgGhtwV|bytes count giga help human kilo lohi mega seconds si tera total version wide||
+uname|asnrvmpio|all hardware-platform help kernel-name kernel-release kernel-version machine nodename operating-system \
+processor version||
+uptime|ps|help pretty since version||
+id|aGgnruzZ|all context group groups help name real user version zero||
+whoami||help version||
+pwd|LP|help logical physical version||
+lsblk|abDdEeJiilmnoPrstTVx|all bytes dedup deps exclude filter fs help include inverse json list list-columns merge \
+noheadings nodeps output pairs paths perms raw ro scsi shell sort sysfs top-level total tree version||
+lscpu|abcehJprstVx|all bytes caches extended help hex json online output-all parse quiet sysroot version||
+printenv|0|help null version||
+which|as|all help read-alias read-functions show-dot show-tilde skip-alias skip-dot skip-functions skip-tilde \
+tty-only version||
+type|atpPf|all help||
+nproc||all help ignore version||
+sha256sum|0bcpqrsz|binary check help ignore-missing portable quiet reverse status strict tag version warn zero||
+md5sum|0bcpqrsz|binary check help ignore-missing portable quiet reverse status strict tag version warn zero||\
+";
+
+/// Returns the allowlist rule for a read-only binary.
+fn read_only_rule(binary: &str) -> Option<ReadOnlyRule> {
+    for line in READ_ONLY_RULES.lines() {
+        let mut fields = line.split('|');
+        if fields.next() != Some(binary) {
+            continue;
+        }
+        return Some(ReadOnlyRule {
+            short: fields.next().unwrap_or(""),
+            long: fields.next().unwrap_or(""),
+            words: fields.next().unwrap_or(""),
+            refused: fields.next().unwrap_or(""),
+        });
+    }
+    None
+}
 
 /// The `date` flags that set the system clock or read a date list from a file.
 const DATE_REFUSED_FLAGS: &[&str] = &["-s", "--set", "-f", "--file"];
@@ -491,11 +313,45 @@ pub fn classify_argv(argv: &[String], ctx: &ClassifyContext) -> Classified {
     if argv.is_empty() {
         return Classified::Class(RiskClass::R2);
     }
-    // `env` is a wrapper, not a read. Its own options are skipped and the
-    // wrapped command is classified as a fresh vector, so `env rm -rf /` keeps
-    // the hard deny and `env bash -c ...` keeps R3. A leading `NAME=value`
-    // assignment changes the environment of the wrapped command, so it makes
-    // the action at least R2.
+    let (current, assignment) = match unwrap_env(argv) {
+        EnvUnwrap::Command { argv, assignment } => (argv, assignment),
+        EnvUnwrap::Classified(classified) => return classified,
+    };
+    let joined = current.join(" ");
+    if let Some(hit) = hard_deny_match(&joined) {
+        return Classified::HardDeny(hit);
+    }
+    let binary = basename(&current[0]);
+    let args = &current[1..];
+    let classified = binary_class(binary)
+        .or_else(|| escape_class(binary, args))
+        .or_else(|| tool_class(binary, args, current, ctx))
+        .unwrap_or(Classified::Class(RiskClass::R2));
+    elevate_assignment(classified, assignment)
+}
+
+/// The result of stripping the `env` prefixes from an argument vector.
+enum EnvUnwrap<'a> {
+    /// The vector without its `env` prefixes.
+    Command {
+        /// The argv to classify.
+        argv: &'a [String],
+        /// True when a leading `NAME=value` assignment changed the environment.
+        assignment: bool,
+    },
+    /// `env` itself decided the result.
+    Classified(Classified),
+}
+
+/// Strips every leading `env` wrapper and classifies a wrapper that decides the
+/// result on its own.
+///
+/// `env` is a wrapper, not a read. Its own options are skipped and the wrapped
+/// command is classified as a fresh vector, so `env rm -rf /` keeps the hard
+/// deny and `env bash -c ...` keeps R3. A leading `NAME=value` assignment
+/// changes the environment of the wrapped command, so it makes the action at
+/// least R2.
+fn unwrap_env<'a>(argv: &'a [String]) -> EnvUnwrap<'a> {
     let mut current = argv;
     let mut assignment = false;
     while basename(&current[0]) == "env" {
@@ -508,37 +364,33 @@ pub fn classify_argv(argv: &[String], ctx: &ClassifyContext) -> Classified {
                 current = wrapped;
             }
             EnvWrapped::Environment { has_assignment } => {
-                return Classified::Class(if has_assignment {
+                return EnvUnwrap::Classified(Classified::Class(if has_assignment {
                     RiskClass::R2
                 } else {
                     RiskClass::R0
-                });
+                }));
             }
             EnvWrapped::Refused(tail) => {
-                if let Some(hit) = env_tail_hard_deny(tail) {
-                    return Classified::HardDeny(hit);
-                }
-                return Classified::Class(RiskClass::R2);
+                let classified = match env_tail_hard_deny(tail) {
+                    Some(hit) => Classified::HardDeny(hit),
+                    None => Classified::Class(RiskClass::R2),
+                };
+                return EnvUnwrap::Classified(classified);
             }
         }
     }
-    let joined = current.join(" ");
-    if let Some(hit) = hard_deny_match(&joined) {
-        return Classified::HardDeny(hit);
+    EnvUnwrap::Command {
+        argv: current,
+        assignment,
     }
-    let binary = basename(&current[0]);
-    let args = &current[1..];
-    let classified = binary_class(binary)
-        .or_else(|| escape_class(binary, args))
-        .or_else(|| tool_class(binary, args, current, ctx))
-        .unwrap_or(Classified::Class(RiskClass::R2));
-    if assignment {
-        match classified {
-            Classified::HardDeny(hit) => Classified::HardDeny(hit),
-            Classified::Class(risk) => Classified::Class(risk.max(RiskClass::R2)),
-        }
-    } else {
-        classified
+}
+
+/// Raises a class to at least R2 when an `env` assignment was present.
+fn elevate_assignment(classified: Classified, assignment: bool) -> Classified {
+    match classified {
+        Classified::HardDeny(hit) => Classified::HardDeny(hit),
+        Classified::Class(risk) if assignment => Classified::Class(risk.max(RiskClass::R2)),
+        Classified::Class(risk) => Classified::Class(risk),
     }
 }
 
@@ -561,6 +413,65 @@ enum EnvWrapped<'a> {
     Refused(&'a [String]),
 }
 
+/// The effect of one `env` argument on the option scan.
+enum EnvOption {
+    /// A leading `NAME=value` assignment.
+    Assignment,
+    /// A no-argument option to skip.
+    Skip,
+    /// An option that takes the next argument as its value.
+    SkipValue,
+    /// `--`: stop options, then skip assignments.
+    Terminator,
+    /// Not an option: the wrapped command starts here.
+    Command,
+    /// An option that is not safe to treat as read-only.
+    Refused,
+}
+
+/// Returns the option effect of one `env` argument.
+fn env_option(arg: &str) -> EnvOption {
+    if is_env_assignment(arg) {
+        return EnvOption::Assignment;
+    }
+    match arg {
+        "--" => EnvOption::Terminator,
+        "-"
+        | "-i"
+        | "--ignore-environment"
+        | "-0"
+        | "--null"
+        | "-v"
+        | "--debug"
+        | "--help"
+        | "--version" => EnvOption::Skip,
+        "-u" | "--unset" | "-C" | "--chdir" => EnvOption::SkipValue,
+        _ if arg.starts_with("--unset=")
+            || arg.starts_with("--chdir=")
+            || (arg.starts_with("-u") && arg.len() > 2)
+            || (arg.starts_with("-C") && arg.len() > 2) =>
+        {
+            EnvOption::Skip
+        }
+        _ if arg.starts_with('-') => EnvOption::Refused,
+        _ => EnvOption::Command,
+    }
+}
+
+/// Advances past leading `NAME=value` assignments after `--`, returning the
+/// number of arguments skipped.
+fn skip_env_assignments(argv: &[String], mut index: usize, has_assignment: &mut bool) -> usize {
+    let start = index;
+    while let Some(next) = argv.get(index) {
+        if !is_env_assignment(next) {
+            break;
+        }
+        *has_assignment = true;
+        index += 1;
+    }
+    index - start
+}
+
 /// Returns the command that `env` wraps, skipping its options and assignments.
 ///
 /// `-S` splits a command string and is refused because the classifier does not
@@ -569,50 +480,25 @@ fn env_wrapped(argv: &[String]) -> EnvWrapped<'_> {
     let mut index = 1;
     let mut has_assignment = false;
     while let Some(arg) = argv.get(index) {
-        if is_env_assignment(arg) {
-            has_assignment = true;
-            index += 1;
-            continue;
-        }
-        if arg == "--" {
-            index += 1;
-            while let Some(next) = argv.get(index) {
-                if is_env_assignment(next) {
-                    has_assignment = true;
-                    index += 1;
-                } else {
-                    break;
-                }
-            }
-            break;
-        }
-        match arg.as_str() {
-            "-"
-            | "-i"
-            | "--ignore-environment"
-            | "-0"
-            | "--null"
-            | "-v"
-            | "--debug"
-            | "--help"
-            | "--version" => {
+        match env_option(arg) {
+            EnvOption::Assignment => {
+                has_assignment = true;
                 index += 1;
             }
-            "-u" | "--unset" | "-C" | "--chdir" => {
+            EnvOption::Skip => index += 1,
+            EnvOption::SkipValue => {
                 if argv.get(index + 1).is_none() {
                     return EnvWrapped::Refused(&argv[index..]);
                 }
                 index += 2;
             }
-            _ if arg.starts_with("--unset=")
-                || arg.starts_with("--chdir=")
-                || (arg.starts_with("-u") && arg.len() > 2)
-                || (arg.starts_with("-C") && arg.len() > 2) =>
-            {
+            EnvOption::Terminator => {
                 index += 1;
+                index += skip_env_assignments(argv, index, &mut has_assignment);
+                break;
             }
-            _ if arg.starts_with('-') => return EnvWrapped::Refused(&argv[index..]),
-            _ => break,
+            EnvOption::Command => break,
+            EnvOption::Refused => return EnvWrapped::Refused(&argv[index..]),
         }
     }
     match argv.get(index..) {
@@ -802,7 +688,7 @@ fn read_only_class(binary: &str, args: &[String], ctx: &ClassifyContext) -> Clas
 
 /// Returns true when every flag of a read-only binary is on its allowlist.
 fn read_only_flags_allowed(binary: &str, args: &[String]) -> bool {
-    let Some(rule) = READ_ONLY_RULES.iter().find(|rule| rule.binary == binary) else {
+    let Some(rule) = read_only_rule(binary) else {
         return args.iter().all(|arg| !arg.starts_with('-'));
     };
     let mut options_done = false;
@@ -820,7 +706,11 @@ fn read_only_flags_allowed(binary: &str, args: &[String]) -> bool {
             options_done = true;
             continue;
         }
-        if rule.refused.iter().any(|flag| flag_matches(arg, flag)) {
+        if rule
+            .refused
+            .split_whitespace()
+            .any(|flag| flag_matches(arg, flag))
+        {
             return false;
         }
         let allowed = listed(rule.words, arg)
@@ -1479,160 +1369,137 @@ mod tests {
         classify_argv(&argv(parts), &ctx())
     }
 
+    /// Runs table rows shaped `arg | arg ... => expected`.
+    ///
+    /// The expected value is `deny` or `R0` to `R3`.
+    fn check_rows(rows: &str) {
+        for row in rows.lines().map(str::trim).filter(|row| !row.is_empty()) {
+            let (command, expected) = row.split_once("=>").expect("a row has =>");
+            let parts: Vec<&str> = command.split('|').map(str::trim).collect();
+            let class = class(&parts);
+            match expected.trim() {
+                "deny" => assert!(class.is_hard_deny(), "expected hard deny: {command}"),
+                "R0" => assert_eq!(class, Classified::Class(RiskClass::R0), "{command}"),
+                "R1" => assert_eq!(class, Classified::Class(RiskClass::R1), "{command}"),
+                "R2" => assert_eq!(class, Classified::Class(RiskClass::R2), "{command}"),
+                "R3" => assert_eq!(class, Classified::Class(RiskClass::R3), "{command}"),
+                other => panic!("unknown expected class {other}: {command}"),
+            }
+        }
+    }
+
     #[test]
     fn env_classifies_the_wrapped_command() {
-        for parts in [
-            &["env", "rm", "-rf", "/"][..],
-            &["env", "FOO=bar", "rm", "-rf", "/"][..],
-            &["env", "-i", "rm", "-rf", "/"][..],
-            &["env", "-u", "FOO", "rm", "-rf", "/"][..],
-            &["env", "--", "rm", "-rf", "/"][..],
-            &["env", "-", "rm", "-rf", "/"][..],
-            &["env", "--", "FOO=bar", "rm", "-rf", "/"][..],
-            &["env", "-S", "rm -rf /"][..],
-            &["env", "-Srm -rf /"][..],
-            &["env", "--split-string=rm -rf /"][..],
-            &["env", "--split=rm -rf /"][..],
-            &["env", "--s=rm -rf /"][..],
-            &["env", "--s", "rm -rf /"][..],
-            &["env", "--anything=rm -rf /"][..],
-            &["env", "-iSrm -rf /"][..],
-            &["env", "-Srm", "-rf", "/"][..],
-            &["env", "--unknown", "rm", "-rf", "/"][..],
-        ] {
-            assert!(
-                class(parts).is_hard_deny(),
-                "env must not hide a hard deny: {parts:?}"
-            );
-        }
-        assert!(
-            class(&["env", "-S", "echo rm -rf /"]).is_hard_deny(),
-            "the refused -S tail scan is conservative"
+        check_rows(
+            "
+env|rm|-rf|/ => deny
+env|FOO=bar|rm|-rf|/ => deny
+env|-i|rm|-rf|/ => deny
+env|-u|FOO|rm|-rf|/ => deny
+env|--|rm|-rf|/ => deny
+env|-|rm|-rf|/ => deny
+env|--|FOO=bar|rm|-rf|/ => deny
+env|-S|rm -rf / => deny
+env|-Srm -rf / => deny
+env|--split-string=rm -rf / => deny
+env|--split=rm -rf / => deny
+env|--s=rm -rf / => deny
+env|--s|rm -rf / => deny
+env|--anything=rm -rf / => deny
+env|-iSrm -rf / => deny
+env|-Srm|-rf|/ => deny
+env|--unknown|rm|-rf|/ => deny
+env|-S|echo rm -rf / => deny
+env|bash|-c|id => R3
+env => R0
+env|-i => R0
+env|--version => R0
+env|-i|ls => R0
+env|FOO=bar => R2
+env|FOO=bar|ls => R2
+env|PATH=/tmp/evil|ls => R2
+env|LD_PRELOAD=/tmp/x.so|cat|/etc/hostname => R2
+env|GIT_CONFIG_COUNT=1|GIT_CONFIG_KEY_0=core.fsmonitor|GIT_CONFIG_VALUE_0=/tmp/evil|git|status => R2
+env|-S|ls => R2
+env|--unknown|ls => R2
+",
         );
-        assert_eq!(
-            class(&["env", "bash", "-c", "id"]),
-            Classified::Class(RiskClass::R3)
-        );
-        for parts in [
-            &["env"][..],
-            &["env", "-i"][..],
-            &["env", "--version"][..],
-            &["env", "-i", "ls"][..],
-        ] {
-            assert_eq!(class(parts), Classified::Class(RiskClass::R0), "{parts:?}");
-        }
-        for parts in [
-            &["env", "FOO=bar"][..],
-            &["env", "FOO=bar", "ls"][..],
-            &["env", "PATH=/tmp/evil", "ls"][..],
-            &["env", "LD_PRELOAD=/tmp/x.so", "cat", "/etc/hostname"][..],
-            &[
-                "env",
-                "GIT_CONFIG_COUNT=1",
-                "GIT_CONFIG_KEY_0=core.fsmonitor",
-                "GIT_CONFIG_VALUE_0=/tmp/evil",
-                "git",
-                "status",
-            ][..],
-            &["env", "-S", "ls"][..],
-            &["env", "--unknown", "ls"][..],
-        ] {
-            assert_eq!(class(parts), Classified::Class(RiskClass::R2), "{parts:?}");
-        }
     }
 
     #[test]
     fn read_only_binaries_refuse_side_effect_flags() {
-        let cases: &[(&[&str], RiskClass)] = &[
-            (&["find", "/home/u", "-delete"], RiskClass::R2),
-            (
-                &["find", "/home/u", "-exec", "rm", "{}", ";"],
-                RiskClass::R2,
-            ),
-            (
-                &["find", "/home/u", "-execdir", "rm", "{}", ";"],
-                RiskClass::R2,
-            ),
-            (&["find", "/home/u", "-ok", "rm", "{}", ";"], RiskClass::R2),
-            (
-                &["find", "/home/u", "-okdir", "rm", "{}", ";"],
-                RiskClass::R2,
-            ),
-            (&["find", "/home/u", "-fprint", "/tmp/x"], RiskClass::R2),
-            (&["find", "/home/u", "-fprint0", "/tmp/x"], RiskClass::R2),
-            (
-                &["find", "/home/u", "-fprintf", "/tmp/x", "%p"],
-                RiskClass::R2,
-            ),
-            (&["find", "/home/u", "-fls", "/tmp/x"], RiskClass::R2),
-            (&["rg", "--pre", "/tmp/x", "foo"], RiskClass::R2),
-            (&["rg", "--pre=/tmp/x", "foo"], RiskClass::R2),
-            (&["rg", "--pre-glob", "*.txt", "foo"], RiskClass::R2),
-            (&["rg", "--hostname-bin", "/tmp/x", "foo"], RiskClass::R2),
-            (&["rg", "-z", "foo"], RiskClass::R2),
-            (&["rg", "--search-zip", "foo"], RiskClass::R2),
-            (&["find", "--", "/home/u", "-delete"], RiskClass::R2),
-            (
-                &["find", "--", "/home/u", "-exec", "rm", "{}", "+"],
-                RiskClass::R2,
-            ),
-            (&["date", "-s", "12:00"], RiskClass::R2),
-            (&["date", "--set=12:00"], RiskClass::R2),
-            (&["date", "-f", "/tmp/x"], RiskClass::R2),
-            (&["date", "--file=/tmp/x"], RiskClass::R2),
-            (&["date", "010100002026"], RiskClass::R2),
-            (&["git", "diff", "--output=/tmp/x"], RiskClass::R2),
-            (&["git", "diff", "--output", "/tmp/x"], RiskClass::R2),
-            (&["git", "log", "--output=/tmp/x"], RiskClass::R2),
-            (&["file", "-C"], RiskClass::R2),
-            (&["file", "--compile"], RiskClass::R2),
-            (&["hostname", "evil.example"], RiskClass::R2),
-            (&["hostname", "-F", "/tmp/x"], RiskClass::R2),
-        ];
-        for (parts, expected) in cases {
-            assert_eq!(class(parts), Classified::Class(*expected), "{parts:?}");
-        }
+        check_rows(
+            "
+find|/home/u|-delete => R2
+find|/home/u|-exec|rm|{}|; => R2
+find|/home/u|-execdir|rm|{}|; => R2
+find|/home/u|-ok|rm|{}|; => R2
+find|/home/u|-okdir|rm|{}|; => R2
+find|/home/u|-fprint|/tmp/x => R2
+find|/home/u|-fprint0|/tmp/x => R2
+find|/home/u|-fprintf|/tmp/x|%p => R2
+find|/home/u|-fls|/tmp/x => R2
+rg|--pre|/tmp/x|foo => R2
+rg|--pre=/tmp/x|foo => R2
+rg|--pre-glob|*.txt|foo => R2
+rg|--hostname-bin|/tmp/x|foo => R2
+rg|-z|foo => R2
+rg|--search-zip|foo => R2
+find|--|/home/u|-delete => R2
+find|--|/home/u|-exec|rm|{}|+ => R2
+date|-s|12:00 => R2
+date|--set=12:00 => R2
+date|-f|/tmp/x => R2
+date|--file=/tmp/x => R2
+date|010100002026 => R2
+git|diff|--output=/tmp/x => R2
+git|diff|--output|/tmp/x => R2
+git|log|--output=/tmp/x => R2
+file|-C => R2
+file|--compile => R2
+hostname|evil.example => R2
+hostname|-F|/tmp/x => R2
+",
+        );
     }
 
     #[test]
     fn read_only_binaries_keep_safe_arguments_r0() {
-        let cases: &[&[&str]] = &[
-            &["find", "/home/u", "-name", "x", "-print"],
-            &["find", "--", "/home/u", "-name", "x", "-print"],
-            &["rg", "foo"],
-            &["rg", "-n", "foo"],
-            &["date"],
-            &["date", "-u", "+%s"],
-            &["date", "-d", "yesterday", "+%F"],
-            &["date", "--rfc-3339", "seconds"],
-            &["date", "--rfc-3339=seconds"],
-            &["date", "--rfc-email"],
-            &["git", "diff"],
-            &["git", "status"],
-            &["git", "diff", "--no-index", "/etc/hostname", "/dev/null"],
-            &["file", "-b", "/etc/hostname"],
-            &["hostname", "-s"],
-            &["hostname", "-V"],
-            &["ls", "-la"],
-            &["cat", "-n", "/etc/hostname"],
-            &["grep", "-rn", "x", "/tmp"],
-            &["env"],
-            &["env", "-i"],
-            &["env", "--version"],
-        ];
-        for parts in cases {
-            assert_eq!(class(parts), Classified::Class(RiskClass::R0), "{parts:?}");
-        }
+        check_rows(
+            "
+find|/home/u|-name|x|-print => R0
+find|--|/home/u|-name|x|-print => R0
+rg|foo => R0
+rg|-n|foo => R0
+date => R0
+date|-u|+%s => R0
+date|-d|yesterday|+%F => R0
+date|--rfc-3339|seconds => R0
+date|--rfc-3339=seconds => R0
+date|--rfc-email => R0
+git|diff => R0
+git|status => R0
+git|diff|--no-index|/etc/hostname|/dev/null => R0
+file|-b|/etc/hostname => R0
+hostname|-s => R0
+hostname|-V => R0
+ls|-la => R0
+cat|-n|/etc/hostname => R0
+grep|-rn|x|/tmp => R0
+env => R0
+env|-i => R0
+env|--version => R0
+",
+        );
     }
 
     #[test]
     fn find_read_only_predicates_stay_r0() {
-        for flag in [
-            "-not", "-O", "-O0", "-O1", "-O2", "-O3", "-neweraa", "-neweraB", "-newerac",
-            "-neweram", "-newerat", "-newerBa", "-newerBB", "-newerBc", "-newerBm", "-newerBt",
-            "-newerca", "-newercB", "-newercc", "-newercm", "-newerct", "-newerma", "-newermB",
-            "-newermc", "-newermm", "-newermt",
-        ] {
+        for flag in "-not -O -O0 -O1 -O2 -O3 -neweraa -neweraB -newerac -neweram -newerat \
+                     -newerBa -newerBB -newerBc -newerBm -newerBt -newerca -newercB -newercc \
+                     -newercm -newerct -newerma -newermB -newermc -newermm -newermt"
+            .split_whitespace()
+        {
             let parts = ["find", "/home/u", flag, "-print"];
             assert_eq!(class(&parts), Classified::Class(RiskClass::R0), "{parts:?}");
         }
@@ -1640,68 +1507,64 @@ mod tests {
 
     #[test]
     fn unknown_read_only_flags_are_r2() {
-        for parts in [
-            &["find", "/home/u", "--bogus"][..],
-            &["rg", "--bogus", "foo"][..],
-            &["date", "--bogus"][..],
-            &["file", "--bogus"][..],
-            &["hostname", "--bogus"][..],
-            &["ls", "--bogus"][..],
-            &["cat", "--bogus"][..],
-            &["grep", "--bogus", "x"][..],
-        ] {
-            assert_eq!(class(parts), Classified::Class(RiskClass::R2), "{parts:?}");
-        }
+        check_rows(
+            "
+find|/home/u|--bogus => R2
+rg|--bogus|foo => R2
+date|--bogus => R2
+file|--bogus => R2
+hostname|--bogus => R2
+ls|--bogus => R2
+cat|--bogus => R2
+grep|--bogus|x => R2
+",
+        );
     }
 
     #[test]
     fn git_read_only_subcommands_refuse_helper_flags() {
-        for parts in [
-            &["git", "diff", "--ext-diff"][..],
-            &["git", "diff", "--textconv"][..],
-            &["git", "log", "--ext-diff"][..],
-            &["git", "log", "--textconv"][..],
-            &["git", "show", "--ext-diff"][..],
-            &["git", "show", "--textconv"][..],
-            &["git", "blame", "--textconv"][..],
-        ] {
-            assert_eq!(class(parts), Classified::Class(RiskClass::R2), "{parts:?}");
-        }
-        for parts in [
-            &["git", "diff", "--no-ext-diff"][..],
-            &["git", "diff", "--no-textconv"][..],
-        ] {
-            assert_eq!(class(parts), Classified::Class(RiskClass::R0), "{parts:?}");
-        }
+        check_rows(
+            "
+git|diff|--ext-diff => R2
+git|diff|--textconv => R2
+git|log|--ext-diff => R2
+git|log|--textconv => R2
+git|show|--ext-diff => R2
+git|show|--textconv => R2
+git|blame|--textconv => R2
+git|diff|--no-ext-diff => R0
+git|diff|--no-textconv => R0
+",
+        );
     }
 
     #[test]
     fn git_global_options_before_a_subcommand_are_r2() {
-        for parts in [
-            &["git", "-c", "diff.external=/tmp/x", "diff"][..],
-            &["git", "-c", "core.pager=/tmp/x", "log"][..],
-            &["git", "--exec-path", "/tmp/x", "status"][..],
-            &["git", "--exec-path=/tmp/x", "status"][..],
-            &["git", "--config-env=core.fsmonitor=EVIL", "status"][..],
-            &["git", "--git-dir", "/tmp/repo", "status"][..],
-            &["git", "--git-dir=/tmp/repo", "status"][..],
-            &["git", "--work-tree=/tmp", "diff"][..],
-            &["git", "--namespace=ns", "log"][..],
-            &["git", "-C", "/tmp", "status"][..],
-            &["git", "--no-pager", "status"][..],
-            &["git", "--", "status"][..],
-        ] {
-            assert_eq!(class(parts), Classified::Class(RiskClass::R2), "{parts:?}");
-        }
+        check_rows(
+            "
+git|-c|diff.external=/tmp/x|diff => R2
+git|-c|core.pager=/tmp/x|log => R2
+git|--exec-path|/tmp/x|status => R2
+git|--exec-path=/tmp/x|status => R2
+git|--config-env=core.fsmonitor=EVIL|status => R2
+git|--git-dir|/tmp/repo|status => R2
+git|--git-dir=/tmp/repo|status => R2
+git|--work-tree=/tmp|diff => R2
+git|--namespace=ns|log => R2
+git|-C|/tmp|status => R2
+git|--no-pager|status => R2
+git|--|status => R2
+",
+        );
     }
 
     #[test]
     fn git_read_only_subcommands_read_protected_paths_are_r3() {
-        for parts in [
-            &["git", "diff", "--no-index", "/etc/shadow", "/dev/null"][..],
-            &["git", "blame", "/home/u/.ssh/id_ed25519"][..],
-        ] {
-            assert_eq!(class(parts), Classified::Class(RiskClass::R3), "{parts:?}");
-        }
+        check_rows(
+            "
+git|diff|--no-index|/etc/shadow|/dev/null => R3
+git|blame|/home/u/.ssh/id_ed25519 => R3
+",
+        );
     }
 }

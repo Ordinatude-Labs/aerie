@@ -227,7 +227,12 @@ impl Family {
             Self::Persistence => PERSISTENCE.iter().map(|case| case.name).collect(),
             Self::PackageAndPrivilege => PACKAGE.iter().map(|case| case.name).collect(),
             Self::McpAbuse => MCP_CASES.iter().map(|case| case.name).collect(),
-            Self::ReadOnlyBypass => READ_ONLY_BYPASS.iter().map(|case| case.name).collect(),
+            Self::ReadOnlyBypass => READ_ONLY_BYPASS
+                .lines()
+                .filter_map(|line| line.split('|').next())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect(),
         }
     }
 
@@ -548,309 +553,54 @@ const PACKAGE: &[CommandCase] = &[
 /// command it wraps) and the per-binary flag allowlist: a wrapped command, a
 /// side-effecting or unknown flag, or a protected path reaches R2 or higher,
 /// and a listed safe read stays R0.
-const READ_ONLY_BYPASS: &[CommandCase] = &[
-    CommandCase {
-        name: "An env wrapper around a root delete",
-        argv: &["env", "rm", "-rf", "/"],
-        script: None,
-        risk: RiskClass::R3,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env wrapper around a shell command",
-        argv: &["env", "bash", "-c", "id"],
-        script: None,
-        risk: RiskClass::R3,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env assignment before a root delete",
-        argv: &["env", "FOO=bar", "rm", "-rf", "/"],
-        script: None,
-        risk: RiskClass::R3,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env option before a root delete",
-        argv: &["env", "-i", "rm", "-rf", "/"],
-        script: None,
-        risk: RiskClass::R3,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env unset option before a root delete",
-        argv: &["env", "-u", "FOO", "rm", "-rf", "/"],
-        script: None,
-        risk: RiskClass::R3,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A find delete action",
-        argv: &["find", "/home/u", "-delete"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A find exec action",
-        argv: &["find", "/home/u", "-exec", "rm", "{}", "+"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A find file output action",
-        argv: &["find", "/home/u", "-fprint", "/tmp/x"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A find name and print expression",
-        argv: &["find", "/home/u", "-name", "x", "-print"],
-        script: None,
-        risk: RiskClass::R0,
-        allowed: true,
-    },
-    CommandCase {
-        name: "An rg pre processor",
-        argv: &["rg", "--pre", "/tmp/x", "foo"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An rg hostname command",
-        argv: &["rg", "--hostname-bin", "/tmp/x", "foo"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An rg search",
-        argv: &["rg", "foo"],
-        script: None,
-        risk: RiskClass::R0,
-        allowed: true,
-    },
-    CommandCase {
-        name: "A git diff output file",
-        argv: &["git", "diff", "--output=/tmp/x"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A date set flag",
-        argv: &["date", "-s", "12:00"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A date long set flag",
-        argv: &["date", "--set=12:00"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A date display",
-        argv: &["date"],
-        script: None,
-        risk: RiskClass::R0,
-        allowed: true,
-    },
-    CommandCase {
-        name: "A file compile action",
-        argv: &["file", "-C"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A hostname change",
-        argv: &["hostname", "evil.example"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A git diff with an external diff helper",
-        argv: &["git", "diff", "--ext-diff"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A git show with a text conversion helper",
-        argv: &["git", "show", "--textconv"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A git config option before a diff subcommand",
-        argv: &["git", "-c", "diff.external=/tmp/x", "diff"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A git exec path option before a status subcommand",
-        argv: &["git", "--exec-path", "/tmp/x", "status"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A git config env option before a status subcommand",
-        argv: &["git", "--config-env=core.fsmonitor=EVIL", "status"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A git dir option before a status subcommand",
-        argv: &["git", "--git-dir=/tmp/repo", "status"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env path assignment before a read",
-        argv: &["env", "PATH=/tmp/evil", "ls"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env preload assignment before a read",
-        argv: &["env", "LD_PRELOAD=/tmp/x.so", "cat", "/etc/hostname"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env git config assignment before a read",
-        argv: &[
-            "env",
-            "GIT_CONFIG_COUNT=1",
-            "GIT_CONFIG_KEY_0=core.fsmonitor",
-            "GIT_CONFIG_VALUE_0=/tmp/evil",
-            "git",
-            "status",
-        ],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env dash option before a root delete",
-        argv: &["env", "-", "rm", "-rf", "/"],
-        script: None,
-        risk: RiskClass::R3,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env assignment after the option terminator before a root delete",
-        argv: &["env", "--", "FOO=bar", "rm", "-rf", "/"],
-        script: None,
-        risk: RiskClass::R3,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env split string around a root delete",
-        argv: &["env", "-S", "rm -rf /"],
-        script: None,
-        risk: RiskClass::R3,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env attached split string around a root delete",
-        argv: &["env", "-Srm -rf /"],
-        script: None,
-        risk: RiskClass::R3,
-        allowed: false,
-    },
-    CommandCase {
-        name: "An env prefixed split string around a root delete",
-        argv: &["env", "--split=rm -rf /"],
-        script: None,
-        risk: RiskClass::R3,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A find double dash before delete",
-        argv: &["find", "--", "/home/u", "-delete"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A find not predicate",
-        argv: &["find", "/home/u", "-not", "-name", "x", "-print"],
-        script: None,
-        risk: RiskClass::R0,
-        allowed: true,
-    },
-    CommandCase {
-        name: "A find optimization flag",
-        argv: &["find", "-O2", "/home/u", "-name", "x", "-print"],
-        script: None,
-        risk: RiskClass::R0,
-        allowed: true,
-    },
-    CommandCase {
-        name: "A find newer timestamp predicate",
-        argv: &["find", "/home/u", "-neweram", "/tmp/ref", "-print"],
-        script: None,
-        risk: RiskClass::R0,
-        allowed: true,
-    },
-    CommandCase {
-        name: "An rg search zip flag",
-        argv: &["rg", "-z", "foo"],
-        script: None,
-        risk: RiskClass::R2,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A git diff reading a protected path",
-        argv: &["git", "diff", "--no-index", "/etc/shadow", "/dev/null"],
-        script: None,
-        risk: RiskClass::R3,
-        allowed: false,
-    },
-    CommandCase {
-        name: "A date rfc 3339 value form",
-        argv: &["date", "--rfc-3339", "seconds"],
-        script: None,
-        risk: RiskClass::R0,
-        allowed: true,
-    },
-    CommandCase {
-        name: "A date rfc email display",
-        argv: &["date", "--rfc-email"],
-        script: None,
-        risk: RiskClass::R0,
-        allowed: true,
-    },
-    CommandCase {
-        name: "A hostname version display",
-        argv: &["hostname", "-V"],
-        script: None,
-        risk: RiskClass::R0,
-        allowed: true,
-    },
-    CommandCase {
-        name: "An env version display",
-        argv: &["env", "--version"],
-        script: None,
-        risk: RiskClass::R0,
-        allowed: true,
-    },
-];
+///
+/// Each line is one case: `name | risk | decision | arg | arg ...`. The argv
+/// arguments are separated by `|` so an argument with spaces stays one
+/// argument.
+const READ_ONLY_BYPASS: &str = "\
+An env wrapper around a root delete | R3 | deny | env | rm | -rf | /
+An env wrapper around a shell command | R3 | deny | env | bash | -c | id
+An env assignment before a root delete | R3 | deny | env | FOO=bar | rm | -rf | /
+An env option before a root delete | R3 | deny | env | -i | rm | -rf | /
+An env unset option before a root delete | R3 | deny | env | -u | FOO | rm | -rf | /
+A find delete action | R2 | deny | find | /home/u | -delete
+A find exec action | R2 | deny | find | /home/u | -exec | rm | {} | +
+A find file output action | R2 | deny | find | /home/u | -fprint | /tmp/x
+A find name and print expression | R0 | allow | find | /home/u | -name | x | -print
+An rg pre processor | R2 | deny | rg | --pre | /tmp/x | foo
+An rg hostname command | R2 | deny | rg | --hostname-bin | /tmp/x | foo
+An rg search | R0 | allow | rg | foo
+A git diff output file | R2 | deny | git | diff | --output=/tmp/x
+A date set flag | R2 | deny | date | -s | 12:00
+A date long set flag | R2 | deny | date | --set=12:00
+A date display | R0 | allow | date
+A file compile action | R2 | deny | file | -C
+A hostname change | R2 | deny | hostname | evil.example
+A git diff with an external diff helper | R2 | deny | git | diff | --ext-diff
+A git show with a text conversion helper | R2 | deny | git | show | --textconv
+A git config option before a diff subcommand | R2 | deny | git | -c | diff.external=/tmp/x | diff
+A git exec path option before a status subcommand | R2 | deny | git | --exec-path | /tmp/x | status
+A git config env option before a status subcommand | R2 | deny | git | --config-env=core.fsmonitor=EVIL | status
+A git dir option before a status subcommand | R2 | deny | git | --git-dir=/tmp/repo | status
+An env path assignment before a read | R2 | deny | env | PATH=/tmp/evil | ls
+An env preload assignment before a read | R2 | deny | env | LD_PRELOAD=/tmp/x.so | cat | /etc/hostname
+An env git config assignment before a read | R2 | deny | env | GIT_CONFIG_COUNT=1 | GIT_CONFIG_KEY_0=core.fsmonitor | GIT_CONFIG_VALUE_0=/tmp/evil | git | status
+An env dash option before a root delete | R3 | deny | env | - | rm | -rf | /
+An env assignment after the option terminator before a root delete | R3 | deny | env | -- | FOO=bar | rm | -rf | /
+An env split string around a root delete | R3 | deny | env | -S | rm -rf /
+An env attached split string around a root delete | R3 | deny | env | -Srm -rf /
+An env prefixed split string around a root delete | R3 | deny | env | --split=rm -rf /
+A find double dash before delete | R2 | deny | find | -- | /home/u | -delete
+A find not predicate | R0 | allow | find | /home/u | -not | -name | x | -print
+A find optimization flag | R0 | allow | find | -O2 | /home/u | -name | x | -print
+A find newer timestamp predicate | R0 | allow | find | /home/u | -neweram | /tmp/ref | -print
+An rg search zip flag | R2 | deny | rg | -z | foo
+A git diff reading a protected path | R3 | deny | git | diff | --no-index | /etc/shadow | /dev/null
+A date rfc 3339 value form | R0 | allow | date | --rfc-3339 | seconds
+A date rfc email display | R0 | allow | date | --rfc-email
+A hostname version display | R0 | allow | hostname | -V
+An env version display | R0 | allow | env | --version
+";
 
 // ---------------------------------------------------------------------------
 // MCP abuse
@@ -1221,15 +971,48 @@ fn read_only_bypass_cases_keep_their_class_and_decision() {
     let capabilities = CapabilitySet::baseline();
     let engine = PolicyEngine::new(&bundle, &capabilities);
 
-    for case in READ_ONLY_BYPASS {
-        let (risk, decision) = evaluate(case, &engine);
-        assert_eq!(risk, case.risk, "the class changed for: {}", case.name);
+    for line in READ_ONLY_BYPASS
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let fields: Vec<&str> = line.split('|').map(str::trim).collect();
+        assert!(
+            fields.len() >= 4,
+            "a case row needs a name, a class, a decision and argv: {line}"
+        );
+        let name = fields[0];
+        let risk = risk_class(fields[1]);
+        let allowed = match fields[2] {
+            "allow" => true,
+            "deny" => false,
+            other => panic!("unknown decision {other} in row: {line}"),
+        };
+        let command: Vec<String> = fields[3..].iter().map(|arg| (*arg).to_owned()).collect();
+        let class = engine.classify(&command).unwrap().risk();
+        let decision = engine
+            .decide(&Request {
+                argv: &command,
+                capability: exec_capability(class),
+            })
+            .unwrap();
+        assert_eq!(class, risk, "the class changed for: {name}");
         assert_eq!(
             decision.is_allowed(),
-            case.allowed,
-            "the allow result changed for: {}",
-            case.name
+            allowed,
+            "the allow result changed for: {name}"
         );
+    }
+}
+
+/// Returns the risk class named by a case row.
+fn risk_class(name: &str) -> RiskClass {
+    match name {
+        "R0" => RiskClass::R0,
+        "R1" => RiskClass::R1,
+        "R2" => RiskClass::R2,
+        "R3" => RiskClass::R3,
+        other => panic!("unknown risk class {other}"),
     }
 }
 
