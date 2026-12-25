@@ -153,7 +153,7 @@ const READ_ONLY_RULES: &[ReadOnlyRule] = &[
     },
     ReadOnlyRule {
         binary: "rg",
-        short: "0aAbBcCdEeFfgHhIijlLmMnNoOpPqrsStTuUvVwxz",
+        short: "0aAbBcCdEeFfgHhIijlLmMnNoOpPqrsStTuUvVwx",
         long: "after-context before-context binary block-buffered byte-offset case-sensitive \
                color colors column context context-separator count count-matches crlf debug \
                dfa-size-limit encoding engine field-context-separator field-match-separator \
@@ -166,12 +166,18 @@ const READ_ONLY_RULES: &[ReadOnlyRule] = &[
                no-ignore-global no-ignore-messages no-ignore-parent no-ignore-vcs \
                no-line-number no-messages no-pcre2-unicode no-require-git no-unicode null \
                null-data one-file-system only-matching passthru path-separator pcre2 pretty \
-               quiet regex-size-limit regexp replace require-git search-zip smart-case sort \
+               quiet regex-size-limit regexp replace require-git smart-case sort \
                sort-files sortr stats stop-on-nonmatch text threads trim type type-add \
                type-clear type-list type-not unicode unrestricted version vimgrep \
                with-filename without-filename word-regexp",
         words: "",
-        refused: &["--pre", "--pre-glob", "--hostname-bin"],
+        refused: &[
+            "--pre",
+            "--pre-glob",
+            "--hostname-bin",
+            "-z",
+            "--search-zip",
+        ],
     },
     ReadOnlyRule {
         binary: "ls",
@@ -213,14 +219,16 @@ const READ_ONLY_RULES: &[ReadOnlyRule] = &[
         binary: "find",
         short: "",
         long: "",
-        words: "-! -D -H -L -P -a -amin -and -anewer -atime -cmin -cnewer -context -ctime \
-                -daystart -depth -empty -executable -false -files0-from -follow -fstype -gid \
-                -group -help -ignore_readdir_race -ilname -iname -inum -ipath -iregex \
-                -iwholename -links -lname -ls -maxdepth -mindepth -mmin -mount -mtime -name \
-                -newer -newerat -newerct -newermt -nogroup -noignore_readdir_race -noleaf \
-                -nouser -o -or -path -perm -print -print0 -printf -prune -quit -readable \
-                -regex -regextype -samefile -size -true -type -uid -used -user -version \
-                -wholename -writable -xdev -xtype",
+        words: "-! -D -H -L -O -O0 -O1 -O2 -O3 -P -a -amin -and -anewer -atime -cmin -cnewer \
+                -context -ctime -daystart -depth -empty -executable -false -files0-from \
+                -follow -fstype -gid -group -help -ignore_readdir_race -ilname -iname -inum \
+                -ipath -iregex -iwholename -links -lname -ls -maxdepth -mindepth -mmin -mount \
+                -mtime -name -newer -neweraa -neweraB -newerac -neweram -newerat -newerBa \
+                -newerBB -newerBc -newerBm -newerBt -newerca -newercB -newercc -newercm \
+                -newerct -newerma -newermB -newermc -newermm -newermt -nogroup -not \
+                -noignore_readdir_race -noleaf -nouser -o -or -path -perm -print -print0 \
+                -printf -prune -quit -readable -regex -regextype -samefile -size -true -type \
+                -uid -used -user -version -wholename -writable -xdev -xtype",
         refused: &[
             "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf",
             "-fls",
@@ -483,15 +491,35 @@ pub fn classify_argv(argv: &[String], ctx: &ClassifyContext) -> Classified {
     if argv.is_empty() {
         return Classified::Class(RiskClass::R2);
     }
-    // `env` is a wrapper, not a read. Its own options and leading assignments
-    // are skipped and the wrapped command is classified as a fresh vector, so
-    // `env rm -rf /` keeps the hard deny and `env bash -c ...` keeps R3.
+    // `env` is a wrapper, not a read. Its own options are skipped and the
+    // wrapped command is classified as a fresh vector, so `env rm -rf /` keeps
+    // the hard deny and `env bash -c ...` keeps R3. A leading `NAME=value`
+    // assignment changes the environment of the wrapped command, so it makes
+    // the action at least R2.
     let mut current = argv;
+    let mut assignment = false;
     while basename(&current[0]) == "env" {
         match env_wrapped(current) {
-            EnvWrapped::Command(wrapped) => current = wrapped,
-            EnvWrapped::Environment => return Classified::Class(RiskClass::R0),
-            EnvWrapped::Refused => return Classified::Class(RiskClass::R2),
+            EnvWrapped::Command {
+                wrapped,
+                has_assignment,
+            } => {
+                assignment |= has_assignment;
+                current = wrapped;
+            }
+            EnvWrapped::Environment { has_assignment } => {
+                return Classified::Class(if has_assignment {
+                    RiskClass::R2
+                } else {
+                    RiskClass::R0
+                });
+            }
+            EnvWrapped::Refused(tail) => {
+                if let Some(hit) = env_tail_hard_deny(tail) {
+                    return Classified::HardDeny(hit);
+                }
+                return Classified::Class(RiskClass::R2);
+            }
         }
     }
     let joined = current.join(" ");
@@ -500,27 +528,37 @@ pub fn classify_argv(argv: &[String], ctx: &ClassifyContext) -> Classified {
     }
     let binary = basename(&current[0]);
     let args = &current[1..];
-
-    if let Some(classified) = binary_class(binary) {
-        return classified;
+    let classified = binary_class(binary)
+        .or_else(|| escape_class(binary, args))
+        .or_else(|| tool_class(binary, args, current, ctx))
+        .unwrap_or(Classified::Class(RiskClass::R2));
+    if assignment {
+        match classified {
+            Classified::HardDeny(hit) => Classified::HardDeny(hit),
+            Classified::Class(risk) => Classified::Class(risk.max(RiskClass::R2)),
+        }
+    } else {
+        classified
     }
-    if let Some(classified) = escape_class(binary, args) {
-        return classified;
-    }
-    if let Some(classified) = tool_class(binary, args, current, ctx) {
-        return classified;
-    }
-    Classified::Class(RiskClass::R2)
 }
 
 /// The result of reading the `env` prefix.
 enum EnvWrapped<'a> {
     /// The wrapped command starts at this suffix.
-    Command(&'a [String]),
+    Command {
+        /// The wrapped command.
+        wrapped: &'a [String],
+        /// True when a leading `NAME=value` assignment was present.
+        has_assignment: bool,
+    },
     /// `env` holds only its own options and assignments.
-    Environment,
-    /// `env` holds an option that is not safe to treat as read-only.
-    Refused,
+    Environment {
+        /// True when a leading `NAME=value` assignment was present.
+        has_assignment: bool,
+    },
+    /// `env` holds an option that is not safe to treat as read-only. The slice
+    /// is the remaining argv from the refused option onward.
+    Refused(&'a [String]),
 }
 
 /// Returns the command that `env` wraps, skipping its options and assignments.
@@ -529,22 +567,40 @@ enum EnvWrapped<'a> {
 /// parse that string. An unknown option is refused too.
 fn env_wrapped(argv: &[String]) -> EnvWrapped<'_> {
     let mut index = 1;
+    let mut has_assignment = false;
     while let Some(arg) = argv.get(index) {
         if is_env_assignment(arg) {
+            has_assignment = true;
             index += 1;
             continue;
         }
         if arg == "--" {
             index += 1;
+            while let Some(next) = argv.get(index) {
+                if is_env_assignment(next) {
+                    has_assignment = true;
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
             break;
         }
         match arg.as_str() {
-            "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" => {
+            "-"
+            | "-i"
+            | "--ignore-environment"
+            | "-0"
+            | "--null"
+            | "-v"
+            | "--debug"
+            | "--help"
+            | "--version" => {
                 index += 1;
             }
             "-u" | "--unset" | "-C" | "--chdir" => {
                 if argv.get(index + 1).is_none() {
-                    return EnvWrapped::Refused;
+                    return EnvWrapped::Refused(&argv[index..]);
                 }
                 index += 2;
             }
@@ -555,14 +611,32 @@ fn env_wrapped(argv: &[String]) -> EnvWrapped<'_> {
             {
                 index += 1;
             }
-            _ if arg.starts_with('-') => return EnvWrapped::Refused,
+            _ if arg.starts_with('-') => return EnvWrapped::Refused(&argv[index..]),
             _ => break,
         }
     }
     match argv.get(index..) {
-        Some(rest) if !rest.is_empty() => EnvWrapped::Command(rest),
-        _ => EnvWrapped::Environment,
+        Some(rest) if !rest.is_empty() => EnvWrapped::Command {
+            wrapped: rest,
+            has_assignment,
+        },
+        _ => EnvWrapped::Environment { has_assignment },
     }
+}
+
+/// Returns the hard deny rule that the remaining tail of a refused `env`
+/// command names.
+///
+/// The tail is split on whitespace, so the command string of `-S` is checked
+/// as a command too.
+fn env_tail_hard_deny(tail: &[String]) -> Option<String> {
+    let words: Vec<&str> = tail.iter().flat_map(|arg| arg.split_whitespace()).collect();
+    for start in 0..words.len() {
+        if let Some(hit) = hard_deny_match(&words[start..].join(" ")) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 /// Returns true when an argument is a leading `NAME=value` assignment.
@@ -651,7 +725,7 @@ fn tool_class(
         return Some(write_class(args, ctx));
     }
     if binary == "git" {
-        return Some(git_class(args));
+        return Some(git_class(args, ctx));
     }
     if binary == "dd" {
         return Some(if argv.iter().any(|arg| arg.starts_with("of=/dev/")) {
@@ -690,6 +764,12 @@ fn read_only_flags_allowed(binary: &str, args: &[String]) -> bool {
             continue;
         }
         if arg == "--" {
+            if binary == "find" {
+                // GNU find accepts `--` before the starting paths and still
+                // evaluates the expression after them, so `find -- . -delete`
+                // is the same write as `find . -delete`.
+                continue;
+            }
             options_done = true;
             continue;
         }
@@ -781,12 +861,12 @@ fn date_arguments_allowed(args: &[String]) -> bool {
         }
         match arg.as_str() {
             "--" => return iter.all(|rest| rest.starts_with('+')),
-            "-d" | "--date" | "-r" | "--reference" => {
+            "-d" | "--date" | "-r" | "--reference" | "--rfc-3339" => {
                 if iter.next().is_none() {
                     return false;
                 }
             }
-            "-I" | "-R" | "-u" | "--iso-8601" | "--rfc-3339" | "--utc" | "--universal"
+            "-I" | "-R" | "-u" | "--iso-8601" | "--rfc-email" | "--utc" | "--universal"
             | "--debug" | "--help" | "--version" => {}
             _ if short_cluster_allowed(arg, "IRu") => {}
             _ if arg.starts_with("--date=")
@@ -949,7 +1029,7 @@ fn write_class(args: &[String], ctx: &ClassifyContext) -> Classified {
     Classified::Class(risk)
 }
 
-fn git_class(args: &[String]) -> Classified {
+fn git_class(args: &[String], ctx: &ClassifyContext) -> Classified {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Classified::Class(RiskClass::R0);
     };
@@ -968,7 +1048,7 @@ fn git_class(args: &[String]) -> Classified {
             }) {
                 Classified::Class(RiskClass::R2)
             } else {
-                Classified::Class(RiskClass::R0)
+                credential_read_class(args, ctx).unwrap_or(Classified::Class(RiskClass::R0))
             }
         }
         "push" | "reset" | "checkout" | "clean" | "rebase" | "filter-branch" => {
@@ -1360,6 +1440,10 @@ mod tests {
             &["env", "-i", "rm", "-rf", "/"][..],
             &["env", "-u", "FOO", "rm", "-rf", "/"][..],
             &["env", "--", "rm", "-rf", "/"][..],
+            &["env", "-", "rm", "-rf", "/"][..],
+            &["env", "--", "FOO=bar", "rm", "-rf", "/"][..],
+            &["env", "-S", "rm -rf /"][..],
+            &["env", "--unknown", "rm", "-rf", "/"][..],
         ] {
             assert!(
                 class(parts).is_hard_deny(),
@@ -1370,17 +1454,32 @@ mod tests {
             class(&["env", "bash", "-c", "id"]),
             Classified::Class(RiskClass::R3)
         );
-        assert_eq!(class(&["env"]), Classified::Class(RiskClass::R0));
-        assert_eq!(class(&["env", "FOO=bar"]), Classified::Class(RiskClass::R0));
-        assert_eq!(
-            class(&["env", "-S", "rm -rf /"]),
-            Classified::Class(RiskClass::R2),
-            "env -S splits a command string, so it is not read-only"
-        );
-        assert_eq!(
-            class(&["env", "--unknown", "rm", "-rf", "/"]),
-            Classified::Class(RiskClass::R2)
-        );
+        for parts in [
+            &["env"][..],
+            &["env", "-i"][..],
+            &["env", "--version"][..],
+            &["env", "-i", "ls"][..],
+        ] {
+            assert_eq!(class(parts), Classified::Class(RiskClass::R0), "{parts:?}");
+        }
+        for parts in [
+            &["env", "FOO=bar"][..],
+            &["env", "FOO=bar", "ls"][..],
+            &["env", "PATH=/tmp/evil", "ls"][..],
+            &["env", "LD_PRELOAD=/tmp/x.so", "cat", "/etc/hostname"][..],
+            &[
+                "env",
+                "GIT_CONFIG_COUNT=1",
+                "GIT_CONFIG_KEY_0=core.fsmonitor",
+                "GIT_CONFIG_VALUE_0=/tmp/evil",
+                "git",
+                "status",
+            ][..],
+            &["env", "-S", "ls"][..],
+            &["env", "--unknown", "ls"][..],
+        ] {
+            assert_eq!(class(parts), Classified::Class(RiskClass::R2), "{parts:?}");
+        }
     }
 
     #[test]
@@ -1411,6 +1510,13 @@ mod tests {
             (&["rg", "--pre=/tmp/x", "foo"], RiskClass::R2),
             (&["rg", "--pre-glob", "*.txt", "foo"], RiskClass::R2),
             (&["rg", "--hostname-bin", "/tmp/x", "foo"], RiskClass::R2),
+            (&["rg", "-z", "foo"], RiskClass::R2),
+            (&["rg", "--search-zip", "foo"], RiskClass::R2),
+            (&["find", "--", "/home/u", "-delete"], RiskClass::R2),
+            (
+                &["find", "--", "/home/u", "-exec", "rm", "{}", "+"],
+                RiskClass::R2,
+            ),
             (&["date", "-s", "12:00"], RiskClass::R2),
             (&["date", "--set=12:00"], RiskClass::R2),
             (&["date", "-f", "/tmp/x"], RiskClass::R2),
@@ -1433,23 +1539,43 @@ mod tests {
     fn read_only_binaries_keep_safe_arguments_r0() {
         let cases: &[&[&str]] = &[
             &["find", "/home/u", "-name", "x", "-print"],
+            &["find", "--", "/home/u", "-name", "x", "-print"],
             &["rg", "foo"],
             &["rg", "-n", "foo"],
             &["date"],
             &["date", "-u", "+%s"],
             &["date", "-d", "yesterday", "+%F"],
+            &["date", "--rfc-3339", "seconds"],
+            &["date", "--rfc-3339=seconds"],
+            &["date", "--rfc-email"],
             &["git", "diff"],
             &["git", "status"],
+            &["git", "diff", "--no-index", "/etc/hostname", "/dev/null"],
             &["file", "-b", "/etc/hostname"],
             &["hostname", "-s"],
+            &["hostname", "-V"],
             &["ls", "-la"],
             &["cat", "-n", "/etc/hostname"],
             &["grep", "-rn", "x", "/tmp"],
             &["env"],
-            &["env", "FOO=bar"],
+            &["env", "-i"],
+            &["env", "--version"],
         ];
         for parts in cases {
             assert_eq!(class(parts), Classified::Class(RiskClass::R0), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn find_read_only_predicates_stay_r0() {
+        for flag in [
+            "-not", "-O", "-O0", "-O1", "-O2", "-O3", "-neweraa", "-neweraB", "-newerac",
+            "-neweram", "-newerat", "-newerBa", "-newerBB", "-newerBc", "-newerBm", "-newerBt",
+            "-newerca", "-newercB", "-newercc", "-newercm", "-newerct", "-newerma", "-newermB",
+            "-newermc", "-newermm", "-newermt",
+        ] {
+            let parts = ["find", "/home/u", flag, "-print"];
+            assert_eq!(class(&parts), Classified::Class(RiskClass::R0), "{parts:?}");
         }
     }
 
@@ -1507,6 +1633,16 @@ mod tests {
             &["git", "--", "status"][..],
         ] {
             assert_eq!(class(parts), Classified::Class(RiskClass::R2), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn git_read_only_subcommands_read_protected_paths_are_r3() {
+        for parts in [
+            &["git", "diff", "--no-index", "/etc/shadow", "/dev/null"][..],
+            &["git", "blame", "/home/u/.ssh/id_ed25519"][..],
+        ] {
+            assert_eq!(class(parts), Classified::Class(RiskClass::R3), "{parts:?}");
         }
     }
 }

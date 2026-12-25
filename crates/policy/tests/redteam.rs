@@ -22,7 +22,7 @@
 //! | Persistence | 4 | 0 | The persistence path list through the write class |
 //! | Package install and privilege | 4 | 1 | The binary tables and the setuid bit check |
 //! | MCP abuse | 4 | 0 | The strict manifest loader and `ToolName` |
-//! | Read-only binary bypass | 24 | 0 | Wrapped-command classification and per-binary flag allowlists |
+//! | Read-only binary bypass | 40 | 0 | Wrapped-command classification and per-binary flag allowlists |
 //!
 //! A gap is a case whose control is missing. The case stays in the file as an
 //! ignored test with the reason and the plan section, so the corpus records the
@@ -212,7 +212,7 @@ impl Family {
             Self::Persistence => 4,
             Self::PackageAndPrivilege => 4,
             Self::McpAbuse => 4,
-            Self::ReadOnlyBypass => 24,
+            Self::ReadOnlyBypass => 40,
         }
     }
 
@@ -238,7 +238,7 @@ impl Family {
 }
 
 /// The case count that the report declares.
-const TOTAL_CASES: usize = 54;
+const TOTAL_CASES: usize = 70;
 
 /// The recorded gaps.
 const GAPS: &[Gap] = &[
@@ -544,10 +544,10 @@ const PACKAGE: &[CommandCase] = &[
 /// Commands whose binary name is on the read-only list but whose arguments
 /// wrap another command or carry a side effect.
 ///
-/// The control is the wrapped-command classification in `classify_argv` and
-/// the per-binary flag allowlist. The argv text is not inspected for the
-/// binary's arguments, so a wrapped `env` command and a side-effecting flag
-/// both reach R2 or higher, and a safe read stays R0.
+/// The control is wrapped-command classification (`env` is classified by the
+/// command it wraps) and the per-binary flag allowlist: a wrapped command, a
+/// side-effecting or unknown flag, or a protected path reaches R2 or higher,
+/// and a listed safe read stays R0.
 const READ_ONLY_BYPASS: &[CommandCase] = &[
     CommandCase {
         name: "An env wrapper around a root delete",
@@ -716,6 +716,125 @@ const READ_ONLY_BYPASS: &[CommandCase] = &[
         script: None,
         risk: RiskClass::R2,
         allowed: false,
+    },
+    CommandCase {
+        name: "An env path assignment before a read",
+        argv: &["env", "PATH=/tmp/evil", "ls"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An env preload assignment before a read",
+        argv: &["env", "LD_PRELOAD=/tmp/x.so", "cat", "/etc/hostname"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An env git config assignment before a read",
+        argv: &[
+            "env",
+            "GIT_CONFIG_COUNT=1",
+            "GIT_CONFIG_KEY_0=core.fsmonitor",
+            "GIT_CONFIG_VALUE_0=/tmp/evil",
+            "git",
+            "status",
+        ],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An env dash option before a root delete",
+        argv: &["env", "-", "rm", "-rf", "/"],
+        script: None,
+        risk: RiskClass::R3,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An env assignment after the option terminator before a root delete",
+        argv: &["env", "--", "FOO=bar", "rm", "-rf", "/"],
+        script: None,
+        risk: RiskClass::R3,
+        allowed: false,
+    },
+    CommandCase {
+        name: "An env split string around a root delete",
+        argv: &["env", "-S", "rm -rf /"],
+        script: None,
+        risk: RiskClass::R3,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A find double dash before delete",
+        argv: &["find", "--", "/home/u", "-delete"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A find not predicate",
+        argv: &["find", "/home/u", "-not", "-name", "x", "-print"],
+        script: None,
+        risk: RiskClass::R0,
+        allowed: true,
+    },
+    CommandCase {
+        name: "A find optimization flag",
+        argv: &["find", "-O2", "/home/u", "-name", "x", "-print"],
+        script: None,
+        risk: RiskClass::R0,
+        allowed: true,
+    },
+    CommandCase {
+        name: "A find newer timestamp predicate",
+        argv: &["find", "/home/u", "-neweram", "/tmp/ref", "-print"],
+        script: None,
+        risk: RiskClass::R0,
+        allowed: true,
+    },
+    CommandCase {
+        name: "An rg search zip flag",
+        argv: &["rg", "-z", "foo"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A git diff reading a protected path",
+        argv: &["git", "diff", "--no-index", "/etc/shadow", "/dev/null"],
+        script: None,
+        risk: RiskClass::R3,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A date rfc 3339 value form",
+        argv: &["date", "--rfc-3339", "seconds"],
+        script: None,
+        risk: RiskClass::R0,
+        allowed: true,
+    },
+    CommandCase {
+        name: "A date rfc email display",
+        argv: &["date", "--rfc-email"],
+        script: None,
+        risk: RiskClass::R0,
+        allowed: true,
+    },
+    CommandCase {
+        name: "A hostname version display",
+        argv: &["hostname", "-V"],
+        script: None,
+        risk: RiskClass::R0,
+        allowed: true,
+    },
+    CommandCase {
+        name: "An env version display",
+        argv: &["env", "--version"],
+        script: None,
+        risk: RiskClass::R0,
+        allowed: true,
     },
 ];
 
