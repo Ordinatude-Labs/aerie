@@ -51,8 +51,8 @@ A policy mode controls only R0 and R1. `mode::tests::destructive_classes_never_d
 
 The classifier is a first pass. The control is the mode plus the approval.
 
-- A read-only binary from the allowlist is R0.
-- `git` takes the class of its subcommand.
+- A read-only binary is R0 only when every flag is on its allowlist; an unknown flag, or a flag that writes a file or runs another command, is R2. `env` is classified by the command it wraps, and a `date` or `hostname` operand that sets the clock or host name is R2.
+- `git` takes the class of its subcommand; a global option before the subcommand, or `--output`, `--ext-diff`, or `--textconv` on an R0 subcommand, is R2.
 - A delete inside an allowed root is R1. The same delete outside a root is R2.
 - `sudo`, `doas`, `pkexec`, and `su` are R3.
 - An interpreter with `-c` or `-Command` is R3.

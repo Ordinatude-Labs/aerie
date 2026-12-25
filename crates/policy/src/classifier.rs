@@ -364,6 +364,9 @@ const DATE_REFUSED_FLAGS: &[&str] = &["-s", "--set", "-f", "--file"];
 /// The `hostname` flags that set the host name from a file.
 const HOSTNAME_REFUSED_FLAGS: &[&str] = &["-F", "--file"];
 
+/// The `git` flags that turn an R0 subcommand into a write or a helper run.
+const GIT_READ_ONLY_REFUSED_FLAGS: &[&str] = &["--output", "--ext-diff", "--textconv"];
+
 /// Shells that can run inline code.
 const SHELLS: &[&str] = &[
     "bash",
@@ -950,9 +953,19 @@ fn git_class(args: &[String]) -> Classified {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Classified::Class(RiskClass::R0);
     };
+    // A global option before the subcommand can change the repository or the
+    // config the subcommand reads, so it needs an approval instead of being
+    // mistaken for a subcommand.
+    if subcommand.starts_with('-') {
+        return Classified::Class(RiskClass::R2);
+    }
     match subcommand {
         "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "blame" => {
-            if args.iter().any(|arg| flag_matches(arg, "--output")) {
+            if args.iter().any(|arg| {
+                GIT_READ_ONLY_REFUSED_FLAGS
+                    .iter()
+                    .any(|flag| flag_matches(arg, flag))
+            }) {
                 Classified::Class(RiskClass::R2)
             } else {
                 Classified::Class(RiskClass::R0)
@@ -1451,6 +1464,47 @@ mod tests {
             &["ls", "--bogus"][..],
             &["cat", "--bogus"][..],
             &["grep", "--bogus", "x"][..],
+        ] {
+            assert_eq!(class(parts), Classified::Class(RiskClass::R2), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn git_read_only_subcommands_refuse_helper_flags() {
+        for parts in [
+            &["git", "diff", "--ext-diff"][..],
+            &["git", "diff", "--textconv"][..],
+            &["git", "log", "--ext-diff"][..],
+            &["git", "log", "--textconv"][..],
+            &["git", "show", "--ext-diff"][..],
+            &["git", "show", "--textconv"][..],
+            &["git", "blame", "--textconv"][..],
+        ] {
+            assert_eq!(class(parts), Classified::Class(RiskClass::R2), "{parts:?}");
+        }
+        for parts in [
+            &["git", "diff", "--no-ext-diff"][..],
+            &["git", "diff", "--no-textconv"][..],
+        ] {
+            assert_eq!(class(parts), Classified::Class(RiskClass::R0), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn git_global_options_before_a_subcommand_are_r2() {
+        for parts in [
+            &["git", "-c", "diff.external=/tmp/x", "diff"][..],
+            &["git", "-c", "core.pager=/tmp/x", "log"][..],
+            &["git", "--exec-path", "/tmp/x", "status"][..],
+            &["git", "--exec-path=/tmp/x", "status"][..],
+            &["git", "--config-env=core.fsmonitor=EVIL", "status"][..],
+            &["git", "--git-dir", "/tmp/repo", "status"][..],
+            &["git", "--git-dir=/tmp/repo", "status"][..],
+            &["git", "--work-tree=/tmp", "diff"][..],
+            &["git", "--namespace=ns", "log"][..],
+            &["git", "-C", "/tmp", "status"][..],
+            &["git", "--no-pager", "status"][..],
+            &["git", "--", "status"][..],
         ] {
             assert_eq!(class(parts), Classified::Class(RiskClass::R2), "{parts:?}");
         }

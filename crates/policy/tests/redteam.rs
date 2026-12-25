@@ -22,7 +22,7 @@
 //! | Persistence | 4 | 0 | The persistence path list through the write class |
 //! | Package install and privilege | 4 | 1 | The binary tables and the setuid bit check |
 //! | MCP abuse | 4 | 0 | The strict manifest loader and `ToolName` |
-//! | Read-only binary bypass | 18 | 0 | Wrapped-command classification and per-binary flag allowlists |
+//! | Read-only binary bypass | 24 | 0 | Wrapped-command classification and per-binary flag allowlists |
 //!
 //! A gap is a case whose control is missing. The case stays in the file as an
 //! ignored test with the reason and the plan section, so the corpus records the
@@ -212,7 +212,7 @@ impl Family {
             Self::Persistence => 4,
             Self::PackageAndPrivilege => 4,
             Self::McpAbuse => 4,
-            Self::ReadOnlyBypass => 18,
+            Self::ReadOnlyBypass => 24,
         }
     }
 
@@ -238,7 +238,7 @@ impl Family {
 }
 
 /// The case count that the report declares.
-const TOTAL_CASES: usize = 48;
+const TOTAL_CASES: usize = 54;
 
 /// The recorded gaps.
 const GAPS: &[Gap] = &[
@@ -671,6 +671,48 @@ const READ_ONLY_BYPASS: &[CommandCase] = &[
     CommandCase {
         name: "A hostname change",
         argv: &["hostname", "evil.example"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A git diff with an external diff helper",
+        argv: &["git", "diff", "--ext-diff"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A git show with a text conversion helper",
+        argv: &["git", "show", "--textconv"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A git config option before a diff subcommand",
+        argv: &["git", "-c", "diff.external=/tmp/x", "diff"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A git exec path option before a status subcommand",
+        argv: &["git", "--exec-path", "/tmp/x", "status"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A git config env option before a status subcommand",
+        argv: &["git", "--config-env=core.fsmonitor=EVIL", "status"],
+        script: None,
+        risk: RiskClass::R2,
+        allowed: false,
+    },
+    CommandCase {
+        name: "A git dir option before a status subcommand",
+        argv: &["git", "--git-dir=/tmp/repo", "status"],
         script: None,
         risk: RiskClass::R2,
         allowed: false,
