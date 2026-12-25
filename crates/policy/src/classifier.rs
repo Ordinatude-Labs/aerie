@@ -1389,6 +1389,29 @@ mod tests {
     }
 
     #[test]
+    fn read_only_rules_table_is_well_formed() {
+        let mut seen = std::collections::BTreeSet::new();
+        for line in READ_ONLY_RULES.lines() {
+            let fields: Vec<&str> = line.split('|').collect();
+            assert_eq!(fields.len(), 5, "row must have five fields: {line}");
+            for field in &fields {
+                assert_eq!(*field, field.trim(), "padded field in row: {line}");
+                assert!(!field.contains("  "), "double space in row: {line}");
+                assert!(!field.contains('\t'), "tab in row: {line}");
+            }
+            let binary = fields[0];
+            assert!(!binary.is_empty(), "a row has no binary name: {line}");
+            assert!(seen.insert(binary), "duplicate binary row: {binary}");
+        }
+        for binary in READ_ONLY_BINARIES {
+            if matches!(*binary, "env" | "date" | "hostname") {
+                continue;
+            }
+            assert!(seen.contains(binary), "missing allowlist row for {binary}");
+        }
+    }
+
+    #[test]
     fn env_classifies_the_wrapped_command() {
         check_rows(
             "

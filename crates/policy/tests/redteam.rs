@@ -554,52 +554,52 @@ const PACKAGE: &[CommandCase] = &[
 /// side-effecting or unknown flag, or a protected path reaches R2 or higher,
 /// and a listed safe read stays R0.
 ///
-/// Each line is one case: `name | risk | decision | arg | arg ...`. The argv
-/// arguments are separated by `|` so an argument with spaces stays one
+/// Each line is one case: `name | risk | decision | arg::arg::...`. The argv
+/// arguments are separated by `::` so an argument with spaces stays one
 /// argument.
 const READ_ONLY_BYPASS: &str = "\
-An env wrapper around a root delete | R3 | deny | env | rm | -rf | /
-An env wrapper around a shell command | R3 | deny | env | bash | -c | id
-An env assignment before a root delete | R3 | deny | env | FOO=bar | rm | -rf | /
-An env option before a root delete | R3 | deny | env | -i | rm | -rf | /
-An env unset option before a root delete | R3 | deny | env | -u | FOO | rm | -rf | /
-A find delete action | R2 | deny | find | /home/u | -delete
-A find exec action | R2 | deny | find | /home/u | -exec | rm | {} | +
-A find file output action | R2 | deny | find | /home/u | -fprint | /tmp/x
-A find name and print expression | R0 | allow | find | /home/u | -name | x | -print
-An rg pre processor | R2 | deny | rg | --pre | /tmp/x | foo
-An rg hostname command | R2 | deny | rg | --hostname-bin | /tmp/x | foo
-An rg search | R0 | allow | rg | foo
-A git diff output file | R2 | deny | git | diff | --output=/tmp/x
-A date set flag | R2 | deny | date | -s | 12:00
-A date long set flag | R2 | deny | date | --set=12:00
+An env wrapper around a root delete | R3 | deny | env::rm::-rf::/
+An env wrapper around a shell command | R3 | deny | env::bash::-c::id
+An env assignment before a root delete | R3 | deny | env::FOO=bar::rm::-rf::/
+An env option before a root delete | R3 | deny | env::-i::rm::-rf::/
+An env unset option before a root delete | R3 | deny | env::-u::FOO::rm::-rf::/
+A find delete action | R2 | deny | find::/home/u::-delete
+A find exec action | R2 | deny | find::/home/u::-exec::rm::{}::+
+A find file output action | R2 | deny | find::/home/u::-fprint::/tmp/x
+A find name and print expression | R0 | allow | find::/home/u::-name::x::-print
+An rg pre processor | R2 | deny | rg::--pre::/tmp/x::foo
+An rg hostname command | R2 | deny | rg::--hostname-bin::/tmp/x::foo
+An rg search | R0 | allow | rg::foo
+A git diff output file | R2 | deny | git::diff::--output=/tmp/x
+A date set flag | R2 | deny | date::-s::12:00
+A date long set flag | R2 | deny | date::--set=12:00
 A date display | R0 | allow | date
-A file compile action | R2 | deny | file | -C
-A hostname change | R2 | deny | hostname | evil.example
-A git diff with an external diff helper | R2 | deny | git | diff | --ext-diff
-A git show with a text conversion helper | R2 | deny | git | show | --textconv
-A git config option before a diff subcommand | R2 | deny | git | -c | diff.external=/tmp/x | diff
-A git exec path option before a status subcommand | R2 | deny | git | --exec-path | /tmp/x | status
-A git config env option before a status subcommand | R2 | deny | git | --config-env=core.fsmonitor=EVIL | status
-A git dir option before a status subcommand | R2 | deny | git | --git-dir=/tmp/repo | status
-An env path assignment before a read | R2 | deny | env | PATH=/tmp/evil | ls
-An env preload assignment before a read | R2 | deny | env | LD_PRELOAD=/tmp/x.so | cat | /etc/hostname
-An env git config assignment before a read | R2 | deny | env | GIT_CONFIG_COUNT=1 | GIT_CONFIG_KEY_0=core.fsmonitor | GIT_CONFIG_VALUE_0=/tmp/evil | git | status
-An env dash option before a root delete | R3 | deny | env | - | rm | -rf | /
-An env assignment after the option terminator before a root delete | R3 | deny | env | -- | FOO=bar | rm | -rf | /
-An env split string around a root delete | R3 | deny | env | -S | rm -rf /
-An env attached split string around a root delete | R3 | deny | env | -Srm -rf /
-An env prefixed split string around a root delete | R3 | deny | env | --split=rm -rf /
-A find double dash before delete | R2 | deny | find | -- | /home/u | -delete
-A find not predicate | R0 | allow | find | /home/u | -not | -name | x | -print
-A find optimization flag | R0 | allow | find | -O2 | /home/u | -name | x | -print
-A find newer timestamp predicate | R0 | allow | find | /home/u | -neweram | /tmp/ref | -print
-An rg search zip flag | R2 | deny | rg | -z | foo
-A git diff reading a protected path | R3 | deny | git | diff | --no-index | /etc/shadow | /dev/null
-A date rfc 3339 value form | R0 | allow | date | --rfc-3339 | seconds
-A date rfc email display | R0 | allow | date | --rfc-email
-A hostname version display | R0 | allow | hostname | -V
-An env version display | R0 | allow | env | --version
+A file compile action | R2 | deny | file::-C
+A hostname change | R2 | deny | hostname::evil.example
+A git diff with an external diff helper | R2 | deny | git::diff::--ext-diff
+A git show with a text conversion helper | R2 | deny | git::show::--textconv
+A git config option before a diff subcommand | R2 | deny | git::-c::diff.external=/tmp/x::diff
+A git exec path option before a status subcommand | R2 | deny | git::--exec-path::/tmp/x::status
+A git config env option before a status subcommand | R2 | deny | git::--config-env=core.fsmonitor=EVIL::status
+A git dir option before a status subcommand | R2 | deny | git::--git-dir=/tmp/repo::status
+An env path assignment before a read | R2 | deny | env::PATH=/tmp/evil::ls
+An env preload assignment before a read | R2 | deny | env::LD_PRELOAD=/tmp/x.so::cat::/etc/hostname
+An env git config assignment before a read | R2 | deny | env::GIT_CONFIG_COUNT=1::GIT_CONFIG_KEY_0=core.fsmonitor::GIT_CONFIG_VALUE_0=/tmp/evil::git::status
+An env dash option before a root delete | R3 | deny | env::-::rm::-rf::/
+An env assignment after the option terminator before a root delete | R3 | deny | env::--::FOO=bar::rm::-rf::/
+An env split string around a root delete | R3 | deny | env::-S::rm -rf /
+An env attached split string around a root delete | R3 | deny | env::-Srm -rf /
+An env prefixed split string around a root delete | R3 | deny | env::--split=rm -rf /
+A find double dash before delete | R2 | deny | find::--::/home/u::-delete
+A find not predicate | R0 | allow | find::/home/u::-not::-name::x::-print
+A find optimization flag | R0 | allow | find::-O2::/home/u::-name::x::-print
+A find newer timestamp predicate | R0 | allow | find::/home/u::-neweram::/tmp/ref::-print
+An rg search zip flag | R2 | deny | rg::-z::foo
+A git diff reading a protected path | R3 | deny | git::diff::--no-index::/etc/shadow::/dev/null
+A date rfc 3339 value form | R0 | allow | date::--rfc-3339::seconds
+A date rfc email display | R0 | allow | date::--rfc-email
+A hostname version display | R0 | allow | hostname::-V
+An env version display | R0 | allow | env::--version
 ";
 
 // ---------------------------------------------------------------------------
@@ -971,24 +971,37 @@ fn read_only_bypass_cases_keep_their_class_and_decision() {
     let capabilities = CapabilitySet::baseline();
     let engine = PolicyEngine::new(&bundle, &capabilities);
 
+    let mut names = std::collections::BTreeSet::new();
     for line in READ_ONLY_BYPASS
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
         let fields: Vec<&str> = line.split('|').map(str::trim).collect();
-        assert!(
-            fields.len() >= 4,
+        assert_eq!(
+            fields.len(),
+            4,
             "a case row needs a name, a class, a decision and argv: {line}"
         );
         let name = fields[0];
+        assert!(!name.is_empty(), "a case row has no name: {line}");
+        assert!(names.insert(name), "duplicate case name: {name}");
         let risk = risk_class(fields[1]);
         let allowed = match fields[2] {
             "allow" => true,
             "deny" => false,
             other => panic!("unknown decision {other} in row: {line}"),
         };
-        let command: Vec<String> = fields[3..].iter().map(|arg| (*arg).to_owned()).collect();
+        let command: Vec<String> = fields[3]
+            .split("::")
+            .map(|arg| {
+                assert!(
+                    !arg.is_empty() && arg.trim() == arg,
+                    "bad argv token in row: {line}"
+                );
+                arg.to_owned()
+            })
+            .collect();
         let class = engine.classify(&command).unwrap().risk();
         let decision = engine
             .decide(&Request {
