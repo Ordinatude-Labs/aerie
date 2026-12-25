@@ -1,7 +1,8 @@
 # 0032: A loopback peer is the owner on the chat route
 
-Status: accepted. Implements the chat surface that [ADR 0030](0030-native-desktop-app.md) put in
-scope.
+Status: superseded by [ADR 0069](0069-the-window-that-started-this-hub-is-the-owner.md). The text
+below stays in the record; 0069 replaces the loopback-peer rule with a per-launch window secret and
+validates `Host`, `Origin` and `Content-Type`.
 
 Parent: [docs/README.md](../README.md).
 

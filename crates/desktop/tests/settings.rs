@@ -469,7 +469,8 @@ async fn the_right_column_lists_the_secrets_a_bot_may_reach() {
 
 /// Stores one secret through the hub's own route, the way the window's dialog will.
 async fn put_secret(running: &hub::Running, scope: &str, name: &str, value: &str) {
-    let target = aerie_hub::http::Target::parse(&running.address).expect("a target");
+    let client =
+        hub::HubClient::new(&running.address, &running.owner_secret).expect("a hub client");
     let body = serde_json::json!({
         "action": "put",
         "scope": scope,
@@ -478,17 +479,10 @@ async fn put_secret(running: &hub::Running, scope: &str, name: &str, value: &str
         "value": value,
     });
     let bytes = serde_json::to_vec(&body).expect("a body");
-    let request = aerie_hub::http::post_request(
-        &target,
-        aerie_hub::workspace::VAULT,
-        &[],
-        "application/json",
-        &bytes,
-    )
-    .expect("a request");
-    let answer = aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request)
-        .await
-        .expect("the hub answers");
+    let request = client
+        .post_request(aerie_hub::workspace::VAULT, &[], "application/json", &bytes)
+        .expect("a request");
+    let answer = client.exchange(&request).await.expect("the hub answers");
     assert_eq!(
         answer.status,
         200,

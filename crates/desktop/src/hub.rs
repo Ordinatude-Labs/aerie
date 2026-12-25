@@ -30,7 +30,7 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 /// What the front end has to know about the hub it just started.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Running {
     /// The address the API answers on, loopback only.
     pub address: String,
@@ -49,6 +49,194 @@ pub struct Running {
     /// It is a slot for the same reason the key method is: the port is bound on the hub's thread, and
     /// the window needs the answer before an agent can be pointed at it.
     pub agent_address: Arc<std::sync::Mutex<String>>,
+    /// The per-launch secret the window sends as `x-aerie-owner-secret` (ADR 0069).
+    ///
+    /// Generated in memory by [`start`], handed to the embedded hub through
+    /// [`aerie_hub::api::Options::owner_secret`], and never persisted or shown.
+    pub owner_secret: String,
+}
+
+impl std::fmt::Debug for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Running")
+            .field("address", &self.address)
+            .field("data_dir", &self.data_dir)
+            .field("key_method", &self.key_method)
+            .field("agent_address", &self.agent_address)
+            .field("owner_secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// The per-launch secrets this window generated, keyed by the loopback authority they belong to.
+///
+/// It lives in process memory only. The window is the only holder: the embedded hub received its
+/// copy through `Options::owner_secret`, and nothing writes the value to disk or to the UI.
+static WINDOW_SECRETS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+fn secrets() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    WINDOW_SECRETS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The registry key for one hub target: its lower-case host and port.
+fn authority_key(target: &aerie_hub::http::Target) -> String {
+    format!("{}:{}", target.host.to_ascii_lowercase(), target.port)
+}
+
+fn remember_window_secret(address: &str, secret: &str) -> Result<()> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let mut held = secrets().lock().map_err(|_| {
+        aerie_core::AerieError::Storage("the window secret lock is poisoned".to_owned())
+    })?;
+    held.insert(authority_key(&target), secret.to_owned());
+    Ok(())
+}
+
+/// The window's client for the hub it started: its loopback address and per-launch secret.
+///
+/// Every request the window builds goes through this type so the owner secret and the window's
+/// loopback Origin are attached in one place (ADR 0069). `Debug` never prints the secret.
+pub struct HubClient {
+    target: aerie_hub::http::Target,
+    secret: Option<String>,
+}
+
+impl std::fmt::Debug for HubClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubClient")
+            .field("target", &self.target)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl HubClient {
+    /// Builds a client with an explicit secret, for the launch path and tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError`] when the address is not a `host:port` authority.
+    pub fn new(address: &str, secret: &str) -> Result<Self> {
+        Ok(Self {
+            target: aerie_hub::http::Target::parse(address)?,
+            secret: Some(secret.to_owned()),
+        })
+    }
+
+    /// Builds the client for a target this process launched, or one with no secret for another.
+    ///
+    /// A target with no registered secret is a remote hub: the window holds no owner authority
+    /// there and sends no secret (ADR 0069).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError`] when the secret registry lock is poisoned.
+    pub fn for_target(target: &aerie_hub::http::Target) -> Result<Self> {
+        let held = secrets().lock().map_err(|_| {
+            aerie_core::AerieError::Storage("the window secret lock is poisoned".to_owned())
+        })?;
+        Ok(Self {
+            target: target.clone(),
+            secret: held.get(&authority_key(target)).cloned(),
+        })
+    }
+
+    /// Builds one `GET` request for the hub.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError`] when the request cannot be built.
+    pub fn get_request(&self, path: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
+        self.build("GET", path, headers, None)
+    }
+
+    /// Builds one `POST` request for the hub.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError`] when the request cannot be built.
+    pub fn post_request(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.build("POST", path, headers, Some((content_type, body)))
+    }
+
+    fn build(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<(&str, &[u8])>,
+    ) -> Result<Vec<u8>> {
+        let mut owned: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        if let Some(secret) = &self.secret {
+            owned.push((
+                aerie_hub::api::OWNER_SECRET_HEADER.to_owned(),
+                secret.clone(),
+            ));
+            owned.push(("Origin".to_owned(), origin_of(&self.target)));
+        }
+        let pairs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let content_type = body.map_or("application/json", |(kind, _)| kind);
+        aerie_hub::http::request(
+            method,
+            &self.target,
+            path,
+            &pairs,
+            content_type,
+            body.map(|(_, bytes)| bytes),
+        )
+    }
+
+    /// Sends one built request to the hub.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport error of [`aerie_hub::http::exchange`].
+    pub async fn exchange(&self, request: &[u8]) -> Result<aerie_hub::http::Response> {
+        aerie_hub::http::exchange(&self.target, &aerie_hub::http::Limits::default(), request).await
+    }
+}
+
+/// Returns the window's own origin for one hub target.
+fn origin_of(target: &aerie_hub::http::Target) -> String {
+    if target.host.contains(':') {
+        format!("http://[{}]:{}", target.host, target.port)
+    } else {
+        format!("http://{}:{}", target.host, target.port)
+    }
+}
+
+/// Builds one `GET` request through the window client.
+fn get_request(
+    target: &aerie_hub::http::Target,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<Vec<u8>> {
+    HubClient::for_target(target)?.get_request(path, headers)
+}
+
+/// Builds one `POST` request through the window client.
+fn post_request(
+    target: &aerie_hub::http::Target,
+    path: &str,
+    headers: &[(&str, &str)],
+    content_type: &str,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    HubClient::for_target(target)?.post_request(path, headers, content_type, body)
 }
 
 /// Where an installation keeps its master key.
@@ -277,11 +465,16 @@ pub fn start(data_dir: &Path) -> Result<Running> {
     // somebody else and no reason to release it.
     let agent_address = format!("127.0.0.1:{agent_port}");
     let address = format!("127.0.0.1:{port}");
+    // The per-launch capability secret: generated here in memory, known to the window and its
+    // embedded hub, never written down or drawn (ADR 0069).
+    let owner_secret = aerie_hub::api::generate_owner_secret()?;
+    remember_window_secret(&address, &owner_secret)?;
     let dir = data_dir.to_path_buf();
     let key_slot = Arc::new(std::sync::Mutex::new("none"));
     let slot_for_thread = Arc::clone(&key_slot);
     let agent_slot = Arc::new(std::sync::Mutex::new(String::new()));
     let agent_slot_for_thread = Arc::clone(&agent_slot);
+    let secret_for_thread = owner_secret.clone();
 
     std::thread::Builder::new()
         .name("aerie-hub-embedded".to_owned())
@@ -296,6 +489,7 @@ pub fn start(data_dir: &Path) -> Result<Running> {
                 agent_slot_for_thread,
                 agent_address,
                 agent_listener,
+                secret_for_thread,
             ));
         })
         .map_err(|e| aerie_core::AerieError::Config(format!("start the embedded hub: {e}")))?;
@@ -305,6 +499,7 @@ pub fn start(data_dir: &Path) -> Result<Running> {
         data_dir: data_dir.to_path_buf(),
         key_method: key_slot,
         agent_address: agent_slot,
+        owner_secret,
     })
 }
 
@@ -333,6 +528,7 @@ async fn serve_hub(
     agent_slot: Arc<std::sync::Mutex<String>>,
     agent_address: String,
     agent_listener: TcpListener,
+    owner_secret: String,
 ) {
     let store = match aerie_store::Store::open(&dir.join("hub.db")).await {
         Ok(store) => Arc::new(store),
@@ -361,6 +557,7 @@ async fn serve_hub(
         data_dir: Some(dir.clone()),
         pass_through: true,
         sessions: Some(sessions.clone()),
+        owner_secret: Some(owner_secret),
     };
     // The agent listener runs beside the API one, on its own port, because a machine has to be able
     // to enrol and connect to this hub for any tool call to have somewhere to run (ADR 0045). A
@@ -516,7 +713,7 @@ pub async fn setup_state(address: &str) -> Result<aerie_hub::setup::Status> {
 
 /// One request to the setup route.
 async fn ask(target: &aerie_hub::http::Target) -> Result<aerie_hub::setup::Status> {
-    let request = aerie_hub::http::get_request(target, "/setup", &[])?;
+    let request = get_request(target, "/setup", &[])?;
     let answer =
         aerie_hub::http::exchange(target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -582,7 +779,7 @@ pub async fn complete_setup(address: &str, token: &str, form: &SetupForm) -> Res
     });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the form: {e}")))?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::setup::PATH,
         &[(aerie_hub::setup::TOKEN_HEADER, token)],
@@ -610,7 +807,7 @@ pub async fn rename(address: &str, name: &str) -> Result<String> {
     let target = aerie_hub::http::Target::parse(address)?;
     let bytes = serde_json::to_vec(&serde_json::json!({ "name": name }))
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the name: {e}")))?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::api::RENAME_PATH,
         &[],
@@ -737,7 +934,7 @@ pub async fn chat_in(
     if !conversation.trim().is_empty() {
         headers.push(("x-aerie-conversation", conversation));
     }
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::api::CHAT_PATH,
         &headers,
@@ -976,7 +1173,7 @@ pub async fn model_fit(address: &str, model: &str, provider: &str) -> Result<Mod
         path.push_str("&provider=");
         path.push_str(&encode_query(provider));
     }
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -996,7 +1193,7 @@ pub async fn remember_preference(address: &str, task_class: &str, decision: &str
     let body = serde_json::json!({ "task_class": task_class, "decision": decision });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the answer: {e}")))?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::model_choice::PATH,
         &[],
@@ -1045,7 +1242,7 @@ pub async fn window_view(address: &str, surface: &str) -> Result<serde_json::Val
             "{surface} is not a hub surface"
         )));
     }
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1102,7 +1299,7 @@ pub async fn subtasks(address: &str, conversation: &str) -> Result<Vec<SubtaskIn
         aerie_hub::api::WINDOW_PATH_PREFIX,
         encode_query(conversation)
     );
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1127,7 +1324,7 @@ pub async fn subtasks(address: &str, conversation: &str) -> Result<Vec<SubtaskIn
 /// "nothing is running", or cannot be reached.
 pub async fn cancel(address: &str) -> Result<bool> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::api::CANCEL_PATH,
         &[],
@@ -1159,8 +1356,7 @@ pub async fn enqueue(address: &str, conversation: &str, message: &str) -> Result
     let body = serde_json::json!({ "conversation": conversation, "message": message });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the message: {e}")))?;
-    let request =
-        aerie_hub::http::post_request(&target, "/v1/queue", &[], "application/json", &bytes)?;
+    let request = post_request(&target, "/v1/queue", &[], "application/json", &bytes)?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1188,7 +1384,7 @@ pub async fn queue_head(
 ) -> Result<(i64, Option<(String, String)>)> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("/v1/queue?conversation={conversation}");
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1222,8 +1418,7 @@ pub async fn queue_claim(address: &str, conversation: &str) -> Result<Option<(St
     let body = serde_json::json!({ "conversation": conversation });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the claim: {e}")))?;
-    let request =
-        aerie_hub::http::post_request(&target, "/v1/queue/next", &[], "application/json", &bytes)?;
+    let request = post_request(&target, "/v1/queue/next", &[], "application/json", &bytes)?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1299,7 +1494,7 @@ pub async fn conversations(address: &str, bot: &str) -> Result<Vec<ConversationS
         aerie_hub::conversations::PATH,
         encode_query(bot)
     );
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1326,7 +1521,7 @@ pub async fn new_conversation(
     let body = serde_json::json!({ "bot": bot, "title": title });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the conversation: {e}")))?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::conversations::PATH,
         &[],
@@ -1353,7 +1548,7 @@ pub async fn conversation(address: &str, id: &str) -> Result<StoredConversation>
     setup_state(address).await?;
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("{}{id}", aerie_hub::conversations::ITEM_PREFIX);
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1453,7 +1648,7 @@ async fn post_turn(
     }
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the turn: {e}")))?;
-    let request = aerie_hub::http::post_request(&target, &path, &[], "application/json", &bytes)?;
+    let request = post_request(&target, &path, &[], "application/json", &bytes)?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1714,7 +1909,7 @@ pub async fn discover_catalog(
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the discovery: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::provider_config::MODELS_PATH,
         &[],
@@ -1797,7 +1992,7 @@ pub async fn save_privilege_mode(address: &str, name: &str, mode: &str) -> Resul
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the bot: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::BOT_PERMISSIONS,
         &[],
@@ -1829,7 +2024,7 @@ pub async fn save_privilege_mode(address: &str, name: &str, mode: &str) -> Resul
 /// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
 pub async fn providers(address: &str) -> Result<Vec<ProviderInfo>> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::provider_config::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::provider_config::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1867,7 +2062,7 @@ pub struct ProjectFitQuestion {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn project_fit_pending(address: &str) -> Result<Vec<ProjectFitQuestion>> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, "/project-fit", &[])?;
+    let request = get_request(&target, "/project-fit", &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1893,8 +2088,7 @@ pub async fn answer_project_fit(
     let body = serde_json::json!({ "id": id, "action": action, "project": project });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the answer: {e}")))?;
-    let request =
-        aerie_hub::http::post_request(&target, "/project-fit", &[], "application/json", &bytes)?;
+    let request = post_request(&target, "/project-fit", &[], "application/json", &bytes)?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1936,7 +2130,7 @@ pub async fn provider_meta(
     address: &str,
 ) -> Result<(Vec<ProviderPreset>, Vec<RoleInfo>, Option<String>)> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::provider_config::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::provider_config::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -1962,7 +2156,7 @@ pub async fn set_latency(address: &str, max_latency: &str) -> Result<()> {
     let body = serde_json::json!({ "max_latency": max_latency });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the latency limit: {e}")))?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::provider_config::REQUIREMENT_PATH,
         &[],
@@ -1987,7 +2181,7 @@ pub async fn set_role(address: &str, role: &str, provider: &str, model: &str) ->
     let body = serde_json::json!({ "role": role, "provider": provider, "model": model });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the role: {e}")))?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::provider_config::ROLES_PATH,
         &[],
@@ -2039,7 +2233,7 @@ pub struct Packs {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn packs(address: &str) -> Result<Packs> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::packs::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::packs::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -2066,7 +2260,7 @@ pub async fn pack_action(address: &str, action: &str, id: &str) -> Result<Packs>
     };
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the pack action: {e}")))?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::packs::PATH,
         &[],
@@ -2206,7 +2400,7 @@ pub async fn save_provider(
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the provider: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::provider_config::PATH,
         &[],
@@ -2580,7 +2774,7 @@ pub async fn squad(address: &str, id: &str) -> Result<SquadInfo> {
             id.replace(' ', "%20")
         )
     };
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -2617,7 +2811,7 @@ pub async fn save_squad(
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the squad action: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::squad::PATH,
         &[],
@@ -2647,7 +2841,7 @@ pub async fn create_squad(address: &str, name: &str) -> Result<SquadInfo> {
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the squad action: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::squad::PATH,
         &[],
@@ -2680,7 +2874,7 @@ pub async fn create_squad_role(address: &str, id: &str, name: &str) -> Result<Sq
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the squad action: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::squad::PATH,
         &[],
@@ -2783,7 +2977,7 @@ pub async fn message_groups(address: &str, squad: &str) -> Result<MessageGroups>
             encode_query(squad)
         )
     };
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -2814,7 +3008,7 @@ pub async fn change_message_group(
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the group action: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::GROUPS,
         &[],
@@ -3000,7 +3194,7 @@ pub async fn lab(address: &str, resource: &str) -> Result<LabInfo> {
             resource.replace(' ', "%20")
         )
     };
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -3025,7 +3219,7 @@ pub async fn save_lab(address: &str, body: serde_json::Value) -> Result<LabInfo>
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the lab action: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::lab::PATH,
         &[],
@@ -3169,7 +3363,7 @@ pub async fn set_bot_workspace(address: &str, name: &str, workspace: &str) -> Re
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the workspace: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::BOT_WORKSPACE,
         &[],
@@ -3198,7 +3392,7 @@ pub async fn set_bot_image(address: &str, name: &str, image: &str) -> Result<Vec
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the image: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::COMPUTER,
         &[],
@@ -3226,7 +3420,7 @@ pub async fn set_bot_appearance(address: &str, name: &str, color: &str) -> Resul
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the colour: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::APPEARANCE,
         &[],
@@ -3264,7 +3458,7 @@ fn ui_preferences_of(parsed: &serde_json::Value) -> UiPreferences {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn ui_preferences(address: &str) -> Result<UiPreferences> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::workspace::UI_PREFERENCES, &[])?;
+    let request = get_request(&target, aerie_hub::workspace::UI_PREFERENCES, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -3295,7 +3489,7 @@ pub async fn save_ui_preferences(
     let bytes = serde_json::to_vec(&serde_json::Value::Object(body))
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the preferences: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::UI_PREFERENCES,
         &[],
@@ -3342,7 +3536,7 @@ pub async fn set_bot_network(
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the network policy: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::BOT_NETWORK,
         &[],
@@ -3364,7 +3558,7 @@ pub async fn set_bot_network(
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn grants(address: &str) -> Result<Vec<GrantInfo>> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::privileges::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::privileges::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -3383,7 +3577,7 @@ pub async fn revoke_grant(address: &str, id: &str) -> Result<Vec<GrantInfo>> {
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the revocation: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::privileges::REVOKE_PATH,
         &[],
@@ -3445,7 +3639,7 @@ pub struct PrivilegeInfo {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn privileges(address: &str) -> Result<Vec<PrivilegeInfo>> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::privileges::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::privileges::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -3466,7 +3660,7 @@ pub async fn decide_privilege(address: &str, id: &str, answer: &str) -> Result<V
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the answer: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::privileges::PATH,
         &[],
@@ -3587,7 +3781,7 @@ pub async fn computer(address: &str, name: &str, action: &str) -> Result<Compute
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the computer: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::COMPUTER,
         &[],
@@ -3616,7 +3810,7 @@ pub async fn computer(address: &str, name: &str, action: &str) -> Result<Compute
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn schedules(address: &str) -> Result<Vec<ScheduleInfo>> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::workspace::SCHEDULES, &[])?;
+    let request = get_request(&target, aerie_hub::workspace::SCHEDULES, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -3657,7 +3851,7 @@ pub async fn set_schedule_state(
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the schedule: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::SCHEDULES,
         &[],
@@ -3737,7 +3931,7 @@ impl RoutineInfo {
 /// Returns [`aerie_core::AerieError`] when the hub cannot be asked or refuses the read.
 pub async fn routines(address: &str) -> Result<(Vec<RoutineInfo>, String)> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::routine::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::routine::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -4026,7 +4220,7 @@ pub async fn messages(address: &str, bot: &str) -> Result<Vec<MessageInfo>> {
             bot.replace(' ', "%20")
         )
     };
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -4054,7 +4248,7 @@ pub async fn recent(address: &str, since: i64, limit: i64) -> Result<Vec<Message
         since.max(0),
         limit.clamp(1, 200)
     );
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -4080,7 +4274,7 @@ pub async fn message_threads(address: &str, limit: i64) -> Result<Vec<MessageInf
         aerie_hub::workspace::MESSAGE_THREADS,
         limit.clamp(1, 1000)
     );
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -4103,7 +4297,7 @@ pub async fn message_thread(address: &str, thread_id: &str) -> Result<Vec<Messag
         aerie_hub::workspace::MESSAGE_THREAD,
         thread_id.replace(' ', "%20")
     );
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -4163,7 +4357,7 @@ pub async fn send_message(
         "kind": "relay",
     }))
     .map_err(|error| aerie_core::AerieError::Storage(format!("the message body: {error}")))?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::MESSAGES,
         &[],
@@ -4195,7 +4389,7 @@ pub async fn mark_thread_read(address: &str, thread_id: &str, bot: &str) -> Resu
         "bot": bot,
     }))
     .map_err(|error| aerie_core::AerieError::Storage(format!("the thread read: {error}")))?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::MESSAGES_READ,
         &[],
@@ -4318,7 +4512,7 @@ fn trace_page(parsed: &serde_json::Value) -> TracePage {
 pub async fn trace(address: &str, since: u64) -> Result<TracePage> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("/window/trace?since={since}");
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -4337,7 +4531,7 @@ pub async fn trace(address: &str, since: u64) -> Result<TracePage> {
 pub async fn trace_runs(address: &str, limit: usize) -> Result<Vec<TraceRun>> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("/window/trace/runs?limit={}", limit.clamp(1, 100));
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -4357,7 +4551,7 @@ pub async fn trace_runs(address: &str, limit: usize) -> Result<Vec<TraceRun>> {
 pub async fn trace_run(address: &str, run_id: &str) -> Result<Vec<TraceEvent>> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("/window/trace?run={}", encode_query(run_id));
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -4379,7 +4573,7 @@ pub async fn trace_run(address: &str, run_id: &str) -> Result<Vec<TraceEvent>> {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn audit(address: &str) -> Result<Vec<AuditEvent>> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, "/window/audit", &[])?;
+    let request = get_request(&target, "/window/audit", &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -4723,7 +4917,7 @@ fn management_of(parsed: &serde_json::Value) -> ManagementState {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn management(address: &str) -> Result<ManagementState> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, "/window/management", &[])?;
+    let request = get_request(&target, "/window/management", &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -4766,7 +4960,7 @@ async fn post_management(address: &str, body: &serde_json::Value) -> Result<Mana
     let target = aerie_hub::http::Target::parse(address)?;
     let bytes = serde_json::to_vec(body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the management body: {e}")))?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         "/window/management",
         &[],
@@ -4884,7 +5078,7 @@ fn limits_of(parsed: &serde_json::Value) -> LimitsBoard {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn limits(address: &str) -> Result<LimitsBoard> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, "/window/limits", &[])?;
+    let request = get_request(&target, "/window/limits", &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -4987,8 +5181,7 @@ async fn post_limits(address: &str, body: &serde_json::Value) -> Result<LimitsBo
     let target = aerie_hub::http::Target::parse(address)?;
     let bytes = serde_json::to_vec(body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the limits body: {e}")))?;
-    let request =
-        aerie_hub::http::post_request(&target, "/window/limits", &[], "application/json", &bytes)?;
+    let request = post_request(&target, "/window/limits", &[], "application/json", &bytes)?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -5010,7 +5203,7 @@ async fn post_limits(address: &str, body: &serde_json::Value) -> Result<LimitsBo
 pub async fn usage_overview(address: &str, range: &str) -> Result<UsageOverview> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("/window/overview?range={}", range.replace(' ', "%20"));
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -5069,7 +5262,7 @@ pub async fn usage_overview(address: &str, range: &str) -> Result<UsageOverview>
 pub async fn usage_runs(address: &str, range: &str) -> Result<UsageRuns> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("/window/runs?range={range}");
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -5115,7 +5308,7 @@ pub async fn usage_runs(address: &str, range: &str) -> Result<UsageRuns> {
 pub async fn usage_grouped(address: &str, range: &str, group: &str) -> Result<UsageGrouped> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("/window/usage?range={range}&group={group}");
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -5144,7 +5337,7 @@ pub async fn usage_grouped(address: &str, range: &str, group: &str) -> Result<Us
 pub async fn usage_team(address: &str, range: &str) -> Result<UsageTeamRead> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("/window/team?range={range}");
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -5372,8 +5565,8 @@ pub struct ProviderKeyTest {
 async fn provider_key_body(address: &str, path: &str, body: Option<&[u8]>) -> Result<ProviderKeys> {
     let target = aerie_hub::http::Target::parse(address)?;
     let request = match body {
-        Some(body) => aerie_hub::http::post_request(&target, path, &[], "application/json", body)?,
-        None => aerie_hub::http::get_request(&target, path, &[])?,
+        Some(body) => post_request(&target, path, &[], "application/json", body)?,
+        None => get_request(&target, path, &[])?,
     };
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
@@ -5437,7 +5630,7 @@ pub async fn provider_key_change(
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn bots(address: &str) -> Result<Vec<BotInfo>> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::workspace::BOTS, &[])?;
+    let request = get_request(&target, aerie_hub::workspace::BOTS, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -5525,7 +5718,7 @@ pub struct ProfileChange {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn profile(address: &str) -> Result<ProfileInfo> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::profile::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::profile::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -5620,7 +5813,7 @@ async fn post_profile(address: &str, body: serde_json::Value) -> Result<ProfileC
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the profile: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::profile::PATH,
         &[],
@@ -5731,7 +5924,7 @@ pub async fn board(address: &str, squad: &str) -> Result<BoardInfo> {
             squad.replace(' ', "%20")
         )
     };
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -5869,7 +6062,7 @@ pub async fn shared_workspace(
         query.push_str(if query.is_empty() { "?" } else { "&" });
         query.push_str(&format!("version={version}"));
     }
-    let request = aerie_hub::http::get_request(
+    let request = get_request(
         &target,
         &format!("{}{query}", aerie_hub::shared_workspace::PATH),
         &[],
@@ -5946,7 +6139,7 @@ pub async fn save_bot(
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the bot: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::BOTS,
         &[],
@@ -5982,7 +6175,7 @@ pub async fn vault(address: &str, bot: &str) -> Result<Vec<VaultEntry>> {
             bot.replace(' ', "%20")
         )
     };
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -6066,7 +6259,7 @@ impl TeamInfo {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn teams(address: &str) -> Result<Vec<TeamInfo>> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::workspace::TEAMS, &[])?;
+    let request = get_request(&target, aerie_hub::workspace::TEAMS, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -6150,7 +6343,7 @@ async fn post_team(
     let bytes = serde_json::to_vec(body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the team: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::TEAMS,
         &[],
@@ -6297,7 +6490,7 @@ fn teams_in(body: &serde_json::Value) -> Vec<TeamInfo> {
 pub async fn team_audit(address: &str, team: &str) -> Result<serde_json::Value> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("/window/team-audit?team={}", encode_query(team));
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -6382,7 +6575,7 @@ async fn post_team_change(address: &str, body: &serde_json::Value) -> Result<Vec
     let bytes = serde_json::to_vec(body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the team: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::TEAMS,
         &[],
@@ -6454,7 +6647,7 @@ pub struct ProviderGrantBoard {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn provider_grants(address: &str) -> Result<ProviderGrantBoard> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::provider_grants::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::provider_grants::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -6673,7 +6866,7 @@ pub struct AccessRequestInfo {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn access_requests(address: &str) -> Result<Vec<AccessRequestInfo>> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::collaboration::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::collaboration::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -6836,7 +7029,7 @@ pub struct ConnectorBoard {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn connectors(address: &str) -> Result<ConnectorBoard> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::connectors::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::connectors::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -7061,7 +7254,7 @@ pub struct HandoffBoard {
 pub async fn handoffs(address: &str, task: &str) -> Result<HandoffBoard> {
     let target = aerie_hub::http::Target::parse(address)?;
     let path = format!("{}?task={}", aerie_hub::handoffs::PATH, encode_query(task));
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -7207,7 +7400,7 @@ pub struct DeferredBoard {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn deferred(address: &str) -> Result<DeferredBoard> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::deferred_panel::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::deferred_panel::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -7341,7 +7534,7 @@ pub async fn memories(address: &str, query: &str) -> Result<MemoryBoard> {
         )
     };
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let request = get_request(&target, &path, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -7427,7 +7620,7 @@ async fn post_json(
     let bytes = serde_json::to_vec(body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the body: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(&target, path, &[], "application/json", &bytes)?;
+    let request = post_request(&target, path, &[], "application/json", &bytes)?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -7498,7 +7691,7 @@ pub struct ReviewAssignmentInfo {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn reviews(address: &str) -> Result<Vec<ReviewAssignmentInfo>> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::reviews::PATH, &[])?;
+    let request = get_request(&target, aerie_hub::reviews::PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -7531,7 +7724,7 @@ pub async fn decide_review(
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the decision: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::reviews::PATH,
         &[],
@@ -7612,7 +7805,7 @@ pub struct PeerTokenBoard {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn peer_tokens(address: &str) -> Result<PeerTokenBoard> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::collaboration::PEER_PATH, &[])?;
+    let request = get_request(&target, aerie_hub::collaboration::PEER_PATH, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -7830,7 +8023,7 @@ pub struct TeamNetwork {
 /// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
 pub async fn network(address: &str) -> Result<(NetworkInfo, Vec<TeamNetwork>)> {
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::get_request(&target, aerie_hub::workspace::NETWORK, &[])?;
+    let request = get_request(&target, aerie_hub::workspace::NETWORK, &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
@@ -7941,7 +8134,7 @@ pub async fn save_network(
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the network: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let request = aerie_hub::http::post_request(
+    let request = post_request(
         &target,
         aerie_hub::workspace::NETWORK,
         &[],
@@ -8076,7 +8269,7 @@ pub async fn broadcast_health(url: &str) -> Result<BroadcastHealth> {
     if url.trim().starts_with("http://") {
         target.tls = false;
     }
-    let request = aerie_hub::http::get_request(&target, "/health", &[])?;
+    let request = get_request(&target, "/health", &[])?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {

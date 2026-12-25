@@ -238,8 +238,13 @@ impl State {
             .unwrap_or(false))
     }
 
-    async fn get_json(&self, path: &str) -> Result<Value> {
-        let request = get_request(&self.hub, path, &[])?;
+    async fn get_scene(&self) -> Result<Value> {
+        let token = self.token();
+        let request = get_request(
+            &self.hub,
+            aerie_hub::api::SCENE_PATH,
+            &[(aerie_hub::api::BROADCAST_TOKEN_HEADER, token.as_str())],
+        )?;
         self.exchange(request).await
     }
 
@@ -305,7 +310,19 @@ fn parse_hub(address: &str) -> Result<Target> {
 async fn poll_scene(state: Arc<State>) {
     loop {
         let now = now_unix();
-        if let Ok(snapshot) = state.get_json("/window/scene").await {
+        // The scene needs this process's own broadcast token. A refusal means the token was
+        // revoked or rotated; verify and adopt a rotation once before giving up on this tick.
+        let snapshot = match state.get_scene().await {
+            Ok(snapshot) => Some(snapshot),
+            Err(_) => {
+                if state.enabled().await {
+                    state.get_scene().await.ok()
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(snapshot) = snapshot {
             let mut scene = Scene {
                 bots: parse_bots(&snapshot),
                 messages: parse_messages(&snapshot),

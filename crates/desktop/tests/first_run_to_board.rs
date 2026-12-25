@@ -165,15 +165,13 @@ async fn store(scratch: &Scratch) -> aerie_store::Store {
         .expect("the hub's store")
 }
 
-/// Calls one real loopback write and returns its JSON answer.
-async fn post(address: &str, path: &str, body: serde_json::Value) -> serde_json::Value {
-    let target = aerie_hub::http::Target::parse(address).expect("the hub address");
+/// Calls one real loopback write through the window client and returns its JSON answer.
+async fn post(client: &hub::HubClient, path: &str, body: serde_json::Value) -> serde_json::Value {
     let bytes = serde_json::to_vec(&body).expect("a request body");
-    let request = aerie_hub::http::post_request(&target, path, &[], "application/json", &bytes)
+    let request = client
+        .post_request(path, &[], "application/json", &bytes)
         .expect("a request");
-    let answer = aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request)
-        .await
-        .expect("the hub answers");
+    let answer = client.exchange(&request).await.expect("the hub answers");
     assert_eq!(
         answer.status,
         200,
@@ -211,6 +209,8 @@ async fn the_first_run_reaches_a_supervised_board_and_the_gates_hold() {
 
     let running = hub::start(&scratch.0).expect("the embedded hub starts");
     let address = running.address.clone();
+    let client =
+        hub::HubClient::new(&running.address, &running.owner_secret).expect("a hub client");
     let token = hub::first_run_token(&scratch.0, "the test")
         .await
         .expect("a first-run token");
@@ -280,7 +280,7 @@ async fn the_first_run_reaches_a_supervised_board_and_the_gates_hold() {
     // A task with no owner, added through the board route. The required role is a label, and the
     // supervisor compares it to choose an eligible member.
     post(
-        &address,
+        &client,
         aerie_hub::board::PATH,
         serde_json::json!({
             "action": "add",

@@ -38,7 +38,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0029](0029-mobile-track-dropped.md) | The mobile track is dropped for this version because no host here can build a client | accepted |
 | [0030](0030-native-desktop-app.md) | The desktop application is in scope, and it is native Rust without a webview | accepted |
 | [0031](0031-mobile-clients-are-unverified.md) | The mobile clients exist as code and build configuration, and no artefact has been produced or run | accepted; configured, not executed |
-| [0032](0032-a-loopback-peer-is-the-owner-on-the-chat-route.md) | A loopback peer is the owner on the chat route | accepted |
+| [0032](0032-a-loopback-peer-is-the-owner-on-the-chat-route.md) | A loopback peer is the owner on the chat route | superseded by 0069 |
 | [0033](0033-the-master-key-lives-in-the-platform-store-when-one-can-hold-it.md) | The master key lives in the platform store when one can hold it | accepted |
 | [0034](0034-a-desktop-notification-is-a-row-the-window-reads.md) | A desktop notification is a row the window reads | accepted; supersedes the `desktop` refusal in ADR 0017 |
 | [0035](0035-the-content-of-a-protected-file-is-read-where-the-file-is.md) | The content of a protected file is read where the file is, and never sent | accepted |
@@ -74,6 +74,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0066](0066-a-provider-reads-the-reasoning-effort-in-its-own-shape.md) | A provider reads the reasoning effort in its own request shape | draft; built in §7.49.347 |
 | [0067](0067-a-model-s-reasoning-level-is-clamped-from-data.md) | A model's reasoning level is clamped from data in the provider | draft; built in §7.49.348 |
 | [0068](0068-a-conflicting-line-merges-by-character.md) | A conflicting line merges by character when the edits do not overlap | accepted |
+| [0069](0069-the-window-that-started-this-hub-is-the-owner.md) | The window that started this hub is the owner | accepted; supersedes 0032, amends 0037 |
 
 ## Format
 

@@ -1,6 +1,8 @@
 # 0037: The window changes the installation's provider, and the change is a loopback write
 
-Status: accepted. Closes the settings surface of the window.
+Status: accepted. Closes the settings surface of the window. The loopback-only rule below is
+amended by [ADR 0069](0069-the-window-that-started-this-hub-is-the-owner.md): the window proves it
+is the window with its per-launch secret, and a loopback peer is no longer an owner by address.
 
 Parent: [docs/README.md](../README.md).
 
