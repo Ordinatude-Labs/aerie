@@ -4616,6 +4616,7 @@ notification channel, and where fuzzing runs — are decided in
 | 400 | The phone could not present a client certificate to the remote listener. | Document and test mobile API access through a loopback proxy | proxy review |
 | 401 | Stopped requests could replay and retries could lose or misplace replies. | Settle mobile requests by identity and keep replies with their prompts | mobile review |
 | 402 | Map inspection redirected chat and overlapping nodes hid recent decisions. | Isolate Hub inspection and clarify activity, picking and frame delivery | hub review |
+| 403 | Workspace Clippy blocked the local verification gate with 45 warnings | Resolve workspace Clippy diagnostics without weakening the gate | clippy review |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |

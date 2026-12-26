@@ -587,51 +587,53 @@ impl StreamAccumulator {
                 .and_then(serde_json::Value::as_array)
             {
                 for (position, call) in calls.iter().enumerate() {
-                    let index = call
-                        .get("index")
-                        .and_then(serde_json::Value::as_u64)
-                        .map_or(position, |index| {
-                            usize::try_from(index).unwrap_or(usize::MAX)
-                        });
-                    if self.tool_calls.len() <= index {
-                        self.tool_calls.resize(index + 1, None);
-                    }
-                    let slot = self.tool_calls[index].get_or_insert_with(AccumCall::default);
-                    if let Some(id) = call
-                        .get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|id| !id.is_empty())
-                        && slot.id.is_empty()
-                    {
-                        slot.id = id.to_owned();
-                    }
-                    if let Some(function) = call.get("function") {
-                        if let Some(name) = function
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .filter(|name| !name.is_empty())
-                        {
-                            // Some providers split the name across deltas; others repeat the full
-                            // name on the closing chunk. Append only when it adds characters.
-                            if slot.name.is_empty() {
-                                slot.name.push_str(name);
-                            } else if slot.name != name {
-                                slot.name.push_str(name);
-                            }
-                        }
-                        if let Some(arguments) = function.get("arguments") {
-                            match arguments {
-                                serde_json::Value::String(text) => slot.arguments.push_str(text),
-                                serde_json::Value::Null => {}
-                                other => slot.arguments.push_str(&other.to_string()),
-                            }
-                        }
-                    }
+                    self.apply_tool_call(position, call);
                 }
             }
         }
         self.events = self.events.saturating_add(1);
         Ok(())
+    }
+
+    fn apply_tool_call(&mut self, position: usize, call: &serde_json::Value) {
+        let index = call
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .map_or(position, |index| {
+                usize::try_from(index).unwrap_or(usize::MAX)
+            });
+        if self.tool_calls.len() <= index {
+            self.tool_calls.resize(index + 1, None);
+        }
+        let slot = self.tool_calls[index].get_or_insert_with(AccumCall::default);
+        if let Some(id) = call
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            && slot.id.is_empty()
+        {
+            slot.id = id.to_owned();
+        }
+        if let Some(function) = call.get("function") {
+            if let Some(name) = function
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+            {
+                // Some providers split the name across deltas; others repeat the full
+                // name on the closing chunk. Append only when it adds characters.
+                if slot.name != name {
+                    slot.name.push_str(name);
+                }
+            }
+            if let Some(arguments) = function.get("arguments") {
+                match arguments {
+                    serde_json::Value::String(text) => slot.arguments.push_str(text),
+                    serde_json::Value::Null => {}
+                    other => slot.arguments.push_str(&other.to_string()),
+                }
+            }
+        }
     }
 
     fn into_parts(self) -> (crate::Assistant, crate::TokenUsage) {
