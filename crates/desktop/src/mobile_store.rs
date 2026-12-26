@@ -417,7 +417,7 @@ pub fn history(store: &Store, now: i64) -> Vec<(String, String, String)> {
         .iter()
         .filter(|row| !row.messages.is_empty())
         .collect();
-    rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
     rows.into_iter()
         .map(|row| {
             (
