@@ -282,29 +282,57 @@ async fn audit(
     }
 }
 
-/// Turns a base URL into the target and path that ask it for its models.
-///
-/// Pure, so the shape is tested without a network. A base URL names a scheme and often no port; a
-/// `Target` names a port and no scheme, so the scheme's default is used and the two agree.
-///
-/// # Errors
-///
-/// Returns [`aerie_core::AerieError::Invalid`] for an address that is not `https://` or `http://`.
-pub fn models_target(base_url: &str) -> Result<(crate::http::Target, String)> {
-    let base = base_url.trim().trim_end_matches('/');
-    let (tls, rest) = if let Some(rest) = base.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        (false, rest)
-    } else {
-        return Err(aerie_core::AerieError::Invalid(
-            "the base URL starts with https:// or http://".to_owned(),
-        ));
-    };
-    let (authority, path) = match rest.find('/') {
+/// Splits a base URL into whether it is TLS and its authority-and-path remainder.
+fn split_models_scheme(base: &str) -> Result<(bool, &str)> {
+    if let Some(rest) = base.strip_prefix("https://") {
+        return Ok((true, rest));
+    }
+    if let Some(rest) = base.strip_prefix("http://") {
+        return Ok((false, rest));
+    }
+    Err(aerie_core::AerieError::Invalid(
+        "the base URL starts with https:// or http://".to_owned(),
+    ))
+}
+
+/// Splits the remainder after a scheme into its authority and its path.
+fn split_authority_path(rest: &str) -> (&str, &str) {
+    match rest.find('/') {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, ""),
+    }
+}
+
+/// True when a port tail is a non-empty run of ASCII digits.
+fn valid_port_digits(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Validates the IPv6 bracket and optional port tail that follows it.
+fn validate_ipv6_tail(after_bracket: &str) -> Result<()> {
+    let Some((_, remainder)) = after_bracket.split_once(']') else {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL has an unclosed IPv6 host".to_owned(),
+        ));
     };
+    if remainder.is_empty() {
+        return Ok(());
+    }
+    let Some(port) = remainder.strip_prefix(':') else {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL authority has characters after the IPv6 host".to_owned(),
+        ));
+    };
+    if !valid_port_digits(port) {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL port is not a number".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates the authority's characters and any bracket or port tail.
+fn validate_authority(authority: &str) -> Result<()> {
     if authority.contains('@')
         || authority.contains('\\')
         || authority
@@ -316,43 +344,35 @@ pub fn models_target(base_url: &str) -> Result<(crate::http::Target, String)> {
         ));
     }
     if let Some(after_bracket) = authority.strip_prefix('[') {
-        let Some((_, remainder)) = after_bracket.split_once(']') else {
-            return Err(aerie_core::AerieError::Invalid(
-                "the base URL has an unclosed IPv6 host".to_owned(),
-            ));
-        };
-        if !remainder.is_empty() {
-            let Some(port) = remainder.strip_prefix(':') else {
-                return Err(aerie_core::AerieError::Invalid(
-                    "the base URL authority has characters after the IPv6 host".to_owned(),
-                ));
-            };
-            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(aerie_core::AerieError::Invalid(
-                    "the base URL port is not a number".to_owned(),
-                ));
-            }
-        }
-    } else if let Some((_, port)) = authority.split_once(':')
-        && (port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()))
+        return validate_ipv6_tail(after_bracket);
+    }
+    if let Some((_, port)) = authority.split_once(':')
+        && !valid_port_digits(port)
     {
         return Err(aerie_core::AerieError::Invalid(
             "the base URL port is not a number".to_owned(),
         ));
     }
-    let port = if tls { 443 } else { 80 };
-    let authority = if authority.starts_with('[') {
+    Ok(())
+}
+
+/// Adds the scheme's default port when the authority names none.
+fn authority_with_port(authority: &str, port: u16) -> String {
+    if authority.starts_with('[') {
         if authority.ends_with(']') {
-            format!("{authority}:{port}")
-        } else {
-            authority.to_owned()
+            return format!("{authority}:{port}");
         }
-    } else if authority.contains(':') {
-        authority.to_owned()
-    } else {
-        format!("{authority}:{port}")
-    };
-    let mut target = crate::http::Target::parse(&authority)?;
+        return authority.to_owned();
+    }
+    if authority.contains(':') {
+        return authority.to_owned();
+    }
+    format!("{authority}:{port}")
+}
+
+/// Parses the target and refuses plaintext `http` to a non-loopback host.
+fn parse_models_target(authority: &str, tls: bool) -> Result<crate::http::Target> {
+    let mut target = crate::http::Target::parse(authority)?;
     target.tls = tls;
     let host = target.host.trim_start_matches('[').trim_end_matches(']');
     if !tls && !crate::http::is_loopback_host(host) {
@@ -360,6 +380,25 @@ pub fn models_target(base_url: &str) -> Result<(crate::http::Target, String)> {
             "a plaintext http base URL is allowed only to a loopback provider".to_owned(),
         ));
     }
+    Ok(target)
+}
+
+/// Turns a base URL into the target and path that ask it for its models.
+///
+/// Pure, so the shape is tested without a network. A base URL names a scheme and often no port; a
+/// `Target` names a port and no scheme, so the scheme's default is used and the two agree.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Invalid`] for an address that is not `https://` or `http://`.
+pub fn models_target(base_url: &str) -> Result<(crate::http::Target, String)> {
+    let base = base_url.trim().trim_end_matches('/');
+    let (tls, rest) = split_models_scheme(base)?;
+    let (authority, path) = split_authority_path(rest);
+    validate_authority(authority)?;
+    let port = if tls { 443 } else { 80 };
+    let authority = authority_with_port(authority, port);
+    let target = parse_models_target(&authority, tls)?;
     Ok((target, format!("{}/models", path.trim_end_matches('/'))))
 }
 

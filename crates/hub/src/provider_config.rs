@@ -818,13 +818,8 @@ pub async fn list(pool: &AnyPool) -> Result<Answer> {
     })
 }
 
-/// Returns the parsed host of a base URL, normalized for comparison.
-///
-/// The comparison ignores the scheme, port, path, query and fragment; host names are compared
-/// case-insensitively and IPv6 literals are parsed so compressed and expanded spellings match. A
-/// URL with userinfo, a backslash, whitespace or a control character has no host and is never
-/// considered the same host.
-fn url_host(base_url: &str) -> Option<String> {
+/// Extracts the authority of a base URL, or `None` when it has a forbidden character.
+fn url_authority(base_url: &str) -> Option<&str> {
     if base_url
         .chars()
         .any(|character| character.is_whitespace() || character.is_control())
@@ -837,23 +832,34 @@ fn url_host(base_url: &str) -> Option<String> {
     if authority.contains('@') {
         return None;
     }
-    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+    Some(authority)
+}
+
+/// True when a port tail is a non-empty run of ASCII digits.
+fn valid_port_tail(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Extracts the host from an authority, validating bracketed IPv6 tails and ports.
+fn host_from_authority(authority: &str) -> Option<&str> {
+    if let Some(after_bracket) = authority.strip_prefix('[') {
         let (inside, remainder) = after_bracket.split_once(']')?;
         if !remainder.is_empty() {
             let port = remainder.strip_prefix(':')?;
-            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            if !valid_port_tail(port) {
                 return None;
             }
         }
-        inside
-    } else if let Some((host, port)) = authority.split_once(':') {
-        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        host
-    } else {
-        authority
-    };
+        return Some(inside);
+    }
+    if let Some((host, port)) = authority.split_once(':') {
+        return valid_port_tail(port).then_some(host);
+    }
+    Some(authority)
+}
+
+/// Normalizes one host: strips a trailing dot, canonicalizes IP literals, lower-cases names.
+fn normalize_url_host(host: &str) -> Option<String> {
     let host = host.trim_end_matches('.');
     if host.is_empty() {
         return None;
@@ -865,6 +871,16 @@ fn url_host(base_url: &str) -> Option<String> {
         return Some(format!("ipv4:{address}"));
     }
     Some(format!("name:{}", host.to_ascii_lowercase()))
+}
+
+/// Returns the parsed host of a base URL, normalized for comparison.
+///
+/// The comparison ignores the scheme, port, path, query and fragment; host names are compared
+/// case-insensitively and IPv6 literals are parsed so compressed and expanded spellings match. A
+/// URL with userinfo, a backslash, whitespace or a control character has no host and is never
+/// considered the same host.
+fn url_host(base_url: &str) -> Option<String> {
+    normalize_url_host(host_from_authority(url_authority(base_url)?)?)
 }
 
 /// True when two base URLs name the same host, whatever their scheme, port or path.
