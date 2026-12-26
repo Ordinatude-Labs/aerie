@@ -760,7 +760,7 @@ component ContextTab inherits Rectangle {
     in property <int> count: 0;
     in property <bool> selected;
     callback chosen();
-    height: 44px;
+    height: 38px;
     horizontal-stretch: 1;
     border-radius: AerieTheme.radius-chip;
     background: selected ? AerieTheme.selected-fill : (tab-area.has-hover ? AerieTheme.surface-2 : transparent);
@@ -775,12 +775,14 @@ component ContextTab inherits Rectangle {
             text: root.label;
             color: root.selected ? AerieTheme.text-primary : AerieTheme.text-secondary;
             font-size: 12px;
+            vertical-alignment: center;
             overflow: elide;
         }
         if root.count > 0 : Text {
             text: root.count;
             color: root.selected ? AerieTheme.selected-border : AerieTheme.text-muted;
             font-size: 12px;
+            vertical-alignment: center;
         }
     }
     tab-area := TouchArea {
@@ -878,6 +880,52 @@ component SetupOption inherits Rectangle {
 
 // One row of the bots column. Drawn once, because the squads toggle shows either the whole list or
 // the one planner and the two drawings must not drift apart.
+component ChatAction inherits FocusScope {
+    in property <string> label;
+    in property <string> glyph;
+    in property <bool> compact;
+    in property <bool> active;
+    in property <bool> primary;
+    callback activate();
+    width: compact ? 44px : caption.preferred-width + 46px;
+    height: compact ? 44px : 36px;
+    accessible-role: button;
+    key-pressed(e) => {
+        if (e.text == "\n" || e.text == " ") {
+            root.activate();
+            return EventResult.accept;
+        }
+        return EventResult.reject;
+    }
+    Rectangle {
+        border-radius: 9px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? AerieTheme.focus-ring : (root.active ? AerieTheme.border-strong : transparent);
+        background: area.pressed ? AerieTheme.surface-3 : (root.primary || root.active ? AerieTheme.selected-fill : (area.has-hover ? AerieTheme.surface-2 : transparent));
+        Icon {
+            kind: root.glyph;
+            icon-size: 17px;
+            x: root.compact ? (parent.width - self.width) / 2 : 10px;
+            y: (parent.height - self.height) / 2;
+            tint: root.primary || root.active ? AerieTheme.accent-strong : AerieTheme.text-secondary;
+        }
+        caption := Text {
+            visible: !root.compact;
+            x: 34px;
+            text: root.label;
+            font-size: 13px;
+            font-weight: 600;
+            color: root.primary || root.active ? AerieTheme.accent-text : AerieTheme.text-secondary;
+            vertical-alignment: center;
+        }
+        area := TouchArea {
+            mouse-cursor: pointer;
+            accessible-role: none;
+            clicked => { root.activate(); }
+        }
+    }
+}
+
 component BotListItem inherits Rectangle {
     in property <string> name;
     in property <string> detail;
@@ -889,29 +937,30 @@ component BotListItem inherits Rectangle {
     in property <length> touch-target;
     callback chosen();
     callback icon-clicked();
-    min-height: max(touch-target, 56px);
+    height: max(touch-target, root.squad != "" ? 76px : 64px);
     border-radius: AerieTheme.radius-control;
     border-width: 1px;
-    border-color: selected ? AerieTheme.selected-border : transparent;
-    background: selected ? AerieTheme.selected-fill : transparent;
+    border-color: selected ? AerieTheme.border-strong : transparent;
+    background: selected ? AerieTheme.selected-fill : (row-area.has-hover ? AerieTheme.surface-2 : transparent);
     // The row selects the bot. It is declared before the contents so the icon's own TouchArea sits
     // above it: a later sibling would swallow the click meant for the icon.
     row-area := TouchArea {
+        mouse-cursor: pointer;
         clicked => { root.chosen(); }
         accessible-role: button;
         accessible-label: root.name + (root.selected ? ", selected" : "");
     }
     HorizontalLayout {
-        alignment: center;
-        padding-left: 8px;
+        padding-left: 12px;
         padding-right: 8px;
         spacing: 8px;
         // The icon is the control: clicking it opens the panel that changes it, which is the one
         // place a bot's colour lives.
         Image {
             source: root.icon;
-            width: 20px;
-            height: 30px;
+            width: 28px;
+            height: 40px;
+            y: (parent.height - self.height) / 2;
             TouchArea {
                 clicked => { root.icon-clicked(); }
                 accessible-role: button;
@@ -920,10 +969,12 @@ component BotListItem inherits Rectangle {
         }
         VerticalLayout {
             alignment: center;
-            vertical-stretch: 1;
-            spacing: 1px;
+            horizontal-stretch: 1;
+            spacing: 4px;
             Text {
                 text: root.name;
+                overflow: elide;
+                font-weight: 600;
                 color: root.selected ? #ffffff : AerieTheme.text-primary;
                 font-size: 15px;
             }
@@ -946,6 +997,7 @@ component BotListItem inherits Rectangle {
         }
         if root.selected : Icon {
             kind: "check";
+            y: (parent.height - self.height) / 2;
             icon-size: 14px;
             tint: AerieTheme.selected-border;
         }
@@ -2191,9 +2243,9 @@ export component AppWindow inherits Window {
     // The empty conversation's starter prompts. Clicking Edit fills the composer; clicking Ask
     // sends that exact prompt with the same visible model and cost context.
     property <[string]> chat-starter-prompts: [
-        "What can you help me do right now?",
-        "Explain what this installation can do on this machine.",
-        "Draft a short plan for a task I describe."
+        "Show me what you can do.",
+        "What can you access on this machine?",
+        "Help me plan a task, one step at a time."
     ];
     // Export the current conversation as Markdown to a named local file. The file is written from
     // the transcript the window holds; it never carries hidden instructions or secrets.
@@ -3007,11 +3059,18 @@ export component AppWindow inherits Window {
     // work/Supervisor/Budget, 3 Models, 4 Network, 5 Team.
     callback setup-edit(step: int);
 
-    // A phone in portrait is 360 to 430 logical pixels wide. Below 1024 the 232-pixel bot column, a
-    // readable conversation, and a 280-pixel panel column cannot fit side by side, so the side
+    // A phone in portrait is 360 to 430 logical pixels wide. Below 1024 the 224-pixel bot column, a
+    // readable conversation, and a 328-pixel panel column cannot fit side by side, so the side
     // columns fold away and the conversation keeps the width. Below 600 the toolbar also sheds
     // desktop-only controls so everything fits a phone.
     property <bool> compact: self.width < 1024px;
+    // Keep the activity choice and unfinished routine when resizing the window.
+    in-out property <bool> context-visible: false;
+    property <bool> show-context: root.context-visible && !root.compact;
+    property <length> column-width: root.width - (root.compact ? 0px : 224px) - (root.show-context ? 328px : 0px);
+    in-out property <bool> find-open: false;
+    in-out property <bool> routine-form-open: false;
+
     property <bool> phone: self.width < 600px;
     // Whether the footer's status details popover is open.
     property <bool> footer-details-open: false;
@@ -3115,6 +3174,7 @@ export component AppWindow inherits Window {
                 // show here, and the row needs the width for the bot picker.
                 if !root.wizard-open && !root.phone : Rectangle {
                     height: compact ? 40px : 32px;
+                    y: (parent.height - self.height) / 2;
                     horizontal-stretch: 0;
                     border-radius: 16px;
                     background: AerieTheme.surface-2;
@@ -3128,6 +3188,7 @@ export component AppWindow inherits Window {
                         Rectangle {
                             width: 8px;
                             height: 8px;
+                            y: (parent.height - self.height) / 2;
                             border-radius: 4px;
                             background: root.computer-busy
                                 ? #f5b74e
@@ -3168,14 +3229,15 @@ export component AppWindow inherits Window {
                 if !root.wizard-open : hub-focus := FocusScope {
                     width: root.phone ? 44px : 58px;
                     height: root.phone ? root.touch-target : 32px;
+                    y: (parent.height - self.height) / 2;
                     accessible-role: button;
                     accessible-label: "Open the hub view";
                     key-pressed(event) => {
                         if (event.text == "\n" || event.text == " ") {
                             root.hub-open-request();
-                            EventResult.accept
+                            return EventResult.accept;
                         }
-                        EventResult.reject
+                        return EventResult.reject;
                     }
                     Rectangle {
                         width: 100%;
@@ -3207,14 +3269,15 @@ export component AppWindow inherits Window {
                 if !root.wizard-open && !root.settings-open && !root.hub-open && root.management-dashboard && !root.phone : manage-focus := FocusScope {
                     width: 72px;
                     height: 32px;
+                    y: (parent.height - self.height) / 2;
                     accessible-role: button;
                     accessible-label: "Open the manager dashboard";
                     key-pressed(event) => {
                         if (event.text == "\n" || event.text == " ") {
                             root.manage-open-request();
-                            EventResult.accept
+                            return EventResult.accept;
                         }
-                        EventResult.reject
+                        return EventResult.reject;
                     }
                     Rectangle {
                         width: 100%;
@@ -6422,18 +6485,18 @@ export component AppWindow inherits Window {
             vertical-stretch: 1;
             // The bots. A conversation is held with one, so this is the navigation.
             if !compact : Rectangle {
-                width: 232px;
-                background: AerieTheme.surface-1;
+                width: 224px;
+                background: AerieTheme.ink-background;
                 VerticalLayout {
-                    padding-top: 12px;
+                    padding-top: 24px;
                     padding-bottom: 12px;
                     padding-left: 10px;
                     padding-right: 10px;
                     spacing: 2px;
 
                     Text {
-                        text: "BOTS";
-                        x: 12px;
+                        text: root.squads-on ? "YOUR BOTS" : "YOUR BOT";
+                        letter-spacing: 1px;
                         color: AerieTheme.text-secondary;
                         font-size: 12px;
                         font-weight: 600;
@@ -6462,7 +6525,7 @@ export component AppWindow inherits Window {
                     if root.squads-on : LineEdit {
                         text <=> root.form-bot-name;
                         min-height: root.field-height;
-                        placeholder-text: "New bot";
+                        placeholder-text: "Name a new bot";
                         accepted => {
                             if (root.form-bot-name != "") {
                                 root.bot-new(root.form-bot-name);
@@ -6471,7 +6534,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     if !root.squads-on : Text {
-                        text: "One planner. Settings → How you work adds a squad.";
+                        text: "Add a squad in Settings → How you work.";
                         color: AerieTheme.text-secondary;
                         font-size: 12px;
                         wrap: word-wrap;
@@ -6482,99 +6545,79 @@ export component AppWindow inherits Window {
             // The conversation. Always here, whatever else is open: chat is not a page.
             VerticalLayout {
                 horizontal-stretch: 1;
-                padding: compact ? 12px : 20px;
+                padding-left: root.phone ? 12px : max(20px, (root.column-width - 820px) / 2);
+                padding-right: self.padding-left;
+                padding-top: root.phone ? 6px : 16px;
+                padding-bottom: root.phone ? 6px : 16px;
                 spacing: 10px;
 
-                // The header names the conversation and holds the two actions that make history a
-                // workspace: go back to a stored one, or start a clean one. Neither loses a turn:
-                // New keeps the old transcript stored under its own identifier.
                 HorizontalLayout {
-                    spacing: 6px;
+                    spacing: 4px;
                     Text {
                         text: root.chat-title;
                         color: AerieTheme.text-primary;
-                        font-size: 15px;
+                        font-size: root.phone ? 16px : 18px;
                         font-weight: 600;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
                         overflow: elide;
                     }
-                    Rectangle {
-                        height: root.touch-target;
-                        border-radius: AerieTheme.radius-chip;
-                        background: export-area.has-hover ? AerieTheme.surface-3 : transparent;
-                        border-width: 1px;
-                        border-color: root.chat-export-open ? AerieTheme.selected-border : transparent;
-                        HorizontalLayout {
-                            padding-left: root.phone ? 14px : 10px;
-                            padding-right: root.phone ? 14px : 10px;
-                            spacing: root.phone ? 0px : 6px;
-                            alignment: center;
-                            Icon { kind: "download"; icon-size: 16px; tint: AerieTheme.text-secondary; }
-                            if !root.phone : Text {
-                                text: "Export";
-                                color: AerieTheme.text-secondary;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                        }
-                        export-area := TouchArea {
-                            clicked => {
-                                root.chat-export-open = !root.chat-export-open;
-                                root.chat-history-open = false;
-                                root.chat-export-message = "";
-                            }
-                            accessible-role: button;
-                            accessible-label: "Export conversation as Markdown";
-                            accessible-checkable: true;
-                            accessible-checked: root.chat-export-open;
+                    ChatAction {
+                        label: "Find";
+                        glyph: "search";
+                        accessible-label: "Search conversations and show outline";
+                        active: root.find-open;
+                        compact: root.column-width < 650px;
+                        activate => {
+                            root.chat-history-open = false;
+                            root.chat-export-open = false;
+                            root.find-open = !root.find-open;
                         }
                     }
-                    Rectangle {
-                        height: root.touch-target;
-                        border-radius: AerieTheme.radius-chip;
-                        background: history-area.has-hover ? AerieTheme.surface-3 : transparent;
-                        HorizontalLayout {
-                            padding-left: root.phone ? 14px : 10px;
-                            padding-right: root.phone ? 14px : 10px;
-                            spacing: root.phone ? 0px : 6px;
-                            alignment: center;
-                            Icon { kind: "history"; icon-size: 16px; tint: AerieTheme.text-secondary; }
-                            if !root.phone : Text {
-                                text: root.chat-history-open ? "Close history" : "History";
-                                color: AerieTheme.text-secondary;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                        }
-                        history-area := TouchArea {
-                            clicked => { root.chat-history-toggle(); }
-                            accessible-role: button;
-                            accessible-label: "Conversation history";
+                    ChatAction {
+                        label: "History";
+                        glyph: "history";
+                        accessible-label: "Conversation history";
+                        active: root.chat-history-open;
+                        compact: root.column-width < 650px;
+                        activate => {
+                            root.chat-export-open = false;
+                            root.find-open = false;
+                            root.chat-history-toggle();
                         }
                     }
-                    Rectangle {
-                        height: root.touch-target;
-                        border-radius: AerieTheme.radius-chip;
-                        background: new-area.has-hover ? AerieTheme.surface-3 : transparent;
-                        HorizontalLayout {
-                            padding-left: root.phone ? 14px : 10px;
-                            padding-right: root.phone ? 14px : 10px;
-                            spacing: root.phone ? 0px : 6px;
-                            alignment: center;
-                            Icon { kind: "plus"; icon-size: 16px; tint: AerieTheme.accent-strong; }
-                            if !root.phone : Text {
-                                text: "New";
-                                color: AerieTheme.accent-strong;
-                                font-size: 12px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
+                    if root.chat-rows.length > 0 : ChatAction {
+                        label: "Export";
+                        glyph: "download";
+                        accessible-label: "Export conversation as Markdown";
+                        active: root.chat-export-open;
+                        compact: root.column-width < 650px;
+                        activate => {
+                            root.find-open = false;
+                            root.chat-export-open = !root.chat-export-open;
+                            root.chat-history-open = false;
+                            root.chat-export-message = "";
                         }
-                        new-area := TouchArea {
-                            clicked => { root.chat-new(); }
-                            accessible-role: button;
-                            accessible-label: "New conversation";
+                    }
+                    if !root.compact : ChatAction {
+                        label: root.message-attention > 0 ? "Activity (\{root.message-attention})" : "Activity";
+                        glyph: "panel";
+                        accessible-label: root.show-context ? "Hide activity panel" : "Show activity, files and routines";
+                        active: root.show-context || root.trace-live || root.message-attention > 0;
+                        compact: root.column-width < 650px;
+                        activate => { root.context-visible = !root.context-visible; }
+                    }
+                    ChatAction {
+                        label: "New chat";
+                        glyph: "plus";
+                        accessible-label: "New conversation";
+                        primary: true;
+                        compact: root.column-width < 550px;
+                        activate => {
+                            root.find-open = false;
+                            root.chat-export-open = false;
+                            root.chat-new();
+                            chat-box.focus();
                         }
                     }
                 }
@@ -6630,7 +6673,7 @@ export component AppWindow inherits Window {
 
                 // Conversation navigation: a real search over the transcript and stored
                 // conversations, and a compact outline of the person's own turns.
-                HorizontalLayout {
+                if root.find-open : HorizontalLayout {
                     spacing: 6px;
                     LineEdit {
                         text <=> root.chat-search;
@@ -6638,7 +6681,7 @@ export component AppWindow inherits Window {
                         horizontal-stretch: 1;
                         placeholder-text: "Search conversations";
                         accessible-label: "Search conversations";
-                        accepted => { root.chat-search-requested(root.chat-search); }
+                        accepted => { root.chat-outline-open = false; root.chat-search-requested(root.chat-search); }
                     }
                     Rectangle {
                         height: root.field-height;
@@ -6658,12 +6701,12 @@ export component AppWindow inherits Window {
                             }
                         }
                         conversation-search-area := TouchArea {
-                            clicked => { root.chat-search-requested(root.chat-search); }
+                            clicked => { root.chat-outline-open = false; root.chat-search-requested(root.chat-search); }
                             accessible-role: button;
                             accessible-label: "Search conversations";
                         }
                     }
-                    Rectangle {
+                    if root.chat-outline-rows.length > 0 : Rectangle {
                         height: root.field-height;
                         border-radius: 6px;
                         background: outline-area.has-hover ? AerieTheme.surface-3 : AerieTheme.surface-1;
@@ -6690,7 +6733,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if root.chat-outline-open : Rectangle {
+                if root.find-open && root.chat-outline-open : Rectangle {
                     height: 150px;
                     border-radius: 10px;
                     background: AerieTheme.surface-1;
@@ -6742,7 +6785,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     outline-row := TouchArea {
-                                        clicked => { root.chat-outline-chosen(turn.index); }
+                                        clicked => { root.chat-outline-chosen(turn.index); root.find-open = false; }
                                         accessible-role: button;
                                         accessible-label: turn.selected
                                             ? "Show all turns instead of: " + turn.label
@@ -6786,7 +6829,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if root.chat-search-rows.length > 0 : Rectangle {
+                if root.find-open && !root.chat-outline-open && root.chat-search-rows.length > 0 : Rectangle {
                     height: 170px;
                     border-radius: 10px;
                     background: AerieTheme.surface-1;
@@ -6838,7 +6881,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     search-row := TouchArea {
-                                        clicked => { root.chat-search-chosen(row.conversation, row.index); }
+                                        clicked => { root.chat-search-chosen(row.conversation, row.index); root.find-open = false; }
                                         accessible-role: button;
                                         accessible-label: "Open search result: " + row.title + ", " + row.excerpt;
                                     }
@@ -6847,7 +6890,7 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                if root.chat-search-message != "" : Text {
+                if root.find-open && !root.chat-outline-open && root.chat-search-message != "" : Text {
                     text: root.chat-search-message;
                     color: AerieTheme.text-secondary;
                     font-size: 12px;
@@ -6917,43 +6960,51 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if root.chat-rows.length == 0 : Rectangle {
-                    horizontal-stretch: 1;
-                    border-radius: 12px;
-                    background: AerieTheme.surface-1;
-                    border-width: 1px;
-                    border-color: AerieTheme.border;
+                if root.chat-rows.length == 0 : welcome := ScrollView {
+                    vertical-stretch: 1;
+                    min-height: 80px;
                     VerticalLayout {
-                        padding: 18px;
-                        spacing: 8px;
-                        if !root.chat-model-ready : Text {
-                            text: root.phone ? "Connect to a hub" : "Connect a model to start";
-                            color: AerieTheme.text-primary;
-                            font-size: 18px;
-                            font-weight: 600;
+                        width: welcome.visible-width;
+                        min-height: welcome.visible-height;
+                        alignment: center;
+                        padding-left: max(0px, (welcome.visible-width - 610px) / 2);
+                        padding-right: self.padding-left;
+                        spacing: root.phone ? 10px : 14px;
+                        if welcome.visible-height > 330px : Rectangle {
+                            height: root.phone ? 52px : 76px;
+                            Image {
+                                source: root.bot-index >= 0 && root.bot-index < root.bots.length ? root.bots[root.bot-index].icon : root.app-icon;
+                                width: root.phone ? 42px : 62px;
+                                height: parent.height;
+                                x: (parent.width - self.width) / 2;
+                                image-fit: contain;
+                            }
                         }
-                        if root.chat-model-ready : Text {
-                            text: "Send your first question";
+                        Text {
+                            text: root.chat-model-ready ? "Send your first question" : (root.phone ? "Connect to a hub" : "Connect a model to start");
+                            horizontal-alignment: center;
                             color: AerieTheme.text-primary;
-                            font-size: 18px;
-                            font-weight: 600;
-                        }
-                        if !root.chat-model-ready : Text {
-                            text: root.phone
-                                ? "No hub is connected yet. Open Settings, enter a hub address and API key, and choose Save and connect."
-                                : "No model is connected yet. Chat stays stored on this machine; connect a model in Settings → Models when you are ready.";
-                            color: AerieTheme.text-secondary;
-                            font-size: 12px;
+                            font-size: root.phone ? 23px : 29px;
+                            font-weight: 700;
                             wrap: word-wrap;
                         }
-                        if !root.chat-model-ready && root.chat-model-reason != "" : Text {
-                            text: root.chat-model-reason;
+                        Text {
+                            text: root.chat-model-ready ? "Start with one of these or write your own message."
+                                : (root.phone ? "Enter your hub address and API key in Settings." : "Choose a model in Settings. Conversations stay on this machine.");
+                            horizontal-alignment: center;
                             color: AerieTheme.text-secondary;
-                            font-size: 12px;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if root.chat-first-cue != "" : Text {
+                            text: root.chat-first-cue;
+                            horizontal-alignment: center;
+                            color: AerieTheme.human;
+                            font-size: 13px;
                             wrap: word-wrap;
                         }
                         if !root.chat-model-ready : HorizontalLayout {
-                            alignment: start;
+                            alignment: center;
                             if !root.phone : PrimaryButton {
                                 text: "Connect a model";
                                 height: compact ? root.touch-target : 32px;
@@ -6975,96 +7026,65 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-                        if root.chat-model-ready : Text {
-                            text: root.phone
-                                ? "Connected to a remote hub. Type a message below or choose one of the starters."
-                                : "Describe the outcome, not the steps. Aerie plans the work and asks before it does anything destructive.";
-                            color: AerieTheme.text-secondary;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                        }
-                        if root.chat-model-ready && root.chat-model-reason != "" : Text {
-                            text: root.phone ? root.chat-model-reason : "Model and cost: " + root.chat-model-reason;
-                            color: #8fb7e8;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                        }
-                        if root.chat-model-ready && root.chat-first-cue != "" : Text {
-                            text: root.chat-first-cue;
-                            color: #f5b74e;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                        }
-                        if root.chat-model-ready : Rectangle { height: 4px; }
-                        if root.chat-model-ready : Text {
-                            text: "Start with one of these, or type your own below:";
-                            color: AerieTheme.text-secondary;
-                            font-size: 12px;
-                        }
                         if root.chat-model-ready : VerticalLayout {
-                            spacing: 6px;
+                            padding-top: 8px;
+                            spacing: 8px;
                             for prompt in root.chat-starter-prompts : Rectangle {
-                                border-radius: 8px;
-                                background: AerieTheme.surface-inset;
+                                min-height: 60px;
+                                border-radius: 12px;
+                                background: prompt-edit-area.has-hover || prompt-ask-area.has-hover ? AerieTheme.surface-2 : AerieTheme.surface-1;
                                 border-width: 1px;
-                                border-color: AerieTheme.border;
+                                border-color: prompt-edit-area.has-hover || prompt-ask-area.has-hover ? AerieTheme.border-strong : AerieTheme.border;
                                 HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 4px;
-                                    padding-top: 2px;
-                                    padding-bottom: 2px;
-                                    spacing: 4px;
-                                    alignment: start;
+                                    padding-left: root.phone ? 12px : 18px;
+                                    padding-right: 8px;
+                                    padding-top: 8px;
+                                    padding-bottom: 8px;
+                                    spacing: 6px;
                                     Text {
                                         text: prompt;
                                         color: AerieTheme.text-primary;
-                                        font-size: 12px;
+                                        font-size: 14px;
                                         wrap: word-wrap;
-                                        horizontal-alignment: left;
                                         horizontal-stretch: 1;
                                         vertical-alignment: center;
                                     }
                                     Rectangle {
-                                        height: root.touch-target;
-                                        border-radius: AerieTheme.radius-chip;
-                                        background: prompt-edit-area.has-hover ? AerieTheme.surface-3 : AerieTheme.surface-2;
-                                        HorizontalLayout {
-                                            padding-left: 8px;
-                                            padding-right: 8px;
-                                            alignment: center;
-                                            Text {
-                                                text: "Edit";
-                                                color: AerieTheme.text-secondary;
-                                                font-size: 12px;
-                                                font-weight: 600;
-                                                vertical-alignment: center;
-                                            }
+                                        width: 52px;
+                                        height: root.phone ? 44px : 36px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 8px;
+                                        background: prompt-edit-area.has-hover ? AerieTheme.surface-3 : transparent;
+                                        Text {
+                                            text: "Edit";
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 13px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
                                         }
                                         prompt-edit-area := TouchArea {
-                                            clicked => { root.chat-prompt = prompt; }
+                                            mouse-cursor: pointer;
+                                            clicked => { root.chat-prompt = prompt; chat-box.focus(); }
                                             accessible-role: button;
                                             accessible-label: "Put this prompt in the composer: " + prompt;
                                         }
                                     }
                                     Rectangle {
-                                        height: root.touch-target;
-                                        border-radius: AerieTheme.radius-chip;
-                                        background: prompt-ask-area.has-hover ? AerieTheme.selected-fill : AerieTheme.surface-2;
-                                        border-width: 1px;
-                                        border-color: AerieTheme.border;
-                                        HorizontalLayout {
-                                            padding-left: 10px;
-                                            padding-right: 10px;
-                                            alignment: center;
-                                            Text {
-                                                text: "Ask";
-                                                color: AerieTheme.accent-strong;
-                                                font-size: 12px;
-                                                font-weight: 700;
-                                                vertical-alignment: center;
-                                            }
+                                        width: 56px;
+                                        height: root.phone ? 44px : 36px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 8px;
+                                        background: prompt-ask-area.has-hover ? AerieTheme.action-blue : AerieTheme.selected-fill;
+                                        Text {
+                                            text: "Ask";
+                                            color: prompt-ask-area.has-hover ? AerieTheme.on-aerie-blue : AerieTheme.accent-text;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
                                         }
                                         prompt-ask-area := TouchArea {
+                                            mouse-cursor: pointer;
                                             clicked => { root.chat-prompt = prompt; root.chat-send(prompt); }
                                             accessible-role: button;
                                             accessible-label: "Send this prompt: " + prompt;
@@ -7072,6 +7092,13 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                        }
+                        if root.chat-model-reason != "" : Text {
+                            text: root.chat-model-ready && !root.phone ? "Model and cost: " + root.chat-model-reason : root.chat-model-reason;
+                            horizontal-alignment: center;
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
                         }
                     }
                 }
@@ -7091,7 +7118,7 @@ export component AppWindow inherits Window {
                             border-radius: 8px;
                             // A header and a step are lines, not turns: they get no bubble, so the
                             // eye lands on what the person and the assistant said.
-                            background: (row.header || row.step) ? transparent : (row.mine ? AerieTheme.surface-3 : AerieTheme.surface-1);
+                            background: (row.header || row.step) ? transparent : (row.mine ? AerieTheme.selected-fill : AerieTheme.surface-1);
                             VerticalLayout {
                                 padding: row.step ? 3px : (row.header ? 4px : 12px);
                                 spacing: row.step ? 0px : (row.header ? 0px : 4px);
@@ -7099,7 +7126,7 @@ export component AppWindow inherits Window {
                                     spacing: 6px;
                                     Text {
                                         text: row.role;
-                                        color: AerieTheme.text-primary;
+                                        color: row.mine ? AerieTheme.accent-text : AerieTheme.success;
                                         font-size: 12px;
                                         font-weight: 600;
                                         vertical-alignment: center;
@@ -7162,7 +7189,7 @@ export component AppWindow inherits Window {
                                                     padding-right: 8px;
                                                     spacing: 6px;
                                                     alignment: center;
-                                                    Icon { kind: "copy"; icon-size: 15px; tint: AerieTheme.text-secondary; }
+                                                    Icon { kind: "copy"; icon-size: 15px; y: (parent.height - self.height) / 2; tint: AerieTheme.text-secondary; }
                                                     Text {
                                                         text: "Copy";
                                                         color: AerieTheme.text-secondary;
@@ -7197,7 +7224,7 @@ export component AppWindow inherits Window {
                                         HorizontalLayout {
                                             spacing: 6px;
                                             alignment: center;
-                                            Icon { kind: "chevron-right"; icon-size: 15px; tint: AerieTheme.accent-text; }
+                                            Icon { kind: "chevron-right"; icon-size: 15px; y: (parent.height - self.height) / 2; tint: AerieTheme.accent-text; }
                                             Text {
                                                 text: row.text;
                                                 color: AerieTheme.accent-text;
@@ -7251,7 +7278,7 @@ export component AppWindow inherits Window {
                                                     padding-right: 8px;
                                                     spacing: 6px;
                                                     alignment: center;
-                                                    Icon { kind: "copy"; icon-size: 15px; tint: AerieTheme.text-secondary; }
+                                                    Icon { kind: "copy"; icon-size: 15px; y: (parent.height - self.height) / 2; tint: AerieTheme.text-secondary; }
                                                     Text {
                                                         text: "Copy link";
                                                         color: AerieTheme.text-secondary;
@@ -7328,7 +7355,7 @@ export component AppWindow inherits Window {
                                             padding-right: 8px;
                                             spacing: 6px;
                                             alignment: center;
-                                            Icon { kind: "copy"; icon-size: 15px; tint: AerieTheme.text-secondary; }
+                                            Icon { kind: "copy"; icon-size: 15px; y: (parent.height - self.height) / 2; tint: AerieTheme.text-secondary; }
                                             Text {
                                                 text: "Copy";
                                                 color: AerieTheme.text-secondary;
@@ -7373,7 +7400,7 @@ export component AppWindow inherits Window {
                                             padding-right: 8px;
                                             spacing: 6px;
                                             alignment: center;
-                                            Icon { kind: "chevron-right"; icon-size: 15px; tint: AerieTheme.accent-text; }
+                                            Icon { kind: "chevron-right"; icon-size: 15px; y: (parent.height - self.height) / 2; tint: AerieTheme.accent-text; }
                                             Text {
                                                 text: "Open bot thread";
                                                 color: AerieTheme.accent-text;
@@ -7453,7 +7480,7 @@ export component AppWindow inherits Window {
                             padding-right: 12px;
                             spacing: 6px;
                             alignment: center;
-                            Icon { kind: "chevron-down"; icon-size: 15px; tint: AerieTheme.accent-strong; }
+                            Icon { kind: "chevron-down"; icon-size: 15px; y: (parent.height - self.height) / 2; tint: AerieTheme.accent-strong; }
                             Text {
                                 text: "Jump to latest";
                                 color: AerieTheme.accent-strong;
@@ -7648,7 +7675,8 @@ export component AppWindow inherits Window {
                     border-radius: AerieTheme.radius-card;
                     background: AerieTheme.surface-1;
                     border-width: 1px;
-                    border-color: chat-box.has-focus ? AerieTheme.border-strong : AerieTheme.surface-3;
+                    vertical-stretch: 0;
+                    border-color: chat-box.has-focus ? AerieTheme.focus-ring : AerieTheme.border-strong;
 
                     VerticalLayout {
                         padding: AerieTheme.space-2;
@@ -7708,12 +7736,12 @@ export component AppWindow inherits Window {
                             // A fixed height with a scroll of its own: a box sized from its own
                             // content is the binding loop Slint refuses, and a composer that jumps
                             // while a person types is worse than one that scrolls.
-                            height: compact ? 82px : 96px;
+                            height: compact ? 64px : 76px;
                             wrap: word-wrap;
                             font-size: 15px;
                             placeholder-text: root.chat-busy
                                 ? (root.phone ? "Waiting…" : "Waiting… (a message now waits in the queue)")
-                                : (root.phone ? "Ask " + root.app-name : "Ask " + root.app-name + " — Enter to send, Shift+Enter for a new line");
+                                : (root.phone ? "Write a message" : "Write a message…    Shift+Enter for a new line");
                             key-pressed(event) => {
                                 if (event.text == "\n" && !event.modifiers.shift) {
                                     root.chat-send(root.chat-prompt);
@@ -7725,7 +7753,7 @@ export component AppWindow inherits Window {
 
                         HorizontalLayout {
                             spacing: AerieTheme.space-2;
-                            alignment: start;
+
 
                             Rectangle {
                                 width: root.touch-target;
@@ -7762,12 +7790,11 @@ export component AppWindow inherits Window {
                                     padding-left: AerieTheme.space-1;
                                     padding-right: AerieTheme.space-2;
                                     spacing: AerieTheme.space-1;
-                                    alignment: start;
 
                                     ComboBox {
                                         model: root.chat-models;
                                         current-index <=> root.chat-model;
-                                        min-width: root.phone ? 68px : (compact ? 84px : 150px);
+                                        min-width: root.phone ? 60px : 80px;
                                         height: root.touch-target;
                                         horizontal-stretch: 2;
                                         enabled: root.chat-models.length > 1;
@@ -7778,7 +7805,7 @@ export component AppWindow inherits Window {
                                     if !root.phone : ComboBox {
                                         model: root.chat-latencies;
                                         current-index <=> root.chat-latency;
-                                        min-width: compact ? 68px : 96px;
+                                        min-width: 104px;
                                         height: root.touch-target;
                                         horizontal-stretch: 1;
                                         selected(value) => { root.chat-latency-chosen(root.chat-latency); }
@@ -7799,11 +7826,12 @@ export component AppWindow inherits Window {
                                             alignment: center;
                                             Icon {
                                                 kind: "shield";
+                                        y: (parent.height - self.height) / 2;
                                                 icon-size: 16px;
                                                 tint: root.permissions-full ? AerieTheme.accent-strong : AerieTheme.text-secondary;
                                             }
                                             Text {
-                                                text: root.phone ? (root.permissions-full ? "All" : "Ask") : root.permissions-label;
+                                                text: root.column-width < 540px ? (root.permissions-full ? "All" : "Ask") : root.permissions-label;
                                                 color: root.permissions-full ? AerieTheme.accent-strong : AerieTheme.text-secondary;
                                                 font-size: 12px;
                                                 vertical-alignment: center;
@@ -7816,13 +7844,13 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    if root.chat-queued > 0 && !root.phone : Text {
+                                    if root.chat-queued > 0 && root.column-width >= 660px : Text {
                                         text: root.chat-queued == 1 ? "1 waiting" : "\{root.chat-queued} waiting";
                                         font-size: 12px;
                                         color: AerieTheme.text-secondary;
                                         vertical-alignment: center;
                                     }
-                                    if root.chat-tokens > 0 && !root.phone : Text {
+                                    if root.chat-tokens > 0 && root.column-width >= 720px : Text {
                                         text: root.chat-window > 0
                                             ? "\{root.chat-tokens} / \{root.chat-window}"
                                             : "\{root.chat-tokens} tokens";
@@ -7860,7 +7888,7 @@ export component AppWindow inherits Window {
                                 width: root.touch-target;
                                 height: root.touch-target;
                                 border-radius: 22px;
-                                background: root.chat-prompt == "" ? AerieTheme.surface-3 : AerieTheme.aerie-blue;
+                                background: root.chat-prompt == "" ? AerieTheme.surface-3 : AerieTheme.action-blue;
                                 Icon {
                                     kind: "send";
                                     icon-size: 18px;
@@ -7880,6 +7908,16 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        if root.chat-tokens > 0 && !root.phone && root.column-width < 720px : Text {
+                            text: root.chat-window > 0 ? "\{root.chat-tokens} / \{root.chat-window} tokens" : "\{root.chat-tokens} tokens";
+                            font-size: 12px;
+                            color: root.chat-window > 0 && root.chat-tokens * 100 / root.chat-window >= 90 ? AerieTheme.destructive-text : AerieTheme.text-secondary;
+                        }
+                        if root.chat-queued > 0 && root.column-width < 660px : Text {
+                            text: "\{root.chat-queued} waiting";
+                            color: AerieTheme.text-secondary;
+                            font-size: 12px;
+                        }
                         if root.chat-busy : HorizontalLayout {
                             spacing: 6px;
                             alignment: start;
@@ -7895,7 +7933,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Text {
-                                text: "Working · \{root.chat-elapsed}s · Enter queues the next message";
+                                text: root.phone ? "Working · \{root.chat-elapsed}s" : "Working · \{root.chat-elapsed}s · Enter queues the next message";
                                 color: AerieTheme.success;
                                 font-size: 12px;
                                 vertical-alignment: center;
@@ -8023,8 +8061,8 @@ export component AppWindow inherits Window {
             // The right column: the selected bot's context. Four tabs, because files, secrets,
             // messages, and everything else about the bot are different questions; one stack made
             // a person scroll past four subjects to reach the fifth.
-            if !compact : Rectangle {
-                width: 300px;
+            if root.show-context : Rectangle {
+                width: 328px;
                 background: AerieTheme.surface-1;
                 VerticalLayout {
                     padding: 10px;
@@ -8063,12 +8101,13 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    ScrollView {
-                        height: max(200px, root.height - (compact ? 320px : 300px));
+                    activity-scroll := ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
                         HorizontalLayout {
-                            alignment: start;
+                            width: activity-scroll.visible-width;
                             VerticalLayout {
-                                horizontal-stretch: 1;
+                                width: activity-scroll.visible-width - 8px;
                                 alignment: start;
                                 spacing: 12px;
 
@@ -8230,7 +8269,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     if root.trace-rows.length == 0 && !root.trace-live && !root.trace-replay-active : Text {
-                                        text: "No run in this session yet. Open Run history to replay a stored run.";
+                                        text: "Run activity will appear here.";
                                         color: AerieTheme.text-secondary;
                                         font-size: 12px;
                                         wrap: word-wrap;
@@ -9143,8 +9182,8 @@ export component AppWindow inherits Window {
                                         font-size: 12px;
                                         font-weight: 600;
                                     }
-                                    if root.routine-rows.length == 0 : Text {
-                                        text: "No routines yet. Add one below.";
+                                    if root.routine-rows.length == 0 && !root.routine-form-open : Text {
+                                        text: "Schedule a recurring task for a bot.";
                                         color: AerieTheme.text-secondary;
                                         font-size: 12px;
                                         wrap: word-wrap;
@@ -9220,149 +9259,146 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
-                                    Text {
-                                        text: "A routine is a prompt with a schedule and a cap, and it runs read-only. The bot it names must exist.";
-                                        color: AerieTheme.text-muted;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
+                                    if root.routine-editing == "" : Button {
+                                        text: root.routine-form-open ? "Hide form" : "New routine";
+                                        clicked => { root.routine-form-open = !root.routine-form-open; }
                                     }
-                                    HorizontalLayout {
-                                        spacing: 6px;
+                                    if root.routine-form-open || root.routine-editing != "" : VerticalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "Choose an existing bot, a schedule and a spending cap. Leave write scope empty for read-only access.";
+                                            color: AerieTheme.text-muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
                                         LineEdit {
                                             text <=> root.routine-name;
+                                            placeholder-text: "Routine name";
+                                            accessible-label: "Routine name";
+                                            enabled: root.routine-editing == "";
                                             min-height: root.field-height;
-                                            horizontal-stretch: 1;
-                                            placeholder-text: "name";
+                                        }
+                                        LineEdit {
+                                            text <=> root.routine-prompt;
+                                            min-height: root.field-height;
+                                            placeholder-text: "What should the bot do?";
+                                            accessible-label: "Routine prompt";
                                         }
                                         LineEdit {
                                             text <=> root.routine-bot;
                                             min-height: root.field-height;
-                                            width: 130px;
-                                            placeholder-text: "bot";
+                                            placeholder-text: "Bot name";
+                                            accessible-label: "Bot name";
                                         }
                                         LineEdit {
                                             text <=> root.routine-every;
                                             min-height: root.field-height;
-                                            width: 100px;
-                                            placeholder-text: "minutes";
+                                            placeholder-text: "Repeat every (minutes)";
+                                            accessible-label: "Repeat every (minutes)";
                                         }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 6px;
                                         LineEdit {
                                             text <=> root.routine-cron;
                                             min-height: root.field-height;
-                                            horizontal-stretch: 1;
-                                            placeholder-text: "or cron (e.g. 0 9 * * *)";
+                                            placeholder-text: "Or cron, e.g. 0 9 * * *";
+                                            accessible-label: "Or cron, e.g. 0 9 * * *";
                                         }
                                         LineEdit {
                                             text <=> root.routine-timezone;
                                             min-height: root.field-height;
-                                            width: 150px;
-                                            placeholder-text: "timezone (UTC)";
+                                            placeholder-text: "Time zone (UTC)";
+                                            accessible-label: "Time zone (UTC)";
                                         }
-                                    }
-                                    LineEdit {
-                                        text <=> root.routine-prompt;
-                                        min-height: root.field-height;
-                                        placeholder-text: "what it should do each time";
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.routine-budget;
+                                            min-height: root.field-height;
+                                            placeholder-text: "Budget per run (USD)";
+                                            accessible-label: "Budget per run (USD)";
+                                        }
                                         LineEdit {
                                             text <=> root.routine-scope;
                                             min-height: root.field-height;
-                                            horizontal-stretch: 1;
-                                            placeholder-text: "scope (optional)";
+                                            placeholder-text: "Scope (optional)";
+                                            accessible-label: "Scope (optional)";
                                         }
                                         LineEdit {
                                             text <=> root.routine-write-scope;
                                             min-height: root.field-height;
-                                            horizontal-stretch: 1;
-                                            placeholder-text: "declared write scope (empty is read-only)";
-                                        }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        LineEdit {
-                                            text <=> root.routine-budget;
-                                            min-height: root.field-height;
-                                            width: 120px;
-                                            placeholder-text: "USD/run";
+                                            placeholder-text: "Write scope (optional)";
+                                            accessible-label: "Write scope (optional)";
                                         }
                                         LineEdit {
                                             text <=> root.routine-reasoning-effort;
                                             min-height: root.field-height;
-                                            width: 130px;
-                                            placeholder-text: "reasoning effort";
+                                            placeholder-text: "Reasoning effort";
+                                            accessible-label: "Reasoning effort";
                                         }
                                         LineEdit {
                                             text <=> root.routine-deliver;
                                             min-height: root.field-height;
-                                            horizontal-stretch: 1;
-                                            placeholder-text: "deliver to channel (optional)";
+                                            placeholder-text: "Delivery channel (optional)";
+                                            accessible-label: "Delivery channel (optional)";
                                         }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 6px;
                                         catch-up-box := CheckBox {
                                             text: "Catch up missed windows";
                                             checked: root.routine-catch-up;
                                             toggled => { root.routine-catch-up = catch-up-box.checked; }
                                         }
-                                        if root.routine-editing == "" : PrimaryButton {
-                                            text: "Add routine";
-                                            enabled: root.routine-name != ""
-                                                && root.routine-bot != ""
-                                                && root.routine-prompt != ""
-                                                && (root.routine-every != "" || root.routine-cron != "")
-                                                && root.routine-budget != "";
-                                            clicked => {
-                                                root.routine-add(
-                                                    root.routine-name,
-                                                    root.routine-bot,
-                                                    root.routine-prompt,
-                                                    root.routine-scope,
-                                                    root.routine-write-scope,
-                                                    root.routine-every,
-                                                    root.routine-cron,
-                                                    root.routine-timezone,
-                                                    root.routine-budget,
-                                                    root.routine-reasoning-effort,
-                                                    root.routine-deliver,
-                                                    root.routine-catch-up,
-                                                );
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            if root.routine-editing == "" : PrimaryButton {
+                                                text: "Add routine";
+                                                enabled: root.routine-name != ""
+                                                    && root.routine-bot != ""
+                                                    && root.routine-prompt != ""
+                                                    && (root.routine-every != "" || root.routine-cron != "")
+                                                    && root.routine-budget != "";
+                                                clicked => {
+                                                    root.routine-add(
+                                                        root.routine-name,
+                                                        root.routine-bot,
+                                                        root.routine-prompt,
+                                                        root.routine-scope,
+                                                        root.routine-write-scope,
+                                                        root.routine-every,
+                                                        root.routine-cron,
+                                                        root.routine-timezone,
+                                                        root.routine-budget,
+                                                        root.routine-reasoning-effort,
+                                                        root.routine-deliver,
+                                                        root.routine-catch-up,
+                                                    );
+                                                }
                                             }
-                                        }
-                                        if root.routine-editing != "" : PrimaryButton {
-                                            text: "Save routine";
-                                            enabled: root.routine-name != ""
-                                                && root.routine-bot != ""
-                                                && root.routine-prompt != ""
-                                                && (root.routine-every != "" || root.routine-cron != "")
-                                                && root.routine-budget != "";
-                                            clicked => {
-                                                root.routine-update(
-                                                    root.routine-editing,
-                                                    root.routine-bot,
-                                                    root.routine-prompt,
-                                                    root.routine-scope,
-                                                    root.routine-write-scope,
-                                                    root.routine-every,
-                                                    root.routine-cron,
-                                                    root.routine-timezone,
-                                                    root.routine-budget,
-                                                    root.routine-reasoning-effort,
-                                                    root.routine-deliver,
-                                                    root.routine-catch-up,
-                                                );
+                                            if root.routine-editing != "" : PrimaryButton {
+                                                text: "Save routine";
+                                                enabled: root.routine-name != ""
+                                                    && root.routine-bot != ""
+                                                    && root.routine-prompt != ""
+                                                    && (root.routine-every != "" || root.routine-cron != "")
+                                                    && root.routine-budget != "";
+                                                clicked => {
+                                                    root.routine-update(
+                                                        root.routine-editing,
+                                                        root.routine-bot,
+                                                        root.routine-prompt,
+                                                        root.routine-scope,
+                                                        root.routine-write-scope,
+                                                        root.routine-every,
+                                                        root.routine-cron,
+                                                        root.routine-timezone,
+                                                        root.routine-budget,
+                                                        root.routine-reasoning-effort,
+                                                        root.routine-deliver,
+                                                        root.routine-catch-up,
+                                                    );
+                                                }
                                             }
+                                            if root.routine-editing != "" : Button {
+                                                text: "Cancel";
+                                                clicked => { root.routine-cancel(); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
                                         }
-                                        if root.routine-editing != "" : Button {
-                                            text: "Cancel";
-                                            clicked => { root.routine-cancel(); }
-                                        }
-                                        Rectangle { horizontal-stretch: 1; }
                                     }
                                     if root.routines-message != "" : Text {
                                         text: root.routines-message;
@@ -9460,9 +9496,9 @@ export component AppWindow inherits Window {
                                     key-pressed(event) => {
                                         if (event.text == "\n" || event.text == " ") {
                                             root.message-thread-chosen(thread.id);
-                                            EventResult.accept
+                                            return EventResult.accept;
                                         }
-                                        EventResult.reject
+                                        return EventResult.reject;
                                     }
                                     Rectangle {
                                         width: 100%;

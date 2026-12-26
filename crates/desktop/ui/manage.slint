@@ -118,9 +118,9 @@ component ManageChoice inherits FocusScope {
     key-pressed(event) => {
         if (event.text == "\n" || event.text == " ") {
             root.chosen();
-            EventResult.accept
+            return EventResult.accept;
         }
-        EventResult.reject
+        return EventResult.reject;
     }
 
     Rectangle {
@@ -294,9 +294,9 @@ export component ManageView inherits Rectangle {
                         key-pressed(event) => {
                             if (event.text == "\n" || event.text == " ") {
                                 root.close();
-                                EventResult.accept
+                                return EventResult.accept;
                             }
-                            EventResult.reject
+                            return EventResult.reject;
                         }
                         Rectangle {
                             width: 100%;

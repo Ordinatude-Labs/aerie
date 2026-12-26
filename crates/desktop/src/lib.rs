@@ -2490,6 +2490,7 @@ fn wire_chat_chat_open_thread(
                 state.mailbox_expanded_thread = thread.clone();
                 state.mailbox_expanded = true;
             }
+            window.set_context_visible(true);
             window.set_context_tab(3);
             window.invoke_bot_chosen(i32::try_from(index).unwrap_or(0));
             // If the bot switch restored a different active thread, choose the requested one again

@@ -73,7 +73,7 @@ component HubToggle inherits FocusScope {
     in property <length> target: 44px;
     callback toggled();
 
-    min-width: 72px;
+    min-width: 44px;
     height: target;
     accessible-role: button;
     accessible-label: label + (on ? ", on" : ", off");
@@ -81,9 +81,9 @@ component HubToggle inherits FocusScope {
     key-pressed(event) => {
         if (event.text == "\n" || event.text == " ") {
             root.toggled();
-            EventResult.accept
+            return EventResult.accept;
         }
-        EventResult.reject
+        return EventResult.reject;
     }
 
     Rectangle {
@@ -173,9 +173,11 @@ export component HubView inherits Rectangle {
 
     // One scene unit is the shorter half of the view, less a margin for labels and the inspector.
     // Everything projected through that unit keeps its aspect on a wide window.
-    property <length> unit: Math.min(self.width, self.height) / 2 * 0.88;
-    property <length> centre-x: self.width / 2;
-    property <length> centre-y: self.height / 2 + 8px;
+    property <length> map-width: root.width - (root.compact ? 0px : 284px);
+    property <length> map-height: max(0px, root.height - (root.compact ? 162px : 86px));
+    property <length> unit: min(map-width, map-height) * 0.45;
+    property <length> centre-x: map-width / 2;
+    property <length> centre-y: map-height / 2;
     property <float> pulse: 0;
 
     property <float> dot-elapsed: 0;
@@ -221,18 +223,18 @@ export component HubView inherits Rectangle {
             HorizontalLayout {
                 padding-left: 12px;
                 padding-right: 16px;
-                spacing: 10px;
-                alignment: start;
+                spacing: root.compact ? 6px : 10px;
 
                 back-focus := FocusScope {
-                    width: 150px;
-                    height: 36px;
+                    width: root.compact ? 92px : 136px;
+                    height: 44px;
+                    y: (parent.height - self.height) / 2;
                     accessible-role: button;
                     accessible-label: "Back to conversation";
                     key-pressed(event) => {
                         if (event.text == "\n" || event.text == " ") {
                             root.close();
-                            EventResult.accept
+                            return EventResult.accept;
                         }
                         EventResult.reject
                     }
@@ -244,7 +246,7 @@ export component HubView inherits Rectangle {
                         border-width: back-focus.has-focus ? 2px : 1px;
                         border-color: back-focus.has-focus ? #8fb7e8 : AerieTheme.border;
                         Text {
-                            text: "‹  Back to chat";
+                            text: root.compact ? "Back" : "Back to chat";
                             width: parent.width;
                             height: parent.height;
                             color: #cfd9e6;
@@ -267,7 +269,7 @@ export component HubView inherits Rectangle {
                     font-weight: 700;
                     vertical-alignment: center;
                 }
-                Text {
+                if !root.compact : Text {
                     text: root.mode == "3d" ? "3D orbit" : "2D map";
                     color: AerieTheme.text-muted;
                     font-size: 12px;
@@ -277,32 +279,37 @@ export component HubView inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
 
                 if !root.compact : Text {
-                    text: "live · " + root.bot-count + " bots · " + root.client-count + " clients";
+                    text: root.bot-count + " bots · " + root.client-count + " clients";
                     color: root.live ? #a7f3d0 : AerieTheme.text-secondary;
                     font-size: 12px;
                     vertical-alignment: center;
                 }
 
                 HubToggle {
+                    y: (parent.height - self.height) / 2;
                     label: "2D";
                     on: root.mode != "3d";
                     width: 56px;
                     toggled => { root.mode-changed("2d"); }
                 }
                 HubToggle {
+                    y: (parent.height - self.height) / 2;
                     label: "3D";
                     on: root.mode == "3d";
                     width: 56px;
                     toggled => { root.mode-changed("3d"); }
                 }
                 if !root.compact : HubToggle {
+                    y: (parent.height - self.height) / 2;
                     label: root.motion-locked ? "Motion off" : (root.motion ? "Motion on" : "Motion off");
                     on: root.motion && !root.motion-locked;
                     width: 96px;
                     toggled => { root.motion-toggle(); }
                 }
-                if root.mode == "3d" : Button {
+                if root.mode == "3d" && root.width >= 460px : Button {
                     text: "GL orbit";
+                    height: 40px;
+                    y: (parent.height - self.height) / 2;
                     clicked => { root.gl-orbit(); }
                 }
             }
@@ -434,7 +441,7 @@ export component HubView inherits Rectangle {
                 key-pressed(event) => {
                     if (event.text == "\n" || event.text == " ") {
                         root.pick(index);
-                        EventResult.accept
+                        return EventResult.accept;
                     }
                     EventResult.reject
                 }
@@ -672,7 +679,7 @@ export component HubView inherits Rectangle {
                     spacing: 5px;
 
                     Text {
-                        text: "SELECTED NODE";
+                        text: root.selected-kind == "bot" ? "SELECTED BOT" : "SELECTED NODE";
                         color: AerieTheme.text-muted;
                         font-size: 12px;
                         font-weight: 700;
@@ -691,8 +698,8 @@ export component HubView inherits Rectangle {
                         font-size: 12px;
                         overflow: elide;
                     }
-                    Text {
-                        text: root.selected-kind == "bot" ? "model · " + root.selected-model : root.selected-model;
+                    if root.selected-model != "" : Text {
+                        text: root.selected-kind == "bot" ? "Model · " + root.selected-model : root.selected-model;
                         color: AerieTheme.text-muted;
                         font-size: 12px;
                         overflow: elide;
@@ -719,7 +726,7 @@ export component HubView inherits Rectangle {
                         letter-spacing: 1px;
                     }
                     Text {
-                        text: root.selected-kind == "bot" ? (root.selected-detail != "" ? root.selected-detail : "no prompt recorded") : root.selected-detail;
+                        text: root.selected-kind == "bot" ? (root.selected-detail != "" ? root.selected-detail : "No task recorded") : root.selected-detail;
                         color: #d5e1ef;
                         font-size: 12px;
                         wrap: word-wrap;
@@ -742,14 +749,14 @@ export component HubView inherits Rectangle {
                             padding: 5px;
                             spacing: 1px;
                             Text {
-                                text: root.selected-has-command ? root.selected-command : "nothing recorded yet";
+                                text: root.selected-has-command ? root.selected-command : "No commands yet";
                                 color: root.selected-has-command ? #cfe2ff : AerieTheme.text-muted;
                                 font-size: 12px;
                                 font-family: "monospace";
                                 overflow: elide;
                             }
                             Text {
-                                text: root.selected-has-command ? root.selected-command-detail : "the transcript has no tool call for this bot";
+                                text: root.selected-has-command ? root.selected-command-detail : "";
                                 color: AerieTheme.text-muted;
                                 font-size: 12px;
                                 font-family: "monospace";
@@ -818,7 +825,8 @@ export component HubView inherits Rectangle {
                     }
                     Rectangle {
                         width: 132px;
-                        height: 40px;
+                        height: 44px;
+                        y: (parent.height - self.height) / 2;
                         border-radius: 7px;
                         background: root.selected-bot >= 0 ? AerieTheme.selected-fill : AerieTheme.surface-1;
                         border-width: 1px;
@@ -854,7 +862,7 @@ export component HubView inherits Rectangle {
                 padding-right: 12px;
                 spacing: 10px;
                 Text {
-                    text: root.mode == "3d" ? "drag to orbit · wheel to zoom · click a bot to select" : "click a bot to select · edges are hub connections";
+                    text: root.mode == "3d" ? "Drag to orbit · Scroll to zoom" : "Select a bot to see its activity";
                     color: AerieTheme.text-muted;
                     font-size: 12px;
                     vertical-alignment: center;
@@ -883,7 +891,7 @@ export component HubView inherits Rectangle {
                     overflow: elide;
                 }
                 Text {
-                    text: root.live ? "turn in flight · 30 fps while live" : "static when idle · no GL context";
+                    text: root.live ? "Chat active" : "";
                     color: AerieTheme.text-muted;
                     font-size: 12px;
                     vertical-alignment: center;

@@ -13,6 +13,10 @@ fn the_routine_panel_and_add_form_are_bound_in_slint() {
     i_slint_backend_testing::init_integration_test_with_system_time();
     let window = aerie_desktop::AppWindow::new().expect("the window builds headlessly");
     assert!(window.get_routines_on());
+    assert!(!window.get_context_visible());
+    assert!(!window.get_routine_form_open());
+    window.set_context_visible(true);
+    window.set_routine_form_open(true);
     assert_eq!(window.get_routine_scope(), "");
     assert_eq!(window.get_routine_write_scope(), "");
     assert!(!window.get_routine_catch_up());
@@ -108,6 +112,13 @@ fn the_routine_panel_and_add_form_are_bound_in_slint() {
     });
     window.invoke_routine_edit("digest".into());
     assert_eq!(*edited.lock().expect("the edit lock"), "digest");
+    // Hiding the panel should never clear a schedule or a pending chat.
+    window.set_chat_prompt("Review the digest".into());
+    window.set_context_visible(false);
+    window.set_context_visible(true);
+    assert!(window.get_routine_form_open());
+    assert_eq!(window.get_chat_prompt(), "Review the digest");
+    assert_eq!(window.get_routine_name(), "digest");
     let updated = Arc::new(Mutex::new(Vec::<String>::new()));
     let update_sink = Arc::clone(&updated);
     window.on_routine_update(
