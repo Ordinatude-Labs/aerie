@@ -256,6 +256,8 @@ pub const DOT_SECONDS: i64 = 20;
 /// what a message said.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dot {
+    /// The sender marked this request as blocking.
+    pub blocked: bool,
     /// The sender's node identifier (`bot-2`, or `hub` for the person).
     pub from: String,
     /// The recipient's node identifier.
@@ -279,56 +281,60 @@ pub struct Dot {
 /// than drawn to a guessed node: an unknown endpoint is not traffic on this map.
 #[must_use]
 pub fn dots(messages: &[MessageInfo], bots: &[BotInfo], map: &Layout, now: i64) -> Vec<Dot> {
-    let mut dots = Vec::new();
-    for message in messages {
-        if message.created_at < now.saturating_sub(DOT_SECONDS) || message.created_at > now + 5 {
-            continue;
-        }
-        let person =
-            |from: &str, origin: &str| from == aerie_store::mailbox::HUMAN || origin == "human";
-        let (from, from_point, color) = if person(&message.from, &message.origin) {
-            ("hub".to_owned(), map.hub, "#f5b74e".to_owned())
+    let mut seen = std::collections::HashSet::new();
+    let recent = now.saturating_sub(DOT_SECONDS)..=now.saturating_add(5);
+    messages
+        .iter()
+        .filter(|m| recent.contains(&m.created_at))
+        .filter(|m| !m.message_id.is_empty() && seen.insert(&m.message_id))
+        .filter_map(|m| message_dot(m, bots, map))
+        .collect()
+}
+
+/// Resolve both endpoints before drawing any part of a handoff.
+fn message_dot(message: &MessageInfo, bots: &[BotInfo], map: &Layout) -> Option<Dot> {
+    let unique_bot = |name: &str| {
+        let mut indices = bots.iter().enumerate().filter(|(_, bot)| bot.name == name);
+        let (index, _) = indices.next()?;
+        indices.next().is_none().then_some(index)
+    };
+    let person =
+        |from: &str, origin: &str| from == aerie_store::mailbox::HUMAN || origin == "human";
+    let (from, from_point, color) = if person(&message.from, &message.origin) {
+        ("hub".to_owned(), map.hub, "#f5b74e".to_owned())
+    } else {
+        let index = unique_bot(&message.from)?;
+        (
+            format!("bot-{index}"),
+            *map.bots.get(index)?,
+            bots[index].color.clone(),
+        )
+    };
+    let (to, to_point) = if message.to == aerie_store::mailbox::HUMAN {
+        ("hub".to_owned(), map.hub)
+    } else {
+        let index = unique_bot(&message.to)?;
+        (format!("bot-{index}"), *map.bots.get(index)?)
+    };
+    let label = format!(
+        "{} \u{2192} {}",
+        if from == "hub" { "you" } else { &message.from },
+        if to == "hub" { "you" } else { &message.to }
+    );
+    Some(Dot {
+        blocked: message.priority == "blocking",
+        from,
+        to,
+        from_point,
+        to_point,
+        color: if color.is_empty() {
+            "#5b9dff".to_owned()
         } else {
-            let Some(index) = bots.iter().position(|bot| bot.name == message.from) else {
-                continue;
-            };
-            (
-                format!("bot-{index}"),
-                map.bots.get(index).copied().unwrap_or_default(),
-                bots[index].color.clone(),
-            )
-        };
-        let (to, to_point) = if message.to == aerie_store::mailbox::HUMAN {
-            ("hub".to_owned(), map.hub)
-        } else {
-            let Some(index) = bots.iter().position(|bot| bot.name == message.to) else {
-                continue;
-            };
-            (
-                format!("bot-{index}"),
-                map.bots.get(index).copied().unwrap_or_default(),
-            )
-        };
-        let label = format!(
-            "{} \u{2192} {}",
-            if from == "hub" { "you" } else { &message.from },
-            if to == "hub" { "you" } else { &message.to }
-        );
-        dots.push(Dot {
-            from,
-            to,
-            from_point,
-            to_point,
-            color: if color.is_empty() {
-                "#5b9dff".to_owned()
-            } else {
-                color
-            },
-            label,
-            created_at: message.created_at,
-        });
-    }
-    dots
+            color
+        },
+        label,
+        created_at: message.created_at,
+    })
 }
 
 /// One recorded command, as a bot's terminal shows it.
@@ -448,19 +454,21 @@ pub const CLIENT_COLOR: &str = "#7aa2c9";
 /// says so — the terminal is never filled from the bot's role.
 #[must_use]
 pub fn bot_node(bot: &BotInfo, index: usize, messages: Option<&[ChatMessage]>) -> NodeData {
-    let lines = messages.map_or_else(Vec::new, |messages| terminal_lines(messages, 2));
+    let mut lines = messages.map_or_else(Vec::new, |messages| terminal_lines(messages, 2));
+    lines.reverse();
     let role = if bot.role.is_empty() {
         "bot".to_owned()
     } else {
         bot.role.clone()
     };
-    let state = if !bot.enabled {
-        "disabled".to_owned()
-    } else if bot.computer.is_empty() {
-        "ready".to_owned()
-    } else {
-        bot.computer.clone()
-    };
+    let state = run_state(
+        bot,
+        if bot.enabled {
+            "run unknown"
+        } else {
+            "disabled"
+        },
+    );
     let detail = messages.map(current_task).unwrap_or_default();
     NodeData {
         id: format!("bot-{index}"),
@@ -541,6 +549,27 @@ pub fn client_node(id: &str, name: &str, detail: &str, state: &str, kind: &str) 
         has_command: false,
         ..NodeData::default()
     }
+}
+
+/// Show the run independently of the computer lifecycle.
+pub fn run_state(bot: &BotInfo, run: &str) -> String {
+    if bot.computer.is_empty() {
+        run.into()
+    } else {
+        format!("{run} · computer {}", bot.computer)
+    }
+}
+
+/// Choose the closest visible centre within a glyph or its minimum touch target.
+pub fn nearest(nodes: impl Iterator<Item = (f32, f32, f32)>, x: f32, y: f32) -> Option<usize> {
+    nodes
+        .enumerate()
+        .filter_map(|(i, (nx, ny, r))| {
+            let distance = (nx - x).hypot(ny - y);
+            (distance <= r.max(22.0)).then_some((i, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 #[cfg(test)]
@@ -720,6 +749,33 @@ mod tests {
     }
 
     #[test]
+    fn every_projected_centre_selects_its_node() {
+        for clients in [4, 10] {
+            let map = layout_3d(5, clients);
+            for step in -8..=8 {
+                let camera = Camera {
+                    yaw: Camera::default().yaw + step as f32 * 0.2,
+                    ..Camera::default()
+                };
+                for unit in [160.0, 270.0, 340.0] {
+                    let nodes: Vec<_> = map
+                        .bots
+                        .iter()
+                        .chain(&map.clients)
+                        .map(|p| {
+                            let pos = project(*p, &camera);
+                            (pos.nx * unit, pos.ny * unit, 25.0)
+                        })
+                        .collect();
+                    for (i, &(x, y, _)) in nodes.iter().enumerate() {
+                        assert_eq!(nearest(nodes.iter().copied(), x, y), Some(i));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_terminal_shows_only_the_recorded_actions_in_order() {
         let history = [
             message("user", "tidy up"),
@@ -728,6 +784,11 @@ mod tests {
             message("assistant", "done"),
         ];
         let lines = terminal_lines(&history, 2);
+        let node = bot_node(&BotInfo::default(), 0, Some(&history));
+        assert_eq!(node.command, "summary.txt");
+        assert_eq!(node.command_detail, "write_file · refused");
+        assert_eq!(node.previous, "ls -1");
+        assert_eq!(node.previous_detail, "run · allowed");
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].command, "ls -1");
         assert_eq!(lines[0].detail, "run \u{b7} allowed");
@@ -749,7 +810,7 @@ mod tests {
         assert!(!node.has_command);
         assert!(node.command.is_empty());
         assert_eq!(node.role, "coordinator");
-        assert_eq!(node.state, "awake");
+        assert_eq!(node.state, "run unknown · computer awake");
     }
 
     #[test]
@@ -827,6 +888,19 @@ mod tests {
             !dots[0].label.contains("this must not"),
             "the body never travels"
         );
+    }
+
+    #[test]
+    fn blocking_handoff_is_drawn_once_and_ambiguous_endpoints_are_skipped() {
+        let mut bots = vec![bot("Planner", "#112233"), bot("Builder", "#abcdef")];
+        let mut row = traffic("unique", "Planner", "Builder", 1000);
+        row.priority = "blocking".into();
+        let messages = [row.clone(), row];
+        let recent = dots(&messages, &bots, &layout_3d(2, 0), 1001);
+        assert_eq!(recent.len(), 1);
+        assert!(recent[0].blocked);
+        bots.push(bot("Builder", "#ffffff"));
+        assert!(dots(&messages, &bots, &layout_3d(3, 0), 1001).is_empty());
     }
 
     #[test]

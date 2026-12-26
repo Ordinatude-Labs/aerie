@@ -245,8 +245,9 @@ struct HubState {
     /// Recent messages, as the mailbox read last answered them. The map draws dots from these; the
     /// body is never used here.
     recent: Vec<hub::MessageInfo>,
-    /// Bumped when `recent` changes, so the view resets its dot animation on new traffic but not on
-    /// a camera move.
+    /// Time at the start of the current animation interval. Camera updates reuse this base.
+    dots_at: i64,
+    /// Bumped when the traffic snapshot changes.
     dots_revision: i64,
     /// Bumped on each open, so a poller from an earlier open stops instead of racing a new one.
     open_generation: i64,
@@ -262,6 +263,7 @@ impl Default for HubState {
             motion: true,
             open: false,
             recent: Vec::new(),
+            dots_at: 0,
             dots_revision: 0,
             open_generation: 0,
         }
@@ -10182,6 +10184,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         histories,
         recent,
         dots_revision,
+        dots_at,
         current,
     ) = {
         let state = workspace.lock().expect("the workspace lock");
@@ -10195,6 +10198,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             state.histories.clone(),
             state.hub.recent.clone(),
             state.hub.dots_revision,
+            state.hub.dots_at,
             state.current.clone(),
         )
     };
@@ -10248,7 +10252,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 
     // The map's dots are the recent messages, projected through the same camera as the nodes. Only
     // endpoints that resolve to a node are drawn; a message's body is never read here.
-    let (dots, dots_summary, dots_hold) = hub_dots(&recent, &bots, &map, &camera, now);
+    let (dots, dots_summary, dots_hold) = hub_dots(&recent, &bots, &map, &camera, dots_at);
 
     // The model's order is the draw order: far first, near last, so a nearer card covers a farther
     // one in the orbit exactly as the depth says it should.
@@ -10361,6 +10365,14 @@ fn apply_hub_usage(
         .iter()
         .filter(|call| call.bot_id == bot.id)
         .collect();
+    let run = if !running.is_empty() {
+        "running"
+    } else if bot.enabled {
+        "idle"
+    } else {
+        "disabled"
+    };
+    node.state = hub_view::run_state(bot, run);
     if running.is_empty() {
         if let Some(group) = usage.agents.iter().find(|group| group.key == bot.id) {
             node.cost_micros = group.totals.cost_micros;
@@ -10547,6 +10559,10 @@ fn hub_dots(
             let from = hub_view::project(dot.from_point, camera);
             let to = hub_view::project(dot.to_point, camera);
             HubDot {
+                age: now
+                    .saturating_sub(dot.created_at)
+                    .clamp(0, hub_view::DOT_SECONDS) as f32,
+                blocked: dot.blocked,
                 from_x: from.nx,
                 from_y: from.ny,
                 to_x: to.nx,
@@ -15486,6 +15502,7 @@ fn poll_hub_dots(
     {
         let mut state = workspace.lock().expect("the workspace lock");
         state.hub.recent = list;
+        state.hub.dots_at = aerie_core::now_unix();
         state.hub.dots_revision = state.hub.dots_revision.saturating_add(1);
     }
     let weak = weak.clone();
@@ -15521,6 +15538,23 @@ fn wire_hub(
         move || close_hub(weak.clone(), Arc::clone(&workspace))
     });
 
+    window.on_hub_hit({
+        let weak = window.as_weak();
+        move |x, y, unit| {
+            let Some(window) = weak.upgrade() else { return };
+            let nodes = window.get_hub_nodes();
+            if let Some(index) = hub_view::nearest(
+                nodes
+                    .iter()
+                    .map(|n| (n.nx * unit, n.ny * unit, n.radius * unit)),
+                x,
+                y,
+            ) && let Ok(index) = i32::try_from(index)
+            {
+                window.invoke_hub_pick(index);
+            }
+        }
+    });
     window.on_hub_pick({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
@@ -15639,6 +15673,8 @@ fn open_hub(
     {
         let mut state = workspace.lock().expect("the workspace lock");
         state.hub.open = true;
+        state.hub.dots_at = aerie_core::now_unix();
+        state.hub.dots_revision = state.hub.dots_revision.saturating_add(1);
         state.hub.open_generation = state.hub.open_generation.saturating_add(1);
     }
     paint_hub(&window, &workspace);
@@ -15661,7 +15697,7 @@ fn close_hub(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>) {
     window.set_hub_open(false);
 }
 
-/// Selects one node on the map, and the bot it stands for when it stands for one.
+/// Inspect a node without changing the conversation or composer.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn pick_hub_node(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>, index: i32) {
     let Ok(index) = usize::try_from(index) else {
@@ -15676,16 +15712,8 @@ fn pick_hub_node(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>,
     {
         let mut state = workspace.lock().expect("the workspace lock");
         state.hub.selected = node.id.to_string();
-        if let Ok(bot) = usize::try_from(node.bot_index)
-            && bot < state.bots.len()
-        {
-            state.selected = bot;
-        }
     }
     paint_hub(&window, &workspace);
-    if node.bot_index >= 0 {
-        paint_bots(&window, &workspace);
-    }
 }
 
 /// Leaves the map for the conversation of the selected bot.
@@ -16441,6 +16469,59 @@ mod conversation_tests {
         state.trace_replay_events.clear();
         assert_eq!(state.trace_events.len(), 1);
         assert_eq!(state.trace_events[0].id, 8);
+    }
+
+    #[test]
+    fn hub_view_exits_keep_inspection_separate_from_chat() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let mut state = Workspace {
+            bots: vec![bot("Planner"), bot("Builder")],
+            ..Workspace::default()
+        };
+        for name in ["Planner", "Builder"] {
+            state.histories.insert(
+                history_key(&state, name),
+                vec![hub::ChatMessage {
+                    role: "user",
+                    content: format!("for {name}"),
+                    sender: String::new(),
+                    thread_id: String::new(),
+                    created_at: 1,
+                }],
+            );
+        }
+        let workspace = Arc::new(Mutex::new(state));
+        let slot = Arc::new(Mutex::new(Embedded::default()));
+        let _timer = wire_hub(&window, &slot, &workspace);
+        paint_chat(&window, &workspace);
+        window.set_chat_prompt("pending".into());
+        for open in [false, true] {
+            workspace.lock().unwrap().hub.open = true;
+            window.set_hub_open(true);
+            paint_hub(&window, &workspace);
+            let index = window
+                .get_hub_nodes()
+                .iter()
+                .position(|node| node.bot_index == 1)
+                .unwrap();
+            window.invoke_hub_pick(i32::try_from(index).unwrap());
+            assert_eq!(workspace.lock().unwrap().selected, 0);
+            if open {
+                window.invoke_hub_open_conversation();
+            } else {
+                window.invoke_hub_close();
+            }
+            let expected = if open { "for Builder" } else { "for Planner" };
+            assert_eq!(workspace.lock().unwrap().selected, usize::from(open));
+            assert!(
+                window
+                    .get_chat_rows()
+                    .iter()
+                    .any(|row| row.text.as_str() == expected)
+            );
+            assert_eq!(window.get_chat_prompt().as_str(), "pending");
+        }
     }
 
     #[test]

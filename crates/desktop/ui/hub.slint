@@ -55,6 +55,8 @@ export struct HubEdge {
 /// One message travelling between two nodes. The points are projected scene units, and the view
 /// moves a dot between them while the message is recent.
 export struct HubDot {
+    age: float,
+    blocked: bool,
     from-x: float,
     from-y: float,
     to-x: float,
@@ -152,6 +154,7 @@ export component HubView inherits Rectangle {
     in property <int> client-count;
 
     callback close();
+    callback hit(float, float, float);
     callback pick(index: int);
     callback open-conversation();
     callback mode-changed(mode: string);
@@ -174,16 +177,14 @@ export component HubView inherits Rectangle {
     property <length> centre-x: self.width / 2;
     property <length> centre-y: self.height / 2 + 8px;
     property <float> pulse: 0;
-    property <float> dot-phase: 0;
+
     property <float> dot-elapsed: 0;
     property <bool> dragging: false;
     property <length> last-x: 0px;
     property <length> last-y: 0px;
 
-    // New traffic is a new revision: start the dot from the sender again instead of wherever the
-    // previous message's dot had travelled to.
+    // Each snapshot supplies the age of each message. Only the time since the snapshot resets.
     changed dots-revision => {
-        root.dot-phase = 0;
         root.dot-elapsed = 0;
     }
 
@@ -204,10 +205,6 @@ export component HubView inherits Rectangle {
         running: root.dots-live && root.motion;
         triggered => {
             root.dot-elapsed += 0.033;
-            root.dot-phase += 0.025;
-            if (root.dot-phase > 1) {
-                root.dot-phase = 0;
-            }
             if (root.dot-elapsed >= root.dots-hold) {
                 root.dots-live = false;
             }
@@ -349,8 +346,13 @@ export component HubView inherits Rectangle {
                 source: root.gl-frame;
             }
 
-            // The drag surface is the whole map. Node touch areas are drawn later and win the hit.
+            // Resolve clicks against projected glyph centres on the drag surface.
             drag-area := TouchArea {
+                clicked => {
+                    if (abs(self.mouse-x - self.pressed-x) < 5px && abs(self.mouse-y - self.pressed-y) < 5px) {
+                        root.hit((self.mouse-x - root.centre-x) / 1px, (self.mouse-y - root.centre-y + (root.gl-drawn ? 0px : 10px)) / 1px, root.unit / 1px);
+                    }
+                }
                 width: parent.width;
                 height: parent.height;
                 accessible-role: none;
@@ -400,14 +402,24 @@ export component HubView inherits Rectangle {
             // under the nodes so a dot landing on a bot does not cover its name. The map stays
             // still when `dots-live` is false, which is what keeps the idle rule.
             for dot in root.dots : Rectangle {
-                visible: root.dots-live;
-                x: root.centre-x + (dot.from-x + (dot.to-x - dot.from-x) * root.dot-phase) * root.unit - 3px;
-                y: root.centre-y + (dot.from-y + (dot.to-y - dot.from-y) * root.dot-phase) * root.unit - 3px;
+                property <float> progress: dot.blocked ? 0.75 : min(1, (dot.age + root.dot-elapsed) / 3);
+                visible: root.dots-live && dot.age + root.dot-elapsed < 20;
+                x: root.centre-x + (dot.from-x + (dot.to-x - dot.from-x) * self.progress) * root.unit - 3px;
+                y: root.centre-y + (dot.from-y + (dot.to-y - dot.from-y) * self.progress) * root.unit - 3px;
                 width: 6px;
                 height: 6px;
                 border-radius: 3px;
                 background: dot.accent;
                 opacity: 0.95;
+                for i in 8 : Rectangle {
+                    width: 3px;
+                    height: 3px;
+                    border-radius: 2px;
+                    opacity: 0.12 + i * 0.06;
+                    background: dot.accent;
+                    x: 1px - (dot.to-x - dot.from-x) * parent.progress * root.unit * (8 - i) / 9;
+                    y: 1px - (dot.to-y - dot.from-y) * parent.progress * root.unit * (8 - i) / 9;
+                }
             }
 
             // The nodes. The Rust side sorts them far to near, so a nearer card draws over a farther
@@ -550,6 +562,7 @@ export component HubView inherits Rectangle {
                         image-fit: contain;
                     }
                     Text {
+                        visible: !node.selected;
                         text: node.name;
                         x: 0px;
                         y: 42px + node.radius * root.unit * 1.35;
@@ -561,6 +574,7 @@ export component HubView inherits Rectangle {
                         overflow: elide;
                     }
                     Text {
+                        visible: !node.selected && root.nodes.length <= 7;
                         text: node.role + " · " + node.state;
                         x: 0px;
                         y: 42px + node.radius * root.unit * 1.35 + 14px;
@@ -570,7 +584,7 @@ export component HubView inherits Rectangle {
                         horizontal-alignment: center;
                         overflow: elide;
                     }
-                    if node.metric != "" : Text {
+                    if !node.selected && root.nodes.length <= 7 && node.metric != "" : Text {
                         text: node.metric + (node.metric-note != "" ? " · " + node.metric-note : "");
                         x: 0px;
                         y: 42px + node.radius * root.unit * 1.35 + 28px;
@@ -603,6 +617,7 @@ export component HubView inherits Rectangle {
                         stroke-width: 1px;
                     }
                     Text {
+                        visible: !node.selected;
                         text: node.name;
                         x: 0px;
                         y: 42px + node.radius * root.unit * 1.5;
@@ -614,6 +629,7 @@ export component HubView inherits Rectangle {
                         overflow: elide;
                     }
                     Text {
+                        visible: !node.selected && root.nodes.length <= 7;
                         text: node.role + " · " + node.state;
                         x: 0px;
                         y: 42px + node.radius * root.unit * 1.5 + 13px;
@@ -625,82 +641,18 @@ export component HubView inherits Rectangle {
                     }
                 }
 
-                TouchArea {
-                    width: parent.width;
-                    height: 104px;
-                    clicked => { root.pick(index); }
-                    accessible-role: none;
-                }
             }
 
-            // Terminals: the selected bot gets the full card, every other bot a one-line chip. The
-            // words are the transcript's; a bot with no recorded call gets no chip at all.
+            // Keep the selected name above the other glyphs.
             for node in root.nodes : Rectangle {
-                visible: node.kind == "bot" && node.has-command;
-                x: root.centre-x + node.nx * root.unit - (node.selected ? 88px : 74px);
-                y: root.centre-y + node.ny * root.unit + node.radius * root.unit + 26px;
-                width: node.selected ? 176px : 148px;
-                height: node.selected ? 76px : 22px;
-                border-radius: 6px;
+                visible: node.selected;
+                width: 150px;
+                height: 20px;
+                x: max(0px, min(parent.width - self.width, root.centre-x + node.nx * root.unit - 75px));
+                y: max(0px, min(parent.height - self.height, root.centre-y + node.ny * root.unit + node.radius * root.unit * 1.35 - 10px));
                 background: #080d14;
-                border-width: 1px;
-                border-color: node.selected ? node.accent : AerieTheme.border;
-                opacity: node.opacity;
-                clip: true;
-
-                if node.selected : VerticalLayout {
-                    padding: 6px;
-                    spacing: 2px;
-                    Text {
-                        text: "bash · " + node.name;
-                        color: #96a9be;
-                        font-size: 12px;
-                        font-family: "monospace";
-                    }
-                    Text {
-                        text: node.command;
-                        color: node.accent;
-                        font-size: 12px;
-                        font-family: "monospace";
-                        overflow: elide;
-                    }
-                    Text {
-                        text: node.command-detail;
-                        color: #b4c8dc;
-                        font-size: 12px;
-                        font-family: "monospace";
-                        overflow: elide;
-                    }
-                    Rectangle { height: 1px; background: #1b2532; }
-                    Text {
-                        text: node.previous != "" ? node.previous : "no earlier command recorded";
-                        color: AerieTheme.text-muted;
-                        font-size: 12px;
-                        font-family: "monospace";
-                        overflow: elide;
-                    }
-                }
-                if !node.selected : HorizontalLayout {
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 4px;
-                    alignment: start;
-                    Text {
-                        text: "›";
-                        color: node.accent;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        text: node.command;
-                        color: #a9bbcf;
-                        font-size: 12px;
-                        font-family: "monospace";
-                        vertical-alignment: center;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                    }
-                }
+                border-radius: 5px;
+                Text { text: node.name; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
             }
 
             // The inspector. It is a card rather than a third column: the map keeps the width.
@@ -708,7 +660,7 @@ export component HubView inherits Rectangle {
                 x: parent.width - 264px;
                 y: 12px;
                 width: 248px;
-                height: 330px;
+                height: root.selected-previous != "" ? 362px : 330px;
                 border-radius: 10px;
                 background: AerieTheme.surface-0;
                 border-width: 1px;
@@ -734,7 +686,7 @@ export component HubView inherits Rectangle {
                         overflow: elide;
                     }
                     Text {
-                        text: root.selected-role + " · " + root.selected-state;
+                        text: root.selected-state + " · " + root.selected-role;
                         color: AerieTheme.text-secondary;
                         font-size: 12px;
                         overflow: elide;
@@ -806,6 +758,12 @@ export component HubView inherits Rectangle {
                         }
                     }
 
+                    if root.selected-previous != "" : Text {
+                        text: "Previous · " + root.selected-previous-detail + " · " + root.selected-previous;
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
                     Rectangle { vertical-stretch: 1; }
 
                     Rectangle {
@@ -851,7 +809,7 @@ export component HubView inherits Rectangle {
                     padding-right: 10px;
                     spacing: 8px;
                     Text {
-                        text: root.selected-name + " · " + root.selected-role;
+                        text: root.selected-name + " · " + root.selected-state;
                         color: AerieTheme.text-primary;
                         font-size: 12px;
                         vertical-alignment: center;

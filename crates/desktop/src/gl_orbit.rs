@@ -11,7 +11,6 @@
 //! software view, which is the default and stays unaffected.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use aerie_orbit::offscreen::{Edge, Frame, Node, Renderer};
@@ -34,47 +33,31 @@ const FRAME_SIZE: u32 = 512;
 struct Job {
     nodes: Vec<Node>,
     edges: Vec<Edge>,
-    /// False from the moment the job is queued until its frame was handed to the window.
-    pending: Arc<AtomicBool>,
 }
 
 /// The worker's handle.
 #[derive(Clone)]
 pub struct GlOrbit {
-    jobs: Sender<Job>,
-    pending: Arc<AtomicBool>,
+    jobs: Sender<()>,
+    pending: Arc<Mutex<Option<Job>>>,
 }
 
 impl GlOrbit {
     /// Starts the worker. The context is created on the worker's own thread, so a failed probe is
     /// a sentence on the window rather than a failed click.
     fn start(window: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>) -> Self {
-        let (jobs, receiver): (Sender<Job>, Receiver<Job>) = channel();
-        let pending = Arc::new(AtomicBool::new(false));
+        let (jobs, receiver): (Sender<()>, Receiver<()>) = channel();
+        let pending = Arc::new(Mutex::new(None));
         let worker = Arc::clone(&pending);
         std::thread::spawn(move || run(window, receiver, worker, workspace));
         Self { jobs, pending }
     }
 
-    /// Asks for one frame, unless one is already on its way.
-    ///
-    /// A drag asks once per pointer move, and the worker draws much faster than a frame can be
-    /// uploaded; coalescing keeps the queue at one frame and the window responsive.
+    /// Replace the one pending frame. Only an empty slot needs a wakeup.
     pub fn request(&self, nodes: Vec<Node>, edges: Vec<Edge>) {
-        if self.pending.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if self
-            .jobs
-            .send(Job {
-                nodes,
-                edges,
-                pending: Arc::clone(&self.pending),
-            })
-            .is_err()
-        {
-            // The worker stopped: nothing more is queued until the window starts a fresh one.
-            self.pending.store(false, Ordering::SeqCst);
+        let mut pending = self.pending.lock().expect("frame slot");
+        if pending.replace(Job { nodes, edges }).is_none() {
+            let _ = self.jobs.send(());
         }
     }
 }
@@ -82,14 +65,13 @@ impl GlOrbit {
 /// Draws frames until the window closes.
 fn run(
     window: slint::Weak<AppWindow>,
-    jobs: Receiver<Job>,
-    pending: Arc<AtomicBool>,
+    jobs: Receiver<()>,
+    pending: Arc<Mutex<Option<Job>>>,
     workspace: Arc<Mutex<Workspace>>,
 ) {
     let mut renderer = match Renderer::new(FRAME_SIZE, FRAME_SIZE) {
         Ok(renderer) => renderer,
         Err(error) => {
-            pending.store(false, Ordering::SeqCst);
             forget_worker(&workspace);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(window) = window.upgrade() {
@@ -102,9 +84,12 @@ fn run(
             return;
         }
     };
-    while let Ok(job) = jobs.recv() {
+    while jobs.recv().is_ok() {
+        let Some(job) = pending.lock().expect("frame slot").take() else {
+            continue;
+        };
         let frame = renderer.draw(&job.nodes, &job.edges);
-        job.pending.store(false, Ordering::SeqCst);
+
         let weak = window.clone();
         let forget = Arc::clone(&workspace);
         let _ = slint::invoke_from_event_loop(move || {
@@ -210,4 +195,32 @@ fn rgb(colour: slint::Color) -> [f32; 3] {
         f32::from(colour.green()) / 255.0,
         f32::from(colour.blue()) / 255.0,
     ]
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn delayed_worker_gets_only_the_last_camera() {
+        let (jobs, rx) = channel();
+        let worker = GlOrbit {
+            jobs,
+            pending: Arc::default(),
+        };
+        for x in [0.1, 0.3, 0.7] {
+            worker.request(
+                vec![Node {
+                    x,
+                    y: 0.0,
+                    radius: 0.1,
+                    color: [0.0; 3],
+                    alpha: 1.0,
+                }],
+                vec![],
+            );
+        }
+        rx.try_recv().unwrap();
+        let last = worker.pending.lock().unwrap().take().unwrap();
+        assert!((last.nodes[0].x - 0.7).abs() < f32::EPSILON);
+        assert!(rx.try_recv().is_err());
+    }
 }
