@@ -660,7 +660,7 @@ export component HubView inherits Rectangle {
                 x: parent.width - 264px;
                 y: 12px;
                 width: 248px;
-                height: 330px;
+                height: root.selected-previous != "" ? 362px : 330px;
                 border-radius: 10px;
                 background: AerieTheme.surface-0;
                 border-width: 1px;
@@ -686,7 +686,7 @@ export component HubView inherits Rectangle {
                         overflow: elide;
                     }
                     Text {
-                        text: root.selected-role + " · " + root.selected-state;
+                        text: root.selected-state + " · " + root.selected-role;
                         color: AerieTheme.text-secondary;
                         font-size: 12px;
                         overflow: elide;
@@ -758,6 +758,12 @@ export component HubView inherits Rectangle {
                         }
                     }
 
+                    if root.selected-previous != "" : Text {
+                        text: "Previous · " + root.selected-previous-detail + " · " + root.selected-previous;
+                        color: AerieTheme.text-muted;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
                     Rectangle { vertical-stretch: 1; }
 
                     Rectangle {
@@ -803,7 +809,7 @@ export component HubView inherits Rectangle {
                     padding-right: 10px;
                     spacing: 8px;
                     Text {
-                        text: root.selected-name + " · " + root.selected-role;
+                        text: root.selected-name + " · " + root.selected-state;
                         color: AerieTheme.text-primary;
                         font-size: 12px;
                         vertical-alignment: center;
