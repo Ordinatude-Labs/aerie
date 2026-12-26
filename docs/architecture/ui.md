@@ -95,7 +95,9 @@ edge is the bot's hue; the fill is the surface. No message fills the whole colum
 
 The desktop window uses client-side decoration (`Window.no-frame`) with a `WindowMoveArea` drag
 region, a resizable 6 px border, and accessible minimize, maximize/restore, and close controls in
-the same top bar as the robot lockup. Mobile hides those controls and keeps the platform frame.
+the same top bar as the wing lockup. The wing mark is `crates/desktop/ui/aerie.svg`; each bot row
+and the Customize panel draw the Exanimus helmet from `crates/desktop/ui/bot.svg` in that bot's
+colour. Mobile hides those controls and keeps the platform frame.
 The Slint/Winit path does not add a system title-bar menu or native window snapping; those remain
 with the window manager.
 

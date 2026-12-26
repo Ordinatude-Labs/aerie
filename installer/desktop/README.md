@@ -156,16 +156,16 @@ neither needs root.
 
 ## The icon
 
-The icon is the window's own mark, from `crates/desktop/ui/aerie.svg`: one SVG whose shell is three
-tones of a colour the window replaces per bot. One drawing, so the launcher and the window cannot
-disagree.
+The icon is the window's own mark, from `crates/desktop/ui/aerie.svg`: a folded wing whose three
+colour tokens the window resolves to the installation's blue. The bots draw a separate Exanimus helmet
+from `crates/desktop/ui/bot.svg` with the same tokens in each bot's colour. One source per drawing, so
+the launcher and the window cannot disagree.
 
-The mark is 2:3 — a whole robot, not a glyph — and a launcher wants a square. `build.sh` wraps it in a
-tile on the panel colour with `installer/desktop/wrap-icon.py`, which also resolves the three tokens to
-the installation's blue. The result is installed to `hicolor/scalable/apps`, so every size a launcher
-asks for is the real artwork rather than a bitmap that blurs at 48 pixels. Both files are written into
-`dist/desktop` on every run, so they are build outputs and never blobs of unknown origin. To produce the
-icon by hand:
+The wing is square. `build.sh` wraps it in a tile on the panel colour with
+`installer/desktop/wrap-icon.py`, which also resolves the three tokens to the installation's blue. The
+result is installed to `hicolor/scalable/apps`, so every size a launcher asks for is the real artwork
+rather than a bitmap that blurs at 48 pixels. Both files are written into `dist/desktop` on every run,
+so they are build outputs and never blobs of unknown origin. To produce the icon by hand:
 
 ```bash
 python3 installer/desktop/wrap-icon.py \

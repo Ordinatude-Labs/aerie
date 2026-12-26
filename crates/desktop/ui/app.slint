@@ -958,7 +958,7 @@ component BotListItem inherits Rectangle {
         // place a bot's colour lives.
         Image {
             source: root.icon;
-            width: 28px;
+            width: 40px;
             height: 40px;
             y: (parent.height - self.height) / 2;
             TouchArea {
@@ -1078,12 +1078,12 @@ component CustomizeBot inherits Rectangle {
             }
 
             // The mark as it will look, at the size the column draws it and larger, so a colour that
-            // reads at 26 pixels is the one that gets chosen.
+            // reads at 30 pixels is the one that gets chosen.
             HorizontalLayout {
                 spacing: 14px;
                 alignment: center;
-                Image { source: root.mark; width: 64px; height: 96px; }
-                Image { source: root.mark; width: 20px; height: 30px; }
+                Image { source: root.mark; width: 64px; height: 64px; }
+                Image { source: root.mark; width: 30px; height: 30px; }
                 Rectangle { horizontal-stretch: 1; }
             }
 
@@ -1929,7 +1929,7 @@ component Wizard inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: root.app-name;
-    // A client-side title bar so the chrome uses the same ink surface and robot lockup as the
+    // A client-side title bar so the chrome uses the same ink surface and wing lockup as the
     // window. Slint 1.18 + winit provide `no-frame`, `WindowMoveArea`, `minimized`, `maximized`,
     // and `close()`. The border stays resizable through `resize-border-width`.
     no-frame: root.window-controls;
@@ -3183,13 +3183,15 @@ export component AppWindow inherits Window {
 
                 // The installation's own mark, in the Aerie blue. It is the product, not a bot: a
                 // bot's colour belongs to that bot's row and to nothing else. The mark and wordmark
-                // together are the lockup, so the robot leads it rather than sitting beside it.
-                Image {
-                    source: root.app-icon;
-                    // The artwork is 2:3 (it is a whole robot, not a glyph), and an image in a layout
-                    // fits by containing, so these are the shape of the drawing and not a stretch.
-                    width: 26px;
-                    height: 38px;
+                // together are the lockup, so the wing leads it rather than sitting beside it.
+                Rectangle {
+                    width: 38px;
+                    Image {
+                        source: root.app-icon;
+                        width: parent.width;
+                        height: self.width;
+                        y: (parent.height - self.height) / 2;
+                    }
                 }
 
                 if !root.phone : Text {
@@ -7008,7 +7010,7 @@ export component AppWindow inherits Window {
                             height: root.phone ? 52px : 76px;
                             Image {
                                 source: root.bot-index >= 0 && root.bot-index < root.bots.length ? root.bots[root.bot-index].icon : root.app-icon;
-                                width: root.phone ? 42px : 62px;
+                                width: parent.height;
                                 height: parent.height;
                                 x: (parent.width - self.width) / 2;
                                 image-fit: contain;

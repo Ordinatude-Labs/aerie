@@ -1,6 +1,6 @@
 # 0046: One mark, and a colour per bot
 
-Status: accepted.
+Status: accepted; the one-artwork rule is superseded by [0071](0071-wing-mark-and-helmet-bot-icon.md).
 
 Parent: [docs/README.md](../README.md).
 

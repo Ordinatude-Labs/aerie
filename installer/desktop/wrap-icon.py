@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
 """Wrap the Aerie mark in a square tile, and resolve its colour tokens.
 
-The mark is a whole robot and not a glyph, so its artwork is 2:3. A launcher wants a square icon:
-given a portrait drawing it does one of three things, and none of them is good — stretches it,
-crops it, or pads it on white. This draws the tile the icon should sit on, centres the mark inside it
-at the same aspect ratio, and writes one square SVG.
+The mark is a folded wing, and its artwork is already square. A launcher still wants an icon with a
+tile behind it: this draws the tile on the panel colour, centres the wing inside it at the same
+aspect ratio, and writes one square SVG. It never stretches the wing, crops it, or pads it on white.
 
 It is also the one place the tokens are resolved for the packaged icon, so the launcher does not need
 a second copy of the arithmetic:
 
-    var(--body)        the installation's blue
-    var(--body-shade)  the same, a little darker: the rim that gives the shell its edge
-    var(--body-deep)   darker again: the ear rings, the antenna bead, the joint bands
+    var(--body)        the installation's blue: the wing body
+    var(--body-shade)  the same, a little darker: the rim on the wing or helmet
+    var(--body-deep)   darker again: the wing's lower fold and the helmet's temple housing
 
-The two factors are the artwork's own, measured off its three tones, and they are the same numbers
-`crates/desktop/src/icon.rs` applies — that file has a test asserting these exact values, so this
-script and the window cannot drift apart silently.
+The two factors are the same numbers `crates/desktop/src/icon.rs` applies — that file has a test
+asserting these exact values, so this script and the window cannot drift apart silently.
 
 Usage: python3 installer/desktop/wrap-icon.py <source.svg> <output.svg> [colour]
 
@@ -25,9 +23,8 @@ Standard library only, like the rest of the installer: no librsvg, no cairosvg, 
 import re
 import sys
 
-# The icon canvas. 1152 is the source artwork's height, which keeps every coordinate in this file an
-# integer multiple of the drawing it wraps.
-SIZE = 1152
+# The icon canvas, matching the mark's declared width and height.
+SIZE = 512
 
 # The tile is the canvas inset a little, with the corner radius the old hand-drawn icon used (44 of
 # 256), because the shape is already familiar from the tray.
@@ -35,8 +32,8 @@ INSET = round(SIZE * 6 / 256)
 RADIUS = round(SIZE * 44 / 256)
 TILE = "#1b1f26"
 
-# How much of the tile the mark fills. It is a whole robot with an antenna above and feet below, so
-# anything above 0.9 leaves the feet touching the corner.
+# How much of the tile the mark fills. The wing is square, so this uniform margin keeps the wingtips
+# clear of the tile's rounded edge.
 FILL = 0.88
 
 BODY = "#3b6ea5"
