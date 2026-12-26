@@ -630,36 +630,18 @@ fn manage_team_has_a_csv_export_control() {
 
 /// Parses literal `font-size: <n>px` values on one line.
 fn literal_font_sizes(line: &str) -> Vec<u32> {
-    let mut sizes = Vec::new();
-    let mut rest = line;
-    while let Some(pos) = rest.find("font-size") {
-        let after_name = &rest[pos + "font-size".len()..];
-        let after_name = after_name.trim_start();
-        if after_name.is_empty() {
-            break;
-        }
-        if let Some(after_colon) = after_name.strip_prefix(':') {
-            let after_colon = after_colon.trim_start();
-            let digits = after_colon
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .count();
-            if digits > 0 {
-                let after_digits = &after_colon[digits..];
-                if let Some(after_px) = after_digits.strip_prefix("px") {
-                    let boundary = after_px
-                        .chars()
-                        .next()
-                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-                    if boundary && let Ok(px) = after_colon[..digits].parse::<u32>() {
-                        sizes.push(px);
-                    }
-                }
+    line.split("font-size")
+        .skip(1)
+        .filter_map(|suffix| {
+            let value = suffix.trim_start().strip_prefix(':')?.trim_start();
+            let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+            let tail = value[digits..].strip_prefix("px")?;
+            if tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                return None;
             }
-        }
-        rest = &after_name[1..];
-    }
-    sizes
+            value[..digits].parse().ok()
+        })
+        .collect()
 }
 
 /// A block's source positions and keyword line, for static Slint parsing.
@@ -748,61 +730,36 @@ fn brace_pairs(source: &str) -> Vec<(usize, usize)> {
 
 /// Finds every `kind { ... }` control block in comment-stripped source.
 fn blocks_of_kind(source: &str, kind: &str, pairs: &HashMap<usize, usize>) -> Vec<Block> {
-    let chars: Vec<(usize, char)> = source.char_indices().collect();
     let mut blocks = Vec::new();
     let mut in_string = false;
     let mut escaped = false;
-    let mut index = 0;
-    while index < chars.len() {
-        let (idx, ch) = chars[index];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            index += 1;
-            continue;
+    for (idx, ch) in source.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if in_string && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            in_string = !in_string;
+        } else if !in_string && let Some(block) = block_at(source, idx, kind, pairs) {
+            blocks.push(block);
         }
-        if ch == '"' {
-            in_string = true;
-            index += 1;
-            continue;
-        }
-        if source[idx..].starts_with(kind) {
-            let before_ok = source[..idx]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !is_ident_char(c));
-            let after_kind = idx + kind.len();
-            let after_ok = source[after_kind..]
-                .chars()
-                .next()
-                .is_none_or(|c| !is_ident_char(c));
-            if before_ok && after_ok {
-                let mut brace = after_kind;
-                for (offset, c) in source[after_kind..].char_indices() {
-                    if !c.is_whitespace() {
-                        brace = after_kind + offset;
-                        break;
-                    }
-                }
-                if source[brace..].starts_with('{')
-                    && let Some(&close) = pairs.get(&brace)
-                {
-                    blocks.push(Block {
-                        open: brace,
-                        close,
-                        line: source[..idx].matches('\n').count() + 1,
-                    });
-                }
-            }
-        }
-        index += 1;
     }
     blocks
+}
+
+fn block_at(source: &str, idx: usize, kind: &str, pairs: &HashMap<usize, usize>) -> Option<Block> {
+    let tail = source[idx..].strip_prefix(kind)?;
+    if source[..idx].ends_with(is_ident_char) || tail.starts_with(is_ident_char) {
+        return None;
+    }
+    let body = tail.trim_start();
+    body.strip_prefix('{')?;
+    let open = source.len() - body.len();
+    Some(Block {
+        open,
+        close: *pairs.get(&open)?,
+        line: source[..idx].matches('\n').count() + 1,
+    })
 }
 
 /// Returns the innermost brace block that contains `offset`.
