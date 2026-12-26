@@ -25,7 +25,6 @@ struct PhoneState {
     config: Mutex<Option<RemoteConfig>>,
     store: Mutex<Store>,
     files: Mutex<Vec<Attachment>>,
-    generation: Mutex<u64>,
 }
 
 /// Binds the phone window's callbacks and restores the saved hub connection.
@@ -48,7 +47,6 @@ pub fn wire(window: &AppWindow) {
         config: Mutex::new(None),
         store: Mutex::new(store),
         files: Mutex::new(Vec::new()),
-        generation: Mutex::new(0),
     });
 
     initial_paint(window);
@@ -302,6 +300,20 @@ fn wire_settings(window: &AppWindow, state: &Arc<PhoneState>) {
 
 /// Wires the phone's chat callbacks to the remote hub and local store.
 fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
+    wire_delivery(window, state);
+    wire_session(window, state);
+    wire_picker(window, state);
+    wire_files(window, state);
+    wire_quote_and_copy(window, state);
+    wire_copy_blocks(window, state);
+    wire_options(window);
+    wire_history(window, state);
+    wire_search(window, state);
+    wire_outline(window, state);
+    wire_export(window, state);
+}
+
+fn wire_delivery(window: &AppWindow, state: &Arc<PhoneState>) {
     window.on_chat_send({
         let weak = window.as_weak();
         let state = Arc::clone(state);
@@ -322,6 +334,9 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             retry_current(&window, &state);
         }
     });
+}
+
+fn wire_session(window: &AppWindow, state: &Arc<PhoneState>) {
     window.on_chat_new({
         let weak = window.as_weak();
         let state = Arc::clone(state);
@@ -329,11 +344,8 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            if let Ok(mut generation) = state.generation.lock() {
-                *generation = generation.wrapping_add(1);
-            }
             if let Ok(mut store) = state.store.lock() {
-                let _ = mobile_store::save(&state.data_dir, &store);
+                mobile_store::detach(&mut store, false);
                 mobile_store::start_new(&mut store);
                 let _ = mobile_store::save(&state.data_dir, &store);
             }
@@ -360,8 +372,8 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            if let Ok(mut generation) = state.generation.lock() {
-                *generation = generation.wrapping_add(1);
+            if let Ok(mut store) = state.store.lock() {
+                mobile_store::detach(&mut store, true);
             }
             window.set_chat_busy(false);
             window.set_chat_message(
@@ -370,6 +382,9 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             paint_chat(&window, &state);
         }
     });
+}
+
+fn wire_picker(window: &AppWindow, state: &Arc<PhoneState>) {
     window.on_chat_attach({
         let weak = window.as_weak();
         let state = Arc::clone(state);
@@ -408,6 +423,9 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             });
         }
     });
+}
+
+fn wire_files(window: &AppWindow, state: &Arc<PhoneState>) {
     window.on_chat_attach_path({
         let weak = window.as_weak();
         let state = Arc::clone(state);
@@ -438,6 +456,9 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             paint_files(&window, &state);
         }
     });
+}
+
+fn wire_quote_and_copy(window: &AppWindow, state: &Arc<PhoneState>) {
     window.on_chat_quote({
         let weak = window.as_weak();
         let state = Arc::clone(state);
@@ -486,6 +507,9 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             }
         }
     });
+}
+
+fn wire_copy_blocks(window: &AppWindow, state: &Arc<PhoneState>) {
     window.on_chat_copy_code({
         let weak = window.as_weak();
         let state = Arc::clone(state);
@@ -522,6 +546,9 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             }
         }
     });
+}
+
+fn wire_options(window: &AppWindow) {
     window.on_chat_model_chosen({
         let weak = window.as_weak();
         move |index| {
@@ -538,6 +565,9 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             }
         }
     });
+}
+
+fn wire_history(window: &AppWindow, state: &Arc<PhoneState>) {
     window.on_chat_history_toggle({
         let weak = window.as_weak();
         let state = Arc::clone(state);
@@ -579,6 +609,9 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             }
         }
     });
+}
+
+fn wire_search(window: &AppWindow, state: &Arc<PhoneState>) {
     window.on_chat_search_requested({
         let weak = window.as_weak();
         let state = Arc::clone(state);
@@ -627,20 +660,7 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             };
             let conversation = conversation.trim().to_owned();
             if !conversation.is_empty() {
-                let opened = if let Ok(mut store) = state.store.lock() {
-                    let opened = mobile_store::open(&mut store, &conversation);
-                    if opened {
-                        let _ = mobile_store::save(&state.data_dir, &store);
-                    }
-                    opened
-                } else {
-                    false
-                };
-                if opened {
-                    window.set_chat_history_open(false);
-                    window.set_chat_message("".into());
-                    paint_chat(&window, &state);
-                }
+                window.invoke_chat_history_chosen(conversation.into());
                 return;
             }
             if let Ok(mut store) = state.store.lock() {
@@ -649,6 +669,9 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             paint_chat(&window, &state);
         }
     });
+}
+
+fn wire_outline(window: &AppWindow, state: &Arc<PhoneState>) {
     window.on_chat_outline_chosen({
         let weak = window.as_weak();
         let state = Arc::clone(state);
@@ -676,6 +699,9 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             paint_chat(&window, &state);
         }
     });
+}
+
+fn wire_export(window: &AppWindow, state: &Arc<PhoneState>) {
     window.on_chat_export({
         let weak = window.as_weak();
         let state = Arc::clone(state);
@@ -856,19 +882,16 @@ fn retry_current(window: &AppWindow, state: &Arc<PhoneState>) {
             let Some(id) = store.current.clone() else {
                 return;
             };
-            mobile_store::drop_last_assistant(&mut store, &id);
+
             let Some(last) = store
                 .conversations
                 .iter()
                 .find(|row| row.id == id)
-                .and_then(|row| row.messages.last())
+                .and_then(|row| row.messages.iter().rev().find(|m| m.role == "user"))
                 .cloned()
             else {
                 return;
             };
-            if last.role != "user" {
-                return;
-            }
             mobile_store::enqueue(
                 &mut store,
                 &id,
@@ -883,6 +906,17 @@ fn retry_current(window: &AppWindow, state: &Arc<PhoneState>) {
     pump_queue(window.as_weak(), Arc::clone(state));
 }
 
+/// Update the waiting count only after persisting the dispatch.
+fn dispatch_next(window: &AppWindow, state: &PhoneState) -> Option<mobile_store::QueuedTurn> {
+    let mut store = state.store.lock().ok()?;
+    let result = mobile_store::dispatch(&mut store, &state.data_dir);
+    window.set_chat_queued(i32::try_from(mobile_store::queued(&store)).unwrap_or(i32::MAX));
+    result.unwrap_or_else(|error| {
+        window.set_chat_message(error.to_string().into());
+        None
+    })
+}
+
 /// Sends the oldest queued prompt when a connection is available and the window is idle.
 fn pump_queue(weak: slint::Weak<AppWindow>, state: Arc<PhoneState>) {
     let Some(window) = weak.upgrade() else {
@@ -895,31 +929,8 @@ fn pump_queue(weak: slint::Weak<AppWindow>, state: Arc<PhoneState>) {
     let Some(config) = config else {
         return;
     };
-    let turn = state
-        .store
-        .lock()
-        .ok()
-        .and_then(|store| mobile_store::peek(&store));
-    let Some(turn) = turn else {
-        window.set_chat_queued(0);
+    let Some(turn) = dispatch_next(&window, &state) else {
         return;
-    };
-    let queued = state
-        .store
-        .lock()
-        .map(|store| mobile_store::queued(&store))
-        .unwrap_or(1);
-    window.set_chat_queued(i32::try_from(queued).unwrap_or(i32::MAX));
-    let generation = match state.generation.lock() {
-        Ok(mut generation) => {
-            *generation = generation.wrapping_add(1);
-            *generation
-        }
-        Err(poisoned) => {
-            let mut generation = poisoned.into_inner();
-            *generation = generation.wrapping_add(1);
-            *generation
-        }
     };
     window.set_chat_busy(true);
     window.set_chat_elapsed(0);
@@ -937,74 +948,62 @@ fn pump_queue(weak: slint::Weak<AppWindow>, state: Arc<PhoneState>) {
         }];
         let result = block_on(remote::chat(&config, &messages)).and_then(|answer| answer);
         let _ = slint::invoke_from_event_loop(move || {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            let current = match state.generation.lock() {
-                Ok(generation) => *generation,
-                Err(poisoned) => *poisoned.into_inner(),
-            };
-            if current != generation {
-                return;
-            }
-            window.set_chat_busy(false);
-            match result {
-                Ok(reply) => {
-                    let still_current = {
-                        let Ok(mut store) = state.store.lock() else {
-                            return;
-                        };
-                        mobile_store::dequeue(&mut store);
-                        mobile_store::record_assistant(
-                            &mut store,
-                            &turn.conversation,
-                            reply,
-                            aerie_core::now_unix(),
-                        );
-                        let still_current =
-                            store.current.as_deref() == Some(turn.conversation.as_str());
-                        let remaining = mobile_store::queued(&store);
-                        let _ = mobile_store::save(&state.data_dir, &store);
-                        window.set_chat_queued(i32::try_from(remaining).unwrap_or(i32::MAX));
-                        still_current
-                    };
-                    if still_current {
-                        window.set_chat_message("".into());
-                        paint_chat(&window, &state);
-                    }
-                    pump_queue(weak.clone(), Arc::clone(&state));
-                }
-                Err(error) => {
-                    if remote::is_offline(&error) {
-                        window.set_chat_message(
-                            "Offline: the message is queued and will be sent after reconnecting."
-                                .into(),
-                        );
-                        paint_chat(&window, &state);
-                    } else {
-                        let still_current = {
-                            let Ok(mut store) = state.store.lock() else {
-                                return;
-                            };
-                            mobile_store::dequeue(&mut store);
-                            let still_current =
-                                store.current.as_deref() == Some(turn.conversation.as_str());
-                            let remaining = mobile_store::queued(&store);
-                            let _ = mobile_store::save(&state.data_dir, &store);
-                            window.set_chat_queued(i32::try_from(remaining).unwrap_or(i32::MAX));
-                            still_current
-                        };
-                        window.set_chat_message(
-                            format!("The hub could not answer: {}", error.message()).into(),
-                        );
-                        if still_current {
-                            paint_chat(&window, &state);
-                        }
-                    }
-                }
-            }
+            finish_request(weak, state, turn, result);
         });
     });
+}
+
+fn finish_request(
+    weak: slint::Weak<AppWindow>,
+    state: Arc<PhoneState>,
+    turn: mobile_store::QueuedTurn,
+    result: Result<String, AerieError>,
+) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    let offline = result.as_ref().is_err_and(remote::is_offline);
+    let message = match &result {
+        Ok(_) => String::new(),
+        Err(_) if offline => "Offline. The message is queued for reconnect.".into(),
+        Err(error) => format!("The hub could not answer: {}", error.message()),
+    };
+    let success = result.is_ok();
+    let (active, visible, remaining, saved) = {
+        let Ok(mut store) = state.store.lock() else {
+            return;
+        };
+        let visible = store.current.as_ref() == Some(&turn.conversation);
+        let active = mobile_store::settle(
+            &mut store,
+            turn,
+            result.ok(),
+            offline,
+            aerie_core::now_unix(),
+        );
+        (
+            active,
+            visible,
+            mobile_store::queued(&store),
+            mobile_store::save(&state.data_dir, &store),
+        )
+    };
+    window.set_chat_queued(i32::try_from(remaining).unwrap_or(i32::MAX));
+    if active {
+        window.set_chat_busy(false);
+    }
+    if active && visible {
+        window.set_chat_message(message.into());
+    }
+    if let Err(error) = saved {
+        window.set_chat_message(error.to_string().into());
+    }
+    if visible || active {
+        paint_chat(&window, &state);
+    }
+    if active && success {
+        pump_queue(weak.clone(), Arc::clone(&state));
+    }
 }
 
 /// Draws the open conversation as transcript rows, outline, and filter state.
@@ -1232,5 +1231,113 @@ mod platform {
             let _ = text;
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_store_retry_survives_refusal_timeout_and_reconnect() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::default();
+        let id = mobile_store::ensure_current(&mut store, 1);
+        mobile_store::record_user(&mut store, &id, "A".into(), "A".into(), vec![], 1);
+        mobile_store::record_assistant(&mut store, &id, "old".into(), 2);
+        let state = Arc::new(PhoneState {
+            data_dir: dir.path().to_owned(),
+            config: Mutex::default(),
+            store: Mutex::new(store),
+            files: Mutex::default(),
+        });
+        wire_chat(&window, &state);
+        for error in [
+            AerieError::Invalid("refused".into()),
+            AerieError::Storage(
+                "the server did not answer within 30s while trying to read the response".into(),
+            ),
+            AerieError::Storage("connect: refused".into()),
+        ] {
+            window.invoke_chat_retry();
+            let turn = dispatch_next(&window, &state).unwrap();
+            assert_eq!(turn.sent, "A");
+            window.set_chat_busy(true);
+            let reload = || mobile_store::current_messages(&mobile_store::load(dir.path()));
+            assert_eq!(reload()[1].content, "old");
+            let offline = remote::is_offline(&error);
+            finish_request(window.as_weak(), state.clone(), turn, Err(error));
+            assert!(!window.get_chat_busy());
+            assert_eq!(window.get_chat_queued(), i32::from(offline));
+            assert_eq!(reload()[1].content, "old");
+        }
+        let replacement = dispatch_next(&window, &state).unwrap();
+        finish_request(
+            window.as_weak(),
+            state.clone(),
+            replacement,
+            Ok("replacement".into()),
+        );
+        let restored = mobile_store::load(dir.path());
+        let messages = mobile_store::current_messages(&restored);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, "replacement");
+        assert!(dispatch_next(&window, &state).is_none());
+        window.invoke_chat_retry();
+        let old = dispatch_next(&window, &state).unwrap();
+        window.set_chat_busy(true);
+        window.invoke_chat_new();
+        finish_request(window.as_weak(), state.clone(), old, Ok("detached".into()));
+        assert_eq!(window.get_chat_rows().row_count(), 0);
+        assert!(!window.get_chat_busy());
+        let saved = mobile_store::load(dir.path());
+        assert!(saved.current.is_none());
+        assert_eq!(saved.conversations[0].messages[1].content, "detached");
+        window.invoke_chat_search_chosen(id.into(), 0);
+        assert_eq!(
+            window.get_chat_rows().row_data(1).unwrap().text.as_str(),
+            "detached"
+        );
+    }
+
+    #[test]
+    fn mobile_store_stop_then_restart_dispatches_only_b() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::default();
+        let id = mobile_store::ensure_current(&mut store, 1);
+        mobile_store::record_user(&mut store, &id, "A".into(), "A".into(), vec![], 1);
+        mobile_store::enqueue(&mut store, &id, "A".into(), 1);
+        let a = mobile_store::dispatch(&mut store, dir.path())
+            .unwrap()
+            .unwrap();
+        let state = Arc::new(PhoneState {
+            data_dir: dir.path().to_owned(),
+            config: Mutex::default(),
+            store: Mutex::new(store),
+            files: Mutex::default(),
+        });
+        wire_chat(&window, &state);
+        window.set_chat_busy(true);
+        window.invoke_chat_stop();
+        assert!(!window.get_chat_busy());
+        assert!(!mobile_store::settle(
+            &mut state.store.lock().unwrap(),
+            a,
+            Some("late".into()),
+            false,
+            2
+        ));
+        let mut restored = mobile_store::load(dir.path());
+        mobile_store::record_user(&mut restored, &id, "B".into(), "B".into(), vec![], 3);
+        mobile_store::enqueue(&mut restored, &id, "B".into(), 3);
+        let b = mobile_store::dispatch(&mut restored, dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.sent, "B");
+        assert_eq!(mobile_store::queued(&restored), 0);
     }
 }
