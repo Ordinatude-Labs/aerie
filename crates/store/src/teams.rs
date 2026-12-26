@@ -850,10 +850,11 @@ pub async fn permissions(
 ///
 /// Returns [`AerieError::Storage`] when a row cannot be read.
 pub async fn can_read_usage(pool: &AnyPool, team_id: &str, viewer_user_id: &str) -> Result<bool> {
-    if let Some(user) = crate::users::get_by_id(pool, viewer_user_id).await? {
-        if !user.disabled && user.role == crate::users::Role::Owner {
-            return Ok(true);
-        }
+    if let Some(user) = crate::users::get_by_id(pool, viewer_user_id).await?
+        && !user.disabled
+        && user.role == crate::users::Role::Owner
+    {
+        return Ok(true);
     }
     let member: Option<(String,)> = sqlx::query_as(
         "SELECT id FROM team_members \

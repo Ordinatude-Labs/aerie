@@ -650,11 +650,9 @@ fn literal_font_sizes(line: &str) -> Vec<u32> {
                     let boundary = after_px
                         .chars()
                         .next()
-                        .map_or(true, |c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-                    if boundary {
-                        if let Ok(px) = after_colon[..digits].parse::<u32>() {
-                            sizes.push(px);
-                        }
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+                    if boundary && let Ok(px) = after_colon[..digits].parse::<u32>() {
+                        sizes.push(px);
                     }
                 }
             }
@@ -777,12 +775,12 @@ fn blocks_of_kind(source: &str, kind: &str, pairs: &HashMap<usize, usize>) -> Ve
             let before_ok = source[..idx]
                 .chars()
                 .next_back()
-                .map_or(true, |c| !is_ident_char(c));
+                .is_none_or(|c| !is_ident_char(c));
             let after_kind = idx + kind.len();
             let after_ok = source[after_kind..]
                 .chars()
                 .next()
-                .map_or(true, |c| !is_ident_char(c));
+                .is_none_or(|c| !is_ident_char(c));
             if before_ok && after_ok {
                 let mut brace = after_kind;
                 for (offset, c) in source[after_kind..].char_indices() {
@@ -791,14 +789,14 @@ fn blocks_of_kind(source: &str, kind: &str, pairs: &HashMap<usize, usize>) -> Ve
                         break;
                     }
                 }
-                if source[brace..].starts_with('{') {
-                    if let Some(&close) = pairs.get(&brace) {
-                        blocks.push(Block {
-                            open: brace,
-                            close,
-                            line: source[..idx].matches('\n').count() + 1,
-                        });
-                    }
+                if source[brace..].starts_with('{')
+                    && let Some(&close) = pairs.get(&brace)
+                {
+                    blocks.push(Block {
+                        open: brace,
+                        close,
+                        line: source[..idx].matches('\n').count() + 1,
+                    });
                 }
             }
         }
@@ -863,12 +861,12 @@ fn token_followed_by(source: &str, token: &str, expected: &str) -> bool {
         let before_ok = source[..idx]
             .chars()
             .next_back()
-            .map_or(true, |c| !is_ident_char(c));
+            .is_none_or(|c| !is_ident_char(c));
         let after_token = idx + token.len();
         let after_ok = source[after_token..]
             .chars()
             .next()
-            .map_or(true, |c| !is_ident_char(c));
+            .is_none_or(|c| !is_ident_char(c));
         if before_ok && after_ok && source[after_token..].trim_start().starts_with(expected) {
             return true;
         }
@@ -902,12 +900,12 @@ fn property_values(source: &str, name: &str) -> Vec<String> {
         let before_ok = source[..idx]
             .chars()
             .next_back()
-            .map_or(true, |c| !is_ident_char(c));
+            .is_none_or(|c| !is_ident_char(c));
         let after_name = idx + name.len();
         let after_ok = source[after_name..]
             .chars()
             .next()
-            .map_or(true, |c| !is_ident_char(c));
+            .is_none_or(|c| !is_ident_char(c));
         if !before_ok || !after_ok {
             continue;
         }

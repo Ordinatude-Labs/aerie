@@ -174,7 +174,7 @@ struct Inner {
 }
 
 enum PersistMessage {
-    Event(aerie_store::run_events::Record),
+    Event(Box<aerie_store::run_events::Record>),
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -516,7 +516,7 @@ impl TraceLog {
         if let (Some(persist), Some(record)) = (&self.persist, record) {
             // Unbounded send: the lock is held for the moment it takes to queue the owned record and
             // never for the database write, so the tool loop is not blocked.
-            let _ = persist.tx.send(PersistMessage::Event(record));
+            let _ = persist.tx.send(PersistMessage::Event(Box::new(record)));
         }
         id
     }

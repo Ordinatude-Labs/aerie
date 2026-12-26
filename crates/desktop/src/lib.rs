@@ -1547,7 +1547,7 @@ fn refresh(
             let key = key_method;
             window.set_key_method(key.into());
             window.set_status_line(status_summary(status.needs_setup, status.has_owner).into());
-            window.set_status_detail(status_detail(&address, key, data_dir).into());
+            window.set_status_detail(status_detail(address, key, data_dir).into());
         }
         Err(error) => {
             window.set_status_line("Hub needs attention".into());
@@ -4960,26 +4960,29 @@ fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct ConnectorForm {
+    name: String,
+    scope_kind: String,
+    scope_id: String,
+    host: String,
+    port: String,
+    path: String,
+    template: String,
+    preset: String,
+    transport: String,
+    statement: String,
+    login: String,
+    credential: String,
+    write_credential: String,
+    allow_private: bool,
+    allow_delete: bool,
+}
+
 /// One connector change, owned so it can cross to a worker thread.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 enum ConnectorChange {
-    Add {
-        name: String,
-        scope_kind: String,
-        scope_id: String,
-        host: String,
-        port: String,
-        path: String,
-        template: String,
-        preset: String,
-        transport: String,
-        statement: String,
-        login: String,
-        credential: String,
-        write_credential: String,
-        allow_private: bool,
-        allow_delete: bool,
-    },
+    Add(Box<ConnectorForm>),
     Assign {
         connector: String,
         bot: String,
@@ -5018,7 +5021,7 @@ fn wire_workspace_connectors(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
             run_connector_change(
                 &weak,
                 &slot,
-                ConnectorChange::Add {
+                ConnectorChange::Add(Box::new(ConnectorForm {
                     name: name.to_string(),
                     scope_kind: scope_kind.to_string(),
                     scope_id: scope_id.to_string(),
@@ -5034,7 +5037,7 @@ fn wire_workspace_connectors(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                     write_credential: write_credential.to_string(),
                     allow_private,
                     allow_delete,
-                },
+                })),
             );
         }
     });
@@ -5089,23 +5092,24 @@ fn run_connector_change(
     std::thread::spawn(move || {
         let outcome = block_on(async {
             match change {
-                ConnectorChange::Add {
-                    name,
-                    scope_kind,
-                    scope_id,
-                    host,
-                    port,
-                    path,
-                    template,
-                    preset,
-                    transport,
-                    statement,
-                    login,
-                    credential,
-                    write_credential,
-                    allow_private,
-                    allow_delete,
-                } => {
+                ConnectorChange::Add(form) => {
+                    let ConnectorForm {
+                        name,
+                        scope_kind,
+                        scope_id,
+                        host,
+                        port,
+                        path,
+                        template,
+                        preset,
+                        transport,
+                        statement,
+                        login,
+                        credential,
+                        write_credential,
+                        allow_private,
+                        allow_delete,
+                    } = *form;
                     hub::add_connector(
                         &address,
                         &name,
@@ -6016,7 +6020,7 @@ fn reduced_from_macos_flag(answer: &str) -> Option<bool> {
 #[allow(dead_code)]
 fn reduced_from_windows_minanimate(answer: &str) -> Option<bool> {
     let index = answer.to_ascii_lowercase().find("minanimate")?;
-    let value = answer[index..].trim().split_whitespace().last()?;
+    let value = answer[index..].split_whitespace().last()?;
     parse_bool_flag(value).map(|enabled| !enabled)
 }
 
@@ -6143,6 +6147,9 @@ fn wire_ui_preferences(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     });
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+type SettingsMetadata = (Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>, Option<String>);
+
 /// Everything Settings reads on one open.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct SettingsReads {
@@ -6158,10 +6165,7 @@ struct SettingsReads {
     deferred: std::result::Result<hub::DeferredBoard, aerie_core::AerieError>,
     connectors: std::result::Result<hub::ConnectorBoard, aerie_core::AerieError>,
     grants: std::result::Result<Vec<hub::GrantInfo>, aerie_core::AerieError>,
-    meta: std::result::Result<
-        (Vec<hub::ProviderPreset>, Vec<hub::RoleInfo>, Option<String>),
-        aerie_core::AerieError,
-    >,
+    meta: aerie_core::Result<SettingsMetadata>,
     packs: std::result::Result<hub::Packs, aerie_core::AerieError>,
     management: std::result::Result<hub::ManagementState, aerie_core::AerieError>,
     limits: std::result::Result<hub::LimitsBoard, aerie_core::AerieError>,
@@ -14579,7 +14583,7 @@ fn load_manage(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<
     spawn_manage_read(window.as_weak(), address, range, group, bots, squad);
 }
 
-/// Reads the three ledger views on a thread, then applies them on the window's thread.
+/// Reads the four ledger views on a thread, then applies them on the window's thread.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn spawn_manage_read(
     weak: slint::Weak<AppWindow>,
@@ -14596,34 +14600,16 @@ fn spawn_manage_read(
         let team = block_on(hub::usage_team(&address, &range));
         let now = aerie_core::now_unix();
         let _ = slint::invoke_from_event_loop(move || {
-            apply_manage_read(
-                &weak, overview, costs, runs, team, &bots, &squad, &range, now,
-            );
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            apply_manage_overview(&window, overview, &bots, now);
+            apply_manage_costs(&window, costs, &range, &bots);
+            apply_manage_runs(&window, runs, &bots, now);
+            apply_manage_team(&window, team, &bots, &squad, now);
+            window.set_manage_as_of(format!("read-only · updated {} UTC", utc_clock(now)).into());
         });
     });
-}
-
-/// Puts the four reads on the screen, each keeping the last good view when it fails.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn apply_manage_read(
-    weak: &slint::Weak<AppWindow>,
-    overview: std::result::Result<hub::UsageOverview, aerie_core::AerieError>,
-    costs: std::result::Result<hub::UsageGrouped, aerie_core::AerieError>,
-    runs: std::result::Result<hub::UsageRuns, aerie_core::AerieError>,
-    team: std::result::Result<hub::UsageTeamRead, aerie_core::AerieError>,
-    bots: &[hub::BotInfo],
-    squad: &hub::SquadInfo,
-    range: &str,
-    now: i64,
-) {
-    let Some(window) = weak.upgrade() else {
-        return;
-    };
-    apply_manage_overview(&window, overview, bots, now);
-    apply_manage_costs(&window, costs, range, bots);
-    apply_manage_runs(&window, runs, bots, now);
-    apply_manage_team(&window, team, bots, squad, now);
-    window.set_manage_as_of(format!("read-only · updated {} UTC", utc_clock(now)).into());
 }
 
 /// Draws the Overview, or empties it so a failed read does not leave yesterday's numbers.
@@ -16350,9 +16336,11 @@ mod conversation_tests {
 
     #[test]
     fn live_model_deltas_fill_the_answer_line_and_tools_match_the_audit_trace() {
-        let mut state = Workspace::default();
-        state.trace_running = true;
-        state.trace_from_events = true;
+        let mut state = Workspace {
+            trace_running: true,
+            trace_from_events: true,
+            ..Workspace::default()
+        };
         state.trace.push(TraceStep {
             id: 0,
             label: "You".to_owned(),
@@ -16454,13 +16442,15 @@ mod conversation_tests {
 
         // A chosen stored run supplies the replay event list; the last session run's list stays
         // untouched so closing replay returns to it.
-        let mut state = Workspace::default();
-        state.trace_events = vec![streamed_event(8, "run.started", "running")];
-        state.trace_replay_events = vec![
-            streamed_event(1, "run.started", "running"),
-            streamed_event(2, "run.finished", "done"),
-        ];
-        state.trace_replay = Some(1);
+        let mut state = Workspace {
+            trace_events: vec![streamed_event(8, "run.started", "running")],
+            trace_replay_events: vec![
+                streamed_event(1, "run.started", "running"),
+                streamed_event(2, "run.finished", "done"),
+            ],
+            trace_replay: Some(1),
+            ..Workspace::default()
+        };
         let steps = replay_steps(&state.trace_replay_events, 1);
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].detail, "run started");
@@ -16616,19 +16606,21 @@ mod usability_tests {
 
     #[test]
     fn squad_and_bot_roles_are_words_and_follow_the_selected_squad() {
-        let mut workspace = Workspace::default();
-        workspace.bots = vec![
-            hub::BotInfo {
-                name: "Coordinator".to_owned(),
-                role: "coordinator".to_owned(),
-                ..hub::BotInfo::default()
-            },
-            hub::BotInfo {
-                name: "Verifier".to_owned(),
-                role: "reviewer".to_owned(),
-                ..hub::BotInfo::default()
-            },
-        ];
+        let mut workspace = Workspace {
+            bots: vec![
+                hub::BotInfo {
+                    name: "Coordinator".to_owned(),
+                    role: "coordinator".to_owned(),
+                    ..hub::BotInfo::default()
+                },
+                hub::BotInfo {
+                    name: "Verifier".to_owned(),
+                    role: "reviewer".to_owned(),
+                    ..hub::BotInfo::default()
+                },
+            ],
+            ..Workspace::default()
+        };
         workspace.squad.on = true;
         workspace.squad.name = "Release squad".to_owned();
         workspace.squad.members = vec![
@@ -16743,9 +16735,11 @@ mod usability_tests {
             "a thread the sender is not in draws no action"
         );
 
-        let mut workspace = Workspace::default();
-        workspace.mailbox = mailbox;
-        workspace.mailbox_thread = "thread-7".to_owned();
+        let workspace = Workspace {
+            mailbox,
+            mailbox_thread: "thread-7".to_owned(),
+            ..Workspace::default()
+        };
         assert_eq!(mailbox_thread_for_bot(&workspace, "Reviewer"), "thread-7");
         assert_eq!(
             mailbox_thread_for_bot(&workspace, "Other"),
@@ -16992,7 +16986,7 @@ mod usability_tests {
         };
         let read = hub::UsageTeamRead {
             range: "24h".to_owned(),
-            totals: spend.clone(),
+            totals: spend,
             teams: vec![
                 hub::UsageTeam {
                     id: "team-1".to_owned(),
@@ -17003,7 +16997,7 @@ mod usability_tests {
                         hub::UsageTeamMember {
                             name: "ada".to_owned(),
                             status: "active".to_owned(),
-                            spend: Some(spend.clone()),
+                            spend: Some(spend),
                         },
                         hub::UsageTeamMember {
                             name: "bob".to_owned(),
@@ -17038,7 +17032,7 @@ mod usability_tests {
                     members: vec![hub::UsageTeamMember {
                         name: "eve".to_owned(),
                         status: "active".to_owned(),
-                        spend: Some(spend.clone()),
+                        spend: Some(spend),
                     }],
                     ..hub::UsageTeam::default()
                 },

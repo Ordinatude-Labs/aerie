@@ -613,9 +613,7 @@ impl StreamAccumulator {
                         {
                             // Some providers split the name across deltas; others repeat the full
                             // name on the closing chunk. Append only when it adds characters.
-                            if slot.name.is_empty() {
-                                slot.name.push_str(name);
-                            } else if slot.name != name {
+                            if slot.name != name {
                                 slot.name.push_str(name);
                             }
                         }
