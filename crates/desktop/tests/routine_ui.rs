@@ -161,11 +161,11 @@ fn the_routine_panel_and_add_form_are_bound_in_slint() {
     });
     window.invoke_routine_cancel();
     assert!(*cancelled.lock().expect("the cancel lock"));
+    check_schedule_planner();
 }
 
-#[test]
-fn plan_a_schedule_without_sending_or_overwriting_a_chat_draft() {
-    i_slint_backend_testing::init_integration_test_with_system_time();
+// Slint initializes once per process. Use a fresh window on the existing backend.
+fn check_schedule_planner() {
     let window = aerie_desktop::AppWindow::new().expect("the planner builds headlessly");
     window.set_routine_form_open(true);
     assert!(!window.get_schedule_manual());
