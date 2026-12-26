@@ -51,8 +51,8 @@ A policy mode controls only R0 and R1. `mode::tests::destructive_classes_never_d
 
 The classifier is a first pass. The control is the mode plus the approval.
 
-- A read-only binary from the allowlist is R0.
-- `git` takes the class of its subcommand.
+- A read-only binary from the allowlist is R0 only when every flag is on its allowlist; an unknown flag, or a flag that writes a file or runs another command, is R2. `env` is classified by the command it wraps, and a leading `NAME=value` assignment makes the action at least R2. A `date` or `hostname` operand that sets the clock or host name is R2.
+- `git` takes the class of its subcommand. An R0 subcommand is not flag-allowlisted: `--output`, `--ext-diff`, and `--textconv` make it R2, a global option before the subcommand makes it R2, and a protected path in its arguments makes it R3.
 - A delete inside an allowed root is R1. The same delete outside a root is R2.
 - `sudo`, `doas`, `pkexec`, and `su` are R3.
 - An interpreter with `-c` or `-Command` is R3.
@@ -60,7 +60,7 @@ The classifier is a first pass. The control is the mode plus the approval.
 - A service, firewall, power, disk, or persistence command is R3.
 - An unknown binary is R2.
 - A shell string with an operator is at least R2. A substitution or a redirection is R3.
-- A hard deny pattern stops the action and no approval overrides it.
+- A hard deny pattern stops the action and no approval overrides it. A refused `env -S` string is scanned for a hard-deny suffix, so `echo rm -rf /` is conservatively hard-denied even though it only prints the text.
 
 An uncertain classification goes to R2. The design never guesses in the unsafe direction.
 
@@ -75,3 +75,5 @@ A prefix match requires a word boundary. `rm -rf /opt/data` is not a match for `
 - The capability grant table is in the schema plan, not in the Phase 0 migration.
 - The per-machine and per-user grant UI lands in Phase 4.
 - The Windows and macOS classifiers land with their platforms. FreeBSD is not a supported platform ([ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md)).
+- `ps e` and `ps eww` can print other processes' environments at R0; the classifier does not redact them.
+- A repository in a writable allowed root can hold `.git/config` or `.gitattributes` that make an R0 `git status` or `git diff` run helpers (`core.fsmonitor`, `diff.external`). The classifier treats that as accepted residual risk and does not inspect repository config.

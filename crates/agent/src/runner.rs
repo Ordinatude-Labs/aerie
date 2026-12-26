@@ -2501,7 +2501,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = aerie_store::Store::open_memory().await.unwrap();
         let machine = "machine-1";
-        let config = AgentConfig::default();
+        let config = grant_config(dir.path());
         // The marker is a sleep duration, because the job's writable roots are
         // this machine's configuration and a file is not something the test can
         // count on. A duration that no other process would choose is enough to
@@ -2512,6 +2512,18 @@ mod tests {
             "the marker was already running before the job"
         );
         let script = format!("setsid sleep {marker} >/dev/null 2>&1 & exit 0");
+        let command = argv(&[
+            "find",
+            ".",
+            "-maxdepth",
+            "0",
+            "-exec",
+            "sh",
+            "-c",
+            &script,
+            ";",
+        ]);
+        let grant = signed_grant("a-6", machine, &command, aerie_core::now_unix() + 300);
         let outcome = run(
             &config,
             &bundle(),
@@ -2522,23 +2534,13 @@ mod tests {
                 cwd: None,
                 spill_root: dir.path(),
                 data_dir: dir.path(),
-                argv: &argv(&[
-                    "find",
-                    ".",
-                    "-maxdepth",
-                    "0",
-                    "-exec",
-                    "sh",
-                    "-c",
-                    &script,
-                    ";",
-                ]),
+                argv: &command,
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Off,
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
-                grant: None,
+                grant: Some(&grant),
                 container: None,
                 sink: None,
                 cancel: None,
@@ -3907,15 +3909,25 @@ mod tests {
     #[tokio::test]
     async fn a_job_that_leaves_a_child_behind_records_and_kills_it() {
         let (store, dir, machine) = fixture().await;
-        let config = AgentConfig {
-            allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
-            ..AgentConfig::default()
-        };
+        let mut config = grant_config(dir.path());
+        config.allowed_roots = vec![dir.path().to_string_lossy().into_owned()];
         let pid_file = dir.path().join("child.pid");
         let script = format!(
             "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; exit 0",
             pid_file.display()
         );
+        let command = argv(&[
+            "find",
+            ".",
+            "-maxdepth",
+            "0",
+            "-exec",
+            "sh",
+            "-c",
+            &script,
+            ";",
+        ]);
+        let grant = signed_grant("a-7", &machine, &command, aerie_core::now_unix() + 300);
         let outcome = run(
             &config,
             &bundle(),
@@ -3926,23 +3938,13 @@ mod tests {
                 cwd: None,
                 spill_root: dir.path(),
                 data_dir: dir.path(),
-                argv: &argv(&[
-                    "find",
-                    ".",
-                    "-maxdepth",
-                    "0",
-                    "-exec",
-                    "sh",
-                    "-c",
-                    &script,
-                    ";",
-                ]),
+                argv: &command,
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Off,
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
-                grant: None,
+                grant: Some(&grant),
                 container: None,
                 sink: None,
                 cancel: None,

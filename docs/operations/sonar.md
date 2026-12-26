@@ -61,8 +61,9 @@ The functions below were split rather than suppressed: `bot_limits::check`,
 `connectors::authorise`, `cli::run_lab`,
 `cli::run_message`, `tools::send_message`, `tools::propose_project_switch`,
 `tools::route_message`, `subtask::run`, `schedules::check_new_schedule`,
-`desktop::paint_subtasks`, and `api::chat`, `api::window_control_route`,
-`provider_config::update`, `provider::models_target`, `provider_config::url_host`, plus
+`desktop::paint_subtasks`, `api::chat`, `classifier::classify_argv`,
+`classifier::env_wrapped`, `api::window_control_route`, `provider_config::update`,
+`provider::models_target`, `provider_config::url_host`, plus
 `plan_findings` in `scripts/check-plan.py`. `supervisor::sweep` and
 `cli::run_lab` needed a second split when the first left them over the
 threshold.
