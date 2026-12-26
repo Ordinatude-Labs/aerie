@@ -38,6 +38,10 @@ impl Attachment {
 /// One prompt waiting for the hub to be reachable again.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueuedTurn {
+    #[serde(default)]
+    request: String,
+    #[serde(default)]
+    ordinal: Option<usize>,
     /// The conversation the reply belongs to.
     pub conversation: String,
     /// The prompt text sent to the hub.
@@ -62,6 +66,10 @@ pub struct Conversation {
 /// The complete local phone state that survives a restart.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Store {
+    #[serde(skip)]
+    active: Option<String>,
+    #[serde(skip)]
+    dispatched: std::collections::HashSet<String>,
     /// Conversations, newest first.
     pub conversations: Vec<Conversation>,
     /// The conversation open in the window, when one is.
@@ -108,10 +116,31 @@ pub fn store_path(data_dir: &Path) -> PathBuf {
 /// Loads the local store, or an empty store when none exists.
 #[must_use]
 pub fn load(data_dir: &Path) -> Store {
-    ::std::fs::read(store_path(data_dir))
+    let mut store: Store = ::std::fs::read(store_path(data_dir))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Legacy queues contain the unanswered suffix of each conversation.
+    let mut counts = std::collections::HashMap::new();
+    for turn in store.queue.iter_mut().rev() {
+        let offset = counts.entry(&turn.conversation).or_insert(0usize);
+        *offset += 1;
+        if turn.request.is_empty() {
+            turn.request = next_id(turn.created_at);
+            turn.ordinal = store
+                .conversations
+                .iter()
+                .find(|c| c.id == turn.conversation)
+                .and_then(|c| {
+                    c.messages
+                        .iter()
+                        .filter(|m| m.role == "user")
+                        .count()
+                        .checked_sub(*offset)
+                });
+        }
+    }
+    store
 }
 
 /// Saves the local store with mode `0600`.
@@ -125,6 +154,8 @@ pub fn save(data_dir: &Path, store: &Store) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(store)
         .map_err(|e| AerieError::Storage(format!("encode the phone store: {e}")))?;
     let path = store_path(data_dir);
+    // Keep the previous transcript intact if writing the replacement is interrupted.
+    let temporary = path.with_extension("json.tmp");
     let mut options = ::std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -133,7 +164,7 @@ pub fn save(data_dir: &Path, store: &Store) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options
-        .open(&path)
+        .open(&temporary)
         .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
     #[cfg(unix)]
     {
@@ -146,6 +177,9 @@ pub fn save(data_dir: &Path, store: &Store) -> Result<()> {
         .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
     file.sync_all()
         .map_err(|e| AerieError::Storage(format!("sync {}: {e}", path.display())))?;
+    drop(file);
+    ::std::fs::rename(&temporary, &path)
+        .map_err(|e| AerieError::Storage(format!("replace {}: {e}", path.display())))?;
     Ok(())
 }
 
@@ -264,6 +298,7 @@ pub fn record_user(
 }
 
 /// Adds one assistant reply to a conversation.
+#[cfg(test)]
 pub fn record_assistant(store: &mut Store, conversation: &str, reply: String, now: i64) {
     if let Some(row) = store
         .conversations
@@ -282,19 +317,87 @@ pub fn record_assistant(store: &mut Store, conversation: &str, reply: String, no
     }
 }
 
-/// Removes the last assistant message when a retry replaces it.
-pub fn drop_last_assistant(store: &mut Store, conversation: &str) {
-    if let Some(row) = store
-        .conversations
-        .iter_mut()
-        .find(|row| row.id == conversation)
-        && row
-            .messages
-            .last()
-            .is_some_and(|message| message.role == "assistant")
-    {
-        row.messages.pop();
+/// Persist removal before transport starts. A restart cannot replay an uncertain send.
+pub fn dispatch(store: &mut Store, dir: &Path) -> Result<Option<QueuedTurn>> {
+    let Some(turn) = peek(store) else {
+        return Ok(None);
+    };
+    dequeue(store);
+    if let Err(error) = save(dir, store) {
+        store.queue.insert(0, turn);
+        return Err(error);
     }
+    store.active = Some(turn.request.clone());
+    store.dispatched.insert(turn.request.clone());
+    Ok(Some(turn))
+}
+
+/// New detaches the UI. Stop also invalidates this request's settlement.
+pub fn detach(store: &mut Store, cancel: bool) {
+    if let Some(id) = store.active.take()
+        && cancel
+    {
+        store.dispatched.remove(&id);
+    }
+}
+
+/// Returns whether this callback owns the busy indicator.
+pub fn settle(
+    store: &mut Store,
+    turn: QueuedTurn,
+    reply: Option<String>,
+    offline: bool,
+    now: i64,
+) -> bool {
+    if !store.dispatched.remove(&turn.request) {
+        return false;
+    }
+    let active = store.active.as_ref() == Some(&turn.request);
+    if active {
+        store.active = None;
+    }
+    if offline {
+        store.queue.insert(0, turn);
+    } else if let Some(content) = reply
+        && let Some(row) = store
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == turn.conversation)
+        && let Some(index) = turn.ordinal.and_then(|n| {
+            row.messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.role == "user")
+                .nth(n)
+                .map(|(i, _)| i + 1)
+        })
+    {
+        let message = Message {
+            role: "assistant".into(),
+            content,
+            sent: String::new(),
+            created_at: now,
+            attachments: Vec::new(),
+        };
+        if row
+            .messages
+            .get(index)
+            .is_some_and(|m| m.role == "assistant")
+        {
+            row.messages[index] = message;
+        } else {
+            row.messages.insert(index, message);
+            if store.current.as_ref() == Some(&turn.conversation)
+                && let Some(filter) = &mut store.filter
+                && *filter >= index
+            {
+                *filter += 1;
+            }
+        }
+        row.updated_at = now;
+        sort(&mut store.conversations);
+    }
+    active
 }
 
 /// Keeps conversations newest first.
@@ -314,7 +417,7 @@ pub fn history(store: &Store, now: i64) -> Vec<(String, String, String)> {
         .iter()
         .filter(|row| !row.messages.is_empty())
         .collect();
-    rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
     rows.into_iter()
         .map(|row| {
             (
@@ -332,7 +435,20 @@ pub fn history(store: &Store, now: i64) -> Vec<(String, String, String)> {
 
 /// Adds a queued prompt.
 pub fn enqueue(store: &mut Store, conversation: &str, sent: String, now: i64) {
+    let ordinal = store
+        .conversations
+        .iter()
+        .find(|c| c.id == conversation)
+        .and_then(|c| {
+            c.messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .count()
+                .checked_sub(1)
+        });
     store.queue.push(QueuedTurn {
+        request: next_id(now),
+        ordinal,
         conversation: conversation.to_owned(),
         sent,
         created_at: now,
@@ -714,6 +830,45 @@ mod tests {
             sent: String::new(),
             created_at: 10,
             attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dispatch_survives_stop_new_retry_and_reordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::default();
+        let id = ensure_current(&mut store, 1);
+        for text in ["A", "B"] {
+            record_user(&mut store, &id, text.into(), text.into(), vec![], 1);
+            enqueue(&mut store, &id, text.into(), 1);
+        }
+        let take = |s: &mut Store| dispatch(s, dir.path()).unwrap().unwrap();
+        store.filter = Some(1);
+        let a = take(&mut store);
+        assert_eq!(peek(&load(dir.path())).unwrap().sent, "B");
+        detach(&mut store, false);
+        let b = take(&mut store);
+        assert!(!settle(&mut store, a, Some("first".into()), false, 2));
+        assert!(settle(&mut store, b, Some("second".into()), false, 3));
+        assert_eq!(current_messages(&store)[1].content, "first");
+        assert_eq!(store.filter, Some(2));
+        save(dir.path(), &store).unwrap();
+        store = load(dir.path());
+        assert_eq!(search(&store, "first")[0].index, 0);
+        assert_eq!(search(&store, "second")[0].index, 2);
+        let text = markdown(current(&store).unwrap());
+        assert!(text.find("first").unwrap() < text.find("second").unwrap());
+        for cancel in [true, false] {
+            enqueue(&mut store, &id, "B".into(), 4);
+            let retry = take(&mut store);
+            if cancel {
+                detach(&mut store, true);
+            }
+            let loaded = load(dir.path());
+            assert_eq!(queued(&loaded), 0);
+            assert_eq!(current_messages(&loaded)[3].content, "second");
+            settle(&mut store, retry, cancel.then(|| "late".into()), false, 5);
+            assert_eq!(current_messages(&store)[3].content, "second");
         }
     }
 

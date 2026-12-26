@@ -337,7 +337,7 @@ pub async fn models(config: &RemoteConfig) -> Result<Vec<String>> {
 /// True when an error is a transport failure that may clear when the hub is reachable again.
 ///
 /// A hub refusal (a non-200 answer) is `Invalid` and is not queued. Missing address/key and a
-/// malformed request are also not queued; only a connection, TLS, timeout, or broken response is.
+/// malformed request are also not queued. Only failures before sending are safe to replay.
 #[must_use]
 pub fn is_offline(error: &AerieError) -> bool {
     let AerieError::Storage(message) = error else {
@@ -345,11 +345,8 @@ pub fn is_offline(error: &AerieError) -> bool {
     };
     message.starts_with("connect:")
         || message.starts_with("TLS:")
-        || message.starts_with("send the request:")
-        || message.starts_with("read the response:")
-        || message.starts_with("read the body:")
-        || message.starts_with("the server did not answer within")
-        || message.starts_with("the server closed the connection")
+        || (message.starts_with("the server did not answer within")
+            && message.ends_with("while trying to connect"))
 }
 
 /// Sends the conversation to the remote hub and returns the assistant's reply.
@@ -405,6 +402,18 @@ pub async fn chat(config: &RemoteConfig, messages: &[Message]) -> Result<String>
 mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
+
+    #[test]
+    fn uncertain_delivery_never_queues_an_automatic_retry() {
+        for reason in [
+            "the server did not answer within 30s",
+            "read the response: EOF",
+            "send the request: reset",
+        ] {
+            assert!(!is_offline(&AerieError::Storage(reason.into())));
+        }
+        assert!(is_offline(&AerieError::Storage("connect: refused".into())));
+    }
 
     #[test]
     fn addresses_parse_with_defaults_and_both_schemes() {
