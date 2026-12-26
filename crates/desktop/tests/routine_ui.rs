@@ -24,8 +24,6 @@ fn the_routine_panel_and_add_form_are_bound_in_slint() {
     assert_eq!(window.get_routine_timezone(), "");
     assert_eq!(window.get_routine_editing(), "");
 
-    check_schedule_planner(&window);
-
     window.set_routine_name("digest".into());
     window.set_routine_bot("planner".into());
     window.set_routine_prompt("Summarise the branch".into());
@@ -165,7 +163,11 @@ fn the_routine_panel_and_add_form_are_bound_in_slint() {
     assert!(*cancelled.lock().expect("the cancel lock"));
 }
 
-fn check_schedule_planner(window: &aerie_desktop::AppWindow) {
+#[test]
+fn plan_a_schedule_without_sending_or_overwriting_a_chat_draft() {
+    i_slint_backend_testing::init_integration_test_with_system_time();
+    let window = aerie_desktop::AppWindow::new().expect("the planner builds headlessly");
+    window.set_routine_form_open(true);
     assert!(!window.get_schedule_manual());
     window.set_chat_model_ready(true);
     window.set_schedule_task("Summarize releases".into());
