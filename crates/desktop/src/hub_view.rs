@@ -281,66 +281,60 @@ pub struct Dot {
 /// than drawn to a guessed node: an unknown endpoint is not traffic on this map.
 #[must_use]
 pub fn dots(messages: &[MessageInfo], bots: &[BotInfo], map: &Layout, now: i64) -> Vec<Dot> {
-    let mut dots = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let recent = now.saturating_sub(DOT_SECONDS)..=now.saturating_add(5);
+    messages
+        .iter()
+        .filter(|m| recent.contains(&m.created_at))
+        .filter(|m| !m.message_id.is_empty() && seen.insert(&m.message_id))
+        .filter_map(|m| message_dot(m, bots, map))
+        .collect()
+}
+
+/// Resolve both endpoints before drawing any part of a handoff.
+fn message_dot(message: &MessageInfo, bots: &[BotInfo], map: &Layout) -> Option<Dot> {
     let unique_bot = |name: &str| {
         let mut indices = bots.iter().enumerate().filter(|(_, bot)| bot.name == name);
         let (index, _) = indices.next()?;
         indices.next().is_none().then_some(index)
     };
-    let mut seen = std::collections::HashSet::new();
-    for message in messages {
-        if message.message_id.is_empty() || !seen.insert(&message.message_id) {
-            continue;
-        }
-        if message.created_at < now.saturating_sub(DOT_SECONDS) || message.created_at > now + 5 {
-            continue;
-        }
-        let person =
-            |from: &str, origin: &str| from == aerie_store::mailbox::HUMAN || origin == "human";
-        let (from, from_point, color) = if person(&message.from, &message.origin) {
-            ("hub".to_owned(), map.hub, "#f5b74e".to_owned())
+    let person =
+        |from: &str, origin: &str| from == aerie_store::mailbox::HUMAN || origin == "human";
+    let (from, from_point, color) = if person(&message.from, &message.origin) {
+        ("hub".to_owned(), map.hub, "#f5b74e".to_owned())
+    } else {
+        let index = unique_bot(&message.from)?;
+        (
+            format!("bot-{index}"),
+            *map.bots.get(index)?,
+            bots[index].color.clone(),
+        )
+    };
+    let (to, to_point) = if message.to == aerie_store::mailbox::HUMAN {
+        ("hub".to_owned(), map.hub)
+    } else {
+        let index = unique_bot(&message.to)?;
+        (format!("bot-{index}"), *map.bots.get(index)?)
+    };
+    let label = format!(
+        "{} \u{2192} {}",
+        if from == "hub" { "you" } else { &message.from },
+        if to == "hub" { "you" } else { &message.to }
+    );
+    Some(Dot {
+        blocked: message.priority == "blocking",
+        from,
+        to,
+        from_point,
+        to_point,
+        color: if color.is_empty() {
+            "#5b9dff".to_owned()
         } else {
-            let Some(index) = unique_bot(&message.from) else {
-                continue;
-            };
-            (
-                format!("bot-{index}"),
-                map.bots.get(index).copied().unwrap_or_default(),
-                bots[index].color.clone(),
-            )
-        };
-        let (to, to_point) = if message.to == aerie_store::mailbox::HUMAN {
-            ("hub".to_owned(), map.hub)
-        } else {
-            let Some(index) = unique_bot(&message.to) else {
-                continue;
-            };
-            (
-                format!("bot-{index}"),
-                map.bots.get(index).copied().unwrap_or_default(),
-            )
-        };
-        let label = format!(
-            "{} \u{2192} {}",
-            if from == "hub" { "you" } else { &message.from },
-            if to == "hub" { "you" } else { &message.to }
-        );
-        dots.push(Dot {
-            blocked: message.priority == "blocking",
-            from,
-            to,
-            from_point,
-            to_point,
-            color: if color.is_empty() {
-                "#5b9dff".to_owned()
-            } else {
-                color
-            },
-            label,
-            created_at: message.created_at,
-        });
-    }
-    dots
+            color
+        },
+        label,
+        created_at: message.created_at,
+    })
 }
 
 /// One recorded command, as a bot's terminal shows it.
