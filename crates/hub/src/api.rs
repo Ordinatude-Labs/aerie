@@ -11986,6 +11986,13 @@ mod tests {
         let (status, body) = send(proxy, &chat_head, BODY).await;
         assert_eq!(status, 401, "{body}");
 
+        let (status, _, _) = raw(proxy, &get_head(MODELS_PATH, Some(GOOD_TOKEN), None)).await;
+        assert_eq!(status, 200);
+        let request = head("POST", CHAT_PATH, Some(GOOD_TOKEN), BODY.len());
+        let (status, body) = send(proxy, &request, BODY).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["choices"][0]["message"]["content"], "the reply");
+
         // A window-started hub behind the same kind of proxy: without the secret the proxy gets
         // nothing; with the secret the request is still the window's own.
         let (store, window_address) = window_listener().await;

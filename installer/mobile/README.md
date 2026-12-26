@@ -40,9 +40,12 @@ A phone cannot host the hub. The desktop application starts a hub on loopback, a
 loopback that reaches another machine. So the mobile client is a **remote client**, and it needs a
 hub address that a person types into the window:
 
-- A hub on another machine, with a listener the phone can reach. The hub refuses a non-loopback
-  bind without an explicit flag and without TLS, so an operator must start it that way.
-- The address in the **Hub address** field of Settings → Hub, for example
+- Run a standalone hub on loopback. Put a TLS reverse proxy on the same machine.
+  Forward only `GET /v1/models` and `POST /v1/chat/completions` to the loopback listener.
+  Preserve the Authorization header. Reject other routes and never inject owner credentials.
+  Use the proxy hostname in the server certificate. The direct remote listener requires a
+  client certificate. The phone can trust a private CA but cannot present a client certificate.
+- The proxy address in the **Hub address** field of Settings → Hub, for example
   `https://hub.example.lan:8443`.
 - An API key for that hub, issued with `aerie-hub apikey new`, pasted into the **API key** field.
 - For a hub signed by a private CA or a self-signed certificate, its PEM certificate in **Private
