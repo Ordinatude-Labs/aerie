@@ -3069,6 +3069,40 @@ export component AppWindow inherits Window {
     property <bool> show-context: root.context-visible && !root.compact;
     property <length> column-width: root.width - (root.compact ? 0px : 224px) - (root.show-context ? 328px : 0px);
     in-out property <bool> find-open: false;
+    in-out property <bool> schedule-manual: false;
+    in-out property <string> schedule-task;
+    in-out property <string> schedule-when;
+    in-out property <string> schedule-zone;
+    out property <bool> schedule-ready: root.schedule-task != "" && root.schedule-when != ""
+        && root.chat-prompt == "" && root.chat-files.length == 0 && root.chat-model-ready;
+
+    // Only infer a preset when loading an edit. Typing "600" must not switch to hourly at "60".
+    property <int> schedule-index: 0;
+    changed routine-editing => {
+        root.schedule-index = root.routine-every == "60" ? 1
+            : root.routine-cron == "0 9 * * *" ? 2
+            : root.routine-cron == "0 9 * * 1-5" ? 3 : 0;
+    }
+
+    public function schedule-preset(index: int) {
+        root.schedule-index = index;
+        root.routine-every = index == 1 ? "60" : "";
+        root.routine-cron = index == 2 ? "0 9 * * *" : index == 3 ? "0 9 * * 1-5" : "";
+        if (root.routine-timezone == "") {
+            root.routine-timezone = root.schedule-zone;
+        }
+    }
+
+    public function draft-schedule() {
+        if (root.schedule-ready) {
+            root.chat-prompt = "Help me schedule a read-only routine: " + root.schedule-task
+                + "\nWhen: " + root.schedule-when
+                + (root.schedule-zone == "" ? "" : " (" + root.schedule-zone + ")")
+                + "\nConfirm the timing, time zone and per-run budget with me before creating it. After I confirm, create the routine and tell me when it will run.";
+            root.routine-form-open = false;
+        }
+    }
+
     in-out property <bool> routine-form-open: false;
 
     property <bool> phone: self.width < 600px;
@@ -9183,7 +9217,7 @@ export component AppWindow inherits Window {
                                         font-weight: 600;
                                     }
                                     if root.routine-rows.length == 0 && !root.routine-form-open : Text {
-                                        text: "Schedule a recurring task for a bot.";
+                                        text: "Tell your bot what to do and when.";
                                         color: AerieTheme.text-secondary;
                                         font-size: 12px;
                                         wrap: word-wrap;
@@ -9260,10 +9294,89 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     if root.routine-editing == "" : Button {
-                                        text: root.routine-form-open ? "Hide form" : "New routine";
+                                        text: root.routine-form-open ? "Close" : "New routine";
                                         clicked => { root.routine-form-open = !root.routine-form-open; }
                                     }
-                                    if root.routine-form-open || root.routine-editing != "" : VerticalLayout {
+                                    if root.routine-form-open && root.routine-editing == "" : VerticalLayout {
+                                        spacing: 8px;
+                                        if !root.schedule-manual : VerticalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "Plan with " + (root.bot-index >= 0 && root.bot-index < root.bots.length ? root.bots[root.bot-index].name : "your bot");
+                                                color: AerieTheme.text-primary;
+                                                font-size: 16px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: "What should happen?";
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 13px;
+                                            }
+                                            TextEdit {
+                                                text <=> root.schedule-task;
+                                                placeholder-text: "Summarize my unread messages";
+                                                accessible-label: "Task for the bot";
+                                                wrap: word-wrap;
+                                                height: 74px;
+                                            }
+                                            Text {
+                                                text: "When?";
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 13px;
+                                            }
+                                            LineEdit {
+                                                text <=> root.schedule-when;
+                                                placeholder-text: "Every Friday at 4 pm";
+                                                accessible-label: "Describe when to run";
+                                                min-height: root.field-height;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 5px;
+                                                Button {
+                                                    text: "Weekdays";
+                                                    clicked => { root.schedule-when = "Weekdays at 9 am"; }
+                                                }
+                                                Button {
+                                                    text: "Daily";
+                                                    clicked => { root.schedule-when = "Every day at 9 am"; }
+                                                }
+                                                Button {
+                                                    text: "Hourly";
+                                                    clicked => { root.schedule-when = "Every hour"; }
+                                                }
+                                            }
+                                            LineEdit {
+                                                text <=> root.schedule-zone;
+                                                placeholder-text: "Time zone or city";
+                                                accessible-label: "Time zone or city";
+                                                min-height: root.field-height;
+                                            }
+                                            Text {
+                                                text: !root.chat-model-ready ? "Connect a model to plan in chat."
+                                                    : root.chat-prompt != "" || root.chat-files.length > 0 ? "Finish your chat draft or remove attachments first."
+                                                    : "Review before sending. Your bot needs scheduling permission and a spending limit per run.";
+                                                color: AerieTheme.text-secondary;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                            PrimaryButton {
+                                                text: "Review in chat";
+                                                enabled: root.schedule-ready;
+                                                clicked => { root.draft-schedule(); }
+                                            }
+                                        }
+                                        Button {
+                                            text: root.schedule-manual ? "Plan with bot" : "Set up manually";
+                                            clicked => {
+                                                root.schedule-manual = !root.schedule-manual;
+                                                if (root.schedule-manual && root.routine-every == "" && root.routine-cron == "") {
+                                                    root.schedule-preset(3);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (root.routine-form-open && root.schedule-manual) || root.routine-editing != "" : VerticalLayout {
                                         spacing: 8px;
                                         Text {
                                             text: "Choose an existing bot, a schedule and a spending cap. Leave write scope empty for read-only access.";
@@ -9290,19 +9403,25 @@ export component AppWindow inherits Window {
                                             placeholder-text: "Bot name";
                                             accessible-label: "Bot name";
                                         }
-                                        LineEdit {
+                                        timing := ComboBox {
+                                            model: ["Custom schedule", "Every hour", "Daily at 9 am", "Weekdays at 9 am"];
+                                            accessible-label: "Repeat";
+                                            current-index <=> root.schedule-index;
+                                            selected(value) => { root.schedule-preset(self.current-index); }
+                                        }
+                                        if timing.current-index == 0 : LineEdit {
                                             text <=> root.routine-every;
                                             min-height: root.field-height;
                                             placeholder-text: "Repeat every (minutes)";
                                             accessible-label: "Repeat every (minutes)";
                                         }
-                                        LineEdit {
+                                        if timing.current-index == 0 : LineEdit {
                                             text <=> root.routine-cron;
                                             min-height: root.field-height;
-                                            placeholder-text: "Or cron, e.g. 0 9 * * *";
-                                            accessible-label: "Or cron, e.g. 0 9 * * *";
+                                            placeholder-text: "Or custom cron expression";
+                                            accessible-label: "Custom cron expression";
                                         }
-                                        LineEdit {
+                                        if timing.current-index != 1 : LineEdit {
                                             text <=> root.routine-timezone;
                                             min-height: root.field-height;
                                             placeholder-text: "Time zone (UTC)";

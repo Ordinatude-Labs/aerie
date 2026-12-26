@@ -7381,6 +7381,7 @@ fn wire_workspace_routine_add(
     providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
     teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
 ) {
+    window.set_schedule_zone(iana_time_zone::get_timezone().unwrap_or_default().into());
     window.on_routine_add({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
