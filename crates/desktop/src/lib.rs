@@ -30,7 +30,8 @@ pub mod icon;
 pub mod machine;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod mobile;
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
+#[cfg_attr(test, allow(dead_code))]
 mod mobile_store;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod notify;

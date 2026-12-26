@@ -25,7 +25,6 @@ struct PhoneState {
     config: Mutex<Option<RemoteConfig>>,
     store: Mutex<Store>,
     files: Mutex<Vec<Attachment>>,
-    generation: Mutex<u64>,
 }
 
 /// Binds the phone window's callbacks and restores the saved hub connection.
@@ -48,7 +47,6 @@ pub fn wire(window: &AppWindow) {
         config: Mutex::new(None),
         store: Mutex::new(store),
         files: Mutex::new(Vec::new()),
-        generation: Mutex::new(0),
     });
 
     initial_paint(window);
@@ -329,8 +327,8 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            if let Ok(mut generation) = state.generation.lock() {
-                *generation = generation.wrapping_add(1);
+            if let Ok(mut store) = state.store.lock() {
+                mobile_store::detach(&mut store, false);
             }
             if let Ok(mut store) = state.store.lock() {
                 let _ = mobile_store::save(&state.data_dir, &store);
@@ -360,8 +358,8 @@ fn wire_chat(window: &AppWindow, state: &Arc<PhoneState>) {
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            if let Ok(mut generation) = state.generation.lock() {
-                *generation = generation.wrapping_add(1);
+            if let Ok(mut store) = state.store.lock() {
+                mobile_store::detach(&mut store, true);
             }
             window.set_chat_busy(false);
             window.set_chat_message(
@@ -856,12 +854,12 @@ fn retry_current(window: &AppWindow, state: &Arc<PhoneState>) {
             let Some(id) = store.current.clone() else {
                 return;
             };
-            mobile_store::drop_last_assistant(&mut store, &id);
+
             let Some(last) = store
                 .conversations
                 .iter()
                 .find(|row| row.id == id)
-                .and_then(|row| row.messages.last())
+                .and_then(|row| row.messages.iter().rev().find(|m| m.role == "user"))
                 .cloned()
             else {
                 return;
@@ -895,30 +893,20 @@ fn pump_queue(weak: slint::Weak<AppWindow>, state: Arc<PhoneState>) {
     let Some(config) = config else {
         return;
     };
-    let turn = state
-        .store
-        .lock()
-        .ok()
-        .and_then(|store| mobile_store::peek(&store));
-    let Some(turn) = turn else {
-        window.set_chat_queued(0);
-        return;
-    };
-    let queued = state
-        .store
-        .lock()
-        .map(|store| mobile_store::queued(&store))
-        .unwrap_or(1);
-    window.set_chat_queued(i32::try_from(queued).unwrap_or(i32::MAX));
-    let generation = match state.generation.lock() {
-        Ok(mut generation) => {
-            *generation = generation.wrapping_add(1);
-            *generation
-        }
-        Err(poisoned) => {
-            let mut generation = poisoned.into_inner();
-            *generation = generation.wrapping_add(1);
-            *generation
+    let turn = {
+        let Ok(mut store) = state.store.lock() else {
+            return;
+        };
+        match mobile_store::dispatch(&mut store, &state.data_dir) {
+            Ok(Some(turn)) => turn,
+            Ok(None) => {
+                window.set_chat_queued(0);
+                return;
+            }
+            Err(error) => {
+                window.set_chat_message(error.to_string().into());
+                return;
+            }
         }
     };
     window.set_chat_busy(true);
@@ -940,68 +928,47 @@ fn pump_queue(weak: slint::Weak<AppWindow>, state: Arc<PhoneState>) {
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            let current = match state.generation.lock() {
-                Ok(generation) => *generation,
-                Err(poisoned) => *poisoned.into_inner(),
+            let offline = result.as_ref().is_err_and(remote::is_offline);
+            let message = match &result {
+                Ok(_) => String::new(),
+                Err(_) if offline => "Offline. The message is queued for reconnect.".into(),
+                Err(error) => format!("The hub could not answer: {}", error.message()),
             };
-            if current != generation {
-                return;
+            let success = result.is_ok();
+            let (active, visible, remaining, saved) = {
+                let Ok(mut store) = state.store.lock() else {
+                    return;
+                };
+                let visible = store.current.as_ref() == Some(&turn.conversation);
+                let active = mobile_store::settle(
+                    &mut store,
+                    turn,
+                    result.ok(),
+                    offline,
+                    aerie_core::now_unix(),
+                );
+                (
+                    active,
+                    visible,
+                    mobile_store::queued(&store),
+                    mobile_store::save(&state.data_dir, &store),
+                )
+            };
+            window.set_chat_queued(i32::try_from(remaining).unwrap_or(i32::MAX));
+            if active {
+                window.set_chat_busy(false);
             }
-            window.set_chat_busy(false);
-            match result {
-                Ok(reply) => {
-                    let still_current = {
-                        let Ok(mut store) = state.store.lock() else {
-                            return;
-                        };
-                        mobile_store::dequeue(&mut store);
-                        mobile_store::record_assistant(
-                            &mut store,
-                            &turn.conversation,
-                            reply,
-                            aerie_core::now_unix(),
-                        );
-                        let still_current =
-                            store.current.as_deref() == Some(turn.conversation.as_str());
-                        let remaining = mobile_store::queued(&store);
-                        let _ = mobile_store::save(&state.data_dir, &store);
-                        window.set_chat_queued(i32::try_from(remaining).unwrap_or(i32::MAX));
-                        still_current
-                    };
-                    if still_current {
-                        window.set_chat_message("".into());
-                        paint_chat(&window, &state);
-                    }
-                    pump_queue(weak.clone(), Arc::clone(&state));
-                }
-                Err(error) => {
-                    if remote::is_offline(&error) {
-                        window.set_chat_message(
-                            "Offline: the message is queued and will be sent after reconnecting."
-                                .into(),
-                        );
-                        paint_chat(&window, &state);
-                    } else {
-                        let still_current = {
-                            let Ok(mut store) = state.store.lock() else {
-                                return;
-                            };
-                            mobile_store::dequeue(&mut store);
-                            let still_current =
-                                store.current.as_deref() == Some(turn.conversation.as_str());
-                            let remaining = mobile_store::queued(&store);
-                            let _ = mobile_store::save(&state.data_dir, &store);
-                            window.set_chat_queued(i32::try_from(remaining).unwrap_or(i32::MAX));
-                            still_current
-                        };
-                        window.set_chat_message(
-                            format!("The hub could not answer: {}", error.message()).into(),
-                        );
-                        if still_current {
-                            paint_chat(&window, &state);
-                        }
-                    }
-                }
+            if active && visible {
+                window.set_chat_message(message.into());
+            }
+            if let Err(error) = saved {
+                window.set_chat_message(error.to_string().into());
+            }
+            if visible || active {
+                paint_chat(&window, &state);
+            }
+            if active && success {
+                pump_queue(weak.clone(), Arc::clone(&state));
             }
         });
     });

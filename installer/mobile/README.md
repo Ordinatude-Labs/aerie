@@ -67,7 +67,11 @@ matches current and stored turns, Outline filters by user turn, and Export write
 the app's `exports` directory. Text attachments come from the iOS document picker (up to 8 files,
 64 KiB each) and are folded into the prompt as `<<<FILE name>>>` blocks; copy uses UIPasteboard.
 Unsent prompts are queued in `store.json` when the hub is unreachable and sent in order after the
-next successful connection. On iOS, LocalAuthentication prompts for Face ID or Touch ID before a
+next successful connection. Stop removes the active request from automatic delivery. New lets
+the old request finish in its own conversation. After an uncertain send or timeout, retry manually.
+Retry keeps the previous answer until the replacement succeeds.
+
+On iOS, LocalAuthentication prompts for Face ID or Touch ID before a
 saved connection is used; a simulator or device without an enrolled biometric continues without a
 prompt. The hub's OpenAI-compatible API is stateless per request, so each turn answers its own
 user prompt.
