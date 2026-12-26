@@ -2123,6 +2123,7 @@ export component AppWindow inherits Window {
     in-out property <int> hub-selected-calls: 0;
     callback hub-open-request();
     callback hub-close();
+    callback hub-hit(float, float, float);
     callback hub-pick(index: int);
     callback hub-open-conversation();
     callback hub-mode-changed(mode: string);
@@ -6402,6 +6403,7 @@ export component AppWindow inherits Window {
                 bot-count: root.hub-bot-count;
                 client-count: root.hub-client-count;
                 close => { root.hub-close(); }
+                hit(x,y,u) => { root.hub-hit(x,y,u); }
                 pick(index) => { root.hub-pick(index); }
                 open-conversation => { root.hub-open-conversation(); }
                 mode-changed(mode) => { root.hub-mode-changed(mode); }

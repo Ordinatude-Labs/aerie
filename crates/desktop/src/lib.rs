@@ -10359,6 +10359,14 @@ fn apply_hub_usage(
         .iter()
         .filter(|call| call.bot_id == bot.id)
         .collect();
+    let run = if !running.is_empty() {
+        "running"
+    } else if bot.enabled {
+        "idle"
+    } else {
+        "disabled"
+    };
+    node.state = hub_view::run_state(bot, run);
     if running.is_empty() {
         if let Some(group) = usage.agents.iter().find(|group| group.key == bot.id) {
             node.cost_micros = group.totals.cost_micros;
@@ -10545,6 +10553,10 @@ fn hub_dots(
             let from = hub_view::project(dot.from_point, camera);
             let to = hub_view::project(dot.to_point, camera);
             HubDot {
+                age: now
+                    .saturating_sub(dot.created_at)
+                    .clamp(0, hub_view::DOT_SECONDS) as f32,
+                blocked: dot.blocked,
                 from_x: from.nx,
                 from_y: from.ny,
                 to_x: to.nx,
@@ -15519,6 +15531,23 @@ fn wire_hub(
         move || close_hub(weak.clone(), Arc::clone(&workspace))
     });
 
+    window.on_hub_hit({
+        let weak = window.as_weak();
+        move |x, y, unit| {
+            let Some(window) = weak.upgrade() else { return };
+            let nodes = window.get_hub_nodes();
+            if let Some(index) = hub_view::nearest(
+                nodes
+                    .iter()
+                    .map(|n| (n.nx * unit, n.ny * unit, n.radius * unit)),
+                x,
+                y,
+            ) && let Ok(index) = i32::try_from(index)
+            {
+                window.invoke_hub_pick(index);
+            }
+        }
+    });
     window.on_hub_pick({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
@@ -15674,16 +15703,8 @@ fn pick_hub_node(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>,
     {
         let mut state = workspace.lock().expect("the workspace lock");
         state.hub.selected = node.id.to_string();
-        if let Ok(bot) = usize::try_from(node.bot_index)
-            && bot < state.bots.len()
-        {
-            state.selected = bot;
-        }
     }
     paint_hub(&window, &workspace);
-    if node.bot_index >= 0 {
-        paint_bots(&window, &workspace);
-    }
 }
 
 /// Leaves the map for the conversation of the selected bot.

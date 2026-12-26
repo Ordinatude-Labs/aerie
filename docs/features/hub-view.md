@@ -11,7 +11,9 @@ remains. The concept is in
 
 The rest of the window is a conversation with one bot. The hub view is the opposite angle: the whole
 installation at once, as a place. The hub is the centre; the bots, machines, and clients are around
-it; messages travel between them; each bot carries a small terminal showing what it is doing.
+it; messages travel between them; the inspector shows the selected bot’s last two commands and decisions.
+Picking a node keeps the chat and draft intact. Only Open conversation switches bots.
+Run status comes from active calls. Computer status describes the host separately.
 
 The default is a **2D map**. It is cheap, legible, keyboard-friendly, and reads on any desk. **3D
 orbit** is an opt-in mode for the whole team: the same nodes in depth, with drag-to-orbit and
@@ -24,7 +26,7 @@ when it is hidden. A local model can keep the GPU.
 |---|---|---|
 | **2D map** | A flat constellation: hub in the centre, bots in an inner ring, machines and clients outside. Cards under each bot, edges between the nodes, message dots along the edges. | No GPU context. Static when idle. 30 fps only while a live turn moves something. |
 | **3D orbit** | The same graph in depth. Drag to circle the hub; scroll to zoom; click a bot to select it. Depth dims and shrinks the far nodes. | Renderer is created on the first toggle, stopped on the way back to 2D, and paused when the window is hidden. |
-| **Terminals** | In 3D, “selected” shows one full terminal and a one-line command chip under every other bot; “all” opens every terminal. In 2D every terminal is open. | No extra data call; the same rows. |
+| **Terminals** | Inspect the latest action and decision in the selected bot panel. | No extra data call. |
 | **Motion** | Message dots, a slow orbit, and the live pulse. Motion off freezes all three. | One switch; Settings → Work → Window stores Reduce motion across restarts and a fresh profile follows the platform preference. When Reduce motion is on, the local switch is locked to `Motion off`. |
 
 ## What is drawn
