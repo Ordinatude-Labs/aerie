@@ -183,10 +183,8 @@ export component HubView inherits Rectangle {
     property <length> last-x: 0px;
     property <length> last-y: 0px;
 
-    // New traffic is a new revision: start the dot from the sender again instead of wherever the
-    // previous message's dot had travelled to.
+    // Each snapshot supplies the age of each message. Only the time since the snapshot resets.
     changed dots-revision => {
-
         root.dot-elapsed = 0;
     }
 
@@ -352,7 +350,7 @@ export component HubView inherits Rectangle {
             drag-area := TouchArea {
                 clicked => {
                     if (abs(self.mouse-x - self.pressed-x) < 5px && abs(self.mouse-y - self.pressed-y) < 5px) {
-                        root.hit((self.mouse-x - root.centre-x) / 1px, (self.mouse-y - root.centre-y + 10px) / 1px, root.unit / 1px);
+                        root.hit((self.mouse-x - root.centre-x) / 1px, (self.mouse-y - root.centre-y + (root.gl-drawn ? 0px : 10px)) / 1px, root.unit / 1px);
                     }
                 }
                 width: parent.width;

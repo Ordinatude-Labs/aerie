@@ -282,6 +282,11 @@ pub struct Dot {
 #[must_use]
 pub fn dots(messages: &[MessageInfo], bots: &[BotInfo], map: &Layout, now: i64) -> Vec<Dot> {
     let mut dots = Vec::new();
+    let unique_bot = |name: &str| {
+        let mut indices = bots.iter().enumerate().filter(|(_, bot)| bot.name == name);
+        let (index, _) = indices.next()?;
+        indices.next().is_none().then_some(index)
+    };
     let mut seen = std::collections::HashSet::new();
     for message in messages {
         if message.message_id.is_empty() || !seen.insert(&message.message_id) {
@@ -295,7 +300,7 @@ pub fn dots(messages: &[MessageInfo], bots: &[BotInfo], map: &Layout, now: i64) 
         let (from, from_point, color) = if person(&message.from, &message.origin) {
             ("hub".to_owned(), map.hub, "#f5b74e".to_owned())
         } else {
-            let Some(index) = bots.iter().position(|bot| bot.name == message.from) else {
+            let Some(index) = unique_bot(&message.from) else {
                 continue;
             };
             (
@@ -307,7 +312,7 @@ pub fn dots(messages: &[MessageInfo], bots: &[BotInfo], map: &Layout, now: i64) 
         let (to, to_point) = if message.to == aerie_store::mailbox::HUMAN {
             ("hub".to_owned(), map.hub)
         } else {
-            let Some(index) = bots.iter().position(|bot| bot.name == message.to) else {
+            let Some(index) = unique_bot(&message.to) else {
                 continue;
             };
             (
@@ -889,6 +894,19 @@ mod tests {
             !dots[0].label.contains("this must not"),
             "the body never travels"
         );
+    }
+
+    #[test]
+    fn blocking_handoff_is_drawn_once_and_ambiguous_endpoints_are_skipped() {
+        let mut bots = vec![bot("Planner", "#112233"), bot("Builder", "#abcdef")];
+        let mut row = traffic("unique", "Planner", "Builder", 1000);
+        row.priority = "blocking".into();
+        let messages = [row.clone(), row];
+        let recent = dots(&messages, &bots, &layout_3d(2, 0), 1001);
+        assert_eq!(recent.len(), 1);
+        assert!(recent[0].blocked);
+        bots.push(bot("Builder", "#ffffff"));
+        assert!(dots(&messages, &bots, &layout_3d(3, 0), 1001).is_empty());
     }
 
     #[test]

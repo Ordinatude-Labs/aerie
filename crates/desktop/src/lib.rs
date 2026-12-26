@@ -243,8 +243,9 @@ struct HubState {
     /// Recent messages, as the mailbox read last answered them. The map draws dots from these; the
     /// body is never used here.
     recent: Vec<hub::MessageInfo>,
-    /// Bumped when `recent` changes, so the view resets its dot animation on new traffic but not on
-    /// a camera move.
+    /// Time at the start of the current animation interval. Camera updates reuse this base.
+    dots_at: i64,
+    /// Bumped when the traffic snapshot changes.
     dots_revision: i64,
     /// Bumped on each open, so a poller from an earlier open stops instead of racing a new one.
     open_generation: i64,
@@ -260,6 +261,7 @@ impl Default for HubState {
             motion: true,
             open: false,
             recent: Vec::new(),
+            dots_at: 0,
             dots_revision: 0,
             open_generation: 0,
         }
@@ -10180,6 +10182,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         histories,
         recent,
         dots_revision,
+        dots_at,
         current,
     ) = {
         let state = workspace.lock().expect("the workspace lock");
@@ -10193,6 +10196,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             state.histories.clone(),
             state.hub.recent.clone(),
             state.hub.dots_revision,
+            state.hub.dots_at,
             state.current.clone(),
         )
     };
@@ -10246,7 +10250,7 @@ fn paint_hub(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 
     // The map's dots are the recent messages, projected through the same camera as the nodes. Only
     // endpoints that resolve to a node are drawn; a message's body is never read here.
-    let (dots, dots_summary, dots_hold) = hub_dots(&recent, &bots, &map, &camera, now);
+    let (dots, dots_summary, dots_hold) = hub_dots(&recent, &bots, &map, &camera, dots_at);
 
     // The model's order is the draw order: far first, near last, so a nearer card covers a farther
     // one in the orbit exactly as the depth says it should.
@@ -15496,6 +15500,7 @@ fn poll_hub_dots(
     {
         let mut state = workspace.lock().expect("the workspace lock");
         state.hub.recent = list;
+        state.hub.dots_at = aerie_core::now_unix();
         state.hub.dots_revision = state.hub.dots_revision.saturating_add(1);
     }
     let weak = weak.clone();
@@ -15666,6 +15671,8 @@ fn open_hub(
     {
         let mut state = workspace.lock().expect("the workspace lock");
         state.hub.open = true;
+        state.hub.dots_at = aerie_core::now_unix();
+        state.hub.dots_revision = state.hub.dots_revision.saturating_add(1);
         state.hub.open_generation = state.hub.open_generation.saturating_add(1);
     }
     paint_hub(&window, &workspace);
