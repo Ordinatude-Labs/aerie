@@ -205,7 +205,7 @@ exchange without using the command line.
 Target: move from **4 to 7**.
 
 Progress on `feat/polish-collab`: The desktop window uses a client-side title bar (`Window.no-frame`,
-`WindowMoveArea`, resizable border) with the robot lockup and accessible minimize, maximize/restore,
+`WindowMoveArea`, resizable border) with the wing lockup and accessible minimize, maximize/restore,
 and close controls; mobile keeps the platform frame. Shell and composer controls use the shared
 vector set in `ui/icons.slint` instead of text glyphs, with accessible labels and 44 px targets. A
 live phase animates only the streaming/live indicator, the current trace node, and the newest live
@@ -220,7 +220,7 @@ wrapping size chips, and a transcript that follows new rows until the person scr
 ### Work packages
 
 1. **Chrome.** Match the system title bar theme or use client-side decoration with a readable
-   lockup. Keep the robot mark as the product identity.
+   lockup. Keep the wing mark as the product identity.
 2. **Icons.** Replace text glyphs in the menu, attach, permissions, send, stop, close, copy, and
    history controls with one icon set. Keep an accessible label on every control.
 3. **Motion.** Animate only live streaming, the handoff capsule, and the current trace node. Respect

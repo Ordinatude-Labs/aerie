@@ -229,10 +229,10 @@ install -m 0644 LICENSE "$stage/usr/share/doc/aerie-desktop/LICENSE"
 # the icon theme. A scalable icon means every launcher size is the real artwork rather than a bitmap
 # that gets blurry at 48 pixels.
 icon=$out/aerie-desktop.svg
-# The mark is 2:3 — a whole robot, not a glyph — and a launcher wants a square. So it is wrapped in a
-# tile at build time rather than drawn twice: one artwork, one set of colours, and the square is the
-# wrapper's job. The script also resolves the three colour tokens, which are the same tones
-# `crates/desktop/src/icon.rs` computes for a bot.
+# The mark is a square folded wing. It is still wrapped in a tile at build time rather than drawn
+# twice: one artwork, one set of colours, and the tile and rounded corners are the wrapper's job.
+# The script also resolves the three colour tokens, which are the same tones
+# `crates/desktop/src/icon.rs` computes for a bot's helmet.
 python3 installer/desktop/wrap-icon.py crates/desktop/ui/aerie.svg "$icon"
 install -m 0644 "$icon" "$stage/usr/share/icons/hicolor/scalable/apps/aerie-desktop.svg"
 step "icon: $icon, from crates/desktop/ui/aerie.svg, in a square tile"

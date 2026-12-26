@@ -1,15 +1,14 @@
-//! The Aerie mark, and one coloured copy of it per bot.
+//! The Aerie mark is a folded wing, and each bot wears an Exanimus helmet in its own colour.
 //!
 //! The window's left column is a list of personas, and a persona drawn as the same grey glyph as
-//! every other is a list a person has to read rather than glance at. So the mark has a **body**, the
-//! body is the bot's colour, and the icon is that colour and nothing else about the bot.
+//! every other is a list a person has to read rather than glance at. So the helmet has a **body**,
+//! the body is the bot's colour, and the icon is that colour and nothing else about the bot.
 //!
-//! The artwork is one SVG with three tokens in it — `var(--body)` for the shell, `var(--body-shade)`
-//! for the rim that gives it an edge, and `var(--body-deep)` for the ear rings, the antenna bead and
-//! the joint bands — and all three are replaced before the image is parsed. That is deliberately a
-//! substitution and not a colour filter: a filter would tint the outline too, and the point of the
-//! colour is that it is the *body*, so a bot is recognisable at twenty pixels rather than a
-//! silhouette.
+//! Both drawings carry three tokens — `var(--body)` for the body, `var(--body-shade)` for the rim
+//! that gives it an edge, and `var(--body-deep)` for the accents — and all three are replaced before
+//! the image is parsed. That is deliberately a substitution and not a colour filter: a filter would
+//! tint the outline too, and the point of the colour is that it is the *body*, so a bot is
+//! recognisable at thirty pixels rather than a silhouette.
 //!
 //! One image per colour is cached for the life of the window. Rendering an SVG is not free and the
 //! left column repaints on every keystroke that changes a bot list; the colours are a small closed
@@ -39,25 +38,29 @@ pub const PALETTE: [(&str, &str); 8] = [
     ("Slate", "#5b6472"),
 ];
 
-/// The artwork, with the body token still in it.
+/// Aerie's folded wing mark, with the colour tokens still in it.
 const MARK: &str = include_str!("../ui/aerie.svg");
 
-/// The token the artwork uses where a bot's colour goes: the shell.
+/// The Exanimus helmet each bot wears, with the colour tokens still in it.
+const BOT: &str = include_str!("../ui/bot.svg");
+
+/// The token where a colour goes: the wing body or the helmet stripe and band.
 const BODY: &str = "var(--body)";
 
-/// The token for the rim that gives the shell its edge.
+/// The token for the rim that gives the body its edge.
 const SHADE: &str = "var(--body-shade)";
 
-/// The token for the accents: ear rings, the antenna bead, the joint bands.
+/// The token for the accents: the wing's lower fold and the helmet's temple sensor housing.
 const DEEP: &str = "var(--body-deep)";
 
-/// How much darker each tone is than the body, taken from the artwork itself: its shell is
-/// `#ffffff`, its rim `#d7bfa6` (0.84) and its accents `#b69e87` (0.71).
+/// How much darker the shade and deep tones are than the body colour. The packaging script applies
+/// the same factors to the installed icon, so the window and the launcher cannot drift apart.
 const SHADE_FACTOR: f32 = 0.84;
 const DEEP_FACTOR: f32 = 0.71;
 
 thread_local! {
-    /// Icons by colour, and the one this window was given as its own mark.
+    /// Bot icons by colour. The installation's mark is painted once with the default colour, so it
+    /// needs no cache entry.
     static CACHE: RefCell<HashMap<String, slint::Image>> = RefCell::new(HashMap::new());
 }
 
@@ -72,7 +75,7 @@ pub fn colour_of(stored: &str) -> String {
     }
 }
 
-/// Returns the mark with its body in `colour`.
+/// Returns the Exanimus helmet with its body in `colour`.
 ///
 /// An invalid colour is not an error here: the store refuses one, and a window that somehow holds
 /// one should draw the default rather than nothing at all.
@@ -82,7 +85,7 @@ pub fn bot(colour: &str) -> slint::Image {
     if let Some(image) = CACHE.with(|cache| cache.borrow().get(&colour).cloned()) {
         return image;
     }
-    let image = render(&colour).unwrap_or_else(small_blank);
+    let image = paint(BOT, &colour).unwrap_or_else(small_blank);
     CACHE.with(|cache| {
         cache.borrow_mut().insert(colour, image.clone());
     });
@@ -92,7 +95,7 @@ pub fn bot(colour: &str) -> slint::Image {
 /// Returns the installation's own mark, in the default blue: the window's title, and the app icon.
 #[must_use]
 pub fn mark() -> slint::Image {
-    bot(DEFAULT)
+    paint(MARK, DEFAULT).unwrap_or_else(small_blank)
 }
 
 /// Returns `#rrggbb` for the same colour at [`SHADE_FACTOR`], or the input unchanged when it is not
@@ -129,14 +132,14 @@ fn darken(colour: &str, factor: f32) -> String {
     out
 }
 
-/// Parses the artwork with both tokens replaced.
+/// Parses the artwork with every colour token replaced.
 ///
 /// `Image::load_from_svg_data` is present because the window's backend needs the SVG decoder for the
 /// UI's own assets; the `slint` facade in 1.18 does not re-export it as a feature of its own. The
 /// test below renders one, so a backend that stops bringing it in fails the build's tests rather than
 /// the window.
-fn render(colour: &str) -> Option<slint::Image> {
-    let document = MARK
+fn paint(svg: &str, colour: &str) -> Option<slint::Image> {
+    let document = svg
         .replace(SHADE, &shade(colour))
         .replace(DEEP, &deep(colour))
         .replace(BODY, colour);
@@ -173,37 +176,33 @@ mod tests {
     }
 
     #[test]
-    fn the_artwork_parses_once_the_body_has_a_colour() {
+    fn the_artworks_parse_once_the_body_has_a_colour() {
         // A token that is not a valid colour, or artwork that is not valid SVG, would draw nothing at
         // all — and a missing icon looks like a layout bug, not a parse bug.
-        assert!(render(DEFAULT).is_some(), "the default colour renders");
-        assert!(render("#8a5cf6").is_some());
+        assert!(paint(MARK, DEFAULT).is_some(), "the wing mark renders");
+        for (_, colour) in PALETTE {
+            assert!(
+                paint(BOT, colour).is_some(),
+                "the helmet renders in {colour}"
+            );
+        }
     }
 
     #[test]
-    fn the_body_of_the_artwork_is_the_token_and_nothing_else() {
+    fn the_body_of_each_artwork_is_the_token_and_nothing_else() {
         // A file whose body is a fixed colour is a file whose colour never changes, which would look
-        // like a cache bug for an hour. Every use of either token has to be a fill or a stroke of a
-        // shape that *is* the body, because a token anywhere else colours the outline or an eye and
-        // the robot stops looking like itself.
-        let shapes = strip_comments(MARK);
-        assert!(
-            shapes.matches(BODY).count() > 0,
-            "the artwork carries the body token"
-        );
-        assert!(
-            shapes.matches(SHADE).count() > 0,
-            "the artwork carries the shade token"
-        );
-        assert!(
-            shapes.matches(DEEP).count() > 0,
-            "the artwork carries the deep token"
-        );
-        for token in [BODY, SHADE, DEEP] {
-            let uses = shapes.matches(token).count();
-            let painted = shapes.matches(&format!("fill=\"{token}\"")).count()
-                + shapes.matches(&format!("stroke=\"{token}\"")).count();
-            assert_eq!(painted, uses, "{token} is only ever paint");
+        // like a cache bug for an hour. Every use of a token has to be a fill or a stroke of a shape
+        // that *is* the body, because a token anywhere else colours the outline or an eye and the
+        // artwork stops looking like itself.
+        for (name, artwork) in [("the wing mark", MARK), ("the bot helmet", BOT)] {
+            let shapes = strip_comments(artwork);
+            for token in [BODY, SHADE, DEEP] {
+                let uses = shapes.matches(token).count();
+                assert!(uses > 0, "{name} carries {token}");
+                let painted = shapes.matches(&format!("fill=\"{token}\"")).count()
+                    + shapes.matches(&format!("stroke=\"{token}\"")).count();
+                assert_eq!(painted, uses, "{token} in {name} is only ever paint");
+            }
         }
     }
 
@@ -235,12 +234,12 @@ mod tests {
 
     #[test]
     fn the_two_shades_are_darker_than_the_body_and_still_a_colour() {
-        // The artwork's own three tones are 0.84 and 0.71 of the shell, which is what makes it read
-        // as round rather than as a flat sticker. The numbers here are the ones the packaged icon
-        // carries (installer/desktop/build.sh), so the launcher and the window agree.
+        // The shade and deep tones are 0.84 and 0.71 of the body, which gives the wing and the
+        // helmet a rim and accents that read on the dark window. The numbers here are the ones the
+        // packaged icon carries (installer/desktop/build.sh), so the launcher and the window agree.
         assert_eq!(shade("#3b6ea5"), "#325c8b");
         assert_eq!(deep("#3b6ea5"), "#2a4e75");
-        assert_eq!(shade("#ffffff"), "#d6d6d6", "the artwork's own shell");
+        assert_eq!(shade("#ffffff"), "#d6d6d6", "the lightest body");
         assert_eq!(deep("#ffffff"), "#b5b5b5");
         assert_eq!(
             shade("#000000"),
