@@ -15688,7 +15688,7 @@ fn close_hub(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>) {
     window.set_hub_open(false);
 }
 
-/// Selects one node on the map, and the bot it stands for when it stands for one.
+/// Inspect a node without changing the conversation or composer.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn pick_hub_node(weak: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>, index: i32) {
     let Ok(index) = usize::try_from(index) else {
@@ -16460,6 +16460,59 @@ mod conversation_tests {
         state.trace_replay_events.clear();
         assert_eq!(state.trace_events.len(), 1);
         assert_eq!(state.trace_events[0].id, 8);
+    }
+
+    #[test]
+    fn hub_view_exits_keep_inspection_separate_from_chat() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let mut state = Workspace {
+            bots: vec![bot("Planner"), bot("Builder")],
+            ..Workspace::default()
+        };
+        for name in ["Planner", "Builder"] {
+            state.histories.insert(
+                history_key(&state, name),
+                vec![hub::ChatMessage {
+                    role: "user",
+                    content: format!("for {name}"),
+                    sender: String::new(),
+                    thread_id: String::new(),
+                    created_at: 1,
+                }],
+            );
+        }
+        let workspace = Arc::new(Mutex::new(state));
+        let slot = Arc::new(Mutex::new(Embedded::default()));
+        let _timer = wire_hub(&window, &slot, &workspace);
+        paint_chat(&window, &workspace);
+        window.set_chat_prompt("pending".into());
+        for open in [false, true] {
+            workspace.lock().unwrap().hub.open = true;
+            window.set_hub_open(true);
+            paint_hub(&window, &workspace);
+            let index = window
+                .get_hub_nodes()
+                .iter()
+                .position(|node| node.bot_index == 1)
+                .unwrap();
+            window.invoke_hub_pick(i32::try_from(index).unwrap());
+            assert_eq!(workspace.lock().unwrap().selected, 0);
+            if open {
+                window.invoke_hub_open_conversation();
+            } else {
+                window.invoke_hub_close();
+            }
+            let expected = if open { "for Builder" } else { "for Planner" };
+            assert_eq!(workspace.lock().unwrap().selected, usize::from(open));
+            assert!(
+                window
+                    .get_chat_rows()
+                    .iter()
+                    .any(|row| row.text.as_str() == expected)
+            );
+            assert_eq!(window.get_chat_prompt().as_str(), "pending");
+        }
     }
 
     #[test]
