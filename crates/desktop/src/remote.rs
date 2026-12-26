@@ -343,7 +343,10 @@ pub fn is_offline(error: &AerieError) -> bool {
     let AerieError::Storage(message) = error else {
         return false;
     };
-    message.starts_with("connect:") || message.starts_with("TLS:")
+    message.starts_with("connect:")
+        || message.starts_with("TLS:")
+        || (message.starts_with("the server did not answer within")
+            && message.ends_with("while trying to connect"))
 }
 
 /// Sends the conversation to the remote hub and returns the assistant's reply.

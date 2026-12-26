@@ -895,7 +895,12 @@ fn pump_queue(weak: slint::Weak<AppWindow>, state: Arc<PhoneState>) {
             return;
         };
         match mobile_store::dispatch(&mut store, &state.data_dir) {
-            Ok(Some(turn)) => turn,
+            Ok(Some(turn)) => {
+                window.set_chat_queued(
+                    i32::try_from(mobile_store::queued(&store)).unwrap_or(i32::MAX),
+                );
+                turn
+            }
             Ok(None) => {
                 window.set_chat_queued(0);
                 return;
