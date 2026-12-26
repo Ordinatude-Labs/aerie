@@ -26,20 +26,19 @@ Parent: [docs/README.md](../README.md).
 work is vivid: bot colours, activity, a live trace, and a human decision that looks different from
 everything else.
 
-The window has three columns, but only one of them is the product:
+The window opens with the bot list and conversation. Choose **Activity** to show the third column.
 
 1. **Bots** — the personas, and the filter for the conversation. A bot is a row, not a page.
 2. **Conversation** — always present. Chat is not a destination. A thread can be started, returned
    to, and stopped here. A conversation belongs to a bot by default; a project is optional
    attribution, not a gate to chat.
-3. **Context** — what the selected bot or run touches: files, secrets, messages, the live trace.
+3. **Activity** — what the selected bot or run touches: files, secrets, messages, the live trace.
    Bot-to-bot collaboration is allowed and transparent: **Messages** shows the selected bot's
    threads with their complete stored history, and a transcript row opens its thread. Every message
    names its sender, recipient, role, kind, origin, delivery state, and routing supervisor where one
    exists.
 
-Below about 1024 logical pixels the context column folds into a drawer and the bot column becomes a
-picker in the top bar. The conversation never becomes the narrowest thing on the screen.
+Below 1024 logical pixels the activity panel hides and the bot list becomes a picker in the top bar. The conversation never becomes the narrowest thing on the screen.
 
 ## Visual language
 
@@ -127,10 +126,10 @@ each row names the sender, role where known, origin, delivery state, routing sup
 was used, and time, and a handoff capsule names both ends and the task. Bot-to-bot traffic between
 two other bots is readable in full once their thread is selected or opened. An approval card is
 still human-owned and names the requesting bot, role, action, and grant scope. The conversation
-header keeps **History** and **+ New** and adds a Rust-backed conversation search, a compact
-outline of the person's turns that filters the transcript without inventing matches, and an
-**Export** panel that writes the title, bot, role, messages, times, and compact tool steps as
-Markdown to a named local file. The first question updates the conversation title in the header
+header has **History** and **New chat**. Choose **Find** to search conversations or open the
+outline of your turns. Choose a result to close the search and return to the transcript.
+**Export** appears after the first message. It saves the title, bot, role, messages, times and
+tool steps as Markdown. Open **Activity** to review a run or choose **New routine** to schedule work. The first question updates the conversation title in the header
 immediately. When the person scrolls up, a **Jump to latest** control returns to the newest block
 and resumes follow-bottom scrolling.
 
