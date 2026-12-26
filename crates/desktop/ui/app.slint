@@ -882,7 +882,6 @@ component SetupOption inherits Rectangle {
 // the one planner and the two drawings must not drift apart.
 component ChatAction inherits FocusScope {
     in property <string> label;
-    in property <string> description;
     in property <string> glyph;
     in property <bool> compact;
     in property <bool> active;
@@ -891,7 +890,6 @@ component ChatAction inherits FocusScope {
     width: compact ? 44px : caption.preferred-width + 46px;
     height: compact ? 44px : 36px;
     accessible-role: button;
-    accessible-label: description;
     key-pressed(e) => {
         if (e.text == "\n" || e.text == " ") {
             root.activate();
@@ -6567,7 +6565,7 @@ export component AppWindow inherits Window {
                     ChatAction {
                         label: "Find";
                         glyph: "search";
-                        description: "Search conversations and show outline";
+                        accessible-label: "Search conversations and show outline";
                         active: root.find-open;
                         compact: root.column-width < 650px;
                         activate => {
@@ -6579,7 +6577,7 @@ export component AppWindow inherits Window {
                     ChatAction {
                         label: "History";
                         glyph: "history";
-                        description: "Conversation history";
+                        accessible-label: "Conversation history";
                         active: root.chat-history-open;
                         compact: root.column-width < 650px;
                         activate => {
@@ -6591,7 +6589,7 @@ export component AppWindow inherits Window {
                     if root.chat-rows.length > 0 : ChatAction {
                         label: "Export";
                         glyph: "download";
-                        description: "Export conversation as Markdown";
+                        accessible-label: "Export conversation as Markdown";
                         active: root.chat-export-open;
                         compact: root.column-width < 650px;
                         activate => {
@@ -6604,7 +6602,7 @@ export component AppWindow inherits Window {
                     if !root.compact : ChatAction {
                         label: root.message-attention > 0 ? "Activity (\{root.message-attention})" : "Activity";
                         glyph: "panel";
-                        description: root.show-context ? "Hide activity panel" : "Show activity, files and routines";
+                        accessible-label: root.show-context ? "Hide activity panel" : "Show activity, files and routines";
                         active: root.show-context || root.trace-live || root.message-attention > 0;
                         compact: root.column-width < 650px;
                         activate => { root.context-visible = !root.context-visible; }
@@ -6612,7 +6610,7 @@ export component AppWindow inherits Window {
                     ChatAction {
                         label: "New chat";
                         glyph: "plus";
-                        description: "New conversation";
+                        accessible-label: "New conversation";
                         primary: true;
                         compact: root.column-width < 550px;
                         activate => {
