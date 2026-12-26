@@ -28,7 +28,8 @@ pub mod hub_view;
 pub mod icon;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod machine;
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
+#[cfg_attr(test, allow(dead_code))]
 mod mobile;
 #[cfg(any(test, target_os = "android", target_os = "ios"))]
 #[cfg_attr(test, allow(dead_code))]

@@ -154,6 +154,8 @@ pub fn save(data_dir: &Path, store: &Store) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(store)
         .map_err(|e| AerieError::Storage(format!("encode the phone store: {e}")))?;
     let path = store_path(data_dir);
+    // Keep the previous transcript intact if writing the replacement is interrupted.
+    let temporary = path.with_extension("json.tmp");
     let mut options = ::std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -162,7 +164,7 @@ pub fn save(data_dir: &Path, store: &Store) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options
-        .open(&path)
+        .open(&temporary)
         .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
     #[cfg(unix)]
     {
@@ -175,6 +177,9 @@ pub fn save(data_dir: &Path, store: &Store) -> Result<()> {
         .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
     file.sync_all()
         .map_err(|e| AerieError::Storage(format!("sync {}: {e}", path.display())))?;
+    drop(file);
+    ::std::fs::rename(&temporary, &path)
+        .map_err(|e| AerieError::Storage(format!("replace {}: {e}", path.display())))?;
     Ok(())
 }
 

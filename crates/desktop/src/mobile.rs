@@ -864,9 +864,6 @@ fn retry_current(window: &AppWindow, state: &Arc<PhoneState>) {
             else {
                 return;
             };
-            if last.role != "user" {
-                return;
-            }
             mobile_store::enqueue(
                 &mut store,
                 &id,
@@ -1199,5 +1196,49 @@ mod platform {
             let _ = text;
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_store_stop_then_restart_dispatches_only_b() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::default();
+        let id = mobile_store::ensure_current(&mut store, 1);
+        mobile_store::record_user(&mut store, &id, "A".into(), "A".into(), vec![], 1);
+        mobile_store::enqueue(&mut store, &id, "A".into(), 1);
+        let a = mobile_store::dispatch(&mut store, dir.path())
+            .unwrap()
+            .unwrap();
+        let state = Arc::new(PhoneState {
+            data_dir: dir.path().to_owned(),
+            config: Mutex::default(),
+            store: Mutex::new(store),
+            files: Mutex::default(),
+        });
+        wire_chat(&window, &state);
+        window.set_chat_busy(true);
+        window.invoke_chat_stop();
+        assert!(!window.get_chat_busy());
+        assert!(!mobile_store::settle(
+            &mut state.store.lock().unwrap(),
+            a,
+            Some("late".into()),
+            false,
+            2
+        ));
+        let mut restored = mobile_store::load(dir.path());
+        mobile_store::record_user(&mut restored, &id, "B".into(), "B".into(), vec![], 3);
+        mobile_store::enqueue(&mut restored, &id, "B".into(), 3);
+        let b = mobile_store::dispatch(&mut restored, dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.sent, "B");
+        assert_eq!(mobile_store::queued(&restored), 0);
     }
 }
