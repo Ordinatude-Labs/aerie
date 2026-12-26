@@ -129,7 +129,11 @@ still human-owned and names the requesting bot, role, action, and grant scope. T
 header has **History** and **New chat**. Choose **Find** to search conversations or open the
 outline of your turns. Choose a result to close the search and return to the transcript.
 **Export** appears after the first message. It saves the title, bot, role, messages, times and
-tool steps as Markdown. Open **Activity** to review a run or choose **New routine** to schedule work. The first question updates the conversation title in the header
+tool steps as Markdown. Open **Activity** to review a run or choose **New routine** to schedule work.
+
+Enter the task and timing in your own words or pick a timing suggestion. **Review in chat** prepares an editable request for the selected bot. Send it to discuss the time zone and per-run budget. The bot needs permission to manage its own schedules and the ordinary approval checks still apply. **Set up manually** offers hourly, daily and weekday presets plus a custom schedule.
+
+The first question updates the conversation title in the header
 immediately. When the person scrolls up, a **Jump to latest** control returns to the newest block
 and resumes follow-bottom scrolling.
 

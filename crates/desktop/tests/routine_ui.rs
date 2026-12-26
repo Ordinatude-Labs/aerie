@@ -24,6 +24,8 @@ fn the_routine_panel_and_add_form_are_bound_in_slint() {
     assert_eq!(window.get_routine_timezone(), "");
     assert_eq!(window.get_routine_editing(), "");
 
+    check_schedule_planner(&window);
+
     window.set_routine_name("digest".into());
     window.set_routine_bot("planner".into());
     window.set_routine_prompt("Summarise the branch".into());
@@ -161,4 +163,32 @@ fn the_routine_panel_and_add_form_are_bound_in_slint() {
     });
     window.invoke_routine_cancel();
     assert!(*cancelled.lock().expect("the cancel lock"));
+}
+
+fn check_schedule_planner(window: &aerie_desktop::AppWindow) {
+    assert!(!window.get_schedule_manual());
+    window.set_chat_model_ready(true);
+    window.set_schedule_task("Summarize releases".into());
+    assert!(!window.get_schedule_ready());
+    window.set_schedule_when("Friday at noon".into());
+    window.set_schedule_zone("Europe/London".into());
+    window.set_chat_prompt("Keep my draft".into());
+    window.invoke_draft_schedule();
+    assert_eq!(window.get_chat_prompt(), "Keep my draft");
+    window.set_chat_prompt("".into());
+    assert!(window.get_schedule_ready());
+    window.invoke_draft_schedule();
+    let request = window.get_chat_prompt();
+    assert!(request.contains("Summarize releases"));
+    assert!(request.contains("Friday at noon (Europe/London)"));
+    assert!(request.contains("per-run budget"));
+    assert!(!window.get_routine_form_open());
+    window.invoke_schedule_preset(3);
+    assert_eq!(window.get_routine_cron(), "0 9 * * 1-5");
+    assert_eq!(window.get_routine_timezone(), "Europe/London");
+    window.invoke_schedule_preset(2);
+    assert_eq!(window.get_routine_cron(), "0 9 * * *");
+    window.invoke_schedule_preset(1);
+    assert_eq!(window.get_routine_cron(), "");
+    assert_eq!(window.get_routine_every(), "60");
 }
