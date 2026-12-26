@@ -838,6 +838,7 @@ mod tests {
             enqueue(&mut store, &id, text.into(), 1);
         }
         let take = |s: &mut Store| dispatch(s, dir.path()).unwrap().unwrap();
+        store.filter = Some(1);
         let a = take(&mut store);
         assert_eq!(peek(&load(dir.path())).unwrap().sent, "B");
         detach(&mut store, false);
@@ -845,6 +846,13 @@ mod tests {
         assert!(!settle(&mut store, a, Some("first".into()), false, 2));
         assert!(settle(&mut store, b, Some("second".into()), false, 3));
         assert_eq!(current_messages(&store)[1].content, "first");
+        assert_eq!(store.filter, Some(2));
+        save(dir.path(), &store).unwrap();
+        store = load(dir.path());
+        assert_eq!(search(&store, "first")[0].index, 0);
+        assert_eq!(search(&store, "second")[0].index, 2);
+        let text = markdown(current(&store).unwrap());
+        assert!(text.find("first").unwrap() < text.find("second").unwrap());
         for cancel in [true, false] {
             enqueue(&mut store, &id, "B".into(), 4);
             let retry = take(&mut store);

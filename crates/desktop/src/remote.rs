@@ -401,6 +401,18 @@ mod tests {
     use std::io::{Read as _, Write as _};
 
     #[test]
+    fn uncertain_delivery_never_queues_an_automatic_retry() {
+        for reason in [
+            "the server did not answer within 30s",
+            "read the response: EOF",
+            "send the request: reset",
+        ] {
+            assert!(!is_offline(&AerieError::Storage(reason.into())));
+        }
+        assert!(is_offline(&AerieError::Storage("connect: refused".into())));
+    }
+
+    #[test]
     fn addresses_parse_with_defaults_and_both_schemes() {
         let https = target("https://hub.example.lan:8443/v1").unwrap();
         assert_eq!(https.host, "hub.example.lan");
