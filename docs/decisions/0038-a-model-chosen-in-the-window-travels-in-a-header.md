@@ -23,7 +23,8 @@ system turn they never typed.
 **A chosen model travels in `x-aerie-model`, and only a loopback peer may use it.** The header is the
 window's own claim: a person at the machine the hub runs on, choosing the model that spends their own
 budget. It is honoured only where `peer.ip().is_loopback()`, so a client on the network gains nothing
-by sending it. The model is applied as a **pin for one call** — `route::choose_pinned` sets
+by sending it. (Amended by [ADR 0069](0069-the-window-that-started-this-hub-is-the-owner.md): the
+header is honoured only from the window, which also presents its per-launch secret.) The model is applied as a **pin for one call** — `route::choose_pinned` sets
 `limits.pin` after the installation's policy, and every other rule still runs: a model the grants do
 not admit, or that the residency requirement excludes, is refused with the reason rather than answered
 because somebody picked it. Nothing is stored, so the next call without the header is cheapest again.

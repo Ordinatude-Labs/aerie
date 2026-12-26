@@ -114,7 +114,9 @@ never the result itself, because a tool's output can be a file's contents.
 
 **The window says which bot is answering.** The request body is OpenAI's shape and has no room for a
 bot, so the name travels in `x-aerie-bot`, honoured only from loopback — the same choice the model pin
-made (ADR 0038): a fact about this call that the hub reads and the provider never sees. The hub uses it
+made (ADR 0038): a fact about this call that the hub reads and the provider never sees. (Amended by
+[ADR 0069](0069-the-window-that-started-this-hub-is-the-owner.md): the header is honoured only from the
+window, which also presents its per-launch secret.) The hub uses it
 to find the bot's workspace and image, and runs the turn through the loop.
 
 **With nothing to run on, it talks.** A hub with no active machine, no data directory, or no bot of

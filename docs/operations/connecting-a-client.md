@@ -48,8 +48,22 @@ not recovered.
 The listener is loopback by default. A bind on any other address requires TLS
 **and a client certificate authority**, so the API speaks mutual TLS off loopback:
 an OpenAI SDK client that cannot present a client certificate cannot reach it
-directly. Put the hub behind Tailscale Serve, or run the client on the same
-machine, and point the client at that.
+directly.
+
+Loopback is not owner authentication. A listener the command line started
+(`aerie-hub api`, or `serve --api-bind`) has no window secret, so a request from
+`127.0.0.1` grants nothing: loopback owner routes such as `/providers`,
+`/privileges` and `/window/*` are off, and `/v1/chat/completions` needs its API
+key like any other caller. A local reverse proxy — Tailscale Serve, nginx, or an
+SSH forward — also reaches the hub from loopback and gets no owner authority from
+that hop. Only the desktop window that started its embedded hub holds the
+per-launch secret that unlocks the owner routes and keyless chat (ADR 0069).
+
+To reach the API from another machine, either run the hub with mutual TLS on a
+reachable address or put it behind a proxy that terminates TLS and point the
+client at that; the client still sends the `aer_` API key. A Tailscale Serve
+mapping in front of the loopback listener can carry API-key requests, but it
+does not make tailnet clients owners of the hub.
 
 Some clients want a key to be tested on a models list. `GET /v1/models` answers
 one entry, `aerie`, so a client that lists models sees one.

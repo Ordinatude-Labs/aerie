@@ -41,12 +41,30 @@ use tokio_rustls::TlsAcceptor;
 /// The chat path. A request to another path is not found.
 pub const CHAT_PATH: &str = "/v1/chat/completions";
 
+/// The header the launching window sends with its per-launch secret.
+///
+/// The secret is generated in memory by the desktop application when it starts its embedded hub,
+/// handed to the hub through [`Options::owner_secret`], and never persisted or shown. It is the
+/// window's proof that a loopback request is the owner (ADR 0069).
+pub const OWNER_SECRET_HEADER: &str = "x-aerie-owner-secret";
+
+/// The header the broadcast process sends its read-only broadcast token with.
+///
+/// The broadcast process is not the window and holds no owner authority: `/window/scene` accepts
+/// this token, checked against the stored broadcast token, so revocation and rotation still
+/// apply. The desktop's optional GL orbit child is the window's child and presents the window
+/// secret instead (ADR 0069).
+pub const BROADCAST_TOKEN_HEADER: &str = "x-aerie-broadcast-token";
+
+/// The read-only scene the separate broadcast process polls.
+pub const SCENE_PATH: &str = "/window/scene";
+
 /// The header a window names the bot a message is for.
 ///
 /// The body carries a model and a conversation; it does not say which **bot** is answering, because
 /// OpenAI's shape has no room for one. A header is the same choice the model pin made (ADR 0038): a
 /// fact about this call that the hub reads and the provider never sees. It is honoured only from
-/// loopback, where the person choosing is the person paying.
+/// the window on this machine, where the person choosing is the person paying.
 const BOT_HEADER: &str = "x-aerie-bot";
 
 /// The header a window names the stored conversation a turn belongs to.
@@ -177,7 +195,7 @@ const API_KEY_HINT_CHARS: usize = 12;
 const LOOPBACK_KEY_ID: &str = "loopback";
 
 /// The listener options that the command line sets.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     /// The built user interface directory, or `None` when the hub serves no UI.
     pub ui_dir: Option<PathBuf>,
@@ -200,6 +218,46 @@ pub struct Options {
     /// which no row records. A listener started on its own leaves this empty, and then nothing is
     /// reported as connected.
     pub sessions: Option<crate::session::SessionRegistry>,
+    /// The per-launch secret the window that started this hub presents on its own routes.
+    ///
+    /// It exists in memory only and dies with the process. `None` means this listener has no
+    /// window and grants no loopback owner authority at all: every loopback request is treated
+    /// like a remote one and needs its own key or token (ADR 0069).
+    pub owner_secret: Option<String>,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("ui_dir", &self.ui_dir)
+            .field("allow_origins", &self.allow_origins)
+            .field("requests_per_minute", &self.requests_per_minute)
+            .field("data_dir", &self.data_dir)
+            .field("pass_through", &self.pass_through)
+            .field("sessions", &self.sessions)
+            .field(
+                "owner_secret",
+                &self.owner_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Generates a fresh 256-bit window secret as lowercase hex.
+///
+/// The desktop application calls this once per launch, hands the value to its embedded hub through
+/// [`Options::owner_secret`], and keeps it in memory for its own requests (ADR 0069).
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the operating system's random source fails.
+pub fn generate_owner_secret() -> Result<String> {
+    use ring::rand::SecureRandom as _;
+    let mut bytes = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| AerieError::Config("the window secret could not be generated".to_owned()))?;
+    Ok(aerie_core::hash::hex_encode(&bytes))
 }
 
 /// A caller that presented a valid key.
@@ -1274,6 +1332,9 @@ async fn serve_listener<A: Api + 'static>(
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     options: Arc<Options>,
 ) -> Result<()> {
+    let local = listener
+        .local_addr()
+        .map_err(|e| AerieError::Storage(format!("listen address: {e}")))?;
     let acceptor = tls.map(TlsAcceptor::from);
     loop {
         let (stream, peer) = listener
@@ -1286,18 +1347,23 @@ async fn serve_listener<A: Api + 'static>(
         tokio::spawn(async move {
             match acceptor {
                 Some(acceptor) => match acceptor.accept(stream).await {
-                    Ok(stream) => exchange(stream, state, options, peer).await,
+                    Ok(stream) => exchange(stream, state, options, peer, local).await,
                     Err(error) => tracing::warn!(%peer, %error, "the TLS handshake failed"),
                 },
-                None => exchange(stream, state, options, peer).await,
+                None => exchange(stream, state, options, peer, local).await,
             }
         });
     }
 }
 
 /// Reads one request, writes one response, and closes the connection.
-async fn exchange<A: Api, S>(mut stream: S, state: Arc<A>, options: Arc<Options>, peer: SocketAddr)
-where
+async fn exchange<A: Api, S>(
+    mut stream: S,
+    state: Arc<A>,
+    options: Arc<Options>,
+    peer: SocketAddr,
+    local: SocketAddr,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut response = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
@@ -1306,7 +1372,7 @@ where
                 desktop(stream, &raw, &session_id, &*state, &options, peer).await;
                 return;
             }
-            None => handle(&*state, &raw, &options, peer).await,
+            None => handle(&*state, &raw, &options, peer, local).await,
         },
         Ok(Err(response)) => response,
         Err(_) => error_response(
@@ -1377,8 +1443,267 @@ fn content_length(head: &[u8]) -> Option<usize> {
     })
 }
 
+/// How a path is authenticated, so no route falls back to trusting the peer address (ADR 0069).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RouteClass {
+    /// No credential: health, the first-run status and setup token, and the static UI.
+    Public,
+    /// A bearer API key, with the `--allow-origin` CORS allow-list.
+    ApiKey,
+    /// The route's own signature, token or setup token: hooks, pings, peers, and broadcast.
+    Signed,
+    /// The window that started this hub: loopback, its per-launch secret, Host and Origin.
+    Window,
+}
+
+/// The broadcast process's own read-only and rotation routes.
+///
+/// They are under `/window/` but are not the window and hold no owner authority: their own token
+/// (in the body for verify and claim, or [`BROADCAST_TOKEN_HEADER`] for the scene) authenticates
+/// them, so revocation and rotation still apply (ADR 0069).
+fn is_broadcast_path(path: &str) -> bool {
+    path == SCENE_PATH
+        || path == crate::management::CLAIM_PATH
+        || path == crate::management::VERIFY_PATH
+}
+
+/// Whether a path is one of the window's own routes.
+///
+/// This is the one list the gate uses. Every loopback check in the handler modules is covered by
+/// this predicate, and the test `every_window_route_is_classified` keeps the constants in step.
+fn is_window_path(path: &str) -> bool {
+    if is_broadcast_path(path) {
+        return false;
+    }
+    path.starts_with("/window/")
+        || path == RENAME_PATH
+        || path == crate::provider_config::PATH
+        || path.starts_with("/providers/")
+        || path == crate::privileges::PATH
+        || path.starts_with("/privileges/")
+        || path == crate::packs::PATH
+        || path == crate::model_choice::PATH
+        || path == PROJECT_FIT_PATH
+        || path == crate::collaboration::PATH
+        || path == crate::collaboration::PEER_PATH
+        || path == crate::connectors::PATH
+        || path == crate::handoffs::PATH
+        || is_workspace_path(path)
+        || path == crate::workspace::BOTS
+        || path.starts_with("/bots/")
+}
+
+/// Classifies a path for the gate in [`handle`].
+///
+/// Anything that is not an explicit public, API-key, signed or window route is treated as a window
+/// route when it is not a static UI read, so a new route cannot silently inherit the old loopback
+/// trust.
+fn route_class(method: &str, path: &str, ui_dir: bool) -> RouteClass {
+    if path == HEALTH_PATH || path == crate::setup::PATH {
+        return RouteClass::Public;
+    }
+    if is_broadcast_path(path)
+        || path == FEDERATION_PATH
+        || path == PEER_PROVIDER_PATH
+        || path.starts_with(crate::hooks::PATH_PREFIX)
+        || path.starts_with(crate::hooks::PING_PREFIX)
+    {
+        return RouteClass::Signed;
+    }
+    if path == "/v1" || path.starts_with("/v1/") || path.starts_with("/admin/") {
+        return RouteClass::ApiKey;
+    }
+    if is_window_path(path) {
+        return RouteClass::Window;
+    }
+    // Only the static UI served from `--ui-dir` is an unclassified public read; every other route
+    // -- including an unknown GET -- is a window route until it is explicitly classified.
+    if method == "GET" && ui_dir {
+        RouteClass::Public
+    } else {
+        RouteClass::Window
+    }
+}
+
+/// Returns one header's value, refusing duplicate headers with that name.
+fn single_header_value<'a>(headers: &[&'a str], name: &str) -> Option<&'a str> {
+    let mut found = None;
+    for line in headers {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case(name) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value.trim());
+        }
+    }
+    found
+}
+
+/// Compares two secrets without an early return on the first differing byte.
+fn secrets_match(presented: &str, expected: &str) -> bool {
+    let presented = presented.as_bytes();
+    let expected = expected.as_bytes();
+    if presented.len() != expected.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in presented.iter().zip(expected) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
+/// True when the request is a state-changing method.
+fn is_state_changing(method: &str) -> bool {
+    !matches!(method, "GET" | "HEAD" | "OPTIONS")
+}
+
+/// True when the request carries the window's per-launch secret on loopback.
+fn loopback_owner(headers: &[&str], options: &Options, peer: SocketAddr) -> bool {
+    if !peer.ip().is_loopback() {
+        return false;
+    }
+    let Some(expected) = options
+        .owner_secret
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    let Some(presented) = single_header_value(headers, OWNER_SECRET_HEADER) else {
+        return false;
+    };
+    secrets_match(presented, expected)
+}
+
+/// True when the Host header names the loopback authority this listener is bound to.
+///
+/// A wildcard-bound listener (`0.0.0.0` or `::`) is also reachable on this machine through a
+/// loopback host with its port, so a local broadcast process connecting that way is accepted.
+fn host_is_bound_loopback_authority(headers: &[&str], local: SocketAddr) -> bool {
+    let Some(host) = single_header_value(headers, "host") else {
+        return false;
+    };
+    let host = host.trim();
+    if host.eq_ignore_ascii_case(&local.to_string()) {
+        return true;
+    }
+    if !local.ip().is_loopback() && !local.ip().is_unspecified() {
+        return false;
+    }
+    let port = local.port();
+    host.eq_ignore_ascii_case(&format!("127.0.0.1:{port}"))
+        || host.eq_ignore_ascii_case(&format!("localhost:{port}"))
+        || host.eq_ignore_ascii_case(&format!("[::1]:{port}"))
+}
+
+/// True when the Origin header is the window's own loopback origin or an allowed origin.
+fn window_origin_allowed(origin: &str, local: SocketAddr, allow_origins: &[String]) -> bool {
+    if origin.contains(['\r', '\n']) {
+        return false;
+    }
+    if origin.eq_ignore_ascii_case(&format!("http://{local}")) {
+        return true;
+    }
+    if local.ip().is_loopback()
+        && origin.eq_ignore_ascii_case(&format!("http://localhost:{}", local.port()))
+    {
+        return true;
+    }
+    allow_origins.iter().any(|candidate| candidate == origin)
+}
+
+/// True when the request declares a JSON content type.
+fn is_json_content_type(headers: &[&str]) -> bool {
+    header_value(headers, "content-type").is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .map(str::trim)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("application/json"))
+    })
+}
+
+/// Applies the default-deny gate before any route runs.
+///
+/// A window route needs loopback and the per-launch secret; a request that presents the secret must
+/// also name the bound loopback Host, an allowed window or UI Origin, and a JSON content type when
+/// it changes state.
+fn gate_request(
+    method: &str,
+    path: &str,
+    headers: &[&str],
+    options: &Options,
+    peer: SocketAddr,
+    local: SocketAddr,
+) -> Option<Response> {
+    let local_owner = loopback_owner(headers, options, peer);
+    if route_class(method, path, options.ui_dir.is_some()) == RouteClass::Window && !local_owner {
+        return Some(error_response(
+            ApiErrorCode::PolicyDenied,
+            "this route is reachable only by the window that started this hub",
+        ));
+    }
+    if is_broadcast_path(path) {
+        if !host_is_bound_loopback_authority(headers, local) {
+            return Some(error_response(
+                ApiErrorCode::PolicyDenied,
+                "the request host is not this hub",
+            ));
+        }
+        if let Some(origin) = header_value(headers, "origin")
+            && !window_origin_allowed(origin, local, &options.allow_origins)
+        {
+            return Some(error_response(
+                ApiErrorCode::PolicyDenied,
+                "the request origin is not the window or an allowed origin",
+            ));
+        }
+    }
+    if !local_owner {
+        return None;
+    }
+    if !host_is_bound_loopback_authority(headers, local) {
+        return Some(error_response(
+            ApiErrorCode::PolicyDenied,
+            "the request host is not this hub",
+        ));
+    }
+    match header_value(headers, "origin") {
+        Some(origin) if !window_origin_allowed(origin, local, &options.allow_origins) => {
+            return Some(error_response(
+                ApiErrorCode::PolicyDenied,
+                "the request origin is not the window or an allowed origin",
+            ));
+        }
+        None if is_state_changing(method) => {
+            return Some(error_response(
+                ApiErrorCode::PolicyDenied,
+                "a state-changing window request needs an origin",
+            ));
+        }
+        _ => {}
+    }
+    if is_state_changing(method) && !is_json_content_type(headers) {
+        return Some(error_response(
+            ApiErrorCode::InvalidRequest,
+            "a state-changing window request needs a JSON content type",
+        ));
+    }
+    None
+}
+
 /// Handles one complete request.
-async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAddr) -> Response {
+async fn handle<A: Api>(
+    state: &A,
+    raw: &[u8],
+    options: &Options,
+    peer: SocketAddr,
+    local: SocketAddr,
+) -> Response {
     let Some(end) = head_end(raw) else {
         return error_response(
             ApiErrorCode::InvalidRequest,
@@ -1403,6 +1728,9 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     };
     let path = target.split('?').next().unwrap_or(target);
     let headers: Vec<&str> = lines.collect();
+    if let Some(response) = gate_request(method, path, &headers, options, peer, local) {
+        return response;
+    }
     let origin =
         allowed_origin(header_value(&headers, "origin"), &options.allow_origins).map(str::to_owned);
     let request = Incoming {
@@ -2186,52 +2514,96 @@ async fn window_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respo
 
 /// The window control, admin, hook, and health routes.
 async fn window_control_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
-    if request.path == CANCEL_PATH {
-        if request.method != "POST" {
-            return Some(method_not_allowed("use POST to stop a turn"));
-        }
-        return Some(cancel_turn(state, request.raw, request.end, request.peer).await);
+    if let Some(response) = cancel_route(state, request).await {
+        return Some(response);
     }
-    if request.path == crate::management::CLAIM_PATH {
-        if request.method != "POST" {
-            return Some(method_not_allowed(
-                "use POST to claim a rotated broadcast token",
-            ));
-        }
-        let answer = crate::management::claim(
-            request.peer,
-            request.raw.get(request.end..).unwrap_or_default(),
-        );
-        return Some(json_response(answer.status, &answer.body));
+    if let Some(response) = claim_route(request) {
+        return Some(response);
     }
-    if request.path == crate::management::VERIFY_PATH {
-        if request.method != "POST" {
-            return Some(method_not_allowed("use POST to check a broadcast token"));
-        }
-        let Some(pool) = state.pool() else {
-            return Some(error_response(
-                ApiErrorCode::NotFound,
-                "this hub has no management settings",
-            ));
-        };
-        let answer = crate::management::verify(
-            pool,
-            request.peer,
-            request.raw.get(request.end..).unwrap_or_default(),
-        )
-        .await;
-        return Some(json_response(answer.status, &answer.body));
+    if let Some(response) = verify_route(state, request).await {
+        return Some(response);
     }
-    if let Some(name) = request.path.strip_prefix(WINDOW_PATH_PREFIX) {
-        if request.method != "GET" {
-            return Some(method_not_allowed("the window's view is read only"));
-        }
-        return Some(window_view(state, name, request.target, request.peer).await);
+    if let Some(response) = scene_route(state, request).await {
+        return Some(response);
+    }
+    if let Some(response) = window_read_route(state, request).await {
+        return Some(response);
     }
     if request.path.starts_with("/admin/") {
         return Some(admin_route(state, request).await);
     }
     hook_route(state, request).await
+}
+
+/// Answers `POST /window/cancel`.
+async fn cancel_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path != CANCEL_PATH {
+        return None;
+    }
+    if request.method != "POST" {
+        return Some(method_not_allowed("use POST to stop a turn"));
+    }
+    Some(cancel_turn(state, request.raw, request.end, request.peer).await)
+}
+
+/// Answers the broadcast process's rotation claim.
+fn claim_route(request: &Incoming<'_>) -> Option<Response> {
+    if request.path != crate::management::CLAIM_PATH {
+        return None;
+    }
+    if request.method != "POST" {
+        return Some(method_not_allowed(
+            "use POST to claim a rotated broadcast token",
+        ));
+    }
+    let answer = crate::management::claim(
+        request.peer,
+        request.raw.get(request.end..).unwrap_or_default(),
+    );
+    Some(json_response(answer.status, &answer.body))
+}
+
+/// Answers the broadcast process's token verification.
+async fn verify_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path != crate::management::VERIFY_PATH {
+        return None;
+    }
+    if request.method != "POST" {
+        return Some(method_not_allowed("use POST to check a broadcast token"));
+    }
+    let Some(pool) = state.pool() else {
+        return Some(error_response(
+            ApiErrorCode::NotFound,
+            "this hub has no management settings",
+        ));
+    };
+    let answer = crate::management::verify(
+        pool,
+        request.peer,
+        request.raw.get(request.end..).unwrap_or_default(),
+    )
+    .await;
+    Some(json_response(answer.status, &answer.body))
+}
+
+/// Answers the read-only scene for the broadcast token or the window secret.
+async fn scene_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    if request.path != SCENE_PATH {
+        return None;
+    }
+    if request.method != "GET" {
+        return Some(method_not_allowed("use GET for the broadcast scene"));
+    }
+    Some(window_scene_route(state, request.headers, request.peer, request.options).await)
+}
+
+/// Answers one `/window/<surface>` read.
+async fn window_read_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Response> {
+    let name = request.path.strip_prefix(WINDOW_PATH_PREFIX)?;
+    if request.method != "GET" {
+        return Some(method_not_allowed("the window's view is read only"));
+    }
+    Some(window_view(state, name, request.target, request.peer).await)
 }
 
 /// The hook and health routes.
@@ -2330,6 +2702,7 @@ async fn openai_route<A: Api>(state: &A, request: &Incoming<'_>) -> Option<Respo
             request.raw,
             request.end,
             request.peer,
+            request.options,
         )
         .await;
         return Some(with_origin(response, request.origin.as_deref()));
@@ -3394,12 +3767,6 @@ async fn window_view<A: Api>(state: &A, name: &str, target: &str, peer: SocketAd
     if name == "trace" {
         return window_trace(state, target).await;
     }
-    if name == "scene" {
-        let Some(pool) = state.pool() else {
-            return error_response(ApiErrorCode::NotFound, "this hub has no scene");
-        };
-        return window_scene(pool).await;
-    }
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no window surface");
     };
@@ -3692,7 +4059,54 @@ async fn accept_access_request(
     Ok(serde_json::json!({ "request": id, "state": "open" }))
 }
 
-/// The read-only scene the broadcast and the orbit share: bots, and recent traffic without bodies.
+/// Answers the read-only scene: bots, and recent traffic without bodies.
+///
+/// This route is the explicit exception to the `/window/` prefix (ADR 0069). It is loopback only
+/// and accepts either the window secret (`x-aerie-owner-secret`, for the desktop's optional GL
+/// orbit child, which inherits it in its environment) or the broadcast process's own token
+/// (`x-aerie-broadcast-token`, checked against the stored token on every call so revoking or
+/// rotating it takes effect at once). A window-secret request gets the same Host and Origin gate
+/// as any window request; a broadcast-token request gets the loopback Host check and no owner
+/// authority.
+async fn window_scene_route<A: Api>(
+    state: &A,
+    headers: &[&str],
+    peer: SocketAddr,
+    options: &Options,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "the broadcast scene is read by the process on the machine the hub runs on",
+        );
+    }
+    if !loopback_owner(headers, options, peer) {
+        let Some(token) = single_header_value(headers, BROADCAST_TOKEN_HEADER) else {
+            return error_response(ApiErrorCode::PolicyDenied, "the broadcast token is missing");
+        };
+        let Some(pool) = state.pool() else {
+            return error_response(ApiErrorCode::NotFound, "this hub has no scene");
+        };
+        match aerie_store::management::verify_token(pool, token).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return error_response(
+                    ApiErrorCode::PolicyDenied,
+                    "the broadcast token is not valid",
+                );
+            }
+            Err(error) => {
+                tracing::error!(%error, "the broadcast token check failed");
+                return error_response(ApiErrorCode::Internal, "the read failed");
+            }
+        }
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no scene");
+    };
+    window_scene(pool).await
+}
+
 async fn window_scene(pool: &sqlx::AnyPool) -> Response {
     let now = aerie_core::now_unix();
     if let Err(error) = aerie_store::bots::default_bot(pool).await {
@@ -5863,10 +6277,12 @@ async fn chat<A: Api>(
     if method != "POST" {
         return method_not_allowed("use POST for /v1/chat/completions");
     }
-    let (token, authentication, caller) = match authenticate_chat(state, headers, peer).await {
-        Ok(triple) => triple,
-        Err(response) => return response,
-    };
+    let local_owner = loopback_owner(headers, options, peer);
+    let (token, authentication, caller) =
+        match authenticate_chat(state, headers, options, peer).await {
+            Ok(triple) => triple,
+            Err(response) => return response,
+        };
     let day = crate::cli::utc_day(aerie_core::now_unix());
     // The project is resolved first, because both modes attribute the request to one
     // and both are held to its budget. An unattributed pass-through request would be
@@ -5886,8 +6302,8 @@ async fn chat<A: Api>(
     // Does the request name an account the project does not map, or that the named bot or task
     // scope excludes? A permitted account passes without a word. A refusal parks the same question
     // with the `account` signal, and an absent header changes nothing.
-    let scoped_bot = named_bot(headers, peer.ip().is_loopback());
-    let scoped_task = named_task(headers, peer.ip().is_loopback());
+    let scoped_bot = named_bot(headers, local_owner);
+    let scoped_task = named_task(headers, local_owner);
     let account_scope = aerie_store::accounts::Scope {
         bot: scoped_bot.as_deref(),
         task: scoped_task.as_deref(),
@@ -5922,7 +6338,7 @@ async fn chat<A: Api>(
             &caller,
             headers,
             body,
-            peer,
+            local_owner,
             project.as_deref(),
             options,
         )
@@ -6155,20 +6571,21 @@ async fn pass_through<A: Api>(
     caller: &Caller,
     headers: &[&str],
     body: &[u8],
-    peer: SocketAddr,
+    local_owner: bool,
     project: Option<&str>,
     options: &Options,
 ) -> Response {
-    // The window's picker travels in a header of its own, and only this machine may use it.
+    // The window's picker travels in a header of its own, and only the window that started this
+    // hub may use it.
     let pin_header = header_value(headers, PIN_HEADER).map(str::to_owned);
-    // The bot header is the same rule: the window on this machine names the bot, and a remote
+    // The bot header is the same rule: the window on this machine names the bot, and any other
     // peer's word for it is ignored rather than refused. Ignoring degrades the call to plain
     // pass-through — a conversation that can talk and cannot act — which is the honest fallback
     // this hub already documents; refusing would break a client that always sends the header.
-    let bot = named_bot(headers, peer.ip().is_loopback());
+    let bot = named_bot(headers, local_owner);
     // The window names the stored conversation this turn belongs to, so a subtask the turn
     // delegates is filed under it. The body is OpenAI's and has no room for the identifier.
-    let conversation = named_conversation(headers, peer.ip().is_loopback());
+    let conversation = named_conversation(headers, local_owner);
     // A routed destination may have a pool, and a key the provider refuses is the pool's
     // question: quarantine it and ask the router for another key. A destination with no pool key
     // (the configured provider's own credential) has nothing to try. A streamed refusal is safe
@@ -6181,7 +6598,7 @@ async fn pass_through<A: Api>(
             state,
             caller,
             body,
-            peer.ip().is_loopback(),
+            local_owner,
             pin_header.as_deref(),
             &skip,
         )
@@ -6242,6 +6659,7 @@ async fn pass_through<A: Api>(
 /// caller is authenticated exactly as the chat route authenticates one (ADR 0032), so a queued
 /// message is attributed to the account that will spend the tokens, and a key that may not ask for
 /// a model is refused here for the same reason it is refused there.
+#[allow(clippy::too_many_arguments)]
 async fn queue<A: Api>(
     state: &A,
     method: &str,
@@ -6250,11 +6668,13 @@ async fn queue<A: Api>(
     raw: &[u8],
     end: usize,
     peer: SocketAddr,
+    options: &Options,
 ) -> Response {
-    let (_token, _authentication, caller) = match authenticate_chat(state, headers, peer).await {
-        Ok(triple) => triple,
-        Err(response) => return response,
-    };
+    let (_token, _authentication, caller) =
+        match authenticate_chat(state, headers, options, peer).await {
+            Ok(triple) => triple,
+            Err(response) => return response,
+        };
     let Some(pool) = state.pool() else {
         return error_response(
             ApiErrorCode::Internal,
@@ -7365,13 +7785,14 @@ async fn authenticate<A: Api>(
 async fn authenticate_chat<A: Api>(
     state: &A,
     headers: &[&str],
+    options: &Options,
     peer: SocketAddr,
 ) -> std::result::Result<(String, &'static str, Caller), Response> {
     if bearer_token(headers).is_some() {
         let (token, caller) = authenticate(state, headers, peer, CHAT_PATH).await?;
         return Ok((token_hint(&token), "key", caller));
     }
-    if peer.ip().is_loopback() {
+    if loopback_owner(headers, options, peer) {
         match state.caller_for_loopback().await {
             Ok(Some(caller)) => {
                 if !state.allow_request(&caller.key_id) {
@@ -10680,6 +11101,61 @@ mod tests {
         )
     }
 
+    const OWNER_SECRET: &str = "owner-secret-0123456789abcdef0123456789abcdef";
+
+    fn owner_options() -> Options {
+        Options {
+            owner_secret: Some(OWNER_SECRET.to_owned()),
+            ..Options::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn owner_request_head(
+        host: &str,
+        method: &str,
+        path: &str,
+        length: usize,
+        origin: Option<&str>,
+        secret: Option<&str>,
+        content_type: Option<&str>,
+    ) -> String {
+        let origin = origin
+            .map(|value| format!("Origin: {value}\r\n"))
+            .unwrap_or_default();
+        let secret = secret
+            .map(|value| format!("{OWNER_SECRET_HEADER}: {value}\r\n"))
+            .unwrap_or_default();
+        let content_type = content_type
+            .map(|value| format!("Content-Type: {value}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{origin}{secret}{content_type}Content-Length: {length}\r\n\r\n"
+        )
+    }
+
+    /// Builds the request a window makes: bound loopback Host, own Origin, and the per-launch secret.
+    fn owner_head(address: SocketAddr, method: &str, path: &str, length: usize) -> String {
+        owner_request_head(
+            &address.to_string(),
+            method,
+            path,
+            length,
+            Some(&format!("http://{address}")),
+            Some(OWNER_SECRET),
+            Some("application/json"),
+        )
+    }
+
+    /// A chat request from the window that also carries a bearer key and optional extra headers.
+    fn window_chat_head(address: SocketAddr, token: &str, extra: &str, length: usize) -> String {
+        format!(
+            "POST {CHAT_PATH} HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\n\
+             {OWNER_SECRET_HEADER}: {OWNER_SECRET}\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\n{extra}Content-Length: {length}\r\n\r\n"
+        )
+    }
+
     /// A state with a store and nothing else, which is what the first-run route needs.
     struct SetupState {
         pool: AnyPool,
@@ -10734,6 +11210,7 @@ mod tests {
                 data_dir: Some(dir.path().to_path_buf()),
                 pass_through: false,
                 sessions: None,
+                owner_secret: None,
             })
             .await
             .unwrap(),
@@ -10936,6 +11413,7 @@ mod tests {
             data_dir: None,
             pass_through: false,
             sessions: None,
+            owner_secret: None,
         })
         .await;
         (address, dir)
@@ -11180,10 +11658,41 @@ mod tests {
         let mut fake = Fake::with_reply("the reply");
         fake.loopback = true;
         let state = Arc::new(fake);
-        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        let options = Arc::new(canonical_options(owner_options()).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
 
-        let (status, body) = send(address, &head("POST", CHAT_PATH, None, BODY.len()), BODY).await;
+        // Without the window secret a loopback request is refused, even when an owner exists.
+        let origin = format!("http://{address}");
+        let unauthenticated = owner_request_head(
+            &address.to_string(),
+            "POST",
+            CHAT_PATH,
+            BODY.len(),
+            Some(&origin),
+            None,
+            Some("application/json"),
+        );
+        let (status, body) = send(address, &unauthenticated, BODY).await;
+        assert_eq!(status, 401, "{body}");
+        let wrong = owner_request_head(
+            &address.to_string(),
+            "POST",
+            CHAT_PATH,
+            BODY.len(),
+            Some(&origin),
+            Some("not-the-window-secret"),
+            Some("application/json"),
+        );
+        let (status, body) = send(address, &wrong, BODY).await;
+        assert_eq!(status, 401, "{body}");
+        assert!(state.prompts.lock().unwrap().is_empty());
+
+        let (status, body) = send(
+            address,
+            &owner_head(address, "POST", CHAT_PATH, BODY.len()),
+            BODY,
+        )
+        .await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["choices"][0]["message"]["content"], "the reply");
         let prompts = state.prompts.lock().unwrap();
@@ -11216,7 +11725,7 @@ mod tests {
     async fn a_loopback_peer_on_a_hub_with_no_owner_is_refused() {
         // Nothing to attribute the request to, so the refusal is the one a missing key earns.
         let fake = Fake::with_reply("the reply");
-        match authenticate_chat(&fake, &[], peer()).await {
+        match authenticate_chat(&fake, &[], &Options::default(), peer()).await {
             Err(response) => assert_eq!(response.status, 401),
             Ok(_) => panic!("a hub with no owner trusted a loopback peer"),
         }
@@ -11229,7 +11738,7 @@ mod tests {
         let mut fake = Fake::with_reply("the reply");
         fake.loopback = true;
         let remote: SocketAddr = "192.0.2.10:40000".parse().unwrap();
-        match authenticate_chat(&fake, &[], remote).await {
+        match authenticate_chat(&fake, &[], &Options::default(), remote).await {
             Err(response) => {
                 assert_eq!(response.status, 401);
                 let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
@@ -11237,6 +11746,767 @@ mod tests {
             }
             Ok(_) => panic!("a remote peer was trusted without a key"),
         }
+    }
+
+    /// Adds the headers a local proxy or remote caller might spoof to look local.
+    fn spoof_proxy_headers(head: String) -> String {
+        head.replacen(
+            "Host:",
+            "X-Forwarded-For: 127.0.0.1\r\nForwarded: for=127.0.0.1\r\nX-Real-IP: 127.0.0.1\r\nHost:",
+            1,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_hostile_origin_is_refused_on_every_window_write() {
+        let (address, _) = start_with(owner_options()).await;
+        let origin = format!("http://{address}");
+        for path in [
+            crate::provider_config::PATH,
+            crate::privileges::PATH,
+            crate::provider_config::KEYS_PATH,
+        ] {
+            let body = br#"{"action":"nope"}"#;
+            let hostile = owner_request_head(
+                &address.to_string(),
+                "POST",
+                path,
+                body.len(),
+                Some("http://evil.example"),
+                Some(OWNER_SECRET),
+                Some("application/json"),
+            );
+            let (status, refused) = send(address, &hostile, body).await;
+            assert_eq!(status, 403, "{path}: {refused}");
+
+            let missing = owner_request_head(
+                &address.to_string(),
+                "POST",
+                path,
+                body.len(),
+                None,
+                Some(OWNER_SECRET),
+                Some("application/json"),
+            );
+            let (status, refused) = send(address, &missing, body).await;
+            assert_eq!(status, 403, "{path}: {refused}");
+
+            let wrong_type = owner_request_head(
+                &address.to_string(),
+                "POST",
+                path,
+                body.len(),
+                Some(&origin),
+                Some(OWNER_SECRET),
+                Some("text/plain"),
+            );
+            let (status, refused) = send(address, &wrong_type, body).await;
+            assert_eq!(status, 400, "{path}: {refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_host_cannot_reach_a_window_route() {
+        let (address, _) = start_with(owner_options()).await;
+        let origin = format!("http://{address}");
+        let body = br#"{}"#;
+        let head = owner_request_head(
+            "evil.example",
+            "POST",
+            crate::provider_config::PATH,
+            body.len(),
+            Some(&origin),
+            Some(OWNER_SECRET),
+            Some("application/json"),
+        );
+        let (status, refused) = send(address, &head, body).await;
+        assert_eq!(status, 403, "{refused}");
+
+        let read = owner_request_head(
+            &format!("127.0.0.1:{}", address.port().wrapping_add(1)),
+            "GET",
+            "/window/status",
+            0,
+            Some(&origin),
+            Some(OWNER_SECRET),
+            None,
+        );
+        let (status, _, body) = raw(address, &read).await;
+        assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
+    }
+
+    #[tokio::test]
+    async fn a_window_request_without_the_secret_is_refused() {
+        let (address, _) = start_with(owner_options()).await;
+        let origin = format!("http://{address}");
+        for secret in [None, Some("wrong-secret")] {
+            let head = owner_request_head(
+                &address.to_string(),
+                "POST",
+                crate::provider_config::PATH,
+                b"{}".len(),
+                Some(&origin),
+                secret,
+                Some("application/json"),
+            );
+            let (status, refused) = send(address, &head, b"{}").await;
+            assert_eq!(status, 403, "{refused}");
+        }
+        // Two secret headers are ambiguous and refused rather than one being picked.
+        let duplicated = owner_request_head(
+            &address.to_string(),
+            "GET",
+            "/window/status",
+            0,
+            Some(&origin),
+            Some(OWNER_SECRET),
+            None,
+        )
+        .replacen(
+            "Content-Length:",
+            &format!("{OWNER_SECRET_HEADER}: {OWNER_SECRET}\r\nContent-Length:"),
+            1,
+        );
+        let (status, _, _) = raw(address, &duplicated).await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn a_standalone_listener_grants_no_loopback_trust_with_spoofed_proxy_headers() {
+        // 5283: a local reverse proxy (tailscale serve, nginx, SSH forward) reaches the hub from
+        // 127.0.0.1. A listener the command line started has no window secret, so the peer address,
+        // a loopback Host and spoofed forwarding headers grant nothing (ADR 0069).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("the reply");
+        fake.loopback = true;
+        let state = Arc::new(fake);
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
+        let origin = format!("http://{address}");
+
+        for path in [
+            crate::privileges::PATH,
+            crate::provider_config::PATH,
+            crate::provider_config::KEYS_PATH,
+            crate::workspace::BOTS,
+            crate::workspace::SCHEDULES,
+            "/window/status",
+            "/window/approvals",
+            SCENE_PATH,
+        ] {
+            let head = spoof_proxy_headers(owner_request_head(
+                &address.to_string(),
+                "GET",
+                path,
+                0,
+                Some(&origin),
+                None,
+                None,
+            ));
+            let (status, _, body) = raw(address, &head).await;
+            assert_eq!(status, 403, "{path}: {}", String::from_utf8_lossy(&body));
+        }
+        let post = spoof_proxy_headers(owner_request_head(
+            &address.to_string(),
+            "POST",
+            crate::provider_config::KEYS_PATH,
+            2,
+            Some(&origin),
+            None,
+            Some("application/json"),
+        ));
+        let (status, _) = send(address, &post, b"{}").await;
+        assert_eq!(status, 403);
+
+        let chat_head = spoof_proxy_headers(format!(
+            "POST {CHAT_PATH} HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            BODY.len()
+        ));
+        let (status, body) = send(address, &chat_head, BODY).await;
+        assert_eq!(status, 401, "{body}");
+        assert!(state.prompts.lock().unwrap().is_empty());
+    }
+
+    /// A raw local TCP relay that mirrors the loopback hop a reverse proxy such as `tailscale serve`
+    /// makes when it forwards to 127.0.0.1. It adds no headers and performs no TLS.
+    async fn local_proxy(target: SocketAddr) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        proxy
+    }
+
+    #[tokio::test]
+    async fn a_local_tcp_relay_gets_no_owner_trust() {
+        // A hub started by the command line behind a proxy: the proxy is loopback, and still gets
+        // nothing from /privileges or keyless chat.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("the reply");
+        fake.loopback = true;
+        let state = Arc::new(fake);
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::clone(&state),
+            None,
+            Arc::new(canonical_options(Options::default()).await.unwrap()),
+        ));
+        let proxy = local_proxy(address).await;
+        let origin = format!("http://{address}");
+        let read = owner_request_head(
+            &address.to_string(),
+            "GET",
+            crate::privileges::PATH,
+            0,
+            Some(&origin),
+            None,
+            None,
+        );
+        let (status, _, _) = raw(proxy, &read).await;
+        assert_eq!(status, 403);
+        let chat_head = format!(
+            "POST {CHAT_PATH} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n",
+            BODY.len()
+        );
+        let (status, body) = send(proxy, &chat_head, BODY).await;
+        assert_eq!(status, 401, "{body}");
+
+        // A window-started hub behind the same kind of proxy: without the secret the proxy gets
+        // nothing; with the secret the request is still the window's own.
+        let (store, window_address) = window_listener().await;
+        let window_proxy = local_proxy(window_address).await;
+        let window_origin = format!("http://{window_address}");
+        let no_secret = owner_request_head(
+            &window_address.to_string(),
+            "GET",
+            "/window/status",
+            0,
+            Some(&window_origin),
+            None,
+            None,
+        );
+        let (status, _, _) = raw(window_proxy, &no_secret).await;
+        assert_eq!(status, 403);
+        let with_secret = owner_request_head(
+            &window_address.to_string(),
+            "GET",
+            "/window/status",
+            0,
+            Some(&window_origin),
+            Some(OWNER_SECRET),
+            None,
+        );
+        let (status, _, body) = raw(window_proxy, &with_secret).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_broadcast_scene_accepts_its_own_token_or_the_window_secret() {
+        let store = Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let owner_id = owner.user_id.to_string();
+        let enabled = aerie_store::management::change(
+            store.pool(),
+            aerie_store::management::Action::BroadcastOn,
+            Some("lan"),
+            &owner_id,
+        )
+        .await
+        .unwrap();
+        let token = enabled.broadcast_token.expect("a broadcast token");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("unused");
+        fake.pool = Some(store.pool().clone());
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::new(fake),
+            None,
+            Arc::new(canonical_options(owner_options()).await.unwrap()),
+        ));
+        let scene =
+            |extra: &str| format!("GET {SCENE_PATH} HTTP/1.1\r\nHost: {address}\r\n{extra}\r\n");
+        let (status, _, body) = raw(
+            address,
+            &scene(&format!("{BROADCAST_TOKEN_HEADER}: {token}\r\n")),
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(parsed["bots"].is_array());
+
+        // The desktop's GL orbit child presents the window secret from its environment.
+        let (status, _, body) = raw(
+            address,
+            &scene(&format!("{OWNER_SECRET_HEADER}: {OWNER_SECRET}\r\n")),
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+
+        let (status, _, _) = raw(address, &scene("")).await;
+        assert_eq!(status, 403, "the scene needs one of the two credentials");
+        let (status, _, _) = raw(
+            address,
+            &scene(&format!("{OWNER_SECRET_HEADER}: wrong-secret\r\n")),
+        )
+        .await;
+        assert_eq!(status, 403);
+        let (status, _, _) = raw(
+            address,
+            &scene(&format!("{BROADCAST_TOKEN_HEADER}: wrong\r\n")),
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        // A broadcast route still refuses a foreign Origin (even with its own token) and a
+        // foreign Host.
+        let foreign_origin = scene(&format!(
+            "Origin: http://evil.example\r\n{BROADCAST_TOKEN_HEADER}: {token}\r\n"
+        ));
+        let (status, _, _) = raw(address, &foreign_origin).await;
+        assert_eq!(status, 403, "a foreign Origin on the scene is refused");
+        let foreign_host = format!(
+            "GET {SCENE_PATH} HTTP/1.1\r\nHost: evil.example\r\n{BROADCAST_TOKEN_HEADER}: {token}\r\n\r\n"
+        );
+        let (status, _, _) = raw(address, &foreign_host).await;
+        assert_eq!(status, 403, "a foreign Host on the scene is refused");
+
+        // Rotation revokes the old token at once.
+        let rotated = aerie_store::management::change(
+            store.pool(),
+            aerie_store::management::Action::BroadcastRotate,
+            None,
+            &owner_id,
+        )
+        .await
+        .unwrap();
+        let new_token = rotated.broadcast_token.expect("the rotated token");
+        let (status, _, _) = raw(
+            address,
+            &scene(&format!("{BROADCAST_TOKEN_HEADER}: {token}\r\n")),
+        )
+        .await;
+        assert_eq!(status, 403);
+        let (status, _, _) = raw(
+            address,
+            &scene(&format!("{BROADCAST_TOKEN_HEADER}: {new_token}\r\n")),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // The verify route uses the token in the body and needs no window secret.
+        let body = serde_json::to_vec(&serde_json::json!({ "token": new_token })).unwrap();
+        let verify = owner_request_head(
+            &address.to_string(),
+            "POST",
+            crate::management::VERIFY_PATH,
+            body.len(),
+            None,
+            None,
+            Some("application/json"),
+        );
+        let (status, answer) = send(address, &verify, &body).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["valid"], true);
+        // A foreign Origin is refused on the broadcast verify route too.
+        let foreign_verify = owner_request_head(
+            &address.to_string(),
+            "POST",
+            crate::management::VERIFY_PATH,
+            body.len(),
+            Some("http://evil.example"),
+            None,
+            Some("application/json"),
+        );
+        let (status, _) = send(address, &foreign_verify, &body).await;
+        assert_eq!(status, 403);
+        let foreign_claim = owner_request_head(
+            &address.to_string(),
+            "POST",
+            crate::management::CLAIM_PATH,
+            2,
+            Some("http://evil.example"),
+            None,
+            Some("application/json"),
+        );
+        let (status, _) = send(address, &foreign_claim, b"{}").await;
+        assert_eq!(status, 403);
+
+        // Disabling the broadcast revokes the scene token too.
+        aerie_store::management::change(
+            store.pool(),
+            aerie_store::management::Action::BroadcastOff,
+            None,
+            &owner_id,
+        )
+        .await
+        .unwrap();
+        let (status, _, _) = raw(
+            address,
+            &scene(&format!("{BROADCAST_TOKEN_HEADER}: {new_token}\r\n")),
+        )
+        .await;
+        assert_eq!(status, 403);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_wildcard_bound_listener_accepts_a_loopback_broadcast_host() {
+        let store = Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let enabled = aerie_store::management::change(
+            store.pool(),
+            aerie_store::management::Action::BroadcastOn,
+            Some("lan"),
+            &owner.user_id.to_string(),
+        )
+        .await
+        .unwrap();
+        let token = enabled.broadcast_token.expect("a broadcast token");
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        assert!(bound.ip().is_unspecified());
+        let connect: SocketAddr = format!("127.0.0.1:{}", bound.port()).parse().unwrap();
+        let mut fake = Fake::with_reply("unused");
+        fake.pool = Some(store.pool().clone());
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::new(fake),
+            None,
+            Arc::new(canonical_options(owner_options()).await.unwrap()),
+        ));
+        let host = format!("127.0.0.1:{}", bound.port());
+        let request = format!(
+            "GET {SCENE_PATH} HTTP/1.1\r\nHost: {host}\r\n{BROADCAST_TOKEN_HEADER}: {token}\r\n\r\n"
+        );
+        let (status, _, body) = raw(connect, &request).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let request = format!(
+            "GET {SCENE_PATH} HTTP/1.1\r\nHost: {host}\r\n{OWNER_SECRET_HEADER}: {OWNER_SECRET}\r\n\r\n"
+        );
+        let (status, _, body) = raw(connect, &request).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        store.close().await;
+    }
+
+    /// The named window route constants and `/window/` surfaces the gate covers.
+    fn window_route_paths() -> Vec<&'static str> {
+        vec![
+            "/window/status",
+            "/window/secrets",
+            "/window/teams",
+            "/window/approvals",
+            "/window/persist",
+            "/window/notifications",
+            "/window/audit",
+            "/window/overview",
+            "/window/usage",
+            "/window/runs",
+            "/window/subtasks",
+            "/window/machine",
+            "/window/checklist",
+            "/window/team",
+            "/window/team-audit",
+            "/window/trace",
+            "/window/trace/runs",
+            crate::management::PATH,
+            CANCEL_PATH,
+            RENAME_PATH,
+            crate::provider_config::PATH,
+            crate::provider_config::MODELS_PATH,
+            crate::provider_config::ROLES_PATH,
+            crate::provider_config::KEYS_PATH,
+            crate::provider_config::REQUIREMENT_PATH,
+            crate::provider_grants::PATH,
+            crate::privileges::PATH,
+            crate::privileges::REVOKE_PATH,
+            crate::packs::PATH,
+            crate::model_choice::PATH,
+            PROJECT_FIT_PATH,
+            crate::collaboration::PATH,
+            crate::collaboration::PEER_PATH,
+            crate::connectors::PATH,
+            crate::handoffs::PATH,
+            crate::workspace::BOTS,
+            crate::workspace::BOT_PERMISSIONS,
+            crate::workspace::COMPUTER,
+            crate::workspace::APPEARANCE,
+            crate::workspace::BOT_WORKSPACE,
+            crate::workspace::BOT_NETWORK,
+            crate::workspace::SCHEDULES,
+            crate::workspace::MESSAGES,
+            crate::workspace::MESSAGES_READ,
+            crate::workspace::RECENT_MESSAGES,
+            crate::workspace::MESSAGE_THREADS,
+            crate::workspace::MESSAGE_THREAD,
+            crate::workspace::GROUPS,
+            crate::workspace::VAULT,
+            crate::workspace::TEAMS,
+            crate::workspace::NETWORK,
+            crate::workspace::UI_PREFERENCES,
+            crate::profile::PATH,
+            crate::routine::PATH,
+            crate::board::PATH,
+            crate::squad::PATH,
+            crate::lab::PATH,
+            crate::shared_workspace::PATH,
+            crate::conversations::PATH,
+            crate::conversations::ITEM_PREFIX,
+            crate::deferred_panel::PATH,
+            crate::memory_panel::PATH,
+            crate::reviews::PATH,
+            crate::limits::PATH,
+        ]
+    }
+
+    #[test]
+    fn every_listed_window_route_is_classified_for_the_gate() {
+        for path in window_route_paths() {
+            assert_eq!(
+                route_class("GET", path, false),
+                RouteClass::Window,
+                "{path}"
+            );
+            assert_eq!(
+                route_class("POST", path, false),
+                RouteClass::Window,
+                "{path}"
+            );
+        }
+        // The broadcast routes are the explicit exception to the `/window/` prefix.
+        for path in [
+            SCENE_PATH,
+            crate::management::VERIFY_PATH,
+            crate::management::CLAIM_PATH,
+        ] {
+            assert_eq!(
+                route_class("GET", path, false),
+                RouteClass::Signed,
+                "{path}"
+            );
+            assert_eq!(
+                route_class("POST", path, false),
+                RouteClass::Signed,
+                "{path}"
+            );
+        }
+        assert_eq!(route_class("GET", HEALTH_PATH, false), RouteClass::Public);
+        assert_eq!(
+            route_class("GET", crate::setup::PATH, false),
+            RouteClass::Public
+        );
+        assert_eq!(
+            route_class("POST", crate::setup::PATH, false),
+            RouteClass::Public
+        );
+        assert_eq!(route_class("POST", CHAT_PATH, false), RouteClass::ApiKey);
+        assert_eq!(route_class("GET", MODELS_PATH, false), RouteClass::ApiKey);
+        assert_eq!(
+            route_class("GET", "/admin/status", false),
+            RouteClass::ApiKey
+        );
+        assert_eq!(
+            route_class("POST", FEDERATION_PATH, false),
+            RouteClass::Signed
+        );
+        assert_eq!(
+            route_class("POST", &format!("{}hook", crate::hooks::PATH_PREFIX), false),
+            RouteClass::Signed
+        );
+        // Default deny: an unknown route is a window route, even a GET, unless it is a static read
+        // from a configured UI directory.
+        assert_eq!(route_class("POST", "/new-route", false), RouteClass::Window);
+        assert_eq!(route_class("GET", "/new-route", false), RouteClass::Window);
+        assert_eq!(
+            route_class("GET", "/window/anything-unlisted", false),
+            RouteClass::Window
+        );
+        assert_eq!(route_class("GET", "/", true), RouteClass::Public);
+        assert_eq!(
+            route_class("GET", "/assets/app.js", true),
+            RouteClass::Public
+        );
+        assert_eq!(route_class("GET", "/settings", true), RouteClass::Public);
+        assert_eq!(route_class("POST", "/", true), RouteClass::Window);
+        assert!(Options::default().owner_secret.is_none());
+    }
+
+    #[tokio::test]
+    async fn every_listed_window_route_refuses_missing_or_wrong_credentials_and_foreign_headers() {
+        let (address, _) = start_with(owner_options()).await;
+        let origin = format!("http://{address}");
+        let body = b"{}";
+        for path in window_route_paths() {
+            let cases = [
+                (
+                    owner_request_head(
+                        &address.to_string(),
+                        "POST",
+                        path,
+                        body.len(),
+                        Some(&origin),
+                        None,
+                        Some("application/json"),
+                    ),
+                    "missing secret",
+                ),
+                (
+                    owner_request_head(
+                        &address.to_string(),
+                        "POST",
+                        path,
+                        body.len(),
+                        Some(&origin),
+                        Some("wrong-secret"),
+                        Some("application/json"),
+                    ),
+                    "wrong secret",
+                ),
+                (
+                    owner_request_head(
+                        "evil.example",
+                        "POST",
+                        path,
+                        body.len(),
+                        Some(&origin),
+                        Some(OWNER_SECRET),
+                        Some("application/json"),
+                    ),
+                    "foreign host",
+                ),
+                (
+                    owner_request_head(
+                        &address.to_string(),
+                        "POST",
+                        path,
+                        body.len(),
+                        Some("http://evil.example"),
+                        Some(OWNER_SECRET),
+                        Some("application/json"),
+                    ),
+                    "foreign origin",
+                ),
+                (
+                    owner_request_head(
+                        &address.to_string(),
+                        "POST",
+                        path,
+                        body.len(),
+                        None,
+                        Some(OWNER_SECRET),
+                        Some("application/json"),
+                    ),
+                    "missing origin",
+                ),
+            ];
+            for (head, why) in cases {
+                let (status, refused) = send(address, &head, body).await;
+                assert_eq!(status, 403, "{path} ({why}): {refused}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn window_headers_are_ignored_for_a_loopback_bearer_key_without_the_secret() {
+        // Unit-level check of the shared helpers: the window-only headers are honoured only when
+        // the per-launch secret is present, not merely because the peer is loopback with a valid
+        // API key through a proxy.
+        let headers = [
+            "authorization: bearer test-token",
+            "x-aerie-bot: Builder",
+            "x-aerie-task: task-1",
+            "x-aerie-conversation: conv-1",
+            "x-aerie-model: pinned-model",
+        ];
+        let local_owner = loopback_owner(&headers, &owner_options(), peer());
+        assert!(!local_owner);
+        assert_eq!(named_bot(&headers, local_owner), None);
+        assert_eq!(named_task(&headers, local_owner), None);
+        assert_eq!(named_conversation(&headers, local_owner), None);
+
+        // A model pin through the same proxy is ignored, so the configured provider answers
+        // rather than the routed path the pin would have called.
+        let mut fake = Fake::with_reply("unused");
+        fake.forward = Some((
+            "http://127.0.0.1:11434/v1".to_owned(),
+            "provider-key".to_owned(),
+        ));
+        let caller = Caller {
+            key_id: "test-token".to_owned(),
+            user_id: "user-1".to_owned(),
+            models: Vec::new(),
+            machines: Vec::new(),
+            project: None,
+            admin: false,
+        };
+        let body = br#"{"model":"ignored","messages":[{"role":"user","content":"hi"}]}"#;
+        let destination =
+            match destination(&fake, &caller, body, local_owner, Some("pinned-model"), &[]).await {
+                Ok(destination) => destination,
+                Err(_) => panic!("a remote pin was honoured through a loopback proxy"),
+            };
+        assert_eq!(destination.base_url, "http://127.0.0.1:11434/v1");
+
+        let secret_header = format!("{OWNER_SECRET_HEADER}: {OWNER_SECRET}");
+        let with_secret = [
+            "authorization: bearer test-token",
+            secret_header.as_str(),
+            "x-aerie-bot: Builder",
+        ];
+        assert!(loopback_owner(&with_secret, &owner_options(), peer()));
+    }
+
+    #[tokio::test]
+    async fn the_window_queue_fallback_requires_the_secret() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("unused");
+        fake.pool = Some(store.pool().clone());
+        fake.loopback = true;
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::new(fake),
+            None,
+            Arc::new(canonical_options(owner_options()).await.unwrap()),
+        ));
+        let body = br#"{"conversation":"conv-1","message":"hello"}"#;
+        let (status, refused) =
+            send(address, &head("POST", QUEUE_PATH, None, body.len()), body).await;
+        assert_eq!(status, 401, "{refused}");
+        let (status, answer) = send(
+            address,
+            &owner_head(address, "POST", QUEUE_PATH, body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 200, "{answer}");
+        store.close().await;
     }
 
     /// A listener over a store with an owner, for the window's read-only view.
@@ -11249,7 +12519,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let mut state = Fake::with_reply("unused");
         state.pool = Some(store.pool().clone());
-        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        let options = Arc::new(canonical_options(owner_options()).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
         (store, address)
     }
@@ -11259,7 +12529,12 @@ mod tests {
         // The window is not an administrator and holds no key, but the surfaces it draws are the
         // same reads the admin page draws (ADR 0032).
         let (store, address) = window_listener().await;
-        let (status, body) = send(address, &head("GET", "/window/teams", None, 0), b"").await;
+        let (status, body) = send(
+            address,
+            &owner_head(address, "GET", "/window/teams", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 200, "{body}");
         assert!(body["teams"].is_array(), "{body}");
 
@@ -11275,7 +12550,12 @@ mod tests {
     #[tokio::test]
     async fn the_window_saves_and_reads_its_own_preferences() {
         let (store, address) = window_listener().await;
-        let (status, fresh) = send(address, &head("GET", "/ui-preferences", None, 0), b"").await;
+        let (status, fresh) = send(
+            address,
+            &owner_head(address, "GET", "/ui-preferences", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 200, "{fresh}");
         assert_eq!(fresh["reduced_motion"], serde_json::Value::Null);
         assert_eq!(fresh["settings_section"], 0);
@@ -11287,7 +12567,7 @@ mod tests {
         .unwrap();
         let (status, saved) = send(
             address,
-            &head("POST", "/ui-preferences", None, body.len()),
+            &owner_head(address, "POST", "/ui-preferences", body.len()),
             &body,
         )
         .await;
@@ -11295,7 +12575,12 @@ mod tests {
         assert_eq!(saved["reduced_motion"], true);
         assert_eq!(saved["settings_section"], 3);
 
-        let (status, read) = send(address, &head("GET", "/ui-preferences", None, 0), b"").await;
+        let (status, read) = send(
+            address,
+            &owner_head(address, "GET", "/ui-preferences", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(read["reduced_motion"], true);
         assert_eq!(read["settings_section"], 3);
@@ -11321,8 +12606,12 @@ mod tests {
         .await
         .unwrap();
 
-        let (status, body) =
-            send(address, &head("GET", "/window/notifications", None, 0), b"").await;
+        let (status, body) = send(
+            address,
+            &owner_head(address, "GET", "/window/notifications", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 200, "{body}");
         let rows = body["notifications"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
@@ -11331,8 +12620,12 @@ mod tests {
         assert_eq!(rows[0]["rule"], "ops");
 
         // A read is a read: a second call still sees the row, and nothing was pruned or marked.
-        let (status, again) =
-            send(address, &head("GET", "/window/notifications", None, 0), b"").await;
+        let (status, again) = send(
+            address,
+            &owner_head(address, "GET", "/window/notifications", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(again["notifications"].as_array().unwrap().len(), 1);
         store.close().await;
@@ -11389,7 +12682,7 @@ mod tests {
 
         let (status, body) = send(
             address,
-            &head("GET", "/window/subtasks?conversation=conv-1", None, 0),
+            &owner_head(address, "GET", "/window/subtasks?conversation=conv-1", 0),
             b"",
         )
         .await;
@@ -11423,7 +12716,12 @@ mod tests {
 
         // The conversation is required, and a name that is not there is a refused request rather
         // than an empty tree that looks like no work happened.
-        let (status, _) = send(address, &head("GET", "/window/subtasks", None, 0), b"").await;
+        let (status, _) = send(
+            address,
+            &owner_head(address, "GET", "/window/subtasks", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 400);
         store.close().await;
     }
@@ -11448,10 +12746,15 @@ mod tests {
         let mut state = Fake::with_reply("unused");
         state.pool = Some(store.pool().clone());
         state.trace = Some(trace);
-        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        let options = Arc::new(canonical_options(owner_options()).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
 
-        let (status, body) = send(address, &head("GET", "/window/trace", None, 0), b"").await;
+        let (status, body) = send(
+            address,
+            &owner_head(address, "GET", "/window/trace", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 200, "{body}");
         let events = body["events"].as_array().unwrap();
         assert_eq!(events.len(), 5);
@@ -11461,8 +12764,12 @@ mod tests {
         assert!(body["run_id"].is_null(), "the run finished: {body}");
 
         // Only what came after the id, in order.
-        let (status, body) =
-            send(address, &head("GET", "/window/trace?since=3", None, 0), b"").await;
+        let (status, body) = send(
+            address,
+            &owner_head(address, "GET", "/window/trace?since=3", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 200, "{body}");
         let events = body["events"].as_array().unwrap();
         assert_eq!(events.len(), 2);
@@ -11472,7 +12779,7 @@ mod tests {
 
         let (status, body) = send(
             address,
-            &head("GET", "/window/trace?since=not-a-number", None, 0),
+            &owner_head(address, "GET", "/window/trace?since=not-a-number", 0),
             b"",
         )
         .await;
@@ -11518,11 +12825,11 @@ mod tests {
         let mut state = Fake::with_reply("unused");
         state.pool = Some(store.pool().clone());
         state.trace = Some(trace);
-        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        let options = Arc::new(canonical_options(owner_options()).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
 
         let path = format!("/window/trace?run={old_run}");
-        let (status, body) = send(address, &head("GET", &path, None, 0), b"").await;
+        let (status, body) = send(address, &owner_head(address, "GET", &path, 0), b"").await;
         assert_eq!(status, 200, "{body}");
         let events = body["events"].as_array().unwrap();
         let kinds: Vec<&str> = events
@@ -11550,12 +12857,17 @@ mod tests {
 
         let (status, body) = send(
             address,
-            &head("GET", "/window/trace?run=missing", None, 0),
+            &owner_head(address, "GET", "/window/trace?run=missing", 0),
             b"",
         )
         .await;
         assert_eq!(status, 404, "{body}");
-        let (status, body) = send(address, &head("GET", "/window/trace?run=", None, 0), b"").await;
+        let (status, body) = send(
+            address,
+            &owner_head(address, "GET", "/window/trace?run=", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 400, "{body}");
         store.close().await;
     }
@@ -11580,10 +12892,15 @@ mod tests {
         let mut state = Fake::with_reply("unused");
         state.pool = Some(store.pool().clone());
         state.trace = Some(trace);
-        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        let options = Arc::new(canonical_options(owner_options()).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
 
-        let (status, body) = send(address, &head("GET", "/window/trace/runs", None, 0), b"").await;
+        let (status, body) = send(
+            address,
+            &owner_head(address, "GET", "/window/trace/runs", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 200, "{body}");
         let runs = body["runs"].as_array().unwrap();
         assert_eq!(runs.len(), 2, "{body}");
@@ -11598,7 +12915,7 @@ mod tests {
 
         let (status, body) = send(
             address,
-            &head("GET", "/window/trace/runs?limit=1", None, 0),
+            &owner_head(address, "GET", "/window/trace/runs?limit=1", 0),
             b"",
         )
         .await;
@@ -11609,7 +12926,7 @@ mod tests {
 
         let (status, body) = send(
             address,
-            &head("GET", "/window/trace/runs?limit=bad", None, 0),
+            &owner_head(address, "GET", "/window/trace/runs?limit=bad", 0),
             b"",
         )
         .await;
@@ -11679,13 +12996,15 @@ mod tests {
             None,
             Arc::new(Options {
                 pass_through: true,
+                owner_secret: Some(OWNER_SECRET.to_owned()),
                 ..Options::default()
             }),
         ));
 
         let body = br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
         let request = format!(
-            "POST {CHAT_PATH} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {GOOD_TOKEN}\r\n\
+            "POST {CHAT_PATH} HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\n\
+             {OWNER_SECRET_HEADER}: {OWNER_SECRET}\r\nAuthorization: Bearer {GOOD_TOKEN}\r\n\
              Content-Type: application/json\r\nx-aerie-bot: Builder\r\nContent-Length: {}\r\n\r\n",
             body.len()
         );
@@ -11720,14 +13039,29 @@ mod tests {
     #[tokio::test]
     async fn the_window_view_refuses_a_write_and_an_unknown_surface() {
         let (store, address) = window_listener().await;
-        let (status, body) = send(address, &head("POST", "/window/teams", None, 0), b"").await;
+        let (status, body) = send(
+            address,
+            &owner_head(address, "POST", "/window/teams", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 405, "{body}");
 
-        let (status, body) = send(address, &head("GET", "/window/nonsense", None, 0), b"").await;
+        let (status, body) = send(
+            address,
+            &owner_head(address, "GET", "/window/nonsense", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 404, "{body}");
 
         // A name is one segment, so the prefix cannot be used to reach a route it does not name.
-        let (status, _) = send(address, &head("GET", "/window/../v1/models", None, 0), b"").await;
+        let (status, _) = send(
+            address,
+            &owner_head(address, "GET", "/window/../v1/models", 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 404);
         store.close().await;
     }
@@ -11795,7 +13129,7 @@ mod tests {
         // The route does not exist until the manager enables the dashboard, like the overview.
         let (status, body) = send(
             address,
-            &head("GET", "/window/runs?range=24h", None, 0),
+            &owner_head(address, "GET", "/window/runs?range=24h", 0),
             b"",
         )
         .await;
@@ -11828,7 +13162,7 @@ mod tests {
 
         let (status, body) = send(
             address,
-            &head("GET", "/window/overview?range=24h", None, 0),
+            &owner_head(address, "GET", "/window/overview?range=24h", 0),
             b"",
         )
         .await;
@@ -11840,7 +13174,7 @@ mod tests {
 
         let (status, body) = send(
             address,
-            &head("GET", "/window/runs?range=24h", None, 0),
+            &owner_head(address, "GET", "/window/runs?range=24h", 0),
             b"",
         )
         .await;
@@ -11862,7 +13196,7 @@ mod tests {
         // A range that is not one the dashboard serves is refused, not guessed.
         let (status, _) = send(
             address,
-            &head("GET", "/window/runs?range=30m", None, 0),
+            &owner_head(address, "GET", "/window/runs?range=30m", 0),
             b"",
         )
         .await;
@@ -11935,7 +13269,7 @@ mod tests {
         // The route does not exist until the manager enables the dashboard.
         let (status, _) = send(
             address,
-            &head("GET", "/window/team?range=24h", None, 0),
+            &owner_head(address, "GET", "/window/team?range=24h", 0),
             b"",
         )
         .await;
@@ -11952,7 +13286,7 @@ mod tests {
 
         let (status, body) = send(
             address,
-            &head("GET", "/window/team?range=24h", None, 0),
+            &owner_head(address, "GET", "/window/team?range=24h", 0),
             b"",
         )
         .await;
@@ -11995,7 +13329,7 @@ mod tests {
         // The range gate is the same one the usage routes use.
         let (status, _) = send(
             address,
-            &head("GET", "/window/team?range=30m", None, 0),
+            &owner_head(address, "GET", "/window/team?range=30m", 0),
             b"",
         )
         .await;
@@ -12203,11 +13537,11 @@ mod tests {
         state.pool = Some(store.pool().clone());
         state.loopback = true;
         state.cancels = Some(cancels);
-        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        let options = Arc::new(canonical_options(owner_options()).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
 
         // An empty body means the current turn.
-        let (status, body) = send(address, &head("POST", CANCEL_PATH, None, 0), b"").await;
+        let (status, body) = send(address, &owner_head(address, "POST", CANCEL_PATH, 0), b"").await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["cancelled"], true);
         assert_eq!(body["run_id"], "run-7");
@@ -12217,14 +13551,14 @@ mod tests {
         let unknown = br#"{"run_id":"nope"}"#;
         let (status, body) = send(
             address,
-            &head("POST", CANCEL_PATH, None, unknown.len()),
+            &owner_head(address, "POST", CANCEL_PATH, unknown.len()),
             unknown,
         )
         .await;
         assert_eq!(status, 404, "{body}");
 
         // A read is not a stop.
-        let (status, body) = send(address, &head("GET", CANCEL_PATH, None, 0), b"").await;
+        let (status, body) = send(address, &owner_head(address, "GET", CANCEL_PATH, 0), b"").await;
         assert_eq!(status, 405, "{body}");
         store.close().await;
     }
@@ -12374,7 +13708,7 @@ mod tests {
         let mut fake = Fake::with_reply("unused");
         fake.pool = Some(store.pool().clone());
         let state = std::sync::Arc::new(fake);
-        let options = canonical_options(Options::default()).await.unwrap();
+        let options = canonical_options(owner_options()).await.unwrap();
         tokio::spawn(serve_listener(
             listener,
             std::sync::Arc::clone(&state),
@@ -12382,8 +13716,12 @@ mod tests {
             std::sync::Arc::new(options.clone()),
         ));
 
-        let (status, listed) =
-            send(address, &head("GET", crate::privileges::PATH, None, 0), &[]).await;
+        let (status, listed) = send(
+            address,
+            &owner_head(address, "GET", crate::privileges::PATH, 0),
+            &[],
+        )
+        .await;
         assert_eq!(status, 200, "{listed}");
         assert!(listed["pending"].as_array().unwrap().is_empty());
 
@@ -12392,8 +13730,12 @@ mod tests {
         let id = aerie_store::privileges::request(store.pool(), "Aerie", "run", &action)
             .await
             .unwrap();
-        let (status, waiting) =
-            send(address, &head("GET", crate::privileges::PATH, None, 0), &[]).await;
+        let (status, waiting) = send(
+            address,
+            &owner_head(address, "GET", crate::privileges::PATH, 0),
+            &[],
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(waiting["pending"].as_array().unwrap().len(), 1);
         assert_eq!(waiting["pending"][0]["action"]["argv"][1], "test");
@@ -12402,7 +13744,7 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({ "id": id, "answer": "allow-always" })).unwrap();
         let (status, answered) = send(
             address,
-            &head("POST", crate::privileges::PATH, None, body.len()),
+            &owner_head(address, "POST", crate::privileges::PATH, body.len()),
             &body,
         )
         .await;
@@ -12699,6 +14041,7 @@ mod tests {
         let state = std::sync::Arc::new(fake);
         let options = canonical_options(Options {
             data_dir: Some(dir.path().to_path_buf()),
+            owner_secret: Some(OWNER_SECRET.to_owned()),
             ..Options::default()
         })
         .await
@@ -12713,7 +14056,7 @@ mod tests {
         // Nothing is stored yet, and the read says so with an empty list rather than a refusal.
         let (status, listed) = send(
             address,
-            &head("GET", crate::provider_config::PATH, None, 0),
+            &owner_head(address, "GET", crate::provider_config::PATH, 0),
             &[],
         )
         .await;
@@ -12729,7 +14072,7 @@ mod tests {
         .unwrap();
         let (status, saved) = send(
             address,
-            &head("POST", crate::provider_config::PATH, None, save.len()),
+            &owner_head(address, "POST", crate::provider_config::PATH, save.len()),
             &save,
         )
         .await;
@@ -12740,18 +14083,69 @@ mod tests {
         assert_eq!(saved["providers"][0]["has_key"], true);
         assert!(!saved.to_string().contains("sk-typed-in-the-window"));
 
-        // A second save that names no key keeps the one that is stored, which is what lets a
-        // person correct the endpoint without hunting for the key first.
+        // A second same-host save that names no key keeps the one that is stored, which is what
+        // lets a person correct a path or model list without hunting for the key first. Moving to
+        // another host without the key is refused (ADR 0070).
+        let same_host = serde_json::to_vec(&serde_json::json!({
+            "name": "default",
+            "base_url": "https://example.test/v2",
+            "models": ["model-b"],
+        }))
+        .unwrap();
+        let (status, same_host_answer) = send(
+            address,
+            &owner_head(
+                address,
+                "POST",
+                crate::provider_config::PATH,
+                same_host.len(),
+            ),
+            &same_host,
+        )
+        .await;
+        assert_eq!(status, 200, "{same_host_answer}");
+        assert_eq!(
+            same_host_answer["providers"][0]["base_url"],
+            "https://example.test/v2"
+        );
+        assert_eq!(same_host_answer["providers"][0]["models"][0], "model-b");
+        assert_eq!(same_host_answer["providers"][0]["has_key"], true);
         let moved = serde_json::to_vec(&serde_json::json!({
             "name": "default",
             "base_url": "https://other.test/v1",
             "models": ["model-b"],
         }))
         .unwrap();
+        let (status, refused_move) = send(
+            address,
+            &owner_head(address, "POST", crate::provider_config::PATH, moved.len()),
+            &moved,
+        )
+        .await;
+        assert_eq!(status, 400, "{refused_move}");
+        assert!(
+            refused_move["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("host"),
+            "{refused_move}"
+        );
+        let moved_with_key = serde_json::to_vec(&serde_json::json!({
+            "name": "default",
+            "base_url": "https://other.test/v1",
+            "models": ["model-b"],
+            "api_key": "sk-typed-again",
+        }))
+        .unwrap();
         let (status, moved_answer) = send(
             address,
-            &head("POST", crate::provider_config::PATH, None, moved.len()),
-            &moved,
+            &owner_head(
+                address,
+                "POST",
+                crate::provider_config::PATH,
+                moved_with_key.len(),
+            ),
+            &moved_with_key,
         )
         .await;
         assert_eq!(status, 200, "{moved_answer}");
@@ -12759,7 +14153,6 @@ mod tests {
             moved_answer["providers"][0]["base_url"],
             "https://other.test/v1"
         );
-        assert_eq!(moved_answer["providers"][0]["models"][0], "model-b");
         assert_eq!(moved_answer["providers"][0]["has_key"], true);
         // Saving a provider is choosing it: the answer says which one this installation answers
         // with, so a window opening afresh can show it instead of an empty form.
@@ -12777,7 +14170,7 @@ mod tests {
         .unwrap();
         let (status, cut) = send(
             address,
-            &head("POST", crate::provider_config::PATH, None, pasted.len()),
+            &owner_head(address, "POST", crate::provider_config::PATH, pasted.len()),
             &pasted,
         )
         .await;
@@ -12794,7 +14187,7 @@ mod tests {
         .unwrap();
         let (status, refused) = send(
             address,
-            &head("POST", crate::provider_config::PATH, None, empty.len()),
+            &owner_head(address, "POST", crate::provider_config::PATH, empty.len()),
             &empty,
         )
         .await;
@@ -12808,7 +14201,7 @@ mod tests {
         );
         let (_, after) = send(
             address,
-            &head("GET", crate::provider_config::PATH, None, 0),
+            &owner_head(address, "GET", crate::provider_config::PATH, 0),
             &[],
         )
         .await;
@@ -12819,10 +14212,10 @@ mod tests {
         let ceiling = serde_json::to_vec(&serde_json::json!({ "max_latency": "fast" })).unwrap();
         let (status, changed) = send(
             address,
-            &head(
+            &owner_head(
+                address,
                 "POST",
                 crate::provider_config::REQUIREMENT_PATH,
-                None,
                 ceiling.len(),
             ),
             &ceiling,
@@ -12832,7 +14225,7 @@ mod tests {
         assert_eq!(changed["max_latency"], "fast");
         let (status, read) = send(
             address,
-            &head("GET", crate::provider_config::REQUIREMENT_PATH, None, 0),
+            &owner_head(address, "GET", crate::provider_config::REQUIREMENT_PATH, 0),
             &[],
         )
         .await;
@@ -12840,7 +14233,7 @@ mod tests {
         assert_eq!(read["requirement"]["max_latency"], "fast");
         let (_, listed) = send(
             address,
-            &head("GET", crate::provider_config::PATH, None, 0),
+            &owner_head(address, "GET", crate::provider_config::PATH, 0),
             &[],
         )
         .await;
@@ -12848,10 +14241,10 @@ mod tests {
         let bad = serde_json::to_vec(&serde_json::json!({ "max_latency": "sloth" })).unwrap();
         let (status, refused) = send(
             address,
-            &head(
+            &owner_head(
+                address,
                 "POST",
                 crate::provider_config::REQUIREMENT_PATH,
-                None,
                 bad.len(),
             ),
             &bad,
@@ -12873,7 +14266,8 @@ mod tests {
             crate::provider_config::PATH
         );
         let remote: SocketAddr = "203.0.113.9:4100".parse().unwrap();
-        let refused = handle(&*state, request.as_bytes(), &options, remote).await;
+        let local: SocketAddr = "127.0.0.1:8790".parse().unwrap();
+        let refused = handle(&*state, request.as_bytes(), &options, remote, local).await;
         assert_eq!(refused.status, 403);
         store.close().await;
     }
@@ -13330,7 +14724,7 @@ mod tests {
             listener,
             Arc::clone(&state),
             None,
-            Arc::new(Options::default()),
+            Arc::new(owner_options()),
         ));
         (address, state)
     }
@@ -13460,9 +14854,11 @@ mod tests {
             .unwrap();
 
         let request = |category: &str| {
-            head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len()).replace(
-                "Content-Type:",
-                &format!("x-aerie-category: {category}\r\nContent-Type:"),
+            window_chat_head(
+                address,
+                GOOD_TOKEN,
+                &format!("x-aerie-category: {category}\r\n"),
+                AUDIT_BODY.len(),
             )
         };
         // The request waits while nobody has answered, and the card's list names the question.
@@ -13492,15 +14888,17 @@ mod tests {
 
         // The card reads the question and answers `allow`; the parked request then continues and the
         // answer is remembered for the next one.
-        let (status, listed) = send(address, &head("GET", PROJECT_FIT_PATH, None, 0), b"").await;
+        let (status, listed) = send(
+            address,
+            &owner_head(address, "GET", PROJECT_FIT_PATH, 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(listed["pending"][0]["id"], question.id);
         let answer =
             serde_json::to_vec(&serde_json::json!({"id": question.id, "action": "allow"})).unwrap();
-        let answer_head = format!(
-            "POST {PROJECT_FIT_PATH} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            answer.len()
-        );
+        let answer_head = owner_head(address, "POST", PROJECT_FIT_PATH, answer.len());
         let (status, body) = send(address, &answer_head, &answer).await;
         assert_eq!(status, 200, "{body}");
         let (status, _) = waiting.await.unwrap();
@@ -13544,9 +14942,11 @@ mod tests {
         .unwrap();
 
         let request = |account: &str| {
-            head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len()).replace(
-                "Content-Type:",
-                &format!("x-aerie-account: {account}\r\nContent-Type:"),
+            window_chat_head(
+                address,
+                GOOD_TOKEN,
+                &format!("x-aerie-account: {account}\r\n"),
+                AUDIT_BODY.len(),
             )
         };
 
@@ -13595,16 +14995,18 @@ mod tests {
         );
 
         // The card can read the signal, and `continue` lets this request run once.
-        let (status, listed) = send(address, &head("GET", PROJECT_FIT_PATH, None, 0), b"").await;
+        let (status, listed) = send(
+            address,
+            &owner_head(address, "GET", PROJECT_FIT_PATH, 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(listed["pending"][0]["signal"], "account");
         let answer =
             serde_json::to_vec(&serde_json::json!({"id": question.id, "action": "continue"}))
                 .unwrap();
-        let answer_head = format!(
-            "POST {PROJECT_FIT_PATH} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            answer.len()
-        );
+        let answer_head = owner_head(address, "POST", PROJECT_FIT_PATH, answer.len());
         let (status, body) = send(address, &answer_head, &answer).await;
         assert_eq!(status, 200, "{body}");
         let (status, _) = waiting.await.unwrap();
@@ -13665,12 +15067,12 @@ mod tests {
         .await
         .unwrap();
         let request = |account: &str, extra: &str| {
-            head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len())
-                .replace(
-                    "Content-Type:",
-                    &format!("x-aerie-account: {account}\r\nContent-Type:"),
-                )
-                .replace("Content-Type:", &format!("{extra}Content-Type:"))
+            window_chat_head(
+                address,
+                GOOD_TOKEN,
+                &format!("x-aerie-account: {account}\r\n{extra}"),
+                AUDIT_BODY.len(),
+            )
         };
         let bot_head = request("other@example.test", "x-aerie-bot: Builder\r\n");
         let waiting = tokio::spawn(async move { send(address, &bot_head, AUDIT_BODY).await });
@@ -13697,10 +15099,7 @@ mod tests {
         let answer =
             serde_json::to_vec(&serde_json::json!({"id": question.id, "action": "continue"}))
                 .unwrap();
-        let answer_head = format!(
-            "POST {PROJECT_FIT_PATH} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            answer.len()
-        );
+        let answer_head = owner_head(address, "POST", PROJECT_FIT_PATH, answer.len());
         let (status, _) = send(address, &answer_head, &answer).await;
         assert_eq!(status, 200);
         let (status, _) = waiting.await.unwrap();
@@ -13726,10 +15125,7 @@ mod tests {
         let answer =
             serde_json::to_vec(&serde_json::json!({"id": question.id, "action": "continue"}))
                 .unwrap();
-        let answer_head = format!(
-            "POST {PROJECT_FIT_PATH} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            answer.len()
-        );
+        let answer_head = owner_head(address, "POST", PROJECT_FIT_PATH, answer.len());
         let (status, _) = send(address, &answer_head, &answer).await;
         assert_eq!(status, 200);
         let (status, _) = waiting.await.unwrap();
@@ -13861,7 +15257,12 @@ mod tests {
         );
 
         // The card names the budget signal and the project that has room.
-        let (status, listed) = send(address, &head("GET", PROJECT_FIT_PATH, None, 0), b"").await;
+        let (status, listed) = send(
+            address,
+            &owner_head(address, "GET", PROJECT_FIT_PATH, 0),
+            b"",
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(listed["pending"][0]["signal"], "budget");
         assert_eq!(listed["pending"][0]["alternatives"][0], "spare");
@@ -13870,10 +15271,7 @@ mod tests {
         let answer =
             serde_json::to_vec(&serde_json::json!({"id": question.id, "action": "continue"}))
                 .unwrap();
-        let answer_head = format!(
-            "POST {PROJECT_FIT_PATH} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            answer.len()
-        );
+        let answer_head = owner_head(address, "POST", PROJECT_FIT_PATH, answer.len());
         let (status, body) = send(address, &answer_head, &answer).await;
         assert_eq!(status, 200, "{body}");
         let (status, _) = waiting.await.unwrap();
@@ -14096,6 +15494,7 @@ mod tests {
             data_dir: None,
             pass_through: false,
             sessions: None,
+            owner_secret: None,
         })
         .await;
         let (status, head, _) =
@@ -14115,6 +15514,7 @@ mod tests {
             server,
             state,
             Arc::new(Options::default()),
+            peer(),
             peer(),
         ));
         let mut request = chat_head(None, STREAM_BODY.len()).into_bytes();
@@ -14477,6 +15877,7 @@ mod tests {
             data_dir: None,
             pass_through: false,
             sessions: None,
+            owner_secret: None,
         })
         .await;
         let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\n\r\n";
@@ -14509,6 +15910,7 @@ mod tests {
             data_dir: None,
             pass_through: false,
             sessions: None,
+            owner_secret: None,
         })
         .await;
         let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://evil.example\r\n\r\n";
@@ -14531,6 +15933,7 @@ mod tests {
             data_dir: None,
             pass_through: false,
             sessions: None,
+            owner_secret: None,
         })
         .await;
         let request = "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: 69\r\n\r\n{\"model\":\"ignored\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
@@ -14609,6 +16012,7 @@ mod tests {
             data_dir: None,
             pass_through: false,
             sessions: None,
+            owner_secret: None,
         })
         .await;
         let (status, head, _) = raw(
@@ -14659,6 +16063,7 @@ mod tests {
             data_dir: None,
             pass_through: false,
             sessions: None,
+            owner_secret: None,
         };
         tokio::spawn(serve_listener(
             listener,
@@ -14725,6 +16130,38 @@ mod tests {
         aerie_store::desktop::consume_ticket(store.pool(), &ticket.token, &session.id)
             .await
             .expect("a foreign origin does not consume the ticket");
+    }
+
+    #[tokio::test]
+    async fn the_desktop_stream_route_bypasses_the_window_gate_only_with_a_ticket_and_origin() {
+        // `/admin/desktop/<session>` is admitted before `handle()` because it takes the socket over
+        // for a WebSocket. It must keep its own Origin allow-list and one-time ticket gate, and an
+        // owner secret header must not stand in for either.
+        let (address, store) = desktop_listener().await;
+        let session = desktop_session(&store, "machine-1").await;
+        let ticket = aerie_store::desktop::issue_ticket(store.pool(), &session.id, "owner", 0)
+            .await
+            .unwrap();
+        let with_secret = format!(
+            "GET {DESKTOP_PATH_PREFIX}{} HTTP/1.1\r\nHost: test\r\nOrigin: http://evil.example\r\n\
+             {OWNER_SECRET_HEADER}: anything\r\nX-Desktop-Ticket: {}\r\n\r\n",
+            session.id, ticket.token
+        );
+        let (status, _, _) = raw(address, &with_secret).await;
+        assert_eq!(
+            status, 403,
+            "an owner secret does not replace the origin check"
+        );
+        let no_origin = format!(
+            "GET {DESKTOP_PATH_PREFIX}{} HTTP/1.1\r\nHost: test\r\n\
+             {OWNER_SECRET_HEADER}: anything\r\nX-Desktop-Ticket: {}\r\n\r\n",
+            session.id, ticket.token
+        );
+        let (status, _, _) = raw(address, &no_origin).await;
+        assert_eq!(status, 403, "a missing origin is still refused");
+        let accepted = desktop_head(&session.id, Some(DESKTOP_ORIGIN), Some(&ticket.token));
+        let (status, _, _) = raw(address, &accepted).await;
+        assert_ne!(status, 403, "the ticket and origin still admit the stream");
     }
 
     #[tokio::test]

@@ -250,7 +250,7 @@ pub fn claim(peer: SocketAddr, body: &[u8]) -> HttpAnswer {
         };
     }
     let presented = aerie_store::api_keys::hash_token(&request.token);
-    if presented != pending.previous_hash {
+    if !same_bytes(presented.as_bytes(), pending.previous_hash.as_bytes()) {
         return HttpAnswer {
             status: 200,
             body: serde_json::json!({"claimed": false}),
@@ -329,6 +329,18 @@ fn snapshot(settings: &Settings, token: Option<&str>) -> HttpAnswer {
         body["broadcast_token"] = serde_json::Value::String(token.to_owned());
     }
     HttpAnswer { status: 200, body }
+}
+
+/// Compares two byte strings without returning early on the first difference.
+fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    difference == 0
 }
 
 /// Turns a storage or validation error into the API's error shape.

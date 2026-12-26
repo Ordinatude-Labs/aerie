@@ -4998,6 +4998,9 @@ impl Cli {
                         // This listener does not serve agents, so it has no sessions to
                         // report: the window's machine read says nothing is connected.
                         sessions: None,
+                        // Standalone listeners are never the window: no per-launch secret exists,
+                        // so loopback grants no owner authority (ADR 0069).
+                        owner_secret: None,
                     },
                 )
                 .await
@@ -12293,14 +12296,7 @@ async fn serve(
     let api = api_bind.map(|address| {
         let store = store.clone();
         let address = address.to_owned();
-        let options = crate::api::Options {
-            ui_dir: None,
-            allow_origins: api_allow_origins.to_vec(),
-            requests_per_minute: API_REQUESTS_PER_MINUTE,
-            data_dir: Some(data_dir.to_path_buf()),
-            pass_through: false,
-            sessions: Some(sessions),
-        };
+        let options = served_api_options(api_allow_origins, data_dir, sessions);
         let config = api_config;
         tokio::spawn(async move {
             if let Err(error) = crate::api::serve(&store, &address, config, None, options).await {
@@ -12339,6 +12335,26 @@ async fn serve(
     // which is the honest answer: this process is no longer a hub.
     aerie_store::term::clear();
     result
+}
+
+/// Builds the API listener options for a standalone `serve --api-bind`.
+///
+/// A listener the command line starts is never the window: no per-launch secret exists, so loopback
+/// grants no owner authority at all and every request needs its own key or token (ADR 0069).
+fn served_api_options(
+    allow_origins: &[String],
+    data_dir: &std::path::Path,
+    sessions: crate::session::SessionRegistry,
+) -> crate::api::Options {
+    crate::api::Options {
+        ui_dir: None,
+        allow_origins: allow_origins.to_vec(),
+        requests_per_minute: API_REQUESTS_PER_MINUTE,
+        data_dir: Some(data_dir.to_path_buf()),
+        pass_through: false,
+        sessions: Some(sessions),
+        owner_secret: None,
+    }
 }
 
 /// Waits for the operator to stop the hub.
@@ -18520,6 +18536,19 @@ mod tests {
             "http://127.0.0.1:5173",
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn a_served_api_listener_has_no_window_secret() {
+        // ADR 0069: `serve --api-bind` is not the window. Without a per-launch secret a request
+        // from 127.0.0.1 is treated like any other caller and gets no owner trust.
+        let options = served_api_options(
+            &["http://127.0.0.1:5173".to_owned()],
+            std::path::Path::new("/var/lib/aerie"),
+            crate::session::SessionRegistry::new(),
+        );
+        assert!(options.owner_secret.is_none());
+        assert_eq!(options.allow_origins.len(), 1);
     }
 
     #[test]

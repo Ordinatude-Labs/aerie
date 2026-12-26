@@ -418,16 +418,18 @@ async fn the_surfaces_read_the_hub_with_no_key() {
         "kind": "relay",
     }))
     .expect("a relay body");
-    let target = aerie_hub::http::Target::parse(&running.address).expect("the hub address");
-    let request = aerie_hub::http::post_request(
-        &target,
-        aerie_hub::workspace::MESSAGES,
-        &[],
-        "application/json",
-        &body,
-    )
-    .expect("a request");
-    let answer = aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request)
+    let client =
+        hub::HubClient::new(&running.address, &running.owner_secret).expect("a hub client");
+    let request = client
+        .post_request(
+            aerie_hub::workspace::MESSAGES,
+            &[],
+            "application/json",
+            &body,
+        )
+        .expect("a request");
+    let answer = client
+        .exchange(&request)
         .await
         .expect("the hub answers the relay without a key");
     assert_eq!(

@@ -14,12 +14,12 @@ role/binding split: the installation owner, a bound `team_owner` on the team sco
 member with a role carrying `usage.read` bound on that team may read it; everyone else sees the
 aggregate range total and no individual spend. Migration 0177 adds `usage.read` to the seeded
 `team_owner` role without granting anything until a binding exists. The route is
-`GET /window/team?range=1h|24h|7d`, loopback only and behind the management-dashboard switch, and it
+`GET /window/team?range=1h|24h|7d`, window only (ADR 0069) and behind the management-dashboard switch, and it
 never returns an invitation token or hash.
 
 Provider grants have their window surface too: Settings → Teams lists the owner's grants with the
 provider, the team or member, the models and purposes, the caps and the days left, and the usage the
-next cap check will read; a form makes a grant, and a button revokes one. The route is loopback and
+next cap check will read; a form makes a grant, and a button revokes one. The route is window-only (ADR 0069) and
 the answer carries no credential. The router already asks `grants::permits` before a call and
 `grants::charge` after it, and a grant is charged to the paying owner (row 158 in the plan predates
 that wiring).

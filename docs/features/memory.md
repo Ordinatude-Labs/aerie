@@ -12,7 +12,7 @@ as the fallback and vectors from another model never compared.
 The window surface is **Settings → Work → Memory**: the live entries with their kind, scope,
 citation, confidence, pin, and expiry; a search; a form that remembers a new entry; and Pin, Unpin,
 Forget, and an edit field. It reads and changes through `GET`/`POST /window/memory`, which is
-loopback only and sends the scope key back with every change because the scope is part of an
+window only (ADR 0069) and sends the scope key back with every change because the scope is part of an
 entry's identity. Forgetting hides the entry from every read and prompt and keeps the row for the
 audit.
 

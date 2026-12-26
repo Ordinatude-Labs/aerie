@@ -162,8 +162,8 @@ sentence as a test.
 { "action": "remove",  "id": "<row>" }
 ```
 
-The route is loopback only — a pack is approved at the machine the hub runs on, the same rule
-`/profile` follows — and it approves in the installation owner's name, because this surface has no
+The route is window only (loopback plus the per-launch secret, ADR 0069) — a pack is approved at the machine the hub runs on, the same rule
+`/profile` follows (ADR 0069) — and it approves in the installation owner's name, because this surface has no
 session. A pack **from a file** is not installed here: its key arrives on a command line, and taking
 a key from a request body would make the window a trust decision.
 

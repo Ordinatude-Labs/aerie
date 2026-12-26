@@ -106,12 +106,18 @@ The hub view must not become the reason a laptop cannot run a local model.
   `--features gl`. It opens one OpenGL window with the same `/window/scene` the broadcast reads,
   uses glutin + glow, projects the same hub-and-bots scene, and supports drag-to-orbit,
   wheel-to-zoom, and Escape to close. The desktop's 3D mode gains a **GL orbit** button that starts
-  the binary beside it when the build contains it; a build without the feature says so in the
+  the binary beside it when the build contains it; the desktop passes the per-launch window secret
+  to the child in `AERIE_OWNER_SECRET` (never on the command line) and the orbit sends it as
+  `x-aerie-owner-secret` on the scene read (ADR 0069). A build without the feature says so in the
   status line. The software 3D view remains the default and is unaffected.
 
   ```bash
   cargo build -p aerie-orbit --features gl
   ```
+
+  Started by hand against a hub without a window secret the scene read is refused; run it from
+  the desktop's **GL orbit** action or set `AERIE_OWNER_SECRET` from a desktop-started hub
+  (broadcast-token support is not implemented in `aerie-orbit`).
 
   The first GL slice draws the constellation, not the labels and terminal cards; those stay in the
   desktop's software view. The screenshot is [here](../architecture/assets/hub-orbit-gl.png).

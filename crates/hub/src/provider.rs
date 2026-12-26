@@ -282,6 +282,107 @@ async fn audit(
     }
 }
 
+/// Splits a base URL into whether it is TLS and its authority-and-path remainder.
+fn split_models_scheme(base: &str) -> Result<(bool, &str)> {
+    if let Some(rest) = base.strip_prefix("https://") {
+        return Ok((true, rest));
+    }
+    if let Some(rest) = base.strip_prefix("http://") {
+        return Ok((false, rest));
+    }
+    Err(aerie_core::AerieError::Invalid(
+        "the base URL starts with https:// or http://".to_owned(),
+    ))
+}
+
+/// Splits the remainder after a scheme into its authority and its path.
+fn split_authority_path(rest: &str) -> (&str, &str) {
+    match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    }
+}
+
+/// True when a port tail is a non-empty run of ASCII digits.
+fn valid_port_digits(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Validates the IPv6 bracket and optional port tail that follows it.
+fn validate_ipv6_tail(after_bracket: &str) -> Result<()> {
+    let Some((_, remainder)) = after_bracket.split_once(']') else {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL has an unclosed IPv6 host".to_owned(),
+        ));
+    };
+    if remainder.is_empty() {
+        return Ok(());
+    }
+    let Some(port) = remainder.strip_prefix(':') else {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL authority has characters after the IPv6 host".to_owned(),
+        ));
+    };
+    if !valid_port_digits(port) {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL port is not a number".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates the authority's characters and any bracket or port tail.
+fn validate_authority(authority: &str) -> Result<()> {
+    if authority.contains('@')
+        || authority.contains('\\')
+        || authority
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL authority holds a character it cannot carry".to_owned(),
+        ));
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        return validate_ipv6_tail(after_bracket);
+    }
+    if let Some((_, port)) = authority.split_once(':')
+        && !valid_port_digits(port)
+    {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL port is not a number".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Adds the scheme's default port when the authority names none.
+fn authority_with_port(authority: &str, port: u16) -> String {
+    if authority.starts_with('[') {
+        if authority.ends_with(']') {
+            return format!("{authority}:{port}");
+        }
+        return authority.to_owned();
+    }
+    if authority.contains(':') {
+        return authority.to_owned();
+    }
+    format!("{authority}:{port}")
+}
+
+/// Parses the target and refuses plaintext `http` to a non-loopback host.
+fn parse_models_target(authority: &str, tls: bool) -> Result<crate::http::Target> {
+    let mut target = crate::http::Target::parse(authority)?;
+    target.tls = tls;
+    let host = target.host.trim_start_matches('[').trim_end_matches(']');
+    if !tls && !crate::http::is_loopback_host(host) {
+        return Err(aerie_core::AerieError::Invalid(
+            "a plaintext http base URL is allowed only to a loopback provider".to_owned(),
+        ));
+    }
+    Ok(target)
+}
+
 /// Turns a base URL into the target and path that ask it for its models.
 ///
 /// Pure, so the shape is tested without a network. A base URL names a scheme and often no port; a
@@ -292,27 +393,12 @@ async fn audit(
 /// Returns [`aerie_core::AerieError::Invalid`] for an address that is not `https://` or `http://`.
 pub fn models_target(base_url: &str) -> Result<(crate::http::Target, String)> {
     let base = base_url.trim().trim_end_matches('/');
-    let (tls, rest) = if let Some(rest) = base.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        (false, rest)
-    } else {
-        return Err(aerie_core::AerieError::Invalid(
-            "the base URL starts with https:// or http://".to_owned(),
-        ));
-    };
-    let (authority, path) = match rest.find('/') {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, ""),
-    };
+    let (tls, rest) = split_models_scheme(base)?;
+    let (authority, path) = split_authority_path(rest);
+    validate_authority(authority)?;
     let port = if tls { 443 } else { 80 };
-    let authority = if authority.contains(':') {
-        authority.to_owned()
-    } else {
-        format!("{authority}:{port}")
-    };
-    let mut target = crate::http::Target::parse(&authority)?;
-    target.tls = tls;
+    let authority = authority_with_port(authority, port);
+    let target = parse_models_target(&authority, tls)?;
     Ok((target, format!("{}/models", path.trim_end_matches('/'))))
 }
 
@@ -678,6 +764,21 @@ mod discovery_tests {
             models_target("api.example.com/v1").is_err(),
             "a scheme is required"
         );
+
+        // Plaintext http is permitted only to a loopback host, and the authority rejects userinfo,
+        // backslashes, whitespace and a lookalike host.
+        assert!(models_target("http://api.example.com/v1").is_err());
+        assert!(models_target("http://127.0.0.1.evil.test/v1").is_err());
+        assert!(models_target("http://user@127.0.0.1:11434/v1").is_err());
+        assert!(models_target("http://127.0.0.1\\@evil.test/v1").is_err());
+        assert!(models_target("http://127.0.0.1:11434 /v1").is_err());
+        assert!(models_target("http://[::1].evil.test/v1").is_err());
+        assert!(models_target("http://[::1]x/v1").is_err());
+        let (target, path) = models_target("http://[::1]:11434/v1").unwrap();
+        assert_eq!(target.host, "[::1]");
+        assert_eq!(target.port, 11434);
+        assert!(!target.tls);
+        assert_eq!(path, "/v1/models");
     }
 
     #[test]

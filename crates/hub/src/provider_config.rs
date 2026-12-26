@@ -818,11 +818,96 @@ pub async fn list(pool: &AnyPool) -> Result<Answer> {
     })
 }
 
+/// Extracts the authority of a base URL, or `None` when it has a forbidden character.
+fn url_authority(base_url: &str) -> Option<&str> {
+    if base_url
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+        || base_url.contains('\\')
+    {
+        return None;
+    }
+    let rest = base_url.trim().split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    Some(authority)
+}
+
+/// True when a port tail is a non-empty run of ASCII digits.
+fn valid_port_tail(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Extracts the host from an authority, validating bracketed IPv6 tails and ports.
+fn host_from_authority(authority: &str) -> Option<&str> {
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (inside, remainder) = after_bracket.split_once(']')?;
+        if !remainder.is_empty() {
+            let port = remainder.strip_prefix(':')?;
+            if !valid_port_tail(port) {
+                return None;
+            }
+        }
+        return Some(inside);
+    }
+    if let Some((host, port)) = authority.split_once(':') {
+        return valid_port_tail(port).then_some(host);
+    }
+    Some(authority)
+}
+
+/// Normalizes one host: strips a trailing dot, canonicalizes IP literals, lower-cases names.
+fn normalize_url_host(host: &str) -> Option<String> {
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    if let Ok(address) = host.parse::<std::net::Ipv6Addr>() {
+        return Some(format!("ipv6:{}", std::net::IpAddr::V6(address)));
+    }
+    if let Ok(address) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(format!("ipv4:{address}"));
+    }
+    Some(format!("name:{}", host.to_ascii_lowercase()))
+}
+
+/// Returns the parsed host of a base URL, normalized for comparison.
+///
+/// The comparison ignores the scheme, port, path, query and fragment; host names are compared
+/// case-insensitively and IPv6 literals are parsed so compressed and expanded spellings match. A
+/// URL with userinfo, a backslash, whitespace or a control character has no host and is never
+/// considered the same host.
+fn url_host(base_url: &str) -> Option<String> {
+    normalize_url_host(host_from_authority(url_authority(base_url)?)?)
+}
+
+/// True when two base URLs name the same host, whatever their scheme, port or path.
+fn same_host(left: &str, right: &str) -> bool {
+    match (url_host(left), url_host(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// True when a stored `https` base URL is downgraded to plaintext `http` on the same host.
+fn scheme_downgraded(previous: &str, next: &str) -> bool {
+    let scheme = |url: &str| {
+        url.trim()
+            .split_once("://")
+            .map(|(scheme, _)| scheme.to_ascii_lowercase())
+    };
+    matches!((scheme(previous), scheme(next)), (Some(previous), Some(next)) if previous == "https" && next == "http")
+}
+
 /// One edit, as the window sends it.
 ///
-/// `api_key` is empty for "keep the key that is stored". That is what lets a person move the
-/// endpoint or fix the model list without having to have the key to hand, and it is why the value
-/// is not `Option`: an empty string is the window's way of saying it typed nothing.
+/// `api_key` is empty for "keep the key that is stored". That is what lets a person fix the model
+/// list or move an endpoint on the same host without having to have the key to hand, and it is why
+/// the value is not `Option`: an empty string is the window's way of saying it typed nothing. A
+/// move to a different host requires the key again, because a stored credential must not follow a
+/// silent repoint (ADR 0070).
 #[derive(serde::Deserialize)]
 struct Request {
     name: String,
@@ -839,8 +924,9 @@ struct Request {
     api_key: String,
     #[serde(default = "default_enabled")]
     enabled: bool,
-    /// Extra headers, as name to value. Absent or empty keeps the headers that are stored, the same
-    /// rule the key follows; a non-empty map is the whole set and replaces what was there.
+    /// Extra headers, as name to value. Absent or empty keeps the headers that are stored on a
+    /// same-host edit; a host change clears them unless the request names a new set, because a
+    /// header is often a second credential and must not travel to a new host.
     #[serde(default)]
     headers: std::collections::BTreeMap<String, String>,
 }
@@ -853,6 +939,211 @@ const fn default_enabled() -> bool {
 /// The reasoning dialect of a body that names none: the top-level key every earlier request sent.
 fn default_reasoning() -> String {
     "openai".to_owned()
+}
+
+/// Trims the model names and drops empty entries.
+fn clean_models(models: &[String]) -> Vec<String> {
+    models
+        .iter()
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty())
+        .collect()
+}
+
+/// Validates the provider name, address and model list, and requires a parsed host.
+fn validate_provider_target(name: &str, base_url: &str, models: &[String]) -> Result<()> {
+    aerie_store::providers::validate(name, base_url, models)?;
+    if url_host(base_url).is_none() {
+        return Err(AerieError::Invalid(
+            "the provider base URL has no usable host".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves the row an edit names, preferring the account's own row over the installation's.
+async fn find_existing_provider(
+    pool: &AnyPool,
+    name: &str,
+) -> Result<Option<aerie_store::providers::Provider>> {
+    let owner = settings_owner(pool).await;
+    let stored = aerie_store::providers::list(pool, owner.as_deref()).await?;
+    // A provider the command line added is owned by the acting account; editing it from Settings
+    // must change that row, not create or edit a second installation row with the same name.
+    Ok(stored
+        .iter()
+        .find(|provider| provider.name == name && provider.owner_user_id.is_some())
+        .or_else(|| stored.iter().find(|provider| provider.name == name))
+        .cloned())
+}
+
+/// Reads the sealed key an edit would replace, or the empty string when there is none.
+async fn sealed_credential_before(
+    pool: &AnyPool,
+    existing: Option<&aerie_store::providers::Provider>,
+) -> String {
+    let Some(provider) = existing else {
+        return String::new();
+    };
+    aerie_store::providers::sealed_credential_of(pool, &provider.id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// True when an edit moves the provider to another host or downgrades https to http.
+fn provider_host_moved(
+    existing: Option<&aerie_store::providers::Provider>,
+    base_url: &str,
+) -> bool {
+    existing.is_some_and(|provider| {
+        !same_host(&provider.base_url, base_url) || scheme_downgraded(&provider.base_url, base_url)
+    })
+}
+
+/// Refuses a host move that names no new key while a stored key exists.
+fn refuse_host_move(host_moved: bool, typed: &str, sealed_before: &str) -> Result<()> {
+    if host_moved && typed.is_empty() && !sealed_before.is_empty() {
+        return Err(AerieError::Invalid(
+            "moving a provider to a different host needs its API key again; the stored key is not \
+             sent to a new host"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The key the edit would leave behind, for the config validation before anything is written.
+async fn key_after_edit(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    typed: &str,
+    sealed_before: &str,
+) -> Result<String> {
+    if !typed.is_empty() {
+        return Ok(typed.to_owned());
+    }
+    if sealed_before.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(crate::secrets::sealer_for(pool, data_dir)
+        .await?
+        .open(sealed_before)?
+        .expose()
+        .to_owned())
+}
+
+/// Runs the same config rule the first-run form runs on the state an edit would leave.
+fn validate_edit(
+    base_url: &str,
+    key_after: String,
+    reasoning: aerie_store::providers::ReasoningDialect,
+    models: &[String],
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    aerie_llm::Config {
+        base_url: base_url.to_owned(),
+        api_key: aerie_llm::SecretKey::new(key_after),
+        model: models
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "unset".to_owned()),
+        reasoning_effort: None,
+        reasoning_dialect: client_dialect(reasoning),
+        tools: Vec::new(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+    }
+    .validate()
+}
+
+/// Seals a typed key, or keeps the stored one when no key was typed.
+async fn seal_typed_key(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    typed: &str,
+) -> Result<Option<String>> {
+    if typed.is_empty() {
+        // `None` keeps the stored value: an edit that names no key must not silently drop one.
+        return Ok(None);
+    }
+    Ok(Some(
+        crate::secrets::sealer_for(pool, data_dir)
+            .await?
+            .seal(typed)?,
+    ))
+}
+
+/// Writes the new or existing provider row.
+#[allow(clippy::too_many_arguments)]
+async fn upsert_provider(
+    pool: &AnyPool,
+    existing: Option<&aerie_store::providers::Provider>,
+    kind: &str,
+    name: &str,
+    reasoning: aerie_store::providers::ReasoningDialect,
+    base_url: &str,
+    sealed: Option<&str>,
+    models: &[String],
+) -> Result<()> {
+    match existing {
+        Some(provider) => {
+            aerie_store::providers::update(
+                pool,
+                provider.owner_user_id.as_deref(),
+                name,
+                reasoning,
+                base_url,
+                sealed,
+                models,
+            )
+            .await?;
+        }
+        None => {
+            let kind = read_kind(kind)?;
+            aerie_store::providers::add(
+                pool,
+                None,
+                name,
+                kind,
+                reasoning,
+                base_url,
+                sealed.unwrap_or_default(),
+                models,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Replaces or clears the stored provider headers for one edit.
+async fn save_provider_headers(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    name: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    host_moved: bool,
+) -> Result<()> {
+    if headers.is_empty() && !host_moved {
+        return Ok(());
+    }
+    let provider = settings_provider(pool, name).await?;
+    if headers.is_empty() {
+        // A host move clears the old host's headers unless the request names a new set.
+        aerie_store::provider_headers::clear(pool, &provider.id).await?;
+        return Ok(());
+    }
+    let sealer = crate::secrets::sealer_for(pool, data_dir).await?;
+    let mut sealed = Vec::with_capacity(headers.len());
+    for (header, value) in headers {
+        sealed.push((header.clone(), sealer.seal(value)?));
+    }
+    aerie_store::provider_headers::replace(pool, &provider.id, &sealed).await?;
+    Ok(())
 }
 
 /// Writes one provider: a new row, or the one already named.
@@ -873,120 +1164,36 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
         ));
     };
     let name = request.name.trim().to_owned();
-    let models: Vec<String> = request
-        .models
-        .iter()
-        .map(|model| model.trim().to_owned())
-        .filter(|model| !model.is_empty())
-        .collect();
+    let models = clean_models(&request.models);
     // One stored shape: the base is what the client appends to, not the URL its documentation shows
     // for one request.
     let base_url = aerie_store::providers::clean_base_url(&request.base_url);
     let reasoning = read_reasoning(&request.reasoning)?;
-    aerie_store::providers::validate(&name, &base_url, &models)?;
-
-    let owner = settings_owner(pool).await;
-    let stored = aerie_store::providers::list(pool, owner.as_deref()).await?;
-    // A provider the command line added is owned by the acting account; editing it from Settings
-    // must change that row, not create or edit a second installation row with the same name.
-    let existing = stored
-        .iter()
-        .find(|provider| provider.name == name && provider.owner_user_id.is_some())
-        .or_else(|| stored.iter().find(|provider| provider.name == name));
-    let known = existing.is_some();
-    let row_owner = existing.and_then(|provider| provider.owner_user_id.clone());
+    validate_provider_target(&name, &base_url, &models)?;
+    let existing = find_existing_provider(pool, &name).await?;
     let typed = request.api_key.trim();
-    let sealed_before = match existing {
-        Some(provider) => aerie_store::providers::sealed_credential_of(pool, &provider.id)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
-        None => String::new(),
-    };
-    // The key the edit would leave behind, so the check covers "kept" as well as "typed": a
-    // provider whose stored key is empty cannot be moved to a remote endpoint either.
-    let key_after = if typed.is_empty() {
-        if sealed_before.is_empty() {
-            String::new()
-        } else {
-            crate::secrets::sealer_for(pool, data_dir)
-                .await?
-                .open(&sealed_before)?
-                .expose()
-                .to_owned()
-        }
-    } else {
-        typed.to_owned()
-    };
-    // The same rule the first-run form runs ([`crate::setup::check`]), on the state this edit would
-    // leave: https or loopback, and a key whenever the endpoint is remote.
-    aerie_llm::Config {
-        base_url: base_url.clone(),
-        api_key: aerie_llm::SecretKey::new(key_after),
-        model: models
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "unset".to_owned()),
-        reasoning_effort: None,
-        reasoning_dialect: client_dialect(reasoning),
-        tools: Vec::new(),
-        headers: request
-            .headers
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect(),
-    }
-    .validate()?;
-
-    let sealed = if typed.is_empty() {
-        // `None` keeps the stored value: an edit that names no key must not silently drop one.
-        None
-    } else {
-        Some(
-            crate::secrets::sealer_for(pool, data_dir)
-                .await?
-                .seal(typed)?,
-        )
-    };
-    if known {
-        aerie_store::providers::update(
-            pool,
-            row_owner.as_deref(),
-            &name,
-            reasoning,
-            &base_url,
-            sealed.as_deref(),
-            &models,
-        )
-        .await?;
-    } else {
-        let kind = read_kind(&request.kind)?;
-        aerie_store::providers::add(
-            pool,
-            None,
-            &name,
-            kind,
-            reasoning,
-            &base_url,
-            sealed.as_deref().unwrap_or_default(),
-            &models,
-        )
-        .await?;
-    }
-    aerie_store::providers::set_enabled(pool, row_owner.as_deref(), &name, request.enabled).await?;
-    // The headers are a whole set when the request names any: each value is sealed before the row is
-    // written, and an empty map keeps what is stored, so opening the form cannot erase a header the
-    // page never showed a value for.
-    if !request.headers.is_empty() {
-        let sealer = crate::secrets::sealer_for(pool, data_dir).await?;
-        let mut sealed = Vec::with_capacity(request.headers.len());
-        for (header, value) in &request.headers {
-            sealed.push((header.clone(), sealer.seal(value)?));
-        }
-        let provider = settings_provider(pool, &name).await?;
-        aerie_store::provider_headers::replace(pool, &provider.id, &sealed).await?;
-    }
+    let sealed_before = sealed_credential_before(pool, existing.as_ref()).await;
+    let host_moved = provider_host_moved(existing.as_ref(), &base_url);
+    refuse_host_move(host_moved, typed, &sealed_before)?;
+    let key_after = key_after_edit(pool, data_dir, typed, &sealed_before).await?;
+    validate_edit(&base_url, key_after, reasoning, &models, &request.headers)?;
+    let sealed = seal_typed_key(pool, data_dir, typed).await?;
+    upsert_provider(
+        pool,
+        existing.as_ref(),
+        &request.kind,
+        &name,
+        reasoning,
+        &base_url,
+        sealed.as_deref(),
+        &models,
+    )
+    .await?;
+    let row_owner = existing
+        .as_ref()
+        .and_then(|provider| provider.owner_user_id.as_deref());
+    aerie_store::providers::set_enabled(pool, row_owner, &name, request.enabled).await?;
+    save_provider_headers(pool, data_dir, &name, &request.headers, host_moved).await?;
     // Saving a provider is choosing it: the one a person just configured is the one that answers.
     // A provider saved disabled is not a choice, so it clears the choice rather than shadowing it.
     aerie_store::settings::set_provider(pool, if request.enabled { &name } else { "" }).await?;
@@ -1631,12 +1838,13 @@ mod tests {
         )
         .await
         .unwrap();
+        // A same-host change (different path) keeps the stored key (ADR 0070).
         update(
             store.pool(),
             dir.path(),
             &serde_json::to_vec(&serde_json::json!({
                 "name": "default",
-                "base_url": "https://other.test/v1",
+                "base_url": "https://example.test/v2",
                 "models": ["model-b"],
             }))
             .unwrap(),
@@ -1646,7 +1854,7 @@ mod tests {
         let provider = aerie_store::providers::resolve(store.pool(), None, "default")
             .await
             .unwrap();
-        assert_eq!(provider.base_url, "https://other.test/v1");
+        assert_eq!(provider.base_url, "https://example.test/v2");
         assert_eq!(provider.models, vec!["model-b".to_owned()]);
         let sealed = aerie_store::providers::sealed_credential(store.pool(), None, "default")
             .await
@@ -1657,6 +1865,340 @@ mod tests {
             .open(&sealed)
             .unwrap();
         assert_eq!(opened.expose(), "sk-secret");
+    }
+
+    #[test]
+    fn the_host_comparison_ignores_scheme_port_path_and_case() {
+        assert!(same_host(
+            "https://Example.Test/v1",
+            "https://example.test:443/other/v2"
+        ));
+        assert!(same_host(
+            "http://127.0.0.1:11434/v1",
+            "https://127.0.0.1/v1"
+        ));
+        assert!(same_host(
+            "https://example.test/v1?x=1",
+            "https://example.test/v1#fragment"
+        ));
+        assert!(same_host(
+            "https://[::1]:8080/v1",
+            "http://[0:0:0:0:0:0:0:1]/v1"
+        ));
+        assert!(!same_host(
+            "https://example.test/v1",
+            "https://other.test/v1"
+        ));
+        assert!(!same_host("https://example.test/v1", "not a url"));
+        // Crafted URLs are not a host match at all: userinfo, backslash, whitespace and controls.
+        assert!(!same_host(
+            "https://user:pass@example.test/v1",
+            "https://example.test/v1"
+        ));
+        assert!(!same_host(
+            "https://example.test\\@evil.test/v1",
+            "https://example.test/v1"
+        ));
+        assert!(!same_host(
+            "https://example.test /v1",
+            "https://example.test/v1"
+        ));
+        assert!(!same_host(
+            "https://example.test\u{7f}/v1",
+            "https://example.test/v1"
+        ));
+        assert!(!same_host("https://[::1].evil.test/v1", "https://[::1]/v1"));
+        assert!(!same_host("https://[::1]x/v1", "https://[::1]/v1"));
+    }
+
+    #[tokio::test]
+    async fn model_discovery_treats_https_to_http_same_host_as_a_host_move() {
+        let (store, dir) = store().await;
+        update(
+            store.pool(),
+            dir.path(),
+            &body("default", "https://127.0.0.1:11434/v1", "sk-secret"),
+        )
+        .await
+        .unwrap();
+        let refused = models(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "http://127.0.0.1:11434/v1",
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect_err("an https to http downgrade reused the stored key");
+        assert!(refused.message().contains("host"), "{refused}");
+        // The save path applies the same rule: a scheme downgrade needs the key again.
+        let refused = update(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "models": ["model-a"],
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect_err("an https to http downgrade saved without the key");
+        assert!(refused.message().contains("host"), "{refused}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_provider_base_url_with_userinfo_or_a_backslash_is_refused() {
+        let (store, dir) = store().await;
+        for base_url in [
+            "https://user:pass@example.test/v1",
+            "https://example.test\\@evil.test/v1",
+        ] {
+            let refused = update(
+                store.pool(),
+                dir.path(),
+                &body("default", base_url, "sk-secret"),
+            )
+            .await
+            .expect_err("a crafted base URL was accepted");
+            assert!(refused.message().contains("host"), "{refused}");
+        }
+        assert!(
+            aerie_store::providers::list(store.pool(), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn model_discovery_refuses_a_same_host_scheme_downgrade_with_a_stored_key() {
+        let (store, dir) = store().await;
+        update(
+            store.pool(),
+            dir.path(),
+            &body("default", "https://example.test/v1", "sk-secret"),
+        )
+        .await
+        .unwrap();
+        let refused = models(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "http://example.test/v1",
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect_err("a same-host scheme downgrade opened the stored key");
+        assert!(
+            refused.message().contains("plaintext") || refused.message().contains("loopback"),
+            "{refused}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn moving_a_provider_to_a_new_host_needs_the_key_again_and_clears_headers() {
+        let (store, dir) = store().await;
+        update(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "https://example.test/v1",
+                "models": ["model-a"],
+                "api_key": "sk-secret",
+                "headers": { "api-key": "second-secret" },
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let provider = aerie_store::providers::resolve(store.pool(), None, "default")
+            .await
+            .unwrap();
+
+        // Same host under another spelling, port and path keeps the key and the header.
+        update(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "https://EXAMPLE.test:443/v2",
+                "models": ["model-b"],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let kept = aerie_store::providers::sealed_credential_of(store.pool(), &provider.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let opened = crate::secrets::sealer(dir.path())
+            .unwrap()
+            .open(&kept)
+            .unwrap();
+        assert_eq!(opened.expose(), "sk-secret");
+        assert_eq!(
+            aerie_store::provider_headers::list(store.pool(), &provider.id)
+                .await
+                .unwrap(),
+            vec!["api-key"]
+        );
+
+        // A different host without the key is refused and changes nothing.
+        let refused = update(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "https://other.test/v1",
+                "models": ["model-b"],
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect_err("a stored key followed a host move");
+        assert!(refused.message().contains("host"), "{refused}");
+        assert!(refused.message().contains("key"), "{refused}");
+        let unchanged = aerie_store::providers::resolve(store.pool(), None, "default")
+            .await
+            .unwrap();
+        assert_eq!(unchanged.base_url, "https://EXAMPLE.test:443/v2");
+
+        // Typing the key again is accepted, and the old host's headers are cleared.
+        update(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "https://other.test/v1",
+                "models": ["model-b"],
+                "api_key": "sk-new",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let moved = aerie_store::providers::resolve(store.pool(), None, "default")
+            .await
+            .unwrap();
+        assert_eq!(moved.base_url, "https://other.test/v1");
+        let sealed = aerie_store::providers::sealed_credential_of(store.pool(), &provider.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let opened = crate::secrets::sealer(dir.path())
+            .unwrap()
+            .open(&sealed)
+            .unwrap();
+        assert_eq!(opened.expose(), "sk-new");
+        assert!(
+            aerie_store::provider_headers::list(store.pool(), &provider.id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the old host's header travelled to the new host"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn model_discovery_does_not_send_a_stored_key_to_another_host() {
+        let (store, dir) = store().await;
+        // A stored provider on loopback, with a sealed credential.
+        update(
+            store.pool(),
+            dir.path(),
+            &body("local", "http://127.0.0.1:11434/v1", "sk-stored"),
+        )
+        .await
+        .unwrap();
+        // A different host with no typed key is refused before any outbound request.
+        let refused = models(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "local",
+                "base_url": "http://localhost:11434/v1",
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect_err("a stored key followed a discovery to another host");
+        assert!(refused.message().contains("host"), "{refused}");
+
+        // A different host with a typed key uses that key.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let recorded = std::sync::Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut buffer = [0u8; 4096];
+            let read = socket.read(&mut buffer).await.unwrap_or(0);
+            *recorded.lock().unwrap() = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            let body = r#"{"data":[{"id":"model-a"}]}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(answer.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+        let typed = serde_json::to_vec(&serde_json::json!({
+            "name": "local",
+            "base_url": format!("http://{address}/v1"),
+            "api_key": "sk-typed",
+        }))
+        .unwrap();
+        models(store.pool(), dir.path(), &typed).await.unwrap();
+        let request = seen.lock().unwrap().clone();
+        assert!(request.contains("Bearer sk-typed"), "{request}");
+        assert!(!request.contains("sk-stored"), "{request}");
+        server.abort();
+
+        // The same host (a different port here) with no typed key uses the stored key.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let same_host_address = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let recorded = std::sync::Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut buffer = [0u8; 4096];
+            let read = socket.read(&mut buffer).await.unwrap_or(0);
+            *recorded.lock().unwrap() = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            let body = r#"{"data":[{"id":"model-a"}]}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(answer.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+        let same_host = serde_json::to_vec(&serde_json::json!({
+            "name": "local",
+            "base_url": format!("http://{same_host_address}/v1"),
+        }))
+        .unwrap();
+        models(store.pool(), dir.path(), &same_host).await.unwrap();
+        let request = seen.lock().unwrap().clone();
+        assert!(request.contains("Bearer sk-stored"), "{request}");
+        server.abort();
+        store.close().await;
     }
 
     #[tokio::test]
@@ -1837,6 +2379,9 @@ pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             "a base URL is needed to find its models".to_owned(),
         ));
     }
+    // Validate the transport before opening any stored credential: a same-host scheme downgrade to
+    // plaintext http must not open the sealed key or send it in clear (ADR 0070).
+    crate::provider::models_target(&base_url)?;
     // A discovery names a saved provider when it can, so the stored key and the row the metadata
     // belongs to come from the same record. The Settings page lists providers the acting account
     // owns as well as the installation's, and Fetch models must open the key for either.
@@ -1849,28 +2394,37 @@ pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             .flatten()
     };
     let typed = request.api_key.trim();
+    let sealed = match &provider {
+        Some(provider) => aerie_store::providers::sealed_credential_of(pool, &provider.id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let host_moved = provider.as_ref().is_some_and(|provider| {
+        !same_host(&provider.base_url, &base_url)
+            || scheme_downgraded(&provider.base_url, &base_url)
+    });
+    if host_moved && typed.is_empty() && !sealed.is_empty() {
+        return Err(AerieError::Invalid(
+            "moving a provider to a different host needs its API key again; the stored key is not \
+             sent to a new host"
+                .to_owned(),
+        ));
+    }
     let api_key = if !typed.is_empty() {
         typed.to_owned()
-    } else {
+    } else if sealed.is_empty() {
         // The stored credential, which is what makes this button work on a provider somebody has
         // already saved. An empty one is a real case: a local endpoint serves without a key.
-        let sealed = match &provider {
-            Some(provider) => aerie_store::providers::sealed_credential_of(pool, &provider.id)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            None => String::new(),
-        };
-        if sealed.is_empty() {
-            String::new()
-        } else {
-            crate::secrets::sealer_for(pool, data_dir)
-                .await?
-                .open(&sealed)?
-                .expose()
-                .to_owned()
-        }
+        String::new()
+    } else {
+        crate::secrets::sealer_for(pool, data_dir)
+            .await?
+            .open(&sealed)?
+            .expose()
+            .to_owned()
     };
     let discovery = crate::provider::discover_catalog_at(&base_url, &api_key).await?;
     // A discovery writes a row only when the endpoint sent metadata. An endpoint that sends none
