@@ -11,12 +11,13 @@ second hub a second data directory, and the person would have to start it.
 
 ## What each artefact contains
 
-All three hold the same four files, built from one staged tree in
+All three hold the same five files, built from one staged tree in
 `dist/desktop/stage`:
 
 | Path | What |
 |---|---|
 | `/usr/bin/aerie-desktop` | The binary, from `cargo build --release -p aerie-desktop`. |
+| `/usr/bin/aerie-desktop-agent` | Local tool worker supervised by the desktop app. |
 | `/usr/share/applications/aerie-desktop.desktop` | The menu entry. It runs `aerie-desktop` and names the icon. |
 | `/usr/share/icons/hicolor/scalable/apps/aerie-desktop.svg` | The icon, scalable, from the window's own mark. |
 | `/usr/share/doc/aerie-desktop/LICENSE` | The Apache-2.0 text. |

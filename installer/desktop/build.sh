@@ -82,7 +82,9 @@ mkdir -p "$out"
 # ---------------------------------------------------------------- the binary
 
 step "building aerie-desktop $version with cargo build --release"
-cargo build --release -p aerie-desktop
+cargo build --release -p aerie-desktop -p aerie-agent
+agent=$target/release/aerie-agent
+[ -x "$agent" ] || fail "missing local tool agent: $agent"
 binary=$target/release/aerie-desktop
 if [ ! -x "$binary" ]; then
   echo "$prog: the build did not produce $binary" >&2
@@ -94,10 +96,10 @@ step "binary: $(ls -l "$binary" | awk '{print $5 " bytes"}') $(sha256sum "$binar
 # ------------------------------------------------- what the binary needs
 
 step "reading the shared libraries the binary needs"
-link_report=$(ldd "$binary")
+link_report=$(ldd "$binary"; ldd "$agent")
 printf '%s\n' "$link_report" | sed 's/^/    /' >&2
 
-glibc_min=$(objdump -T "$binary" 2>/dev/null |
+glibc_min=$(objdump -T "$binary" "$agent" 2>/dev/null |
   sed -n 's/.*GLIBC_\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' |
   sort -uV | tail -1)
 if [ -z "$glibc_min" ]; then
@@ -220,6 +222,7 @@ install -d "$stage/usr/bin" \
   "$stage/usr/share/icons/hicolor/scalable/apps" \
   "$stage/usr/share/doc/aerie-desktop"
 install -m 0755 "$binary" "$stage/usr/bin/aerie-desktop"
+install -m 0755 "$agent" "$stage/usr/bin/aerie-desktop-agent"
 install -m 0644 installer/desktop/aerie-desktop.desktop \
   "$stage/usr/share/applications/aerie-desktop.desktop"
 install -m 0644 LICENSE "$stage/usr/share/doc/aerie-desktop/LICENSE"

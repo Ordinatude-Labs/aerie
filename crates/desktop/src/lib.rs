@@ -627,6 +627,138 @@ impl LocalAgent {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_folder_access(
+    window: &AppWindow,
+    held: &std::rc::Rc<std::cell::RefCell<Option<agent::Supervisor>>>,
+    data_dir: &Path,
+) {
+    let weak = window.as_weak();
+    window.on_folder_pick(move || {
+        let weak = weak.clone();
+        std::thread::spawn(move || {
+            if let Some(folder) = rfd::FileDialog::new()
+                .set_title("Choose a project folder")
+                .pick_folder()
+            {
+                let _ = weak.upgrade_in_event_loop(move |window| {
+                    window.set_folder_input(folder.display().to_string().into());
+                });
+            }
+        });
+    });
+    let retry = held.clone();
+    let weak = window.as_weak();
+    window.on_tools_retry(move || {
+        if retry
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| matches!(s.state(), agent::State::Stopped(_)))
+        {
+            retry.borrow_mut().take();
+            if let Some(w) = weak.upgrade() {
+                w.set_shared_folder("".into());
+                w.set_tools_status("Connecting local tools…".into());
+            }
+        }
+    });
+    let held = held.clone();
+    let data_dir = data_dir.to_owned();
+    let weak = window.as_weak();
+    window.on_folder_apply(move |input| {
+        let Some(window) = weak.upgrade() else { return };
+        let borrowed = held.borrow();
+        let Some(supervisor) = borrowed.as_ref() else {
+            return;
+        };
+        apply_folder_access(&window, supervisor, &data_dir, &input);
+    });
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn apply_folder_access(
+    window: &AppWindow,
+    supervisor: &agent::Supervisor,
+    data_dir: &Path,
+    input: &str,
+) {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let path = if input.is_empty() {
+        None
+    } else {
+        match agent::project_folder(input, data_dir, &home) {
+            Ok(folder) => Some(folder),
+            Err(error) => {
+                window.set_folder_note(error.message().into());
+                return;
+            }
+        }
+    };
+    let label = path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    if !label.is_empty() {
+        let mut draft = window.get_chat_prompt().to_string();
+        if draft.contains(input) {
+            draft = draft.replacen(input, &label, 1);
+        } else {
+            draft.push_str(&format!("\nProject folder on this computer: {label}"));
+        }
+        window.set_chat_prompt(draft.into());
+    }
+    supervisor.share(path);
+    window.set_shared_folder(label.into());
+    window.set_tools_ready(false);
+    window.set_tools_status("Reconnecting local tools…".into());
+    window.set_folder_note("".into());
+    window.set_tools_open(false);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn refresh_tools(window: &AppWindow, supervisor: &agent::Supervisor, slot: &Arc<Mutex<Embedded>>) {
+    // The footer is the hub's answer, not the supervisor's. The supervisor is a
+    // child process: it can be up while the hub has no session, and a footer that
+    // printed "running" then would say a tool call works when it does not. Its
+    // sentence is drawn only as the *reason* beside a machine the hub calls absent
+    // or pending, and an active machine's line ignores it.
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let Ok(reading) = block_on(machine::read(&address)) else {
+        window.set_tools_ready(false);
+        window.set_tools_status("Checking the local connection…".into());
+        return;
+    };
+    let state = supervisor.state();
+    window.set_tools_stopped(matches!(state, agent::State::Stopped(_)));
+    let active = reading
+        .as_ref()
+        .is_some_and(|m| m.local && m.state == "active")
+        && matches!(state, agent::State::Connected);
+    window.set_tools_ready(active);
+    window.set_tools_status(
+        if active {
+            "Local tools connected"
+        } else {
+            "Chat only · local tools offline"
+        }
+        .into(),
+    );
+    window.set_machine_line(
+        machine::line(
+            reading.as_ref(),
+            Some(&state.message()),
+            aerie_core::now_unix(),
+        )
+        .into(),
+    );
+}
+
 /// Starts the local agent and keeps the footer's machine line in step with it.
 ///
 /// Nothing here waits: the agent port is bound on the hub's thread a moment after `start` returns, so
@@ -638,9 +770,11 @@ fn start_local_agent(
     data_dir: &Path,
     slot: &Arc<Mutex<Embedded>>,
 ) -> LocalAgent {
+    window.set_tools_status("Connecting local tools…".into());
     let timer = std::rc::Rc::new(slint::Timer::default());
     let supervisor: std::rc::Rc<std::cell::RefCell<Option<agent::Supervisor>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
+    wire_folder_access(window, &supervisor, data_dir);
     {
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -668,29 +802,7 @@ fn start_local_agent(
                     *started = Some(agent::start(&data_dir, &address));
                 }
                 if let Some(supervisor) = started.as_ref() {
-                    // The footer is the hub's answer, not the supervisor's. The supervisor is a
-                    // child process: it can be up while the hub has no session, and a footer that
-                    // printed "running" then would say a tool call works when it does not. Its
-                    // sentence is drawn only as the *reason* beside a machine the hub calls absent
-                    // or pending, and an active machine's line ignores it.
-                    let address = slot.lock().expect("the address lock").address.clone();
-                    if address.is_empty() {
-                        return;
-                    }
-                    // A hub that cannot be asked is not an error worth a sentence twice a second:
-                    // the last line stays, and the next tick tries again.
-                    let Ok(reading) = block_on(machine::read(&address)) else {
-                        return;
-                    };
-                    let state = supervisor.state();
-                    window.set_machine_line(
-                        machine::line(
-                            reading.as_ref(),
-                            Some(&state.message()),
-                            aerie_core::now_unix(),
-                        )
-                        .into(),
-                    );
+                    refresh_tools(&window, supervisor, &slot);
                 }
             },
         );
@@ -2933,6 +3045,25 @@ fn resume_paused(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn offer_folder(window: &AppWindow, text: &str) -> bool {
+    // Only the person's outgoing draft may suggest a project. Never grant from chat text.
+    if window.get_shared_folder().is_empty()
+        && !window.get_tools_status().is_empty()
+        && window.get_chat_prompt().trim() == text
+        && let Some(path) = agent::project_hint(text)
+        && window.get_folder_input().as_str() != path
+    {
+        window.set_folder_input(path.into());
+        window.set_folder_note(
+            "Review folder access, or cancel and send again without sharing.".into(),
+        );
+        window.set_tools_open(true);
+        return true;
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn send_chat(
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
@@ -2946,6 +3077,9 @@ fn send_chat(
     let Some(window) = weak.upgrade() else {
         return;
     };
+    if offer_folder(&window, &text) {
+        return;
+    }
     // The queue is keyed by a conversation, and a bot is a conversation. The name is stable across
     // messages on purpose: an identifier that changed per send would put every queued message in a
     // queue of its own and nothing would ever drain.
@@ -10590,7 +10724,7 @@ fn paint_permissions(window: &AppWindow, full: bool) {
     window.set_permissions_full(full);
     window.set_permissions_label(
         if full {
-            "Allow all tools"
+            "Auto-approve tools"
         } else {
             "Ask before tools"
         }
@@ -16563,6 +16697,24 @@ mod conversation_tests {
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 mod usability_tests {
     use super::*;
+
+    #[test]
+    fn folder_offer_preserves_the_draft_and_never_grants_from_text() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let draft = "Please review ~/code/project";
+        window.set_tools_status("Local tools connected".into());
+        window.set_chat_prompt(draft.into());
+        window.set_permissions_full(true);
+        assert!(!offer_folder(&window, "Different ~/path"));
+        assert!(offer_folder(&window, draft));
+        assert!(window.get_tools_open());
+        assert_eq!(window.get_folder_input(), "~/code/project");
+        assert_eq!(window.get_chat_prompt(), draft);
+        assert_eq!(window.get_shared_folder(), "");
+        window.set_tools_open(false);
+        assert!(!offer_folder(&window, draft));
+    }
 
     #[test]
     fn the_footer_summary_is_friendly_and_the_detail_carries_the_loopback_facts() {

@@ -34,9 +34,12 @@ const RESTART_SECS: u64 = 5;
 /// at all is retried once a minute instead of twice a second.
 const RESTART_MAX_SECS: u64 = 60;
 
+type SharedFolder = Arc<std::sync::Mutex<Option<PathBuf>>>;
+
 /// The handle a window holds so it can stop the supervisor on quit.
 #[derive(Clone)]
 pub struct Supervisor {
+    folder: SharedFolder,
     stop: Arc<AtomicBool>,
     state: Arc<std::sync::Mutex<State>>,
 }
@@ -82,6 +85,11 @@ impl State {
 }
 
 impl Supervisor {
+    pub(crate) fn share(&self, path: Option<PathBuf>) {
+        set_state(&self.state, State::Starting);
+        *self.folder.lock().expect("the local folder") = path;
+    }
+
     /// Stops the supervisor and the agent it started.
     ///
     /// Called when the window closes. The agent is asked to exit and then killed if it has not, so a
@@ -113,7 +121,7 @@ impl Supervisor {
 ///
 /// Written rather than left to the agent's defaults because a default agent has no data directory and
 /// no allowed root, so it would enrol and then refuse every job for having nowhere to work.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct AgentFile<'a> {
     data_dir: PathBuf,
     hub_url: &'a str,
@@ -160,6 +168,8 @@ pub fn binary() -> Result<PathBuf> {
     // of the window.
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(dir) = me.parent() {
+        #[cfg(target_os = "linux")]
+        candidates.push(dir.join("aerie-desktop-agent"));
         candidates.push(dir.join(name));
         if let Some(up) = dir.parent() {
             candidates.push(up.join(name));
@@ -219,7 +229,9 @@ pub fn hub_url(agent_address: &str) -> String {
 pub fn start(data_dir: &Path, agent_address: &str) -> Supervisor {
     let stop = Arc::new(AtomicBool::new(false));
     let state = Arc::new(std::sync::Mutex::new(State::Starting));
+    let folder = SharedFolder::default();
     let supervisor = Supervisor {
+        folder: Arc::clone(&folder),
         stop: Arc::clone(&stop),
         state: Arc::clone(&state),
     };
@@ -227,7 +239,7 @@ pub fn start(data_dir: &Path, agent_address: &str) -> Supervisor {
     let address = agent_address.to_owned();
     std::thread::Builder::new()
         .name("aerie-agent-supervisor".to_owned())
-        .spawn(move || supervise(&dir, &address, &stop, &state))
+        .spawn(move || supervise(&dir, &address, &stop, &state, &folder))
         .ok();
     supervisor
 }
@@ -238,6 +250,7 @@ fn supervise(
     agent_address: &str,
     stop: &AtomicBool,
     state: &Arc<std::sync::Mutex<State>>,
+    folder: &SharedFolder,
 ) {
     let binary = match binary() {
         Ok(binary) => binary,
@@ -263,9 +276,9 @@ fn supervise(
                 Enrolment::Stop => return,
             }
         }
-        set_state(state, State::Connected);
-        let reason = match connect(&binary, &config, data_dir, stop) {
-            Ok(()) => {
+        let reason = match connect(&binary, &config, data_dir, stop, folder, state) {
+            Ok(true) => continue,
+            Ok(false) => {
                 delay = RESTART_SECS;
                 String::new()
             }
@@ -435,8 +448,71 @@ fn block_on_token(data_dir: &Path) -> Result<String> {
     })
 }
 
+// Keep an explicit project grant out of the next desktop session.
+fn session_config(config: &Path, folder: &Path) -> Result<tempfile::NamedTempFile> {
+    let error = |e: std::io::Error| AerieError::Storage(format!("Local tool setup: {e}"));
+    let bytes = std::fs::read(config).map_err(error)?;
+    let mut file: AgentFile<'_> =
+        serde_json::from_slice(&bytes).map_err(|e| AerieError::Config(e.to_string()))?;
+    file.allowed_roots.push(folder.display().to_string());
+    let mut temp = tempfile::NamedTempFile::new_in(&file.data_dir).map_err(error)?;
+    serde_json::to_writer(&mut temp, &file).map_err(|e| AerieError::Storage(e.to_string()))?;
+    Ok(temp)
+}
+
+pub(crate) fn project_hint(text: &str) -> Option<&str> {
+    text.split_whitespace()
+        .map(|word| word.trim_matches(['"', '\'', '`', '(', ')', ',', ';']))
+        .find(|word| {
+            (word.starts_with("~/") || (word.starts_with('/') && word[1..].contains('/')))
+                && !word.starts_with("//")
+                && word.len() > 2
+        })
+}
+
+pub(crate) fn project_folder(input: &str, data: &Path, home: &Path) -> Result<PathBuf> {
+    let path = input
+        .trim()
+        .strip_prefix("~/")
+        .map_or_else(|| PathBuf::from(input.trim()), |rest| home.join(rest));
+    if !path.is_absolute() {
+        return Err(AerieError::Invalid(
+            "Use an absolute folder path or ~/project.".into(),
+        ));
+    }
+    let path = path
+        .canonicalize()
+        .map_err(|e| AerieError::Invalid(format!("Cannot open folder: {e}")))?;
+    let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
+    let data = data.canonicalize().unwrap_or_else(|_| data.to_owned());
+    if path.parent().is_none()
+        || !path.is_dir()
+        || home.starts_with(&path)
+        || data.starts_with(&path)
+        || path.starts_with(&data)
+    {
+        return Err(AerieError::Invalid(
+            "Choose a project folder outside Aerie data, not your whole home or disk.".into(),
+        ));
+    }
+    Ok(path)
+}
+
 /// Runs `aerie-agent connect` until it exits or the window closes.
-fn connect(binary: &Path, config: &Path, data_dir: &Path, stop: &AtomicBool) -> Result<()> {
+fn connect(
+    binary: &Path,
+    config: &Path,
+    data_dir: &Path,
+    stop: &AtomicBool,
+    folder: &SharedFolder,
+    state: &Arc<std::sync::Mutex<State>>,
+) -> Result<bool> {
+    let selected = folder.lock().expect("the local folder").clone();
+    let temporary = selected
+        .as_deref()
+        .map(|path| session_config(config, path))
+        .transpose()?;
+    let config = temporary.as_ref().map_or(config, |file| file.path());
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -459,8 +535,10 @@ fn connect(binary: &Path, config: &Path, data_dir: &Path, stop: &AtomicBool) -> 
         let log = log;
         std::thread::spawn(move || copy_to(stderr, log));
     }
-    wait_or_stop(&mut child, stop);
-    Ok(())
+    set_state(state, State::Connected);
+    let changed = || *folder.lock().expect("the local folder") != selected;
+    wait_or_stop(&mut child, stop, &changed);
+    Ok(changed())
 }
 
 /// Copies the agent's stderr into its log until the pipe closes.
@@ -483,9 +561,9 @@ fn copy_to(mut from: impl std::io::Read, mut to: Option<std::fs::File>) {
 /// The poll is what makes a quit prompt: a person closing the window should not wait for the agent's
 /// own shutdown, and an agent that ignores the request is killed rather than left running against a
 /// hub that is about to stop.
-fn wait_or_stop(child: &mut Child, stop: &AtomicBool) {
+fn wait_or_stop(child: &mut Child, stop: &AtomicBool, changed: &impl Fn() -> bool) {
     loop {
-        if stop.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) || changed() {
             let _ = child.kill();
             let _ = child.wait();
             return;
@@ -546,11 +624,14 @@ mod tests {
         // "beside me" is the rule. When it is not there the sentence names the path rather than
         // failing a spawn at the moment a job is asked for.
         match binary() {
-            Ok(path) => assert!(path.ends_with(if cfg!(windows) {
-                "aerie-agent.exe"
-            } else {
-                "aerie-agent"
-            })),
+            Ok(path) => assert!(
+                path.ends_with("aerie-desktop-agent")
+                    || path.ends_with(if cfg!(windows) {
+                        "aerie-agent.exe"
+                    } else {
+                        "aerie-agent"
+                    })
+            ),
             Err(error) => assert!(error.message().contains("aerie-agent")),
         }
     }
@@ -566,5 +647,53 @@ mod tests {
             "the runtime is missing"
         );
         assert_eq!(last_line(""), "the agent gave no reason");
+    }
+}
+
+#[cfg(test)]
+mod sharing_tests {
+    use super::*;
+
+    #[test]
+    fn a_local_path_suggests_a_folder_but_a_url_does_not() {
+        assert_eq!(
+            project_hint("look in `~/code/project`"),
+            Some("~/code/project")
+        );
+        assert_eq!(project_hint("check /srv/app"), Some("/srv/app"));
+        assert_eq!(project_hint("see https://example.com/"), None);
+        assert_eq!(project_hint("hello"), None);
+        assert_eq!(project_hint("/help"), None);
+    }
+
+    #[test]
+    fn a_project_is_shared_only_in_the_live_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let data = home.join("aerie");
+        let config = write_config(&data, "ws://localhost/agent").unwrap();
+        std::fs::create_dir(home.join("project")).unwrap();
+        let project = project_folder("~/project", &data, home).unwrap();
+        for bad in [
+            "~/project/..",
+            "~/aerie",
+            "relative",
+            "~/missing",
+            "~/aerie/agent.json",
+        ] {
+            assert!(project_folder(bad, &data, home).is_err());
+        }
+        let live = session_config(&config, &project).unwrap();
+        let read = |path: &Path| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+        };
+        assert_eq!(
+            read(live.path())["allowed_roots"][1],
+            project.to_str().unwrap()
+        );
+        assert_eq!(read(&config)["allowed_roots"].as_array().unwrap().len(), 1);
+        let path = live.path().to_owned();
+        drop(live);
+        assert!(!path.exists());
     }
 }
