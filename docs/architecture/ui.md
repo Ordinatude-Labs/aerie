@@ -135,6 +135,18 @@ tool steps as Markdown. Open **Activity** to review a run or choose **New routin
 
 Enter the task and timing in your own words or pick a timing suggestion. **Review in chat** prepares an editable request for the selected bot. Send it to discuss the time zone and per-run budget. The bot needs permission to manage its own schedules and the ordinary approval checks still apply. **Set up manually** offers hourly, daily and weekday presets plus a custom schedule.
 
+The composer shows whether the local tool agent is connected. The desktop starts and
+enrols the packaged worker automatically. **Set up tools** shows the connection problem.
+**Auto-approve tools** covers eligible actions. Sensitive actions still require confirmation.
+A project path in your draft brings up **Share folder** before sending. Review the folder
+and select **Allow access** to let all bots using the local agent read and write there.
+This reconnects the agent and places the resolved path in the editable draft. Send when
+ready. **Folder access → Stop sharing** reconnects without that folder. The extra root is
+kept in a temporary configuration for the current session only.
+
+The title bar has separate maximize and full-screen controls. Use the inward arrows to
+exit full screen. Chat follows the latest message through resizes until you scroll up.
+
 The first question updates the conversation title in the header
 immediately. When the person scrolls up, a **Jump to latest** control returns to the newest block
 and resumes follow-bottom scrolling.

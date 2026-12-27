@@ -418,6 +418,8 @@ fn window_chrome_is_a_custom_title_bar_with_labelled_controls() {
     for label in [
         "Minimize window",
         "Maximize window",
+        "Enter full screen",
+        "Exit full screen",
         "Restore window",
         "Close window",
     ] {
@@ -569,7 +571,9 @@ fn conversation_has_markdown_export_and_jump_to_latest() {
 fn transcript_follows_new_rows_and_stops_when_scrolled_up() {
     let app = without_comments(APP);
     assert!(
-        app.contains("changed chat-rows =>")
+        app.contains("changed content-height =>")
+            && app.contains("changed visible-height =>")
+            && app.contains("changed chat-rows =>")
             && app.contains("root.chat-scroll-pending = root.chat-stick-bottom;"),
         "the transcript does not follow new rows while at the bottom"
     );
@@ -604,8 +608,10 @@ fn transcript_links_and_attachments_have_safe_actions() {
         "the composer's attachment note is not drawn as its own block"
     );
     assert!(
-        app.contains("FlexboxLayout") && app.contains("width: min(180px, root.width - 140px)"),
-        "composer attachment chips do not wrap or elide"
+        app.contains("if root.chat-files.length > 0 : ScrollView")
+            && app.contains("height: root.touch-target + 8px;")
+            && app.contains("width: min(180px, root.width - 140px)"),
+        "composer attachments must scroll in a bounded row and elide long filenames"
     );
 }
 

@@ -66,6 +66,7 @@ slint = { version = "1.18", default-features = false, features = [
 # GTK: a portal is D-Bus and a dialog service the session already runs, while GTK is a system
 # library at build time, which is the one thing this window's dependency list refuses (ADR 0030).
 # A session without a portal gets a sentence and a field to type a path into, not a panic.
+tempfile = "3"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
 
 # A join code is shown as a QR so a phone's camera can read it. The encoder produces a matrix and
@@ -107,9 +108,6 @@ slint = { version = "1.18", default-features = false, features = [
 slint-build = "1.18"
 
 [dev-dependencies]
-# A test that writes the agent's config needs a directory it may leave behind. Same crate the other
-# crates use, for the same reason.
-tempfile = "3"
 # The headless Slint testing backend, so one integration test can prove the generated window
 # properties and callbacks the routine panel binds without opening a real display.
 i-slint-backend-testing = "=1.18.1"

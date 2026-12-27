@@ -1939,8 +1939,12 @@ export component AppWindow inherits Window {
     // size into these properties so the layout picks the compact shape.
     in-out property <length> window-width: 1180px;
     in-out property <length> window-height: 800px;
-    width: window-width;
-    height: window-height;
+    preferred-width: window-width;
+    preferred-height: window-height;
+    min-width: 320px;
+    max-width: 32768px;
+    max-height: 32768px;
+    min-height: 320px;
     background: AerieTheme.surface-0;
     // Turn the custom controls off on mobile, where the platform owns the frame.
     in-out property <bool> window-controls: true;
@@ -1957,6 +1961,23 @@ export component AppWindow inherits Window {
     in-out property <string> status-detail: "";
     // The machine this window runs on, as the agent supervising it reports: enrolling, connected, or
     // the reason it is neither. Empty until the agent port is bound.
+    in-out property <string> tools-status;
+    in-out property <bool> tools-ready;
+    in-out property <bool> tools-stopped;
+    in-out property <bool> tools-open;
+    changed tools-open => {
+        if (root.tools-open) {
+            root.find-open = false;
+            root.chat-history-open = false;
+            root.chat-export-open = false;
+        }
+    }
+    in-out property <string> folder-input;
+    in-out property <string> shared-folder;
+    in-out property <string> folder-note;
+    callback folder-pick();
+    callback folder-apply(path: string);
+    callback tools-retry();
     in-out property <string> machine-line: "";
     // A phone reaches a hub on another machine, so the person types its address and API key here.
     in-out property <string> hub-address: "";
@@ -3141,6 +3162,10 @@ export component AppWindow inherits Window {
     }
 
     VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
         // Keep the status bar, the notch, and the home indicator clear on a phone.
         padding-top: root.safe-area-insets.top;
         padding-bottom: root.safe-area-insets.bottom;
@@ -3184,7 +3209,7 @@ export component AppWindow inherits Window {
                 // The installation's own mark, in the Aerie blue. It is the product, not a bot: a
                 // bot's colour belongs to that bot's row and to nothing else. The mark and wordmark
                 // together are the lockup, so the wing leads it rather than sitting beside it.
-                Rectangle {
+                if !root.window-controls || root.width >= 480px : Rectangle {
                     width: 38px;
                     Image {
                         source: root.app-icon;
@@ -3208,7 +3233,7 @@ export component AppWindow inherits Window {
                 // Asleep, Starting, and Stopped are words, not only colour; the whole chip is the
                 // action so the states have one consistent target. A phone has no local hub to
                 // show here, and the row needs the width for the bot picker.
-                if !root.wizard-open && !root.phone : Rectangle {
+                if !root.wizard-open && root.width >= 900px : Rectangle {
                     height: compact ? 40px : 32px;
                     y: (parent.height - self.height) / 2;
                     horizontal-stretch: 0;
@@ -3344,7 +3369,7 @@ export component AppWindow inherits Window {
                 if compact && !root.wizard-open && !root.settings-open && !root.manage-open && root.squads-on : ComboBox {
                     model: root.bot-names;
                     current-index <=> root.bot-index;
-                    width: root.phone ? min(170px, root.width - 180px) : 180px;
+                    width: root.window-controls ? clamp(root.width - 530px, 82px, 162px) : min(170px, root.width - 180px);
                     selected(value) => { root.bot-chosen(root.bot-index); }
                 }
 
@@ -3352,6 +3377,24 @@ export component AppWindow inherits Window {
                 // targets and are hidden only where the platform owns the frame.
                 if root.window-controls : HorizontalLayout {
                     spacing: 0px;
+                    if root.width >= 720px || root.full-screen : Rectangle {
+                        width: root.touch-target;
+                        height: root.touch-target;
+                        border-radius: AerieTheme.radius-chip;
+                        background: full-area.has-hover ? AerieTheme.surface-2 : transparent;
+                        Icon {
+                            kind: root.full-screen ? "exit-fullscreen" : "fullscreen";
+                            icon-size: 18px;
+                            tint: AerieTheme.text-secondary;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        full-area := TouchArea {
+                            clicked => { root.full-screen = !root.full-screen; }
+                            accessible-role: button;
+                            accessible-label: root.full-screen ? "Exit full screen" : "Enter full screen";
+                        }
+                    }
                     Rectangle {
                         width: root.touch-target;
                         height: root.touch-target;
@@ -3376,16 +3419,19 @@ export component AppWindow inherits Window {
                         border-radius: AerieTheme.radius-chip;
                         background: max-area.has-hover ? AerieTheme.surface-2 : transparent;
                         Icon {
-                            kind: root.maximized ? "restore" : "maximize";
+                            kind: (root.full-screen || root.maximized) ? "restore" : "maximize";
                             icon-size: 16px;
                             tint: AerieTheme.text-secondary;
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
                         }
                         max-area := TouchArea {
-                            clicked => { root.maximized = !root.maximized; }
+                            clicked => {
+                                if (root.full-screen) { root.full-screen = false; }
+                                else { root.maximized = !root.maximized; }
+                            }
                             accessible-role: button;
-                            accessible-label: root.maximized ? "Restore window" : "Maximize window";
+                            accessible-label: (root.full-screen || root.maximized) ? "Restore window" : "Maximize window";
                         }
                     }
                     Rectangle {
@@ -6770,7 +6816,7 @@ export component AppWindow inherits Window {
                 }
 
                 if root.find-open && root.chat-outline-open : Rectangle {
-                    height: 150px;
+                    height: clamp(root.height / 5, 86px, 150px);
                     border-radius: 10px;
                     background: AerieTheme.surface-1;
                     border-width: 1px;
@@ -6866,7 +6912,7 @@ export component AppWindow inherits Window {
                 }
 
                 if root.find-open && !root.chat-outline-open && root.chat-search-rows.length > 0 : Rectangle {
-                    height: 170px;
+                    height: clamp(root.height / 5, 94px, 170px);
                     border-radius: 10px;
                     background: AerieTheme.surface-1;
                     border-width: 1px;
@@ -6934,7 +6980,7 @@ export component AppWindow inherits Window {
                 }
 
                 if root.chat-history-open : Rectangle {
-                    height: 190px;
+                    height: root.chat-history-rows.length == 0 ? 76px : clamp(root.height / 5, 94px, 190px);
                     border-radius: 10px;
                     background: AerieTheme.surface-1;
                     border-width: 1px;
@@ -6954,7 +7000,7 @@ export component AppWindow inherits Window {
                             font-size: 12px;
                             wrap: word-wrap;
                         }
-                        ScrollView {
+                        if root.chat-history-rows.length > 0 : ScrollView {
                             VerticalLayout {
                                 spacing: 2px;
                                 for row[i] in root.chat-history-rows : Rectangle {
@@ -7142,13 +7188,24 @@ export component AppWindow inherits Window {
                     // The transcript takes what is left of the column after the composer. With no
                     // rows, the empty card above owns the space and the scroll view is not laid out.
                     vertical-stretch: 1;
-                    min-height: 160px;
+                    min-height: 48px;
+                    horizontal-scrollbar-policy: always-off;
+                    content-width: self.visible-width;
+                    // Wrapping, attachments and panels can change the bottom after the row timer.
+                    changed content-height => {
+                        if (root.chat-stick-bottom) { root.chat-scroll-pending = true; }
+                    }
+                    changed visible-height => {
+                        if (root.chat-stick-bottom) { root.chat-scroll-pending = true; }
+                    }
                     scrolled => {
+                        root.chat-scroll-pending = false;
                         root.chat-stick-bottom = transcript-scroll.content-y + transcript-scroll.content-height
                             <= transcript-scroll.visible-height + 16px;
                     }
                     VerticalLayout {
                         alignment: start;
+                        padding-bottom: 12px;
                         spacing: 8px;
                         for row[i] in root.chat-rows : Rectangle {
                             border-radius: 8px;
@@ -7468,7 +7525,7 @@ export component AppWindow inherits Window {
                         }
                         // The last answer can be asked again. A retry is a replacement, not a second
                         // question, so the conversation stays what the person read.
-                        if root.chat-retry-available : HorizontalLayout {
+                        if root.chat-retry-available && root.tools-status == "" : HorizontalLayout {
                             spacing: 8px;
                             alignment: start;
                             Rectangle {
@@ -7705,6 +7762,81 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                 }
 
+                if root.tools-status != "" : HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.shared-folder != "" && root.tools-ready ? "Shared: " + root.shared-folder : root.tools-status;
+                        color: root.tools-ready ? AerieTheme.text-secondary : AerieTheme.accent-strong;
+                        font-size: 12px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if root.chat-retry-available && !root.tools-open : Button {
+                        text: "Retry";
+                        accessible-label: "Retry the last answer";
+                        clicked => { root.chat-retry(); }
+                    }
+                    Button {
+                        text: root.tools-open ? "Close" : !root.tools-ready ? "Set up tools" : root.shared-folder == "" ? "Share folder" : "Folder access";
+                        clicked => { root.tools-open = !root.tools-open; }
+                    }
+                }
+                if root.tools-open : VerticalLayout {
+                    spacing: 6px;
+                    if !root.tools-ready : Text {
+                        text: root.machine-line;
+                        color: AerieTheme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    if root.tools-stopped : Button {
+                        text: "Retry connection";
+                        clicked => { root.tools-retry(); }
+                    }
+                    if root.shared-folder == "" : HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit {
+                            text <=> root.folder-input;
+                            placeholder-text: "~/code/project";
+                            accessible-label: "Local project folder";
+                        }
+                        if root.picker-available : Button {
+                            text: "Browse";
+                            clicked => { root.folder-pick(); }
+                        }
+                    }
+                    Text {
+                        text: root.shared-folder == "" ? "All bots using this computer can read and write this folder until you stop sharing or quit. Sharing reconnects the agent. Sensitive actions still need approval."
+                            : "All local bots have read and write access to " + root.shared-folder + ". Stopping reconnects the agent.";
+                        color: AerieTheme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    if root.folder-note != "" : Text {
+                        text: root.folder-note;
+                        color: AerieTheme.destructive-text;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        if root.shared-folder == "" : PrimaryButton {
+                            text: "Allow access";
+                            enabled: root.tools-ready && root.folder-input != "" && !root.chat-busy;
+                            clicked => { root.folder-apply(root.folder-input); }
+                        }
+                        if root.shared-folder != "" : Button {
+                            text: "Stop sharing";
+                            clicked => { root.folder-apply(""); }
+                        }
+                        Button {
+                            text: "Cancel";
+                            clicked => { root.tools-open = false; }
+                        }
+                    }
+                }
+
                 // The composer: one box that holds a message, the files it carries, and the model
                 // that answers it. Enter sends, Shift+Enter is a new line.
                 Rectangle {
@@ -7718,53 +7850,55 @@ export component AppWindow inherits Window {
                         padding: AerieTheme.space-2;
                         spacing: AerieTheme.space-2;
 
-                        if root.chat-files.length > 0 : FlexboxLayout {
-                            spacing: 6px;
-                            flex-direction: row;
-                            for file[idx] in root.chat-files : Rectangle {
-                                border-radius: AerieTheme.radius-chip;
-                                background: AerieTheme.surface-3;
-                                min-height: root.touch-target;
-                                HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 0px;
-                                    spacing: 6px;
-                                    alignment: start;
-                                    Text {
-                                        text: file.name;
-                                        color: AerieTheme.text-primary;
-                                        font-size: 12px;
-                                        width: min(180px, root.width - 140px);
-                                        overflow: elide;
-                                        vertical-alignment: center;
-                                    }
-                                    Text {
-                                        text: file.detail;
-                                        color: AerieTheme.text-secondary;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                    }
-                                    Rectangle {
-                                        width: root.touch-target;
-                                        height: root.touch-target;
-                                        border-radius: AerieTheme.radius-chip;
-                                        background: transparent;
-                                        Icon {
-                                            kind: "close";
-                                            icon-size: 14px;
-                                            tint: AerieTheme.text-secondary;
-                                            x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2;
+                        if root.chat-files.length > 0 : ScrollView {
+                            height: root.touch-target + 8px;
+                            vertical-scrollbar-policy: always-off;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                for file[idx] in root.chat-files : Rectangle {
+                                    border-radius: AerieTheme.radius-chip;
+                                    background: AerieTheme.surface-3;
+                                    min-height: root.touch-target;
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 0px;
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Text {
+                                            text: file.name;
+                                            color: AerieTheme.text-primary;
+                                            font-size: 12px;
+                                            width: min(180px, root.width - 140px);
+                                            overflow: elide;
+                                            vertical-alignment: center;
                                         }
-                                        TouchArea {
-                                            clicked => { root.chat-detach(idx); }
-                                            accessible-role: button;
-                                            accessible-label: "Remove " + file.name;
+                                        Text {
+                                            text: file.detail;
+                                            color: AerieTheme.text-secondary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle {
+                                            width: root.touch-target;
+                                            height: root.touch-target;
+                                            border-radius: AerieTheme.radius-chip;
+                                            background: transparent;
+                                            Icon {
+                                                kind: "close";
+                                                icon-size: 14px;
+                                                tint: AerieTheme.text-secondary;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                            TouchArea {
+                                                clicked => { root.chat-detach(idx); }
+                                                accessible-role: button;
+                                                accessible-label: "Remove " + file.name;
+                                            }
                                         }
                                     }
                                 }
                             }
-                            Rectangle { horizontal-stretch: 1; }
                         }
 
                         chat-box := TextEdit {
@@ -7772,7 +7906,7 @@ export component AppWindow inherits Window {
                             // A fixed height with a scroll of its own: a box sized from its own
                             // content is the binding loop Slint refuses, and a composer that jumps
                             // while a person types is worse than one that scrolls.
-                            height: compact ? 64px : 76px;
+                            height: root.height < 600px ? 46px : compact ? 64px : 76px;
                             wrap: word-wrap;
                             font-size: 15px;
                             placeholder-text: root.chat-busy
@@ -7876,7 +8010,7 @@ export component AppWindow inherits Window {
                                         permissions-area := TouchArea {
                                             clicked => { root.permissions-toggle(); }
                                             accessible-role: button;
-                                            accessible-label: root.permissions-label + (root.permissions-full ? ", all tools allowed" : ", asks before tools");
+                                            accessible-label: root.permissions-label + (root.permissions-full ? ", routine actions approved automatically, sensitive actions still require approval" : ", asks before tools");
                                         }
                                     }
 
@@ -7976,7 +8110,7 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        if root.chat-model-reason != "" && root.chat-rows.length > 0 : Text {
+                        if root.chat-model-reason != "" && root.chat-rows.length > 0 && root.height >= 600px : Text {
                             text: root.chat-model-reason;
                             color: AerieTheme.text-secondary;
                             font-size: 12px;

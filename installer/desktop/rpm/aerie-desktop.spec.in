@@ -39,6 +39,7 @@ test -x %{stage}/usr/bin/aerie-desktop
 rm -rf %{buildroot}
 install -d %{buildroot}%{_bindir}
 install -m 0755 %{stage}/usr/bin/aerie-desktop %{buildroot}%{_bindir}/aerie-desktop
+install -m 0755 %{stage}/usr/bin/aerie-desktop-agent %{buildroot}%{_bindir}/aerie-desktop-agent
 install -d %{buildroot}%{_datadir}/applications
 install -m 0644 %{stage}/usr/share/applications/aerie-desktop.desktop \
     %{buildroot}%{_datadir}/applications/aerie-desktop.desktop
@@ -50,6 +51,7 @@ install -m 0644 %{stage}/usr/share/doc/aerie-desktop/LICENSE \
     %{buildroot}%{_docdir}/aerie-desktop/LICENSE
 
 %files
+%{_bindir}/aerie-desktop-agent
 %{_bindir}/aerie-desktop
 %{_datadir}/applications/aerie-desktop.desktop
 %{_datadir}/icons/hicolor/scalable/apps/aerie-desktop.svg
