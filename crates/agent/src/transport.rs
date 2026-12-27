@@ -2440,6 +2440,23 @@ fn store_persist_grants(
     Ok(0)
 }
 
+// The desktop binds a fresh port on every launch and writes it to the local agent
+// config. Only that port may change. A remote enrolment always pins its original URL.
+fn session_url<'a>(enrolled: &'a str, configured: Option<&'a str>) -> &'a str {
+    fn desktop_listener(url: &str) -> bool {
+        url.strip_prefix("ws://127.0.0.1:")
+            .and_then(|rest| rest.strip_suffix("/agent"))
+            .is_some_and(|port| {
+                port.bytes().all(|b| b.is_ascii_digit())
+                    && port.parse::<std::num::NonZeroU16>().is_ok()
+            })
+    }
+    match configured {
+        Some(url) if desktop_listener(enrolled) && desktop_listener(url) => url,
+        _ => enrolled,
+    }
+}
+
 /// Runs one session: hello, welcome, then heartbeat until the hub closes.
 ///
 /// A job runs in its own task, so a long job does not stop the heartbeat and a
@@ -2462,7 +2479,8 @@ pub async fn session(
         "{MACHINE_SCHEME} {}:{}",
         identity.machine_id, identity.secret
     );
-    let socket = dial(&identity.hub_url, &credential, config.hub_ca.as_deref()).await?;
+    let endpoint = session_url(&identity.hub_url, config.hub_url.as_deref());
+    let socket = dial(endpoint, &credential, config.hub_ca.as_deref()).await?;
     let (mut sink, mut incoming) = socket.split();
     sink.send(text(&hello(config))?)
         .await
@@ -3265,6 +3283,27 @@ mod watch_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_desktop_loopback_port_can_change_after_enrolment() {
+        use super::session_url;
+        let old = "ws://127.0.0.1:43345/agent";
+        let new = "ws://127.0.0.1:38577/agent";
+        assert_eq!(session_url(old, Some(new)), new);
+        assert_eq!(session_url(old, None), old);
+        for other in [
+            "wss://example.com/agent",
+            "ws://localhost:80/agent",
+            "ws://127.0.0.1:9000@server/agent",
+            "ws://127.0.0.1:0/agent",
+            "ws://127.0.0.1:65536/agent",
+            "ws://127.0.0.1:80/other",
+            "ws://127.0.0.1:80/agent?redirect=elsewhere",
+        ] {
+            assert_eq!(session_url(old, Some(other)), old);
+            assert_eq!(session_url(other, Some(new)), other);
+        }
+    }
+
     /// The capabilities that the hub sends in its welcome frame, in the exact
     /// shape that `welcome_capabilities` in the hub produces: the baseline, then
     /// one granted name.
