@@ -40,6 +40,7 @@ type SharedFolder = Arc<std::sync::Mutex<Option<PathBuf>>>;
 #[derive(Clone)]
 pub struct Supervisor {
     folder: SharedFolder,
+    finished: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
     stop: Arc<AtomicBool>,
     state: Arc<std::sync::Mutex<State>>,
 }
@@ -96,6 +97,11 @@ impl Supervisor {
     /// session is not left behind on a hub that is going away.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        // Main returns immediately after stop. Give the worker a chance to reap the child
+        // and drop its session configuration, without hanging on an enrolment call.
+        if let Ok(done) = self.finished.lock() {
+            let _ = done.recv_timeout(std::time::Duration::from_secs(2));
+        }
     }
 
     /// What the supervisor is doing.
@@ -230,7 +236,9 @@ pub fn start(data_dir: &Path, agent_address: &str) -> Supervisor {
     let stop = Arc::new(AtomicBool::new(false));
     let state = Arc::new(std::sync::Mutex::new(State::Starting));
     let folder = SharedFolder::default();
+    let (done, finished) = std::sync::mpsc::channel();
     let supervisor = Supervisor {
+        finished: Arc::new(std::sync::Mutex::new(finished)),
         folder: Arc::clone(&folder),
         stop: Arc::clone(&stop),
         state: Arc::clone(&state),
@@ -239,7 +247,10 @@ pub fn start(data_dir: &Path, agent_address: &str) -> Supervisor {
     let address = agent_address.to_owned();
     std::thread::Builder::new()
         .name("aerie-agent-supervisor".to_owned())
-        .spawn(move || supervise(&dir, &address, &stop, &state, &folder))
+        .spawn(move || {
+            supervise(&dir, &address, &stop, &state, &folder);
+            let _ = done.send(());
+        })
         .ok();
     supervisor
 }
