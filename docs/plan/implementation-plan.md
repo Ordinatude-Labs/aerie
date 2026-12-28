@@ -4618,6 +4618,7 @@ notification channel, and where fuzzing runs — are decided in
 | 402 | Map inspection redirected chat and overlapping nodes hid recent decisions. | Isolate Hub inspection and clarify activity, picking and frame delivery | hub review |
 | 403 | Workspace Clippy blocked the local verification gate with 45 warnings | Resolve workspace Clippy diagnostics without weakening the gate | clippy review |
 | 404 | Desktop tool jobs had no packaged agent or folder setup, the window could not enter full screen and the composer obscured replies | Bundle the local worker, request project access and keep the latest reply visible | access review |
+| 405 | The desktop agent kept dialing its enrolment port after the embedded hub restarted | Reconnect the local agent to the current desktop loopback port | reconnect review |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
