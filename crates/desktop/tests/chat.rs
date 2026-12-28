@@ -36,6 +36,14 @@ async fn start_provider(reply: &'static str) -> String {
 
 /// The same provider, answering with the `aerie` key the hub adds to a turn it ran itself.
 async fn start_provider_with(reply: &'static str, aerie: serde_json::Value) -> String {
+    delayed_provider(reply, aerie, std::time::Duration::ZERO).await
+}
+
+async fn delayed_provider(
+    reply: &'static str,
+    aerie: serde_json::Value,
+    delay: std::time::Duration,
+) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a provider port");
@@ -53,6 +61,7 @@ async fn start_provider_with(reply: &'static str, aerie: serde_json::Value) -> S
                     !request.is_empty(),
                     "the hub sent no request to the provider"
                 );
+                tokio::time::sleep(delay).await;
                 let body = serde_json::json!({
                     "id": "chatcmpl-test",
                     "object": "chat.completion",
@@ -217,6 +226,27 @@ async fn started(scratch: &Scratch, base_url: &str) -> hub::Running {
     .await
     .expect("the first run is accepted");
     running
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_waits_past_the_short_management_request_timeout() {
+    let scratch = Scratch::new("slow-reply");
+    let delay = aerie_hub::http::DEFAULT_COMMAND_TIMEOUT + std::time::Duration::from_secs(1);
+    let base_url = delayed_provider("Still here.", serde_json::Value::Null, delay).await;
+    let running = started(&scratch, &base_url).await;
+    let reply = hub::chat(
+        &running.address,
+        &[ChatMessage {
+            role: "user",
+            content: "Are you there?".to_owned(),
+            sender: String::new(),
+            thread_id: String::new(),
+            created_at: 0,
+        }],
+    )
+    .await
+    .expect("a slow turn should reach the window");
+    assert_eq!(reply.content, "Still here.");
 }
 
 #[tokio::test(flavor = "multi_thread")]
