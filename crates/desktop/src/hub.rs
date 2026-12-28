@@ -978,8 +978,13 @@ pub async fn chat_in(
         "application/json",
         &bytes,
     )?;
-    let answer =
-        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    // The embedded hub holds this response open across multiple model calls, tool jobs
+    // and approval prompts. Stop uses a separate connection and remains available.
+    let limits = aerie_hub::http::Limits {
+        command_timeout: std::time::Duration::from_secs(15 * 60),
+        ..Default::default()
+    };
+    let answer = aerie_hub::http::exchange(&target, &limits, &request).await?;
     if answer.status == 409 {
         // The hub's one 409 is a stopped turn. Keeping it a `Cancelled` preserves the difference
         // from a refusal: the window keeps the prompt in the transcript and says "Stopped".
@@ -1809,7 +1814,8 @@ fn refusal(status: u16, body: &[u8]) -> String {
             "the endpoint answered 404: {reason}. A provider's base URL usually ends in /v1"
         );
     }
-    if status == 401 || status == 403 {
+    // The hub also uses 403 for tool and model turn failures unrelated to credentials.
+    if status == 401 {
         return format!(
             "the endpoint refused the credential ({status}): {reason}. Check the API key on Settings"
         );
@@ -8015,6 +8021,13 @@ mod refusal_tests {
         assert!(said.contains("404"), "{said}");
         assert!(said.contains("Not Found"), "{said}");
         assert!(said.contains("/v1"), "{said}");
+    }
+
+    #[test]
+    fn a_failed_tool_turn_keeps_its_reason_without_blaming_the_key() {
+        let said = refusal(403, br#"{"error":{"message":"tool budget exhausted"}}"#);
+        assert!(said.contains("tool budget exhausted"), "{said}");
+        assert!(!said.contains("API key"), "{said}");
     }
 
     #[test]
