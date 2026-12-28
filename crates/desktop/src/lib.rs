@@ -546,7 +546,7 @@ mod window_zoom {
     use slint::winit_030::{
         EventResult, WinitWindowAccessor,
         winit::{
-            event::{ElementState, MouseScrollDelta, WindowEvent},
+            event::{ElementState, WindowEvent},
             keyboard::{Key, ModifiersState},
         },
     };
