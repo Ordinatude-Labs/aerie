@@ -560,6 +560,30 @@ mod window_zoom {
         window.request_redraw();
     }
 
+    fn shortcut(
+        event: &WindowEvent,
+        modifiers: ModifiersState,
+        percent: i32,
+        remainder: &mut f64,
+    ) -> Option<i32> {
+        match event {
+            WindowEvent::KeyboardInput { event, .. }
+                if modifiers.control_key()
+                    && !modifiers.alt_key()
+                    && event.state == ElementState::Pressed =>
+            {
+                match &event.logical_key {
+                    Key::Character(key) => key_zoom(key.as_str(), percent),
+                    _ => None,
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if modifiers.alt_key() => {
+                Some(percent + wheel_zoom(delta, remainder))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn install(window: &slint::Window, path: std::path::PathBuf) {
         let mut percent = load(&path);
         let mut base = None;
@@ -594,20 +618,7 @@ mod window_zoom {
                     }
                     None
                 }
-                WindowEvent::KeyboardInput { event, .. }
-                    if modifiers.control_key()
-                        && !modifiers.alt_key()
-                        && event.state == ElementState::Pressed =>
-                {
-                    match &event.logical_key {
-                        Key::Character(key) => key_zoom(key.as_str(), percent),
-                        _ => None,
-                    }
-                }
-                WindowEvent::MouseWheel { delta, .. } if modifiers.alt_key() => {
-                    Some(percent + wheel_zoom(delta, &mut remainder))
-                }
-                _ => None,
+                _ => shortcut(event, modifiers, percent, &mut remainder),
             };
             let Some(next) = next else {
                 return EventResult::Propagate;
