@@ -478,6 +478,7 @@ fn session_config(config: &Path, folder: &Path) -> Result<tempfile::NamedTempFil
 pub(crate) fn project_hint(text: &str) -> Option<&str> {
     text.split_whitespace()
         .map(|word| word.trim_matches(['"', '\'', '`', '(', ')', ',', ';']))
+        .map(|word| word.trim_end_matches(['.', '?', '!']))
         .find(|word| {
             (word.starts_with("~/") || (word.starts_with('/') && word[1..].contains('/')))
                 && !word.starts_with("//")
@@ -681,6 +682,10 @@ mod sharing_tests {
             Some("~/code/project")
         );
         assert_eq!(project_hint("check /srv/app"), Some("/srv/app"));
+        assert_eq!(
+            project_hint("review ~/code/project?"),
+            Some("~/code/project")
+        );
         assert_eq!(project_hint("see https://example.com/"), None);
         assert_eq!(project_hint("hello"), None);
         assert_eq!(project_hint("/help"), None);

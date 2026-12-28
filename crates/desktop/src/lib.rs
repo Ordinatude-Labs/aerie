@@ -762,6 +762,7 @@ fn wire_folder_access(
             retry.borrow_mut().take();
             if let Some(w) = weak.upgrade() {
                 w.set_shared_folder("".into());
+                w.set_folder_input("".into());
                 w.set_tools_status("Connecting local tools…".into());
             }
         }
@@ -814,6 +815,8 @@ fn apply_folder_access(
         }
         window.set_chat_prompt(draft.into());
     }
+    // A later mention after revocation must offer a fresh grant.
+    window.set_folder_input("".into());
     supervisor.share(path);
     window.set_shared_folder(label.into());
     window.set_tools_ready(false);
@@ -2998,7 +3001,7 @@ fn retry_chat(
     slot: Arc<Mutex<Embedded>>,
     workspace: Arc<Mutex<Workspace>>,
 ) {
-    if window.get_chat_busy() {
+    if window.get_chat_busy() || waiting_for_project(&window) {
         return;
     }
     let bot = {
@@ -3149,6 +3152,18 @@ fn resume_paused(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn waiting_for_project(window: &AppWindow) -> bool {
+    if window.get_shared_folder().is_empty() || window.get_tools_ready() {
+        return false;
+    }
+    window.set_chat_message(
+        "Waiting for folder access. Send again when connected, or stop sharing to chat without it."
+            .into(),
+    );
+    true
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn offer_folder(window: &AppWindow, text: &str) -> bool {
     // Only the person's outgoing draft may suggest a project. Never grant from chat text.
     if window.get_shared_folder().is_empty()
@@ -3181,7 +3196,7 @@ fn send_chat(
     let Some(window) = weak.upgrade() else {
         return;
     };
-    if offer_folder(&window, &text) {
+    if waiting_for_project(&window) || offer_folder(&window, &text) {
         return;
     }
     // The queue is keyed by a conversation, and a bot is a conversation. The name is stable across
@@ -16825,6 +16840,11 @@ mod usability_tests {
         assert_eq!(window.get_shared_folder(), "");
         window.set_tools_open(false);
         assert!(!offer_folder(&window, draft));
+        window.set_shared_folder("/example/project".into());
+        assert!(waiting_for_project(&window));
+        assert_eq!(window.get_chat_prompt(), draft);
+        window.set_tools_ready(true);
+        assert!(!waiting_for_project(&window));
     }
 
     #[test]
