@@ -64,6 +64,10 @@ pub struct ClientsConfig {
 /// the whole machine.
 const FORBIDDEN_ROOTS: [&str; 3] = ["/", "/root", "/home"];
 
+// Official multi-architecture Alpine 3.20.10 index. The runtime resolves it only
+// when launching a job. No startup pull, mutable tags or extra host mounts.
+const DESKTOP_JOB_IMAGE: &str = "docker.io/library/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc";
+
 /// The agent config file.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -325,7 +329,26 @@ impl AgentConfig {
         };
         let text = std::fs::read_to_string(path)
             .map_err(|e| AerieError::Config(format!("read config: {e}")))?;
-        serde_json::from_str(&text).map_err(|e| AerieError::Config(format!("parse config: {e}")))
+        let desktop = std::env::current_exe().is_ok_and(|path| {
+            path.file_stem()
+                .is_some_and(|name| name == "aerie-desktop-agent")
+        });
+        Self::parse_config(&text, desktop)
+            .map_err(|e| AerieError::Config(format!("parse config: {e}")))
+    }
+
+    fn parse_config(text: &str, desktop: bool) -> serde_json::Result<Self> {
+        let mut config: Self = serde_json::from_str(text)?;
+        // Even an explicitly empty block is an operator decision to leave containers off.
+        if desktop
+            && serde_json::from_str::<serde_json::Value>(text)?
+                .get("containers")
+                .is_none()
+        {
+            config.containers.image = Some(DESKTOP_JOB_IMAGE.to_owned());
+            config.containers.images.push(DESKTOP_JOB_IMAGE.to_owned());
+        }
+        Ok(config)
     }
 
     /// Checks the values that the agent cannot run without.
@@ -417,6 +440,33 @@ pub fn is_safe_hub_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_jobs_default_to_one_pinned_image_only_when_unspecified() {
+        let desktop = AgentConfig::parse_config("{}", true).unwrap();
+        desktop.containers.validate().unwrap();
+        assert_eq!(desktop.containers.images, [DESKTOP_JOB_IMAGE]);
+        let selected = crate::container::image(&desktop.containers, Some("")).unwrap();
+        assert_eq!(selected, DESKTOP_JOB_IMAGE);
+        assert!(crate::container::is_pinned(&selected));
+        assert!(crate::container::image(&desktop.containers, Some("other")).is_err());
+        assert!(desktop.containers.desktop_image.is_none());
+        assert!(
+            !AgentConfig::parse_config("{}", false)
+                .unwrap()
+                .containers
+                .enabled()
+        );
+        for explicit in [
+            r#"{"containers":{}}"#,
+            r#"{"containers":{"image":"custom","images":["custom"]}}"#,
+        ] {
+            assert_eq!(
+                AgentConfig::parse_config(explicit, true).unwrap(),
+                AgentConfig::parse_config(explicit, false).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn the_default_egress_mode_is_a_namespace() {

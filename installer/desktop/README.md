@@ -32,6 +32,18 @@ The version comes from `[workspace.package] version` in `Cargo.toml`, so all
 three agree with the binary and with each other. The maintainer line is the one
 `installer/linux/debian/control` uses.
 
+## Automatic job containers
+
+The packaged `aerie-desktop-agent` uses a digest-pinned Alpine image for shell and file
+jobs when the configuration omits `containers`. Podman or Docker starts the container
+on demand, reusing its local cache or pulling the pinned image on first use. Install
+a working runtime first. The base image provides a shell and basic file utilities.
+Projects needing Git or compilers require an appropriate approved development image.
+
+An explicit container configuration takes precedence, including an empty block.
+This default does not enable a graphical desktop, host execution or extra folder
+access. The standalone `aerie-agent` keeps its original opt-in behavior.
+
 ## Install
 
 ```bash
