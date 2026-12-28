@@ -3292,7 +3292,14 @@ fn send_chat(
 /// A send and a retry both come through here, so the run line, the busy slot, and the trace are the
 /// same for the answer that is asked twice as for the question that was typed.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn begin_chat_turn(window: &AppWindow, turn: ChatTurn) {
+fn begin_chat_turn(window: &AppWindow, mut turn: ChatTurn) {
+    let project = window.get_shared_folder();
+    if !project.is_empty() {
+        let instructions = turn.instructions.get_or_insert_with(String::new);
+        instructions.push_str(&format!(
+            "\nThe user has shared a project in this session. Its absolute container path is {project:?}. Use the run tool with this path as a separate argument to commands such as ls or cat. The file tools are workspace-relative. Do not use run_host for this project."
+        ));
+    }
     window.set_chat_prompt(slint::SharedString::default());
     window.set_chat_message(slint::SharedString::default());
     window.set_chat_busy(true);
