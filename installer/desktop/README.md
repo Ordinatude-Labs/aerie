@@ -44,6 +44,12 @@ An explicit container configuration takes precedence, including an empty block.
 This default does not enable a graphical desktop, host execution or extra folder
 access. The standalone `aerie-agent` keeps its original opt-in behavior.
 
+Choose **Share folder** to give local bots read and write access to one project.
+New job containers mount that folder at its original absolute path alongside the
+bot workspace. The bot can use `run` with that path. Workspace file tools still
+use relative paths. Stop sharing or quit to remove the mount from future jobs.
+A running container keeps its mount until it exits.
+
 ## Install
 
 ```bash

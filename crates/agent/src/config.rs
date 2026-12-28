@@ -86,6 +86,9 @@ pub struct AgentConfig {
     /// The roots where a job may read and write.
     #[serde(default)]
     pub allowed_roots: Vec<String>,
+    /// One project explicitly shared with jobs for this desktop session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_project: Option<PathBuf>,
     /// How a job is isolated from the network. The default is a namespace.
     #[serde(default)]
     pub egress: EgressMode,
@@ -441,6 +444,59 @@ pub fn is_safe_hub_url(url: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a working Podman or Docker installation"]
+    fn desktop_container_reads_only_the_live_shared_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cwd = root.join("aerie/workspaces/bot");
+        let project = root.join("shared project");
+        let sibling = root.join("private");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("document"), "shared").unwrap();
+        std::fs::write(&sibling, "unshared").unwrap();
+        let mut config = AgentConfig::parse_config("{}", true).unwrap();
+        config.data_dir = Some(root.join("aerie/agent"));
+        config.allowed_roots = vec![cwd.display().to_string(), project.display().to_string()];
+        for shared in [true, false] {
+            config.shared_project = shared.then(|| project.clone());
+            let check = if shared {
+                r#"test ! -e "$2" && test "$(cat "$1/document")" = shared && echo ok > "$1/result""#
+            } else {
+                r#"test ! -e "$1/document" && test ! -e "$2""#
+            };
+            let args = [
+                "sh".into(),
+                "-c".into(),
+                check.into(),
+                "check".into(),
+                project.display().to_string(),
+                sibling.display().to_string(),
+            ];
+            let command = crate::container::launch(
+                &config,
+                None,
+                cwd.to_str().unwrap(),
+                &args,
+                if shared { "shared" } else { "revoked" },
+                aerie_policy::NetworkPolicy::None,
+            )
+            .unwrap();
+            let status = std::process::Command::new(&command[0])
+                .args(&command[1..])
+                .stdin(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "shared={shared}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.join("result")).unwrap(),
+            "ok\n"
+        );
+    }
+
     #[test]
     fn desktop_jobs_default_to_one_pinned_image_only_when_unspecified() {
         let desktop = AgentConfig::parse_config("{}", true).unwrap();
@@ -582,6 +638,7 @@ mod tests {
             data_dir: Some(PathBuf::from("/var/lib/aerie")),
             hub_ca: Some(PathBuf::from("/etc/aerie/hub-ca.pem")),
             allowed_roots: vec!["/srv/app".to_owned()],
+            shared_project: None,
             egress: EgressMode::Netns,
             mode: AgentMode::Hardened,
             clients: ClientsConfig::default(),

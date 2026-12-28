@@ -14,9 +14,8 @@
 //! - `--cap-drop ALL` and `--security-opt no-new-privileges`.
 //! - `--memory`, `--cpus`, and `--pids-limit`, which bound the damage a job can
 //!   do to the machine.
-//! - One writable bind mount: the job's own working directory, which the guard
-//!   has already checked against the allowed roots. No other host path is
-//!   visible.
+//! - The job's working directory and, when explicitly shared, one desktop project.
+//!   The list of allowed roots by itself never adds a mount.
 //! - `--userns=keep-id` (podman) or `--user <uid>:<gid>` (docker), so the files
 //!   the job writes stay owned by the agent's user instead of root.
 //!
@@ -167,10 +166,40 @@ pub fn is_pinned(reference: &str) -> bool {
     reference.contains("@sha256:")
 }
 
+/// Never derive a mount from a prompt, job argument or the root allowlist alone.
+/// Recheck the canonical path on every launch in case the folder was replaced.
+fn project_volume(config: &AgentConfig) -> Result<Option<String>> {
+    let Some(project) = &config.shared_project else {
+        return Ok(None);
+    };
+    let denied = || {
+        AerieError::PolicyDenied(
+            "The shared folder is unavailable or has changed. Stop sharing and select it again."
+                .into(),
+        )
+    };
+    let path = project.to_str().ok_or_else(denied)?;
+    let data = config
+        .data_dir
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(|dir| dir.canonicalize().ok())
+        .ok_or_else(denied)?;
+    if path.contains(':')
+        || !config.allowed_roots.iter().any(|root| root == path)
+        || !project.is_dir()
+        || project.canonicalize().ok().as_ref() != Some(project)
+        || data.starts_with(project)
+        || project.starts_with(&data)
+    {
+        return Err(denied());
+    }
+    Ok(Some(format!("{path}:{path}:rw")))
+}
+
 /// Builds the runtime arguments for one container job.
 ///
-/// The working directory is the only host path the container can see, and it is
-/// mounted at the same path so the command's own arguments keep their meaning.
+/// Bind mounts preserve the original paths so command arguments keep their meaning.
 ///
 /// # Errors
 ///
@@ -198,8 +227,7 @@ pub fn launch(
     }
     let (binary, runtime_kind) = runtime(config)?;
     let image = image(&config.containers, requested)?;
-    // The working directory is the only host path the container sees, and it is
-    // writable. If the agent's own data directory sits inside it, the container
+    // The working directory is writable. If it holds the agent's data, the container
     // could read the master key and sign its own approvals, so this refuses
     // instead of mounting it.
     if let Some(data_dir) = config.data_dir.as_deref()
@@ -282,6 +310,10 @@ pub fn launch(
     args.push(directory.to_string_lossy().into_owned());
     args.push("--volume".to_owned());
     args.push(format!("{cwd}:{cwd}:rw"));
+    if let Some(volume) = project_volume(config)? {
+        args.push("--volume".to_owned());
+        args.push(volume);
+    }
     args.push("--workdir".to_owned());
     args.push(cwd.to_owned());
     args.push(image);
@@ -671,6 +703,36 @@ mod tests {
         config.containers.image = None;
         let error = image(&config.containers, None).unwrap_err();
         assert!(error.to_string().contains("containers.image"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_explicit_unchanged_project_gets_a_second_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("my project");
+        let data = root.join("aerie");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let mut cfg = config();
+        cfg.data_dir = Some(data.join("agent"));
+        let path = project.display().to_string();
+        cfg.allowed_roots = vec![path.clone(), data.display().to_string()];
+        assert_eq!(project_volume(&cfg).unwrap(), None);
+        cfg.shared_project = Some(project.clone());
+        assert_eq!(
+            project_volume(&cfg).unwrap(),
+            Some(format!("{path}:{path}:rw"))
+        );
+        cfg.shared_project = Some(data.clone());
+        assert!(project_volume(&cfg).is_err());
+        cfg.shared_project = Some(project.clone());
+        cfg.allowed_roots.clear();
+        assert!(project_volume(&cfg).is_err());
+        cfg.allowed_roots.push(path);
+        std::fs::remove_dir(&project).unwrap();
+        std::os::unix::fs::symlink(&data, &project).unwrap();
+        assert!(project_volume(&cfg).is_err());
     }
 
     #[test]

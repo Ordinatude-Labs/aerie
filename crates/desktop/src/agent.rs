@@ -132,6 +132,8 @@ struct AgentFile<'a> {
     data_dir: PathBuf,
     hub_url: &'a str,
     allowed_roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_project: Option<PathBuf>,
 }
 
 /// The agent's config path, which is also how the window knows whether this machine is set up.
@@ -209,6 +211,7 @@ pub fn write_config(data_dir: &Path, hub_url: &str) -> Result<PathBuf> {
         data_dir: agent_dir(data_dir),
         hub_url,
         allowed_roots: vec![workspaces_root(data_dir).display().to_string()],
+        shared_project: None,
     };
     let text = serde_json::to_string_pretty(&file)
         .map_err(|e| AerieError::Storage(format!("the agent config: {e}")))?;
@@ -466,6 +469,7 @@ fn session_config(config: &Path, folder: &Path) -> Result<tempfile::NamedTempFil
     let mut file: AgentFile<'_> =
         serde_json::from_slice(&bytes).map_err(|e| AerieError::Config(e.to_string()))?;
     file.allowed_roots.push(folder.display().to_string());
+    file.shared_project = Some(folder.to_owned());
     let mut temp = tempfile::NamedTempFile::new_in(&file.data_dir).map_err(error)?;
     serde_json::to_writer(&mut temp, &file).map_err(|e| AerieError::Storage(e.to_string()))?;
     Ok(temp)
@@ -474,6 +478,7 @@ fn session_config(config: &Path, folder: &Path) -> Result<tempfile::NamedTempFil
 pub(crate) fn project_hint(text: &str) -> Option<&str> {
     text.split_whitespace()
         .map(|word| word.trim_matches(['"', '\'', '`', '(', ')', ',', ';']))
+        .map(|word| word.trim_end_matches(['.', '?', '!']))
         .find(|word| {
             (word.starts_with("~/") || (word.starts_with('/') && word[1..].contains('/')))
                 && !word.starts_with("//")
@@ -496,6 +501,11 @@ pub(crate) fn project_folder(input: &str, data: &Path, home: &Path) -> Result<Pa
         .map_err(|e| AerieError::Invalid(format!("Cannot open folder: {e}")))?;
     let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
     let data = data.canonicalize().unwrap_or_else(|_| data.to_owned());
+    if path.to_str().is_none_or(|path| path.contains(':')) {
+        return Err(AerieError::Invalid(
+            "Choose a folder with a UTF-8 path without a colon for container sharing.".into(),
+        ));
+    }
     if path.parent().is_none()
         || !path.is_dir()
         || home.starts_with(&path)
@@ -672,6 +682,10 @@ mod sharing_tests {
             Some("~/code/project")
         );
         assert_eq!(project_hint("check /srv/app"), Some("/srv/app"));
+        assert_eq!(
+            project_hint("review ~/code/project?"),
+            Some("~/code/project")
+        );
         assert_eq!(project_hint("see https://example.com/"), None);
         assert_eq!(project_hint("hello"), None);
         assert_eq!(project_hint("/help"), None);
@@ -703,6 +717,11 @@ mod sharing_tests {
             project.to_str().unwrap()
         );
         assert_eq!(read(&config)["allowed_roots"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            read(live.path())["shared_project"],
+            project.to_str().unwrap()
+        );
+        assert!(read(&config).get("shared_project").is_none());
         let path = live.path().to_owned();
         drop(live);
         assert!(!path.exists());
