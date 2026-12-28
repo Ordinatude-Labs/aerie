@@ -638,6 +638,7 @@ mod tests {
             data_dir: Some(PathBuf::from("/var/lib/aerie")),
             hub_ca: Some(PathBuf::from("/etc/aerie/hub-ca.pem")),
             allowed_roots: vec!["/srv/app".to_owned()],
+            shared_project: None,
             egress: EgressMode::Netns,
             mode: AgentMode::Hardened,
             clients: ClientsConfig::default(),
