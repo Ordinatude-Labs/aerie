@@ -48,6 +48,8 @@ pub mod thread;
 pub mod transcript;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod watch;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod zoom;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use slint::Model;
@@ -519,6 +521,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         // The timer is what makes the footer follow a process that is not this one: the agent is a
         // child, its state changes without the window doing anything, and a line that only moved
         // when a person clicked something would be a line that lied.
+        window_zoom::install(window.window(), data_dir.join("zoom-percent"));
         let local = start_local_agent(&window, &data_dir, &address);
         let privileges = start_privilege_watch(&window, &address, &workspace);
         let outcome = window.run();
@@ -533,6 +536,107 @@ pub fn run() -> Result<(), slint::PlatformError> {
         let _size_sync = follow_platform_window_size(&window);
         mobile::wire(&window);
         window.run()
+    }
+}
+
+/// Native event wiring for the desktop window. Leave normal scrolling and editing to Slint.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod window_zoom {
+    use slint::platform::WindowEvent as SlintEvent;
+    use slint::winit_030::{
+        EventResult, WinitWindowAccessor,
+        winit::{
+            event::{ElementState, WindowEvent},
+            keyboard::{Key, ModifiersState},
+        },
+    };
+
+    use super::zoom::{DEFAULT, bounded, key_zoom, load, wheel_zoom};
+    fn apply(window: &slint::Window, base: f32, percent: i32) {
+        let scale_factor = base * (percent as f32 / 100.0);
+        let size = window.size().to_logical(scale_factor);
+        window.dispatch_event(SlintEvent::ScaleFactorChanged { scale_factor });
+        window.dispatch_event(SlintEvent::Resized { size });
+        window.request_redraw();
+    }
+
+    fn shortcut(
+        event: &WindowEvent,
+        modifiers: ModifiersState,
+        percent: i32,
+        remainder: &mut f64,
+    ) -> Option<i32> {
+        match event {
+            WindowEvent::KeyboardInput { event, .. }
+                if modifiers.control_key()
+                    && !modifiers.alt_key()
+                    && event.state == ElementState::Pressed =>
+            {
+                match &event.logical_key {
+                    Key::Character(key) => key_zoom(key.as_str(), percent),
+                    _ => None,
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if modifiers.alt_key() => {
+                Some(percent + wheel_zoom(delta, remainder))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn install(window: &slint::Window, path: std::path::PathBuf) {
+        let mut percent = load(&path);
+        let mut base = None;
+        let mut modifiers = ModifiersState::empty();
+        let mut remainder = 0.0;
+        window.on_winit_window_event(move |window, event| {
+            let next = match event {
+                WindowEvent::ModifiersChanged(state) => {
+                    modifiers = state.state();
+                    remainder = 0.0;
+                    None
+                }
+                WindowEvent::Focused(false) => {
+                    modifiers = ModifiersState::empty();
+                    remainder = 0.0;
+                    None
+                }
+                WindowEvent::RedrawRequested if base.is_none() => {
+                    base = Some(window.scale_factor());
+                    if percent != DEFAULT {
+                        apply(window, window.scale_factor(), percent);
+                    }
+                    None
+                }
+                WindowEvent::ScaleFactorChanged { scale_factor, .. }
+                    if std::env::var_os("SLINT_SCALE_FACTOR").is_none() =>
+                {
+                    base = Some(*scale_factor as f32);
+                    if percent != DEFAULT {
+                        apply(window, *scale_factor as f32, percent);
+                        return EventResult::PreventDefault;
+                    }
+                    None
+                }
+                _ => shortcut(event, modifiers, percent, &mut remainder),
+            };
+            let Some(next) = next else {
+                return EventResult::Propagate;
+            };
+            let next = bounded(next);
+            if next != percent {
+                percent = next;
+                apply(
+                    window,
+                    *base.get_or_insert_with(|| window.scale_factor()),
+                    percent,
+                );
+                if let Err(error) = std::fs::write(&path, percent.to_string()) {
+                    tracing::warn!(%error, "could not save window zoom");
+                }
+            }
+            EventResult::PreventDefault
+        });
     }
 }
 

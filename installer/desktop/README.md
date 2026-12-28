@@ -229,3 +229,9 @@ covers the bill of materials too.
   right.
 - **The RPM requirements were not resolved by `dnf` on this host.** The names
   come from the mapping in `build.sh` and were read back with `rpm -qpR`.
+
+## Window zoom
+
+Hold Alt and scroll up or down to change the size of text and controls together.
+Ctrl++ and Ctrl+= zoom in, Ctrl+- zooms out and Ctrl+0 resets to the display's
+default scale. Aerie remembers the zoom level between launches, from 70% to 200%.
