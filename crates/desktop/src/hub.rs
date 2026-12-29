@@ -8799,3 +8799,31 @@ mod provider_grant_tests {
         assert_eq!(none.snapshots, Some(Vec::new()));
     }
 }
+
+#[derive(serde::Deserialize)]
+pub(crate) struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    pub more: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct SearchHit {
+    pub bot: String,
+    pub title: String,
+    pub id: String,
+    pub role: String,
+    pub excerpt: String,
+    pub ordinal: i32,
+}
+
+pub(crate) async fn search_history(address: &str, query: &str, offset: i32) -> Result<SearchPage> {
+    setup_state(address).await?;
+    let response = post_json(
+        address,
+        &format!("{}/search", aerie_hub::conversations::PATH),
+        &serde_json::json!({"query":query,"offset":offset}),
+    )
+    .await?;
+    serde_json::from_value(response)
+        .map_err(|error| aerie_core::AerieError::Storage(error.to_string()))
+}

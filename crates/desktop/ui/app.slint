@@ -3110,6 +3110,8 @@ export component AppWindow inherits Window {
     in-out property <bool> context-visible: false;
     property <bool> show-context: root.context-visible && !root.compact;
     property <length> column-width: root.width - (root.compact ? 0px : 224px) - (root.show-context ? 328px : 0px);
+    in-out property <int> search-offset: 0;
+    in-out property <bool> search-more: false;
     in-out property <bool> find-open: false;
     in-out property <bool> schedule-manual: false;
     in-out property <string> schedule-task;
@@ -6660,7 +6662,32 @@ export component AppWindow inherits Window {
                         icon-clicked => { root.bot-icon-clicked(idx); }
                     }
 
-                    Rectangle { vertical-stretch: 1; }
+                    Text { text: "Recent conversations"; color: AerieTheme.text-secondary; font-size: 14px; }
+                    recent-scroll := ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            width: recent-scroll.visible-width;
+                            alignment: start;
+                            spacing: 4px;
+                            for item in root.chat-history-rows : Rectangle {
+                                height: 48px;
+                                border-radius: 6px;
+                                background: recent-area.has-hover ? AerieTheme.surface-3 : transparent;
+                                VerticalLayout {
+                                    padding: 4px;
+                                    Text { text: item.title; color: AerieTheme.text-primary; overflow: elide; font-size: 14px; }
+                                    Text { text: item.detail; color: AerieTheme.text-secondary; overflow: elide; font-size: 12px; }
+                                }
+                                recent-area := TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: item.title + " · " + item.detail;
+                                    clicked => { root.chat-history-chosen(item.id); }
+                                }
+                            }
+                        }
+                    }
+
 
                     if root.squads-on : LineEdit {
                         text <=> root.form-bot-name;
@@ -6821,7 +6848,7 @@ export component AppWindow inherits Window {
                         horizontal-stretch: 1;
                         placeholder-text: "Search conversations";
                         accessible-label: "Search conversations";
-                        accepted => { root.chat-outline-open = false; root.chat-search-requested(root.chat-search); }
+                        accepted => { root.chat-outline-open = false; root.search-offset = 0; root.chat-search-requested(root.chat-search); }
                     }
                     Rectangle {
                         height: root.field-height;
@@ -6841,7 +6868,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         conversation-search-area := TouchArea {
-                            clicked => { root.chat-outline-open = false; root.chat-search-requested(root.chat-search); }
+                            clicked => { root.chat-outline-open = false; root.search-offset = 0; root.chat-search-requested(root.chat-search); }
                             accessible-role: button;
                             accessible-label: "Search conversations";
                         }
@@ -7030,6 +7057,10 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+                if root.find-open && !root.chat-outline-open && (root.search-offset > 0 || root.search-more) : HorizontalLayout {
+                    Button { text: "Previous"; enabled: root.search-offset > 0; clicked => { root.search-offset -= 30; root.chat-search-requested(root.chat-search); } }
+                    Button { text: "Next"; enabled: root.search-more; clicked => { root.search-offset += 30; root.chat-search-requested(root.chat-search); } }
+                }
                 if root.find-open && !root.chat-outline-open && root.chat-search-message != "" : Text {
                     text: root.chat-search-message;
                     color: AerieTheme.text-secondary;
@@ -7047,13 +7078,13 @@ export component AppWindow inherits Window {
                         padding: 10px;
                         spacing: 4px;
                         Text {
-                            text: "Recent conversations with this bot";
+                            text: "Recent conversations across bots";
                             color: AerieTheme.text-secondary;
                             font-size: 12px;
                             font-weight: 600;
                         }
                         if root.chat-history-rows.length == 0 : Text {
-                            text: "No stored conversations with this bot yet. A message starts one.";
+                            text: "No stored conversations yet. A message starts one.";
                             color: AerieTheme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
