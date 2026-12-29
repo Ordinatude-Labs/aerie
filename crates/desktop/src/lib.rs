@@ -1195,7 +1195,14 @@ fn wire_setup(
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            window.set_wizard_step(step.clamp(0, 6));
+            if window.get_local_setup() && matches!(step, 2 | 4 | 5) {
+                window.set_local_setup(false);
+            }
+            window.set_wizard_step(if window.get_local_setup() && step == 1 {
+                0
+            } else {
+                step.clamp(0, 6)
+            });
             window.set_wizard_message(slint::SharedString::default());
             window.set_wizard_hint(slint::SharedString::default());
         }
@@ -1269,11 +1276,26 @@ fn setup_preset(weak: slint::Weak<AppWindow>, name: slint::SharedString) {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wizard_advance(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     let step = window.get_wizard_step();
-    if step < 6 {
-        window.set_wizard_step(step + 1);
-        if step == 5 {
-            fill_wizard_summary(window, slot);
+    let next = match (window.get_local_setup(), step) {
+        (true, 0) if window.get_setup_profile_solo() => {
+            if window.get_setup_owner().trim().is_empty()
+                || window.get_setup_name().trim().is_empty()
+            {
+                window.set_wizard_message("Enter an installation and an account name.".into());
+                return;
+            }
+            window.set_setup_profile("solo".into());
+            window.set_setup_pack_index(0);
+            window.set_setup_network_mode("skip".into());
+            window.set_setup_team_mode("skip".into());
+            3
         }
+        (true, 3) => 6,
+        _ => (step + 1).min(6),
+    };
+    window.set_wizard_step(next);
+    if next == 6 {
+        fill_wizard_summary(window, slot);
     }
     window.set_wizard_message(slint::SharedString::default());
     window.set_wizard_hint(slint::SharedString::default());
@@ -1295,7 +1317,11 @@ fn setup_back(weak: slint::Weak<AppWindow>) {
     };
     let step = window.get_wizard_step();
     if step > 0 {
-        window.set_wizard_step(step - 1);
+        window.set_wizard_step(match (window.get_local_setup(), step) {
+            (true, 6) => 3,
+            (true, 3) => 0,
+            _ => step - 1,
+        });
     }
     window.set_wizard_message(slint::SharedString::default());
     window.set_wizard_hint(slint::SharedString::default());
@@ -17680,5 +17706,32 @@ mod usability_tests {
             Some(false)
         );
         assert_eq!(reduced_from_windows_minanimate("another value"), None);
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod local_setup_tests {
+    use super::*;
+    #[test]
+    fn quick_setup_checks_identity_and_preserves_an_offline_choice() {
+        i_slint_backend_testing::init_no_event_loop();
+        let w = AppWindow::new().unwrap();
+        let slot = Arc::new(Mutex::new(Embedded::default()));
+        w.set_local_setup(true);
+        w.set_setup_owner(" ".into());
+        wizard_advance(&w, &slot);
+        assert_eq!(w.get_wizard_step(), 0);
+        w.set_setup_owner("owner".into());
+        wizard_advance(&w, &slot);
+        assert_eq!(w.get_wizard_step(), 3);
+        setup_skip(w.as_weak(), &slot);
+        assert_eq!(w.get_wizard_step(), 6);
+        assert_eq!(w.get_setup_provider_mode(), "none");
+        assert_eq!(w.get_setup_network_mode(), "skip");
+        assert_eq!(w.get_setup_team_mode(), "skip");
+        setup_back(w.as_weak());
+        assert_eq!(w.get_wizard_step(), 3);
+        setup_back(w.as_weak());
+        assert_eq!(w.get_wizard_step(), 0);
     }
 }

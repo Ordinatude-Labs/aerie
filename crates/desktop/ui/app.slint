@@ -1383,6 +1383,7 @@ component Wizard inherits Rectangle {
     // The local single-user answer: no network and no team, then the summary. The name, owner, and
     // model steps keep their own validation; this only fills the two optional steps' own "none".
     callback quick-start();
+    in-out property <bool> local-setup;
     callback wants-models(base-url: string, api-key: string);
     callback preset(name: string);
     callback check-network(mode: string, dns-name: string, credential: string, join-code: string);
@@ -1410,7 +1411,7 @@ component Wizard inherits Rectangle {
     // The profile step is always valid: it has a default, and a person who does not care about the
     // question gets Solo rather than a form that will not move.
     property <bool> step-valid:
-        step == 0 ? name-valid :
+        step == 0 ? name-valid && (!local-setup || owner-valid) :
         step == 1 ? owner-valid :
         step == 2 ? true :
         step == 3 ? models-valid :
@@ -1446,7 +1447,7 @@ component Wizard inherits Rectangle {
 
         card := Rectangle {
             width: min(parent.width - (compact ? 24px : 64px), 640px);
-            height: min(parent.height - (compact ? 24px : 64px), (step == 0 || step == 1) ? 360px : (step == 2 || step == 3 || step == 6) ? 620px : 540px);
+            height: min(parent.height - (compact ? 24px : 64px), step == 0 ? 460px : step == 1 ? 360px : (step == 2 || step == 3 || step == 6) ? 620px : 540px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 12px;
@@ -1474,7 +1475,7 @@ component Wizard inherits Rectangle {
                                 vertical-alignment: center;
                             }
                             Text {
-                                text: "\{(step + 1)} of \{titles.length}";
+                                text: local-setup ? (step == 6 ? "3 of 3" : step == 3 ? "2 of 3" : "1 of 3") : "\{(step + 1)} of \{titles.length}";
                                 color: #8d9aac;
                                 font-size: 12px;
                                 vertical-alignment: center;
@@ -1520,8 +1521,18 @@ component Wizard inherits Rectangle {
                                 placeholder-text: installation-name;
                                 accepted => { if (root.step-valid && !root.busy) { root.next(); } }
                             }
+                            if root.profile-solo : CheckBox {
+                                text: "Quick setup on this computer";
+                                checked <=> root.local-setup;
+                                toggled => { if self.checked && root.owner == "" { root.owner = "owner"; } }
+                            }
+                            if root.local-setup : LineEdit {
+                                text <=> root.owner;
+                                accessible-label: "Local account name";
+                                placeholder-text: "Account name";
+                            }
                             Text {
-                                text: "This window already holds the token the hub printed at startup. You do not need to type it.";
+                                text: root.local-setup ? "One owner, one assistant. Add a network or team later in Settings." : "Guided setup includes work preferences, networking and teams.";
                                 color: AerieTheme.text-secondary;
                                 font-size: 12px;
                                 wrap: word-wrap;
@@ -3071,6 +3082,7 @@ export component AppWindow inherits Window {
     // one place when it is finished.
     in-out property <bool> wizard-open: false;
     in-out property <int> wizard-step: 0;
+    in-out property <bool> local-setup: false;
     in-out property <bool> wizard-busy: false;
     in-out property <string> wizard-message: "";
     in-out property <string> wizard-hint: "";
@@ -3142,7 +3154,10 @@ export component AppWindow inherits Window {
     property <bool> compact: self.width < 1024px;
     // Keep the activity choice and unfinished routine when resizing the window.
     in-out property <bool> context-visible: false;
-    property <bool> show-context: root.context-visible && !root.compact;
+    property <bool> show-context: root.context-visible;
+    property <bool> activity-alone: root.show-context && root.width < 840px;
+    property <bool> editor-expanded: false;
+    property <string> confirming-fit: "";
     property <length> column-width: root.width - (root.compact ? 0px : 224px) - (root.show-context ? 328px : 0px);
     in-out property <int> search-offset: 0;
     in-out property <bool> search-more: false;
@@ -6765,6 +6780,7 @@ export component AppWindow inherits Window {
 
             // The conversation. Always here, whatever else is open: chat is not a page.
             VerticalLayout {
+                visible: !root.activity-alone;
                 horizontal-stretch: 1;
                 padding-left: root.phone ? 12px : max(20px, (root.column-width - 820px) / 2);
                 padding-right: self.padding-left;
@@ -6820,7 +6836,7 @@ export component AppWindow inherits Window {
                             root.chat-export-message = "";
                         }
                     }
-                    if !root.compact : ChatAction {
+                    ChatAction {
                         label: root.message-attention > 0 ? "Activity (\{root.message-attention})" : "Activity";
                         glyph: "panel";
                         accessible-label: root.show-context ? "Hide activity panel" : "Show activity, files and routines";
@@ -7774,70 +7790,37 @@ export component AppWindow inherits Window {
                             font-size: 12px;
                             wrap: word-wrap;
                         }
+                        if fit.switch-to != "" : Text {
+                            text: "Suggested project · " + fit.switch-to;
+                            color: AerieTheme.text-primary;
+                            wrap: word-wrap;
+                        }
                         HorizontalLayout {
                             spacing: 6px;
-                            alignment: start;
-                            Rectangle {
-                                width: 110px;
-                                height: 28px;
-                                border-radius: 6px;
-                                background: AerieTheme.surface-3;
-                                Text { text: "Continue once"; color: AerieTheme.text-primary; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea {
-                                    clicked => { root.project-fit-answer(fit.id, "continue", ""); }
-                                    accessible-role: button;
-                                    accessible-label: "Continue once";
-                                }
+                            if fit.switch-to != "" : Button {
+                                text: "Switch project";
+                                clicked => { root.project-fit-answer(fit.id, "switch", fit.switch-to); }
                             }
-                            if fit.signal != "account" : Rectangle {
-                                width: 96px;
-                                height: 28px;
-                                border-radius: 6px;
-                                background: AerieTheme.surface-3;
-                                Text { text: "Allow here"; color: AerieTheme.text-primary; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea {
-                                    clicked => { root.project-fit-answer(fit.id, "allow", ""); }
-                                    accessible-role: button;
-                                    accessible-label: "Allow here";
-                                }
+                            Button { text: "Continue once"; clicked => { root.project-fit-answer(fit.id, "continue", ""); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Button { text: "Deny request"; clicked => { root.project-fit-answer(fit.id, "deny", ""); } }
+                            Button { text: "Cancel request"; clicked => { root.project-fit-answer(fit.id, "cancel", ""); } }
+                        }
+                        if fit.signal != "account" && root.confirming-fit != fit.id : Button {
+                            text: "Remember a preference…";
+                            clicked => { root.confirming-fit = fit.id; }
+                        }
+                        if fit.signal != "account" && root.confirming-fit == fit.id : VerticalLayout {
+                            Text {
+                                text: "Allow future “" + fit.category + "” requests in " + fit.project + "? Tool permissions and budgets still apply.";
+                                color: AerieTheme.text-primary;
+                                wrap: word-wrap;
                             }
-                            if fit.switch-to != "" : Rectangle {
-                                width: 130px;
-                                height: 28px;
-                                border-radius: 6px;
-                                background: AerieTheme.surface-3;
-                                Text { text: "Switch to " + fit.switch-to; color: #6ea8fe; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea {
-                                    clicked => { root.project-fit-answer(fit.id, "switch", fit.switch-to); }
-                                    accessible-role: button;
-                                    accessible-label: "Switch to " + fit.switch-to;
-                                }
-                            }
-                            Rectangle {
-                                width: 74px;
-                                height: 28px;
-                                border-radius: 6px;
-                                background: AerieTheme.destructive-surface;
-                                border-width: 1px;
-                                border-color: AerieTheme.destructive-border;
-                                Text { text: "Deny"; color: AerieTheme.destructive-text; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea {
-                                    clicked => { root.project-fit-answer(fit.id, "deny", ""); }
-                                    accessible-role: button;
-                                    accessible-label: "Deny";
-                                }
-                            }
-                            Rectangle {
-                                width: 74px;
-                                height: 28px;
-                                border-radius: 6px;
-                                background: transparent;
-                                Text { text: "Cancel"; color: AerieTheme.text-secondary; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea {
-                                    clicked => { root.project-fit-answer(fit.id, "cancel", ""); }
-                                    accessible-role: button;
-                                    accessible-label: "Cancel";
-                                }
+                            HorizontalLayout {
+                                Button { text: "Go back"; clicked => { root.confirming-fit = ""; } }
+                                Button { text: "Always allow"; clicked => { root.confirming-fit = ""; root.project-fit-answer(fit.id, "allow", ""); } }
                             }
                         }
                     }
@@ -8069,14 +8052,18 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        measure-draft := Text {
+                            visible: false;
+                            text: root.chat-prompt;
+                            width: max(10px, root.column-width - 96px);
+                            font-size: 16px;
+                            wrap: word-wrap;
+                        }
                         chat-box := TextEdit {
                             text <=> root.chat-prompt;
-                            // A fixed height with a scroll of its own: a box sized from its own
-                            // content is the binding loop Slint refuses, and a composer that jumps
-                            // while a person types is worse than one that scrolls.
-                            height: root.height < 600px ? 46px : compact ? 64px : 76px;
+                            height: root.editor-expanded ? root.height * 0.38 : clamp(measure-draft.preferred-height + 24px, root.height < 600px ? 46px : 64px, max(64px, root.height * 0.25));
                             wrap: word-wrap;
-                            font-size: 15px;
+                            font-size: 16px;
                             placeholder-text: root.chat-busy
                                 ? (root.phone ? "Waiting…" : "Waiting… (a message now waits in the queue)")
                                 : (root.phone ? "Write a message" : "Write a message…    Shift+Enter for a new line");
@@ -8140,7 +8127,7 @@ export component AppWindow inherits Window {
                                         accessible-label: "Model";
                                     }
 
-                                    if !root.phone : ComboBox {
+                                    if root.column-width >= 650px || root.editor-expanded : ComboBox {
                                         model: root.chat-latencies;
                                         current-index <=> root.chat-latency;
                                         min-width: 104px;
@@ -8199,6 +8186,11 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            if !root.phone : Button {
+                                text: root.editor-expanded ? "−" : "↗";
+                                accessible-label: root.editor-expanded ? "Restore composer" : "Expand composer";
+                                clicked => { root.editor-expanded = !root.editor-expanded; chat-box.focus(); }
+                            }
                             // One slot, two meanings: Send when the window is free, Stop while a
                             // turn is in flight. The stop is a real write on the hub, so the
                             // control says what it does and is not a cancel of the composer text.
@@ -8425,12 +8417,16 @@ export component AppWindow inherits Window {
             // messages, and everything else about the bot are different questions; one stack made
             // a person scroll past four subjects to reach the fifth.
             if root.show-context : Rectangle {
-                width: 328px;
+                width: root.activity-alone ? root.width : 328px;
                 background: AerieTheme.surface-1;
                 VerticalLayout {
                     padding: 10px;
                     spacing: 10px;
 
+                    if root.activity-alone : Button {
+                        text: "Back to chat";
+                        clicked => { root.context-visible = false; chat-box.focus(); }
+                    }
                     HorizontalLayout {
                         spacing: 4px;
                         ContextTab {
@@ -10791,6 +10787,7 @@ export component AppWindow inherits Window {
     }
     if root.wizard-open : Wizard {
         step: root.wizard-step;
+        local-setup <=> root.local-setup;
         busy: root.wizard-busy;
         message: root.wizard-message;
         hint: root.wizard-hint;

@@ -72,6 +72,15 @@ fn the_wizard_card_is_the_only_thing_tab_can_reach() {
         "the first Tab focused the name field inside the card"
     );
 
+    // Local setup follows the name. Toggle it both ways before continuing in guided mode.
+    window.set_setup_owner("".into());
+    press(&window, Key::Tab);
+    press(&window, Key::Space);
+    assert!(window.get_local_setup());
+    assert_eq!(window.get_setup_owner(), "owner");
+    press(&window, Key::Space);
+    assert!(!window.get_local_setup());
+
     // The next Tab reaches Next, and Space activates it. Then Tab wraps back into the card
     // instead of stopping on the card's invisible focus scope or the hidden shell.
     let advanced = Arc::new(AtomicBool::new(false));
