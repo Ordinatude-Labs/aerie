@@ -740,6 +740,13 @@ fn start_privilege_watch(
                 }
                 load_privileges(&window, &address, &workspace);
                 load_project_fit(&window, &address);
+                let id = window.get_review_id();
+                if !id.is_empty()
+                    && !window.get_privilege_rows().iter().any(|r| r.id == id)
+                    && !window.get_project_fit_rows().iter().any(|r| r.id == id)
+                {
+                    window.set_review_id("".into());
+                }
             },
         );
     }
@@ -2109,6 +2116,7 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
     wire_chat_chat_outline(window, workspace);
     wire_chat_chat_trace_replay(window, workspace);
     wire_chat_chat_trace_history(window, slot, workspace);
+    wire_activity(window, slot);
 }
 
 /// Wires the read-only replay controls for the last finished run.
@@ -2209,6 +2217,88 @@ fn trace_run_row(run: &hub::TraceRun, now: i64) -> TraceRunRow {
         title: format!("{actor} · {state}").into(),
         detail: format!("{count} {noun} · {}", conversation::ago(run.last_ts, now)).into(),
     }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn activity_rows(runs: &[hub::TraceRun], now: i64) -> Vec<TraceRunRow> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut items: Vec<_> = runs
+        .iter()
+        .filter(|r| !r.run_id.is_empty() && seen.insert(&r.run_id))
+        .collect();
+    items.sort_by_key(|r| match r.state.as_str() {
+        "failed" | "blocked" => 0,
+        "running" => 1,
+        _ => 2,
+    });
+    items.into_iter().map(|r| trace_run_row(r, now)).collect()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_activity(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    let weak = window.as_weak();
+    let slot = slot.clone();
+
+    window.on_activity_refresh(move || {
+        let Some(w) = weak.upgrade() else { return };
+        if !w.get_activity_open() || w.get_activity_loading() {
+            return;
+        }
+        let address = slot.lock().expect("address").address.clone();
+        if address.is_empty() {
+            w.set_activity_status("Hub disconnected. Last known results.".into());
+            return;
+        }
+        w.set_activity_loading(true);
+        let weak = weak.clone();
+        std::thread::spawn(move || {
+            let runs = block_on(hub::trace_runs(&address, 50));
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(w) = weak.upgrade() else { return };
+                w.set_activity_loading(false);
+                match runs {
+                    Ok(rows) => {
+                        let items = activity_rows(&rows, aerie_core::now_unix());
+                        w.set_activity_status(
+                            if items.is_empty() {
+                                "No recorded runs."
+                            } else {
+                                "Recent runs · failures and active work first"
+                            }
+                            .into(),
+                        );
+                        w.set_activity_runs(slint::ModelRc::new(slint::VecModel::from(items)));
+                    }
+                    Err(_) => w.set_activity_status(
+                        "Run updates interrupted. Results may be stale.".into(),
+                    ),
+                }
+            });
+        });
+    });
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+#[test]
+fn activity_prioritizes_real_failures_and_deduplicates_ids() {
+    let run = |id: &str, state: &str| hub::TraceRun {
+        run_id: id.to_owned(),
+        state: state.to_owned(),
+        ..Default::default()
+    };
+    let items = activity_rows(
+        &[
+            run("A", "done"),
+            run("B", "running"),
+            run("C", "failed"),
+            run("C", "failed"),
+        ],
+        100,
+    );
+    assert_eq!(
+        items.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["C", "B", "A"]
+    );
 }
 
 /// Wires the stored-run picker in the Context RUN area.
@@ -10045,8 +10135,11 @@ fn paint_project_fit(window: &AppWindow, questions: &[hub::ProjectFitQuestion]) 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn load_project_fit(window: &AppWindow, address: &str) {
     match block_on(hub::project_fit_pending(address)) {
-        Ok(questions) => paint_project_fit(window, &questions),
-        Err(_) => paint_project_fit(window, &[]),
+        Ok(questions) => {
+            window.set_fit_stale(false);
+            paint_project_fit(window, &questions);
+        }
+        Err(_) => window.set_fit_stale(true),
     }
 }
 
@@ -10147,10 +10240,11 @@ fn paint_grants(window: &AppWindow, rows: &[hub::GrantInfo]) {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn load_privileges(window: &AppWindow, address: &str, workspace: &Arc<Mutex<Workspace>>) {
     match block_on(hub::privileges(address)) {
-        Ok(rows) => paint_privileges(window, &rows, workspace),
-        // A hub that cannot be asked is not an error worth a sentence every half second: the card is
-        // simply absent, and the next tick tries again.
-        Err(_) => paint_privileges(window, &[], workspace),
+        Ok(rows) => {
+            window.set_approvals_stale(false);
+            paint_privileges(window, &rows, workspace);
+        }
+        Err(_) => window.set_approvals_stale(true),
     }
 }
 

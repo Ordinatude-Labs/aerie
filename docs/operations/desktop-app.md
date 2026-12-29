@@ -98,6 +98,13 @@ The compact window shares your current draft. Escape hides it. Send returns to t
 application for responses and approvals. If the bot, model, files or project change,
 check the main conversation before sending. Quick entry does not capture the clipboard.
 
+## Activity
+
+Open Activity from Recent or Commands to see pending decisions and the 50 most recent runs.
+The list puts failed and blocked runs first. Review returns to the decision cards in chat.
+Open a recorded run to inspect its trace. During a live turn, stop it or wait before replay.
+A connection warning means the last known readings may be out of date.
+
 ## The composer
 
 Each conversation keeps its draft and files while the window stays open. Queue a follow-up
