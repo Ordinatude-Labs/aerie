@@ -943,17 +943,18 @@ pub async fn chat_in(
     // Waits for the hub without a sleep, the way the rename does.
     setup_state(address).await?;
     let target = aerie_hub::http::Target::parse(address)?;
-    let composition = compose(messages, files);
-    let body = serde_json::json!({
-        // `auto` is the hub's word for "choose". A chosen model is also sent here, because a provider
-        // that is spoken to directly needs the name; the header is what makes the hub route to it
-        // rather than pass it on (ADR 0038).
-        "model": model.unwrap_or(aerie_hub::route::AUTO),
-        "messages": composition
-            .iter()
-            .map(|message| serde_json::json!({ "role": message.role, "content": message.content }))
-            .collect::<Vec<_>>(),
-    });
+    if files.iter().any(|f| f.png.is_some()) {
+        let selected = model.ok_or_else(|| {
+            aerie_core::AerieError::Invalid("Select a vision model before sending an image.".into())
+        })?;
+        let fit = model_fit(address, selected, "").await?;
+        if !supports_vision(&fit, selected) {
+            return Err(aerie_core::AerieError::Invalid(
+                "Choose a model with verified vision support or remove the image.".into(),
+            ));
+        }
+    }
+    let body = chat_payload(messages, files, model);
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the conversation: {e}")))?;
     // The chosen model travels in a header of its own: a model in the body is a name the provider is
@@ -1052,6 +1053,41 @@ fn text_in(value: &serde_json::Map<String, serde_json::Value>, key: &str) -> Str
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+pub(crate) fn supports_vision(fit: &ModelFit, selected: &str) -> bool {
+    let mut matching = fit.models.iter().filter(|m| m.model == selected).peekable();
+    matching.peek().is_some()
+        && matching.all(|m| {
+            m.capabilities
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("vision"))
+        })
+}
+
+fn chat_payload(
+    messages: &[ChatMessage],
+    files: &[crate::attach::Attachment],
+    model: Option<&str>,
+) -> serde_json::Value {
+    use base64::Engine as _;
+    let text: Vec<_> = files.iter().filter(|f| f.png.is_none()).cloned().collect();
+    let composition = compose(messages, &text);
+    let mut rows = composition
+        .iter()
+        .map(|m| serde_json::json!({"role":m.role,"content":m.content}))
+        .collect::<Vec<_>>();
+    if files.iter().any(|f| f.png.is_some())
+        && let Some(row) = rows.iter_mut().rfind(|r| r["role"] == "user")
+    {
+        let mut parts = vec![serde_json::json!({"type":"text","text":row["content"]})];
+        for bytes in files.iter().filter_map(|file| file.png.as_ref()) {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes.as_slice());
+            parts.push(serde_json::json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}}));
+        }
+        row["content"] = parts.into();
+    }
+    serde_json::json!({"model":model.unwrap_or(aerie_hub::route::AUTO),"messages":rows})
 }
 
 /// Folds the attached files into the last user message.
@@ -2477,9 +2513,24 @@ mod tests {
 
     fn file(name: &str, text: &str) -> Attachment {
         Attachment {
+            png: None,
             name: name.to_owned(),
             text: text.to_owned(),
         }
+    }
+
+    #[test]
+    fn image_turn_keeps_text_and_only_adds_image_to_last_question() {
+        let mut photo = file("shot.png", "");
+        photo.png = Some(std::sync::Arc::new(vec![1, 2, 3]));
+        let body = chat_payload(&[user("before"), user("inspect")], &[photo], Some("vision"));
+        assert_eq!(body["messages"][0]["content"], "before");
+        assert_eq!(body["messages"][1]["content"][0]["text"], "inspect");
+        assert_eq!(
+            body["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AQID"
+        );
+        assert!(!supports_vision(&ModelFit::default(), "unknown"));
     }
 
     #[test]

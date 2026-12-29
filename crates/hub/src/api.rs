@@ -6251,6 +6251,11 @@ fn messages_of(body: &[u8]) -> Option<Vec<aerie_llm::ChatMessage>> {
     let mut out = Vec::with_capacity(messages.len());
     for message in messages {
         let role = message["role"].as_str()?;
+        // Structured image parts must reach the chosen provider intact. The text-only
+        // tool and streaming clients cannot represent them.
+        if message["content"].is_array() {
+            return None;
+        }
         let content = message["content"].as_str().unwrap_or_default().to_owned();
         out.push(match role {
             "system" => aerie_llm::ChatMessage::System { content },
@@ -13781,6 +13786,12 @@ mod tests {
         assert!(matches!(read[1], aerie_llm::ChatMessage::User { .. }));
         assert!(matches!(read[2], aerie_llm::ChatMessage::Assistant { .. }));
 
+        assert!(
+            messages_of(
+                br#"{"messages":[{"role":"user","content":[{"type":"text","text":"inspect"}]}]}"#
+            )
+            .is_none()
+        );
         // No messages, a role the loop has no place for, or a body that is not JSON: forwarded.
         assert!(messages_of(br#"{"model":"m","messages":[]}"#).is_none());
         assert!(messages_of(br#"{"messages":[{"role":"tool","content":"x"}]}"#).is_none());

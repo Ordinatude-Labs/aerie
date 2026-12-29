@@ -252,6 +252,7 @@ mod tests {
         assert_ne!(before, target(&w, &ws));
         let second = target(&w, &ws);
         ws.lock().unwrap().files.push(crate::attach::Attachment {
+            png: None,
             name: "x".into(),
             text: "data".into(),
         });

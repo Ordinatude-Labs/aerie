@@ -1,11 +1,6 @@
-// The composer's files: what a person attached, and the dialog that chose them.
-//
-// A message is text, and a text model can only be given text. So an attachment is read here, bounded,
-// and carried with the message as a labelled block — the same bytes a person would have pasted, with
-// the name they know it by. What is *not* done is as important as what is: no path is sent, no
-// directory is walked, no image is encoded for a model that may not accept one, and nothing larger
-// than [`MAX_ATTACHMENT_BYTES`] is read at all. A person who attaches a 200 MB log gets a sentence
-// instead of a stalled window.
+// Text attachments are bounded and labelled by file name. Paths stay local.
+// An explicit clipboard action can add a single PNG. The sender verifies
+// vision support before building a request with structured image parts.
 
 use std::path::{Path, PathBuf};
 
@@ -33,14 +28,85 @@ pub struct Attachment {
     pub name: String,
     /// The contents, as text.
     pub text: String,
+    /// Re-encoded PNG bytes for a clipboard image. Kept out of transcript text.
+    pub png: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl Attachment {
-    /// The number of bytes the text takes, for the line under the composer.
+    /// The number of bytes the attachment takes, for the line under the composer.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.text.len()
+        self.png.as_ref().map_or(self.text.len(), |data| data.len())
     }
+}
+
+/// Encode an explicit clipboard paste with no file names or source metadata.
+pub(crate) fn clipboard_image() -> Result<Attachment> {
+    let mut clipboard = arboard::Clipboard::new()
+        .map_err(|_| aerie_core::AerieError::Invalid("Cannot open the clipboard.".into()))?;
+    let data = clipboard.get_image().map_err(|_| {
+        aerie_core::AerieError::Invalid("Copy an image or take a screenshot first.".into())
+    })?;
+    encode_image(data.width, data.height, &data.bytes)
+}
+
+fn encode_image(width: usize, height: usize, rgba: &[u8]) -> Result<Attachment> {
+    use image::ImageEncoder as _;
+    if width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || width * height > 9_000_000
+        || width * height * 4 != rgba.len()
+    {
+        return Err(aerie_core::AerieError::Invalid(
+            "Select a smaller image, up to 9 megapixels and 4096 pixels per side.".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(
+            rgba,
+            width as u32,
+            height as u32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|_| aerie_core::AerieError::Invalid("Could not encode the image.".into()))?;
+    if bytes.len() > 512 * 1024 {
+        return Err(aerie_core::AerieError::Invalid(
+            "The image exceeds 512 KiB. Capture a smaller area.".into(),
+        ));
+    }
+    Ok(Attachment {
+        name: "Clipboard.png".into(),
+        text: String::new(),
+        png: Some(std::sync::Arc::new(bytes)),
+    })
+}
+
+pub(crate) fn thumbnail(file: &Attachment) -> slint::Image {
+    let Some(bytes) = &file.png else {
+        return slint::Image::default();
+    };
+    let Ok(image) = image::load_from_memory_with_format(bytes, image::ImageFormat::Png) else {
+        return slint::Image::default();
+    };
+    let small = image.thumbnail(640, 320).to_rgba8();
+    slint::Image::from_rgba8(
+        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+            small.as_raw(),
+            small.width(),
+            small.height(),
+        ),
+    )
+}
+
+#[test]
+fn only_bounded_rgba_becomes_a_png() {
+    assert!(encode_image(usize::MAX, 1, &[]).is_err());
+    assert!(encode_image(1, 1, &[]).is_err());
+    let image = encode_image(1, 1, &[1, 2, 3, 255]).unwrap();
+    assert!(image.png.unwrap().starts_with(b"\x89PNG"));
 }
 
 /// Reads one file as an attachment, or says why it cannot be one.
@@ -77,7 +143,11 @@ pub fn read_attachment(path: &Path) -> Result<Attachment> {
             "{name} is not text; this composer attaches text files only"
         ))
     })?;
-    Ok(Attachment { name, text })
+    Ok(Attachment {
+        name,
+        text,
+        png: None,
+    })
 }
 
 /// Opens the session's file dialog and returns what was chosen.
