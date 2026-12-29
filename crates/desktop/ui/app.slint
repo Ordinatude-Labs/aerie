@@ -2135,6 +2135,11 @@ export component AppWindow inherits Window {
     in-out property <string> command-shortcut;
     property <int> preview-index: -1;
     changed chat-files => { root.preview-index = -1; }
+    in-out property <bool> quick-supported;
+    in-out property <int> quick-index;
+    in-out property <string> quick-status;
+    callback quick-change(int);
+    callback quick-open();
     callback command-toggle();
     callback command-filter(string);
     callback command-execute(int);
@@ -4291,6 +4296,17 @@ export component AppWindow inherits Window {
                                 SettingsCard {
                                     title: "Window";
                                     detail: "Motion and the view on this window. These are window preferences, not permissions, and they are remembered.";
+                                    if root.quick-supported : ComboBox {
+                                        accessible-label: "Global quick entry shortcut";
+                                        model: ["Quick entry shortcut off", "Ctrl+Alt+Space", "Ctrl+Shift+Space"];
+                                        current-index: root.quick-index;
+                                        selected(value) => { root.quick-change(self.current-index); }
+                                    }
+                                    if root.quick-status != "" : Text {
+                                        text: root.quick-status;
+                                        color: AerieTheme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
                                     HorizontalLayout {
                                         spacing: 12px;
                                         reduced-motion-box := CheckBox {
@@ -10712,4 +10728,41 @@ export component AppWindow inherits Window {
         edit(step) => { root.setup-edit(step); }
     }
 
+}
+
+export component QuickEntry inherits Window {
+    title: "Aerie quick entry";
+    preferred-width: 520px;
+    preferred-height: 228px;
+    background: AerieTheme.surface-1;
+    in-out property <string> destination;
+    in-out property <string> draft;
+    callback edit(string);
+    callback submit();
+    callback show-chat();
+    callback dismiss();
+    public function focus-editor() { editor.focus(); }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Text { text: root.destination; overflow: elide; font-size: 14px; color: AerieTheme.text-primary; }
+        editor := TextEdit {
+            text <=> root.draft;
+            font-size: 16px;
+            wrap: word-wrap;
+            accessible-label: "Quick message";
+            edited => { root.edit(self.text); }
+            key-pressed(event) => {
+                if event.text == Key.Escape { root.dismiss(); return accept; }
+                if event.text == Key.Return && !event.modifiers.shift { root.submit(); return accept; }
+                return reject;
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Button { text: "Open in Aerie"; clicked => { root.show-chat(); } }
+            Button { text: "Hide"; clicked => { root.dismiss(); } }
+            Button { text: "Send"; enabled: root.draft != ""; primary: true; clicked => { root.submit(); } }
+        }
+    }
 }

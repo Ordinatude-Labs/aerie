@@ -90,6 +90,14 @@ question into the new draft. Reattach files before sending an edited question.
 text only. It does not execute past tools or transfer approvals. If the saved message count
 differs from the loaded transcript, Aerie refuses to guess which turns to copy.
 
+## Quick entry
+
+Select **Quick entry** in Commands to compose in the active chat. On Windows and macOS,
+Settings → Work → Window also offers two optional global shortcuts. Both start off.
+The compact window shares your current draft. Escape hides it. Send returns to the full
+application for responses and approvals. If the bot, model, files or project change,
+check the main conversation before sending. Quick entry does not capture the clipboard.
+
 ## The composer
 
 Each conversation keeps its draft and files while the window stays open. Queue a follow-up

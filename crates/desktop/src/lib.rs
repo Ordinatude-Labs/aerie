@@ -44,6 +44,8 @@ mod mobile_store;
 pub mod notify;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod qr;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod quick;
 pub mod remote;
 pub(crate) mod secret;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -530,6 +532,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         // child, its state changes without the window doing anything, and a line that only moved
         // when a person clicked something would be a line that lied.
         commands::wire(&window);
+        let _quick = quick::install(&window, &workspace, data_dir.join("quick-shortcut"));
         window_zoom::install(&window, data_dir.join("zoom-percent"));
         let local = start_local_agent(&window, &data_dir, &address);
         let privileges = start_privilege_watch(&window, &address, &workspace);
