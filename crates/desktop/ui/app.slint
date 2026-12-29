@@ -126,6 +126,7 @@ export struct TraceRunRow {
 // One file the composer is carrying: the name a person knows it by, and what it is. The path is not
 // here, because the transcript never shows one.
 export struct AttachedFile {
+    preview: string,
     name: string,
     detail: string,
 }
@@ -2127,6 +2128,19 @@ export component AppWindow inherits Window {
     // Settings is opened from the menu, and it is the whole body while it is open.
     in-out property <bool> settings-open: false;
     callback settings-toggle();
+    in-out property <bool> commands-open: false;
+    in-out property <[string]> command-labels;
+    in-out property <int> command-index;
+    in-out property <string> command-query;
+    in-out property <string> command-shortcut;
+    property <int> preview-index: -1;
+    changed chat-files => { root.preview-index = -1; }
+    callback command-toggle();
+    callback command-filter(string);
+    callback command-execute(int);
+    changed commands-open => {
+        if root.commands-open { command-input.focus(); }
+    }
     // The settings sections, in the goal-based order the left navigation draws them. The chosen one
     // is view state: it decides which group of the same page is shown, and never what is written.
     property <[string]> settings-sections: root.phone ? ["Hub"] : [
@@ -3229,6 +3243,11 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                if !root.wizard-open && !root.phone && root.command-shortcut != "" : Button {
+                    text: root.command-shortcut;
+                    accessible-label: "Commands " + root.command-shortcut;
+                    clicked => { root.command-toggle(); }
+                }
                 // The installation's own mark, in the Aerie blue. It is the product, not a bot: a
                 // bot's colour belongs to that bot's row and to nothing else. The mark and wordmark
                 // together are the lockup, so the wing leads it rather than sitting beside it.
@@ -7939,6 +7958,12 @@ export component AppWindow inherits Window {
                         padding: AerieTheme.space-2;
                         spacing: AerieTheme.space-2;
 
+                        if root.preview-index >= 0 && root.preview-index < root.chat-files.length : TextEdit {
+                            height: 100px;
+                            read-only: true;
+                            text: root.chat-files[root.preview-index].preview;
+                            accessible-label: "Attachment preview, first 600 characters";
+                        }
                         if root.chat-files.length > 0 : ScrollView {
                             height: root.touch-target + 8px;
                             vertical-scrollbar-policy: always-off;
@@ -7953,13 +7978,11 @@ export component AppWindow inherits Window {
                                         padding-right: 0px;
                                         spacing: 6px;
                                         alignment: start;
-                                        Text {
+                                        Button {
                                             text: file.name;
-                                            color: AerieTheme.text-primary;
-                                            font-size: 12px;
-                                            width: min(180px, root.width - 140px);
-                                            overflow: elide;
-                                            vertical-alignment: center;
+                                            max-width: min(180px, root.width - 140px);
+                                            accessible-label: "Preview " + file.name;
+                                            clicked => { root.preview-index = root.preview-index == idx ? -1 : idx; }
                                         }
                                         Text {
                                             text: file.detail;
@@ -10569,6 +10592,70 @@ export component AppWindow inherits Window {
 
     // The wizard covers the whole window while it is open. `z` is not a thing in Slint, so it is
     // drawn last, which is the same as being on top.
+    command-overlay := Rectangle {
+        visible: root.commands-open && !root.wizard-open && !root.customize-open;
+        width: root.width;
+        height: root.height;
+        background: #00000080;
+        TouchArea {
+            accessible-role: button;
+            accessible-label: "Close commands";
+            clicked => { root.commands-open = false; }
+        }
+        Rectangle {
+            width: min(root.width - 32px, 520px);
+            x: (parent.width - self.width) / 2;
+            y: min(80px, parent.height / 8);
+            height: min(parent.height * 0.8, 440px);
+            background: AerieTheme.surface-1;
+            border-radius: AerieTheme.radius-card;
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+                HorizontalLayout {
+                    Text { text: "Commands"; font-size: 16px; color: AerieTheme.text-primary; }
+                    Button { text: "Close"; clicked => { root.commands-open = false; } }
+                }
+                Rectangle {
+                    height: 44px;
+                    background: AerieTheme.surface-inset;
+                    border-width: 1px;
+                    border-color: AerieTheme.focus-ring;
+                    command-input := TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        color: AerieTheme.text-primary;
+                        single-line: true;
+                        text <=> root.command-query;
+                        accessible-label: "Search commands";
+                        edited => { root.command-filter(self.text); }
+                        accepted => { root.command-execute(root.command-index); }
+                        key-pressed(event) => {
+                            if event.text == Key.Escape { root.commands-open = false; return accept; }
+                            if event.text == Key.DownArrow { root.command-index = min(root.command-labels.length - 1, root.command-index + 1); return accept; }
+                            if event.text == Key.UpArrow { root.command-index = max(0, root.command-index - 1); return accept; }
+                            return reject;
+                        }
+                    }
+                }
+                if root.command-labels.length == 0 : Text { text: "No matching commands"; color: AerieTheme.text-secondary; }
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-y: -max(0px, min(self.content-height - self.visible-height, (root.command-index + 1) * 44px - self.visible-height));
+                    VerticalLayout {
+                        alignment: start;
+                        for label[i] in root.command-labels : Button {
+                            text: label;
+                            height: 44px;
+                            primary: root.command-index == i;
+                            clicked => { root.command-execute(i); }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if root.wizard-open : Wizard {
         step: root.wizard-step;
         busy: root.wizard-busy;
