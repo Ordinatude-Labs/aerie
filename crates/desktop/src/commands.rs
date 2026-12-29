@@ -5,6 +5,7 @@ use slint::{ComponentHandle, Model, SharedString};
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
     Quick,
+    Image,
     New,
     Search,
     History,
@@ -34,6 +35,7 @@ pub(super) fn available(w: &AppWindow) -> bool {
 
 fn matches(w: &AppWindow, query: &str) -> Vec<(String, Action)> {
     let mut rows = vec![
+        ("Paste image", "clipboard screenshot capture", Action::Image),
         ("Quick entry", "compact compose", Action::Quick),
         ("New conversation", "chat start", Action::New),
         ("Search conversations", "find messages", Action::Search),
@@ -96,6 +98,7 @@ fn execute(w: &AppWindow, index: i32) {
         w.invoke_settings_toggle();
     }
     match action {
+        Action::Image => w.invoke_paste_image(),
         Action::Quick => w.invoke_quick_open(),
         Action::New => w.invoke_chat_new(),
         Action::Search => {

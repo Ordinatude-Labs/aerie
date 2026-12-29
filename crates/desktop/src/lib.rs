@@ -3436,6 +3436,24 @@ fn send_chat(
     if waiting_for_project(&window) || offer_folder(&window, &text) {
         return;
     }
+    {
+        let s = workspace.lock().expect("workspace");
+        if s.files.iter().any(|f| f.png.is_some()) {
+            let selected = usize::try_from(window.get_chat_model())
+                .ok()
+                .and_then(|i| s.models.get(i));
+            if !selected.is_some_and(|name| {
+                s.fit
+                    .as_ref()
+                    .is_some_and(|fit| hub::supports_vision(fit, name))
+            }) {
+                window.set_chat_file_message(
+                    "Choose a vision model or remove the image before sending.".into(),
+                );
+                return;
+            }
+        }
+    }
     let bot_name = conversation_name(&workspace.lock().expect("workspace"));
     if window.get_chat_busy() {
         composer::queue(&window, &workspace, text);
@@ -7084,6 +7102,38 @@ fn wire_workspace_chat_attach(
     providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
     teams_cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
 ) {
+    window.on_paste_image({
+        let weak = window.as_weak();
+        let ws = workspace.clone();
+        move || {
+            let Some(w) = weak.upgrade() else { return };
+            let revision = composer::ticket(&ws);
+            let weak = weak.clone();
+            let ws = ws.clone();
+            w.set_chat_file_message("Reading the clipboard image…".into());
+            std::thread::spawn(move || {
+                let result = attach::clipboard_image();
+                let _=slint::invoke_from_event_loop(move || {
+                    let Some(w) = weak.upgrade() else { return };
+                    let mut s = ws.lock().expect("workspace");
+                    if s.composer.revision != revision { return; }
+                    if s.files.len() >= attach::MAX_ATTACHMENTS || s.files.iter().any(|f|f.png.is_some()) {
+                        w.set_chat_file_message("Remove an attachment first. One image per message.".into());
+                        return;
+                    }
+                    match result {
+                        Ok(file) => {
+                            s.files.push(file);
+                            render_files(&w, &s);
+                            w.set_preview_index(i32::try_from(s.files.len() - 1).unwrap_or_default());
+                            w.set_chat_file_message("Image ready. Select a vision model. Image turns use plain chat without tools.".into());
+                        }
+                        Err(e) => w.set_chat_file_message(e.message().into()),
+                    }
+                });
+            });
+        }
+    });
     window.on_chat_attach({
         let weak = window.as_weak();
         let workspace = Arc::clone(workspace);
@@ -12180,6 +12230,8 @@ fn render_files(window: &AppWindow, state: &Workspace) {
             name: file.name.clone().into(),
             detail: format_bytes(file.bytes()).into(),
             preview: file.text.chars().take(600).collect::<String>().into(),
+            is_image: file.png.is_some(),
+            thumbnail: attach::thumbnail(file),
         })
         .collect();
     window.set_chat_files(slint::ModelRc::new(slint::VecModel::from(rows)));

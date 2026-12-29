@@ -805,6 +805,8 @@ fn paint_files(window: &AppWindow, state: &PhoneState) {
             files
                 .iter()
                 .map(|file| AttachedFile {
+                    is_image: false,
+                    thumbnail: slint::Image::default(),
                     preview: file.text.chars().take(600).collect::<String>().into(),
                     name: file.name.clone().into(),
                     detail: mobile_store::format_bytes(file.bytes()).into(),

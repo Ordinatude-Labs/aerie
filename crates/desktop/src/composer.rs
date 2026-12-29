@@ -259,6 +259,7 @@ mod tests {
         let mut s = Workspace::default();
         switch(&w, &mut s, "A");
         s.files.push(attach::Attachment {
+            png: None,
             name: "a.txt".into(),
             text: "A only".into(),
         });

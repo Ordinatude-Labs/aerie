@@ -105,6 +105,15 @@ The list puts failed and blocked runs first. Review returns to the decision card
 Open a recorded run to inspect its trace. During a live turn, stop it or wait before replay.
 A connection warning means the last known readings may be out of date.
 
+## Share a screenshot
+
+Capture an area with the operating system (Windows+Shift+S on Windows, Control+Shift+Command+4
+on macOS). In Commands, select **Paste image**. Aerie reads the clipboard only on that action.
+Select the attachment to inspect the preview, then select an explicit vision model before sending.
+Each message accepts one PNG up to 512 KiB after encoding, 9 megapixels and 4096 pixels per side.
+The hub request limit still applies to the whole conversation. Image turns use provider chat
+without the text-only tool loop. The transcript keeps the file name, not image bytes.
+
 ## The composer
 
 Each conversation keeps its draft and files while the window stays open. Queue a follow-up

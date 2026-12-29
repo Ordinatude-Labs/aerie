@@ -126,6 +126,8 @@ export struct TraceRunRow {
 // One file the composer is carrying: the name a person knows it by, and what it is. The path is not
 // here, because the transcript never shows one.
 export struct AttachedFile {
+    thumbnail: image,
+    is_image: bool,
     preview: string,
     name: string,
     detail: string,
@@ -2133,7 +2135,8 @@ export component AppWindow inherits Window {
     in-out property <int> command-index;
     in-out property <string> command-query;
     in-out property <string> command-shortcut;
-    property <int> preview-index: -1;
+    callback paste-image();
+    in-out property <int> preview-index: -1;
     changed chat-files => { root.preview-index = -1; }
     in-out property <bool> quick-supported;
     in-out property <int> quick-index;
@@ -8005,7 +8008,12 @@ export component AppWindow inherits Window {
                         padding: AerieTheme.space-2;
                         spacing: AerieTheme.space-2;
 
-                        if root.preview-index >= 0 && root.preview-index < root.chat-files.length : TextEdit {
+                        if root.preview-index >= 0 && root.preview-index < root.chat-files.length && root.chat-files[root.preview-index].is_image : Image {
+                            height: min(160px, root.height * 0.18);
+                            image-fit: contain;
+                            source: root.chat-files[root.preview-index].thumbnail;
+                        }
+                        if root.preview-index >= 0 && root.preview-index < root.chat-files.length && !root.chat-files[root.preview-index].is_image : TextEdit {
                             height: 100px;
                             read-only: true;
                             text: root.chat-files[root.preview-index].preview;
