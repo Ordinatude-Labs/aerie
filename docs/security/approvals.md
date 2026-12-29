@@ -1,6 +1,6 @@
 # Approval grants
 
-Status: draft.
+Status: current as of 2026-12-22, internal review only; no external review yet.
 
 A destructive action needs a human decision. The decision becomes a signed grant that names the exact action. The agent verifies the grant and consumes it once.
 
@@ -12,7 +12,7 @@ Design source: [7.10 Capabilities, destructive actions, and anti-rogue controls]
 1. The hub classifies the action and builds an `ActionDescriptor`.
 2. The hub writes the approval row and shows the full action in the UI.
 3. The owner answers: allow once, or deny. R1 also allows a pattern. R2 and R3 do not.
-4. R3 needs step-up authentication and the machine name typed by hand.
+4. The design gives R3 step-up authentication and a typed machine name; those UI steps are not built yet (see the gaps below).
 5. The hub signs the grant body with its Ed25519 approval key, whose private half is sealed with the master key in `hub_keys`.
 6. The agent verifies the signature with the public key it pinned at enrolment, then the machine, the action hash, the expiry, and the single-use flag.
 7. The agent appends the identifier to `used-grants` on its own disk, mode `0600`, before the action starts, so a replay fails on that machine even when the hub cannot see the attempt.
@@ -107,7 +107,7 @@ The agent refuses a grant when:
 - the machine identifier differs;
 - the action hash differs;
 - the expiry is not in the future;
-- the signature does not verify under the derived key;
+- the signature does not verify under the pinned hub key;
 - the identifier was already used.
 
 The single-use record is `crates/agent/src/pty.rs::record_grant`, which reads the
@@ -152,7 +152,7 @@ Only the authenticated UI or the desktop app approves, with a POST and a CSRF to
 
 ## Gaps for later phases
 
-- Nonce consumption is a Phase 1 storage item. Phase 0 has the signed type and the checks that do not need storage.
-- Step-up authentication is Phase 4.
-- WebAuthn signature over the action hash for high-assurance machines is Phase 4.
+- Nonce consumption is built. The `approvals` row stores the nonce and is consumed once (`approvals::consume`, migration 0047), and the agent appends each spent grant identifier to `used-grants` (mode `0600`). The in-memory `GrantLedger` is not on the live path.
+- Step-up authentication is built only for a fleet release: `fleet release --approval <id>` requires an unconsumed approval for the exact action (`crates/hub/src/admin.rs`). R3 approval step-up with TOTP or WebAuthn and a typed machine name is not built.
+- WebAuthn signature over the action hash for high-assurance machines is not built; passkey WebAuthn in this build verifies a master-key unlock assertion only (`crates/store/src/passkey.rs`).
 - Key rotation with an old-key signature is Phase 10. `hub_keys::retire` and the `key_id` on the grant are the first two pieces, and both are built.

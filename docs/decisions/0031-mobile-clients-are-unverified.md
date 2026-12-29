@@ -3,7 +3,7 @@
 Status: accepted. Answers the question [ADR 0029](0029-mobile-track-dropped.md) left open when
 [ADR 0030](0030-native-desktop-app.md) reopened it.
 
-**Update 2026-12-21:** On `Ryans-Mac-mini.local` (macOS 27.3.1 arm64, Xcode 27.3, iOS 27.3
+**Update 2026-12-21:** On the macOS test host (macOS 27.3.1 arm64, Xcode 27.3, iOS 27.3
 simulator runtime) the iOS simulator build was produced and run: the Rust `aarch64-apple-ios-sim`
 static library built, XcodeGen generated the project, `xcodebuild` reported `BUILD SUCCEEDED`, and
 the app installed and launched on an iPhone 18 Pro simulator with the compact layout fitting the

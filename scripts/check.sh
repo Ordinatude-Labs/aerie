@@ -326,4 +326,11 @@ python3 scripts/check-findings.py --self-test
 # that are not on origin/main; a checkout without that history is skipped.
 python3 scripts/check-findings.py origin/main..HEAD
 
+echo "== threat model tests =="
+# The threat model names a test for each invariant. A renamed test leaves a row
+# pointing at nothing, so every named test must still exist in the module it
+# names. The self-test proves the good and bad cases first.
+python3 scripts/check-threat-model-tests.py --self-test
+python3 scripts/check-threat-model-tests.py
+
 echo "all checks passed"

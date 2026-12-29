@@ -1,6 +1,6 @@
 # Asset protection and key hierarchy
 
-Status: draft.
+Status: current as of 2026-12-22, internal review only; no external review yet.
 
 This document says how each asset is encrypted, where each key lives, how a key rotates, and what happens when a key is lost.
 
@@ -24,7 +24,8 @@ flowchart TD
   RK["Recovery key, offline"] --> MK["Master key, 0600 or keystore"]
   MK --> DK["Data key per class, wrapped"]
   DK --> SV["Sealed rows"]
-  MK --> AK["Approval MAC key, derived on both sides"]
+  MK --> AK["Approval signing key (Ed25519), private half sealed with the master key"]
+  AK --> AG["Agent public half, pinned at enrolment"]
   MK --> BK["Backup key, separate"]
 ```
 
