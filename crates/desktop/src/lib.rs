@@ -18,6 +18,8 @@ pub mod agent;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod attach;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod composer;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod conversation;
 #[cfg(all(feature = "gl-orbit", target_os = "linux"))]
 mod gl_orbit;
@@ -309,6 +311,7 @@ struct PendingResume {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Clone, Debug, Default)]
 struct Workspace {
+    composer: composer::State,
     /// The bots, as the hub has them.
     bots: Vec<hub::BotInfo>,
     /// Which one the conversation is held with.
@@ -1556,6 +1559,7 @@ fn setup_finish(
                     // the line under it, where the person lands.
                     window.set_setup_message(notes.join("; ").into());
                     window.set_wizard_open(false);
+                    refresh(&window, &slot, &dir, &workspace_after);
                     // A first answer is one click away: leave a starter question in the composer
                     // when a model was connected and say so. Nothing is sent automatically.
                     if has_model {
@@ -1570,7 +1574,6 @@ fn setup_finish(
                                 .into(),
                         );
                     }
-                    refresh(&window, &slot, &dir, &workspace_after);
                 }
                 Err(error) => {
                     // A refusal keeps the card open on the last step, with the sentence.
@@ -1808,6 +1811,11 @@ fn ensure_conversation(
             state.current.insert(bot.to_owned(), row.id.clone());
             state.titles.insert(row.id.clone(), row.title.clone());
             let unsaved = conversation::key(bot, None);
+            if state.shown == unsaved {
+                state.shown = conversation::key(bot, Some(&row.id));
+                let target = state.shown.clone();
+                state.composer.migrate(&unsaved, &target);
+            }
             if let Some(history) = state.histories.remove(&unsaved) {
                 state
                     .histories
@@ -1980,9 +1988,6 @@ fn open_conversation(
                         state
                             .histories
                             .insert(conversation::key(&bot, Some(&id)), messages);
-                        state.open_groups.clear();
-                        state.open_steps.clear();
-                        state.shown.clear();
                         state.chat_filter = None;
                     }
                     window.set_chat_history_open(false);
@@ -2005,6 +2010,7 @@ fn open_conversation(
 /// answers a loopback peer as the owner (ADR 0032).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+    composer::wire(window, slot, workspace);
     wire_chat_chat_send(window, slot, workspace);
     wire_chat_chat_new(window, slot, workspace);
     wire_chat_chat_export(window, workspace);
@@ -2663,7 +2669,14 @@ fn wire_chat_chat_quote(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
             let Some(text) = chat_message_text(&workspace, index) else {
                 return;
             };
-            window.set_chat_prompt(text.into());
+            let quote = text
+                .lines()
+                .map(|line| format!("> {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let draft = window.get_chat_prompt();
+            let separator = if draft.is_empty() { "" } else { "\n" };
+            window.set_chat_prompt(format!("{draft}{separator}{quote}\n").into());
             window.set_chat_action_message("Quoted in the composer.".into());
         }
     });
@@ -2821,9 +2834,6 @@ fn wire_chat_chat_new(
                                 state
                                     .histories
                                     .insert(conversation::key(&bot, Some(&row.id)), Vec::new());
-                                state.open_groups.clear();
-                                state.open_steps.clear();
-                                state.shown.clear();
                                 state.chat_filter = None;
                             }
                             window.set_chat_history_open(false);
@@ -3043,15 +3053,11 @@ fn retry_chat(
     begin_chat_turn(
         &window,
         ChatTurn {
+            project: window.get_shared_folder().to_string(),
             weak,
             slot,
             workspace,
             address,
-            conversation: Arc::new(format!(
-                "window-{:x}-{}",
-                std::process::id(),
-                bot.replace(' ', "-")
-            )),
             files: request.files,
             model,
             bot,
@@ -3201,46 +3207,40 @@ fn send_chat(
     if waiting_for_project(&window) || offer_folder(&window, &text) {
         return;
     }
-    // The queue is keyed by a conversation, and a bot is a conversation. The name is stable across
-    // messages on purpose: an identifier that changed per send would put every queued message in a
-    // queue of its own and nothing would ever drain.
-    let bot_name = {
-        let state = workspace.lock().expect("the workspace lock");
-        conversation_name(&state)
-    };
-    let conversation = Arc::new(format!(
-        "window-{:x}-{}",
-        std::process::id(),
-        bot_name.replace(' ', "-")
-    ));
+    let bot_name = conversation_name(&workspace.lock().expect("workspace"));
+    if window.get_chat_busy() {
+        composer::queue(&window, &workspace, text);
+        return;
+    }
+    let request = composer::capture(&window, &workspace.lock().expect("workspace"), text);
+    submit(&window, slot, workspace, bot_name, request, true);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn submit(
+    window: &AppWindow,
+    slot: Arc<Mutex<Embedded>>,
+    workspace: Arc<Mutex<Workspace>>,
+    bot_name: String,
+    request: composer::Request,
+    manual: bool,
+) {
+    let weak = window.as_weak();
+    let text = request.text;
     // A stored conversation is created before the first turn, so the transcript the person is about
     // to see has a row to be written to. A hub that is not ready leaves the transcript in memory and
     // says so once; it does not throw the message away.
     let address = slot.lock().expect("the address lock").address.clone();
-    let stored = ensure_conversation(&address, &bot_name, &window, &workspace);
-    // A message sent while a reply is on its way waits in the hub's queue. Refusing it (what this
-    // did) is how a person learns the second thing they thought of was thrown away.
-    if window.get_chat_busy() {
-        window.set_chat_prompt(slint::SharedString::default());
-        enqueue_chat(weak, address, Arc::clone(&conversation), text);
-        return;
-    }
-    // What the message carries, read once so a change made during the send cannot split the question
-    // from the files it was asked about.
+    let stored = ensure_conversation(&address, &bot_name, window, &workspace);
     let (files, model, instructions, thread_id) = {
-        let state = workspace.lock().expect("the workspace lock");
+        let state = workspace.lock().expect("workspace");
         let bot = state.bots.get(state.selected);
-        let model = window
-            .get_chat_model()
-            .try_into()
-            .ok()
-            .and_then(|index: usize| state.models.get(index).cloned())
-            .filter(|name| name != AUTO_LABEL);
+        let model = request.model;
         let instructions = bot
             .map(|bot| bot.instructions.trim().to_owned())
             .filter(|instructions| !instructions.is_empty());
         let thread_id = mailbox_thread_for_bot(&state, &bot_name);
-        (state.files.clone(), model, instructions, thread_id)
+        (request.files, model, instructions, thread_id)
     };
     let shown = if files.is_empty() {
         text.clone()
@@ -3260,7 +3260,11 @@ fn send_chat(
     let key = conversation::key(&bot, stored.as_deref());
     {
         let mut state = workspace.lock().expect("the workspace lock");
-        state.files.clear();
+        if manual {
+            state.files.clear();
+            state.composer.revision += 1;
+            window.set_chat_prompt(slint::SharedString::default());
+        }
         // What a retry asks is what was asked, not the transcript's rendering of it: the words and
         // the files, kept before the attachment note was folded into the visible message.
         state.last_requests.insert(
@@ -3283,13 +3287,13 @@ fn send_chat(
             });
     }
     begin_chat_turn(
-        &window,
+        window,
         ChatTurn {
+            project: window.get_shared_folder().to_string(),
             weak,
             slot,
             workspace,
             address,
-            conversation,
             files,
             model,
             bot,
@@ -3317,15 +3321,12 @@ fn begin_chat_turn(window: &AppWindow, mut turn: ChatTurn) {
             "\nThe user has shared a project in this session. Its absolute container path is {project:?}. Use the run tool with this path as a separate argument to commands such as ls or cat. The file tools are workspace-relative. Do not use run_host for this project."
         ));
     }
-    window.set_chat_prompt(slint::SharedString::default());
     window.set_chat_message(slint::SharedString::default());
     window.set_chat_busy(true);
     window.set_chat_elapsed(0);
     paint_chat(window, &turn.workspace);
     paint_context(window, &turn.workspace);
-    window.set_chat_files(slint::ModelRc::new(slint::VecModel::from(Vec::<
-        AttachedFile,
-    >::new())));
+    paint_files(window, &turn.workspace);
     window.set_chat_file_message(slint::SharedString::default());
 
     // Establish the trace before the request leaves. Event ids are monotonic, so the highest id
@@ -3376,11 +3377,11 @@ fn begin_chat_turn(window: &AppWindow, mut turn: ChatTurn) {
 /// Everything one sent turn needs after the composer is cleared.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct ChatTurn {
+    project: String,
     weak: slint::Weak<AppWindow>,
     slot: Arc<Mutex<Embedded>>,
     workspace: Arc<Mutex<Workspace>>,
     address: String,
-    conversation: Arc<String>,
     files: Vec<attach::Attachment>,
     model: Option<String>,
     bot: String,
@@ -3393,32 +3394,6 @@ struct ChatTurn {
     thread_id: String,
     /// Ask again and replace the answer this transcript ends on, instead of adding a turn.
     retry: bool,
-}
-
-/// Queues one message behind a running reply.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn enqueue_chat(
-    weak: slint::Weak<AppWindow>,
-    address: String,
-    conversation: Arc<String>,
-    text: String,
-) {
-    std::thread::spawn(move || {
-        let outcome = block_on(hub::enqueue(&address, &conversation, &text));
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            match outcome {
-                Ok((_, waiting)) => {
-                    window.set_chat_queued(i32::try_from(waiting).unwrap_or(0));
-                    window
-                        .set_chat_message("queued: it will be sent when this reply arrives".into());
-                }
-                Err(error) => window.set_chat_message(error.message().into()),
-            }
-        });
-    });
 }
 
 /// Asks the hub one turn, stores it when it finished, then applies it on the window's thread.
@@ -3557,12 +3532,23 @@ fn apply_chat_turn(
         &outcome,
     );
     window.set_chat_busy(false);
+    if end != TurnEnd::Replied {
+        composer::pause(&turn.workspace, &turn.key);
+    }
     // One final read closes the race between the hub writing `run.finished` and the poller
     // stopping, so the stored event list can be replayed to the end.
     let _ = poll_trace_data(&turn.address, &turn.workspace);
     finish_trace(&turn.workspace, &turn.bot, end);
     paint_trace(window, &turn.workspace);
-    show_turn_end(window, &turn, end, &outcome);
+    if let Err(error) = &outcome
+        && end == TurnEnd::Failed
+        && !turn.retry
+    {
+        composer::failed(&turn, error.message().to_string());
+    }
+    if turn.workspace.lock().expect("workspace").shown == turn.key {
+        show_turn_end(window, end, &outcome);
+    }
     // A paused turn is watched, not left for the person to poll: the window checks the request and
     // retries the same question as soon as the owner allows it. Nothing is retried if the
     // conversation moved on before the answer arrived.
@@ -3596,19 +3582,12 @@ fn apply_chat_turn(
     // A turn may have delegated subtasks; the tree is read again so they appear under the answer
     // without the person switching tabs to force a redraw.
     load_subtasks(window, &turn.slot, &turn.workspace);
-    // The queue is drained one message at a time, in order, so a person who sent three things sees
-    // three answers rather than one that addressed all of them. A **stopped** turn drains nothing:
-    // the person asked for silence, and sending the next waiting message on their behalf would undo
-    // the stop. A finished turn keeps the stored conversation it belongs to.
-    if end != TurnEnd::Stopped {
-        drain_queue(
-            window,
-            &turn.slot,
-            &turn.conversation,
-            &turn.workspace,
-            turn.stored.clone(),
-            turn.bot.clone(),
-        );
+    if end == TurnEnd::Replied
+        && outcome
+            .as_ref()
+            .is_ok_and(|reply| reply.collaboration.is_none())
+    {
+        composer::advance(window, &turn.slot, &turn.workspace, &turn.key);
     }
 }
 
@@ -3716,7 +3695,6 @@ fn finish_trace(workspace: &Arc<Mutex<Workspace>>, bot: &str, end: TurnEnd) {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn show_turn_end(
     window: &AppWindow,
-    turn: &ChatTurn,
     end: TurnEnd,
     outcome: &std::result::Result<hub::Reply, aerie_core::AerieError>,
 ) {
@@ -3727,10 +3705,7 @@ fn show_turn_end(
             let waiting = window.get_chat_queued();
             window.set_chat_message(
                 if waiting > 0 {
-                    format!(
-                        "Stopped · {waiting} message(s) still waiting; they send after your next \
-                         reply"
-                    )
+                    format!("Stopped · {waiting} message(s) still waiting; use Resume to send")
                 } else {
                     "Stopped".to_owned()
                 }
@@ -3740,7 +3715,6 @@ fn show_turn_end(
         TurnEnd::Failed => {
             if let Err(error) = outcome {
                 window.set_chat_message(error.message().into());
-                window.set_chat_prompt(turn.text.clone().into());
             }
         }
         TurnEnd::Replied => {}
@@ -3790,177 +3764,6 @@ fn paint_context(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .unwrap_or_default();
     let used = aerie_store::context::tokens(&turns);
     window.set_chat_tokens(i32::try_from(used).unwrap_or(i32::MAX));
-}
-
-/// Sends the first waiting message, if there is one.
-///
-/// The queue is drained after a reply rather than alongside it: two turns in flight would answer the
-/// same conversation at once, which is what the queue exists to prevent.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn drain_queue(
-    window: &AppWindow,
-    slot: &Arc<Mutex<Embedded>>,
-    conversation: &Arc<String>,
-    workspace: &Arc<Mutex<Workspace>>,
-    stored: Option<String>,
-    bot: String,
-) {
-    let address = slot.lock().expect("the address lock").address.clone();
-    let conversation = Arc::clone(conversation);
-    let workspace = Arc::clone(workspace);
-    let weak = window.as_weak();
-    std::thread::spawn(move || {
-        let Ok((waiting, _)) = block_on(hub::queue_head(&address, &conversation)) else {
-            return;
-        };
-        let Ok(head) = block_on(hub::queue_claim(&address, &conversation)) else {
-            return;
-        };
-        let Some((id, body)) = head else {
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(window) = weak.upgrade() {
-                    window.set_chat_queued(0);
-                }
-            });
-            return;
-        };
-        // The window does not claim the message itself: the hub's `next` marks it sent, so a window
-        // that restarts mid-drain cannot read the same message twice.
-        let _ = id;
-        let thread_id = {
-            let state = workspace.lock().expect("the workspace lock");
-            mailbox_thread_for_bot(&state, &bot)
-        };
-        let started = block_on(queued_turn(
-            &address,
-            &workspace,
-            &bot,
-            stored.as_deref(),
-            &body,
-        ));
-        store_queued_turn(
-            &address,
-            stored.as_deref(),
-            &body,
-            &bot,
-            &thread_id,
-            &started,
-        );
-        let key = conversation::key(&bot, stored.as_deref());
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
-            window.set_chat_queued(i32::try_from(waiting.saturating_sub(1)).unwrap_or(0));
-            apply_queued_reply(&window, &workspace, key, &bot, &thread_id, started);
-        });
-    });
-}
-
-/// Asks the hub one queued question, keeping the transcript in step when the hub refuses.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-async fn queued_turn(
-    address: &str,
-    workspace: &Arc<Mutex<Workspace>>,
-    bot: &str,
-    stored: Option<&str>,
-    body: &str,
-) -> std::result::Result<hub::Reply, aerie_core::AerieError> {
-    let messages = {
-        let mut state = workspace.lock().expect("the workspace lock");
-        let key = conversation::key(bot, stored);
-        let history = state.histories.entry(key).or_default();
-        history.push(hub::ChatMessage {
-            role: "user",
-            content: body.to_owned(),
-            sender: String::new(),
-            thread_id: String::new(),
-            created_at: aerie_core::now_unix(),
-        });
-        history.clone()
-    };
-    match hub::chat(address, &messages).await {
-        Ok(reply) => Ok(reply),
-        Err(error) => {
-            // A refusal is not a turn: the question leaves the transcript so the next prompt does
-            // not carry a message the hub never answered.
-            let mut state = workspace.lock().expect("the workspace lock");
-            let key = conversation::key(bot, stored);
-            if let Some(history) = state.histories.get_mut(&key) {
-                history.pop();
-            }
-            Err(error)
-        }
-    }
-}
-
-/// Stores the queued question and its answer, when the turn produced one.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn store_queued_turn(
-    address: &str,
-    stored: Option<&str>,
-    body: &str,
-    bot: &str,
-    thread_id: &str,
-    started: &std::result::Result<hub::Reply, aerie_core::AerieError>,
-) {
-    let (Ok(reply), Some(id)) = (started, stored) else {
-        return;
-    };
-    if let Err(error) = block_on(hub::append_turn(address, id, "user", body)) {
-        tracing::warn!(%error, "cannot store the queued question");
-    } else if let Err(error) = block_on(hub::append_turn_with(
-        address,
-        id,
-        "assistant",
-        &reply.content,
-        bot,
-        thread_id,
-    )) {
-        tracing::warn!(%error, "cannot store the queued reply");
-    }
-}
-
-/// Draws the queued answer, or the refusal, into the transcript.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn apply_queued_reply(
-    window: &AppWindow,
-    workspace: &Arc<Mutex<Workspace>>,
-    key: String,
-    bot: &str,
-    thread_id: &str,
-    started: std::result::Result<hub::Reply, aerie_core::AerieError>,
-) {
-    match started {
-        Ok(reply) => {
-            {
-                let mut state = workspace.lock().expect("the workspace lock");
-                let history = state.histories.entry(key).or_default();
-                for call in &reply.calls {
-                    history.push(hub::ChatMessage {
-                        role: transcript::CALL_ROLE,
-                        content: transcript::encode(&transcript::Step {
-                            tool: call.tool.clone(),
-                            action: call.action.clone(),
-                            decision: call.decision.clone(),
-                        }),
-                        sender: String::new(),
-                        thread_id: String::new(),
-                        created_at: 0,
-                    });
-                }
-                history.push(hub::ChatMessage {
-                    role: "assistant",
-                    content: reply.content,
-                    sender: bot.to_owned(),
-                    thread_id: thread_id.to_owned(),
-                    created_at: aerie_core::now_unix(),
-                });
-            }
-            paint_chat(window, workspace);
-        }
-        Err(error) => window.set_chat_message(error.message().into()),
-    }
 }
 
 /// The transcript key for one bot's current conversation.
@@ -4060,9 +3863,7 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let bot = conversation_name(&state);
     let key = history_key(&state, &bot);
     if state.shown != key {
-        state.open_groups.clear();
-        state.open_steps.clear();
-        state.shown = key.clone();
+        composer::switch(window, &mut state, &key);
         state.chat_filter = None;
     }
     let title = state
@@ -4289,6 +4090,7 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 .is_some_and(|message| message.role == "assistant")
         })
         && state.last_requests.contains_key(&key);
+    composer::paint(window, &state);
     drop(state);
     window.set_chat_title(title.into());
     window.set_chat_retry_available(retry);
@@ -7055,6 +6857,7 @@ fn wire_workspace_chat_attach(
         move || {
             let weak = weak.clone();
             let workspace = Arc::clone(&workspace);
+            let ticket = composer::ticket(&workspace);
             std::thread::spawn(move || {
                 let picked = attach::pick_files().unwrap_or(None);
                 let Some(paths) = picked else {
@@ -7064,7 +6867,13 @@ fn wire_workspace_chat_attach(
                     let Some(window) = weak.upgrade() else {
                         return;
                     };
-                    add_files(&window, &workspace, &paths);
+                    if composer::ticket(&workspace) == ticket {
+                        add_files(&window, &workspace, &paths);
+                    } else {
+                        window.set_chat_file_message(
+                            "Conversation changed. Select the files again.".into(),
+                        );
+                    }
                 });
             });
         }
@@ -7146,6 +6955,12 @@ fn wire_workspace_chat_model_chosen(
             let Some(window) = weak.upgrade() else {
                 return;
             };
+            {
+                let mut state = workspace.lock().expect("workspace");
+                state.composer.model_override = usize::try_from(window.get_chat_model())
+                    .ok()
+                    .and_then(|i| state.models.get(i).cloned());
+            }
             refresh_fit(&window, &slot, &workspace);
         }
     });
@@ -12006,9 +11821,16 @@ fn refresh_selected(
                 .iter()
                 .map(|name| model_label(name, fit.as_ref()).into())
                 .collect();
-            let index = bot
+            let chosen = workspace
+                .lock()
+                .expect("workspace")
+                .composer
+                .model_override
+                .clone();
+            let index = chosen
                 .as_ref()
-                .and_then(|bot| offered.iter().position(|model| model == &bot.model))
+                .or_else(|| bot.as_ref().map(|b| &b.model))
+                .and_then(|name| offered.iter().position(|model| model == name))
                 .unwrap_or(0);
             let model_ready =
                 offered.len() > 1 || fit.as_ref().is_some_and(|fit| fit.chosen.is_some());
@@ -12109,9 +11931,12 @@ fn format_bytes(bytes: usize) -> String {
 /// Draws the chips of the files the composer carries.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_files(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
-    let rows: Vec<AttachedFile> = workspace
-        .lock()
-        .expect("the workspace lock")
+    render_files(window, &workspace.lock().expect("workspace"));
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn render_files(window: &AppWindow, state: &Workspace) {
+    let rows: Vec<AttachedFile> = state
         .files
         .iter()
         .map(|file| AttachedFile {
@@ -16864,8 +16689,14 @@ mod conversation_tests {
                     .iter()
                     .any(|row| row.text.as_str() == expected)
             );
-            assert_eq!(window.get_chat_prompt().as_str(), "pending");
+            assert_eq!(
+                window.get_chat_prompt().as_str(),
+                if open { "" } else { "pending" }
+            );
         }
+        workspace.lock().unwrap().selected = 0;
+        paint_chat(&window, &workspace);
+        assert_eq!(window.get_chat_prompt().as_str(), "pending");
     }
 
     #[test]

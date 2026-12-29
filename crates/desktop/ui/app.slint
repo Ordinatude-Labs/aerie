@@ -2421,6 +2421,8 @@ export component AppWindow inherits Window {
     callback chat-open-bot-thread(bot: string, thread: string);
     // Ask the last question again, in place of the answer the transcript ends on.
     callback chat-retry();
+    in-out property <string> pending-summary;
+    callback pending-action(string);
     // The same slot as Send while a reply is in flight: the one control a person reaches for next
     // is the one that stops the wait.
     callback chat-stop();
@@ -7202,7 +7204,7 @@ export component AppWindow inherits Window {
                                         }
                                         prompt-edit-area := TouchArea {
                                             mouse-cursor: pointer;
-                                            clicked => { root.chat-prompt = prompt; chat-box.focus(); }
+                                            clicked => { root.chat-prompt = root.chat-prompt == "" ? prompt : root.chat-prompt + "\n" + prompt; chat-box.focus(); }
                                             accessible-role: button;
                                             accessible-label: "Put this prompt in the composer: " + prompt;
                                         }
@@ -7223,7 +7225,7 @@ export component AppWindow inherits Window {
                                         }
                                         prompt-ask-area := TouchArea {
                                             mouse-cursor: pointer;
-                                            clicked => { root.chat-prompt = prompt; root.chat-send(prompt); }
+                                            clicked => { if root.chat-prompt == "" { root.chat-send(prompt); } else { chat-box.focus(); root.chat-action-message = "Send or save your draft first."; } }
                                             accessible-role: button;
                                             accessible-label: "Send this prompt: " + prompt;
                                         }
@@ -8090,6 +8092,10 @@ export component AppWindow inherits Window {
                             // One slot, two meanings: Send when the window is free, Stop while a
                             // turn is in flight. The stop is a real write on the hub, so the
                             // control says what it does and is not a cancel of the composer text.
+                            if root.chat-busy && root.chat-prompt != "" : Button {
+                                text: "Queue";
+                                clicked => { root.chat-send(root.chat-prompt); }
+                            }
                             if root.chat-busy : Rectangle {
                                 width: root.touch-target;
                                 height: root.touch-target;
@@ -8269,6 +8275,15 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                if root.pending-summary != "" : VerticalLayout {
+                    Text { text: root.pending-summary; color: AerieTheme.text-secondary; overflow: elide; }
+                    HorizontalLayout {
+                        alignment: start;
+                        Button { text: "Resume"; enabled: !root.chat-busy; clicked => { root.pending-action("resume"); } }
+                        Button { text: "Edit"; clicked => { root.pending-action("edit"); } }
+                        Button { text: "Remove"; clicked => { root.pending-action("remove"); } }
+                    }
+                }
                 if root.chat-action-message != "" : Text {
                     text: root.chat-action-message;
                     color: AerieTheme.text-secondary;
