@@ -412,6 +412,7 @@ struct Workspace {
     chat_filter: Option<usize>,
     /// The last conversation-search request, so an older answer cannot overwrite a newer one.
     search_generation: i64,
+    open_generation: u64,
 }
 
 /// The size of the desktop window.
@@ -1834,11 +1835,11 @@ fn ensure_conversation(
 
 /// Draws the history rows the hub answered.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn paint_history(window: &AppWindow, address: &str, bot: &str) {
+fn paint_history(window: &AppWindow, address: &str, _bot: &str) {
     if address.is_empty() {
         return;
     }
-    match block_on(hub::conversations(address, bot)) {
+    match block_on(hub::conversations(address, "")) {
         Ok(rows) => {
             let now = aerie_core::now_unix();
             let shown: Vec<ConversationRow> = rows
@@ -1854,7 +1855,12 @@ fn paint_history(window: &AppWindow, address: &str, bot: &str) {
                         }
                     }
                     .into(),
-                    detail: conversation::detail(row.message_count, row.updated_at, now).into(),
+                    detail: format!(
+                        "{} · {}",
+                        row.bot,
+                        conversation::detail(row.message_count, row.updated_at, now)
+                    )
+                    .into(),
                 })
                 .collect();
             window.set_chat_history_rows(slint::ModelRc::new(slint::VecModel::from(shown)));
@@ -1946,9 +1952,18 @@ fn open_conversation(
     window: &AppWindow,
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
-    bot: String,
     id: String,
+    ordinal: Option<usize>,
 ) {
+    if window.get_chat_busy() {
+        window.set_chat_message("Wait for the current reply before opening stored history.".into());
+        return;
+    }
+    let origin = {
+        let mut state = workspace.lock().expect("workspace");
+        state.open_generation += 1;
+        (state.shown.clone(), state.open_generation)
+    };
     let address = slot.lock().expect("the address lock").address.clone();
     let weak = window.as_weak();
     let workspace = Arc::clone(workspace);
@@ -1959,10 +1974,36 @@ fn open_conversation(
             let Some(window) = weak.upgrade() else {
                 return;
             };
+            let current = {
+                let state = workspace.lock().expect("workspace");
+                state.shown == origin.0 && state.open_generation == origin.1
+            };
+            if window.get_chat_busy() || !current {
+                return;
+            }
             match outcome {
                 Ok(stored) => {
+                    let bot = stored.conversation.bot.clone();
+                    let index = {
+                        let state = workspace.lock().expect("workspace");
+                        state.bots.iter().position(|b| b.name == bot)
+                    };
+                    let Some(index) = index else {
+                        window.set_chat_message(
+                            "The original bot is unavailable in this workspace.".into(),
+                        );
+                        return;
+                    };
+                    let skipped = usize::try_from(stored.conversation.message_count)
+                        .unwrap_or_default()
+                        .saturating_sub(stored.messages.len());
+                    let focus = ordinal
+                        .and_then(|n| n.checked_sub(skipped))
+                        .filter(|&n| n < stored.messages.len())
+                        .and_then(|n| stored.messages[..=n].iter().rposition(|m| m.role == "user"));
                     {
                         let mut state = workspace.lock().expect("the workspace lock");
+                        state.selected = index;
                         state.current.insert(bot.clone(), id.clone());
                         state
                             .titles
@@ -1990,13 +2031,24 @@ fn open_conversation(
                             .insert(conversation::key(&bot, Some(&id)), messages);
                         state.chat_filter = None;
                     }
+                    window.set_bot_index(i32::try_from(index).unwrap_or_default());
+                    paint_bots(&window, &workspace);
                     window.set_chat_history_open(false);
                     window.set_chat_message(slint::SharedString::default());
                     paint_chat(&window, &workspace);
+                    if let Some(start) = focus {
+                        workspace.lock().expect("workspace").chat_filter = Some(start);
+                        paint_chat(&window, &workspace);
+                    } else if ordinal.is_some() {
+                        window.set_chat_message(
+                            "Match outside the recent transcript. See the search excerpt.".into(),
+                        );
+                    }
+                    refresh_selected(&window, &view_slot, &workspace);
                     paint_context(&window, &workspace);
                     load_subtasks(&window, &view_slot, &workspace);
                 }
-                Err(error) => window.set_chat_history_message(error.message().into()),
+                Err(error) => window.set_chat_message(error.message().into()),
             }
         });
     });
@@ -2407,11 +2459,7 @@ fn wire_chat_chat_export(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) 
     });
 }
 
-/// Searches the current transcript and the bot's stored conversations through Rust.
-///
-/// The current transcript is searched locally; stored conversations are read one by one from the
-/// hub and only real matching rows are shown with an excerpt. A generation counter stops an older
-/// search answer from replacing a newer query.
+/// Search in-memory turns and a page of owner-scoped results. Ignore late responses.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_chat_chat_search(
     window: &AppWindow,
@@ -2427,7 +2475,10 @@ fn wire_chat_chat_search(
                 return;
             };
             let query = query.trim().to_owned();
+            let offset = window.get_search_offset();
+            window.set_search_more(false);
             if query.is_empty() {
+                workspace.lock().expect("workspace").search_generation += 1;
                 window.set_chat_search_rows(slint::ModelRc::new(slint::VecModel::from(Vec::<
                     ChatSearchRow,
                 >::new(
@@ -2435,7 +2486,7 @@ fn wire_chat_chat_search(
                 window.set_chat_search_message(slint::SharedString::default());
                 return;
             }
-            let (address, bot, history, current_id, generation) = {
+            let (address, history, current_id, generation) = {
                 let mut state = workspace.lock().expect("the workspace lock");
                 state.search_generation += 1;
                 let generation = state.search_generation;
@@ -2444,94 +2495,60 @@ fn wire_chat_chat_search(
                 let history = state.histories.get(&key).cloned().unwrap_or_default();
                 let current_id = state.current.get(&bot).cloned().filter(|id| !id.is_empty());
                 let address = slot.lock().expect("the address lock").address.clone();
-                (address, bot, history, current_id, generation)
+                (address, history, current_id, generation)
             };
+            window.set_chat_search_rows(Default::default());
             window.set_chat_search_message("Searching…".into());
             let weak = weak.clone();
             let workspace = Arc::clone(&workspace);
             std::thread::spawn(move || {
                 let mut rows: Vec<ChatSearchRow> = Vec::new();
                 let mut message = String::new();
-                for hit in transcript::search_messages(&history, &query)
-                    .into_iter()
-                    .take(20)
-                {
-                    rows.push(ChatSearchRow {
-                        title: "This conversation".into(),
-                        detail: format!("{} · current", hit.role).into(),
-                        excerpt: hit.excerpt.into(),
-                        conversation: String::new().into(),
-                        index: i32::try_from(hit.turn_index).unwrap_or(i32::MAX),
-                    });
+                if offset == 0 {
+                    for hit in transcript::search_messages(&history, &query)
+                        .into_iter()
+                        .take(20)
+                    {
+                        rows.push(ChatSearchRow {
+                            title: "This conversation".into(),
+                            detail: format!("{} · current", hit.role).into(),
+                            excerpt: hit.excerpt.into(),
+                            conversation: String::new().into(),
+                            index: i32::try_from(hit.turn_index).unwrap_or(i32::MAX),
+                        });
+                    }
                 }
-                if !address.is_empty() {
-                    match block_on(hub::conversations(&address, &bot)) {
-                        Ok(summaries) => {
-                            let mut stored = 0usize;
-                            for summary in summaries.iter().take(20) {
-                                if current_id.as_deref() == Some(summary.id.as_str()) {
+                let local_count = rows.len();
+                let mut more = false;
+                if address.is_empty() {
+                    message = "Only this conversation is available until the hub connects.".into();
+                } else {
+                    match block_on(hub::search_history(&address, &query, offset)) {
+                        Ok(page) => {
+                            more = page.more;
+                            for hit in page.hits {
+                                if current_id.as_deref() == Some(hit.id.as_str())
+                                    && hit.ordinal >= 0
+                                    && offset == 0
+                                    && history.len() < 200
+                                    && (hit.ordinal as usize) < history.len()
+                                    && local_count > 0
+                                    && local_count < 20
+                                {
                                     continue;
                                 }
-                                let subject = conversation::subject(&summary.title);
-                                let title = if subject.is_empty() {
-                                    "Untitled".to_owned()
-                                } else {
-                                    subject.to_owned()
-                                };
-                                match block_on(hub::conversation(&address, &summary.id)) {
-                                    Ok(stored_conversation) => {
-                                        let hits = transcript::search_stored(
-                                            &stored_conversation.messages,
-                                            &query,
-                                        );
-                                        if hits.is_empty() {
-                                            if stored < 20
-                                                && title
-                                                    .to_lowercase()
-                                                    .contains(&query.to_lowercase())
-                                            {
-                                                rows.push(ChatSearchRow {
-                                                    title: title.into(),
-                                                    detail: "Stored conversation · title".into(),
-                                                    excerpt: conversation::detail(
-                                                        summary.message_count,
-                                                        summary.updated_at,
-                                                        aerie_core::now_unix(),
-                                                    )
-                                                    .into(),
-                                                    conversation: summary.id.clone().into(),
-                                                    index: -1,
-                                                });
-                                                stored += 1;
-                                            }
-                                        } else {
-                                            for hit in hits.into_iter().take(3) {
-                                                if stored >= 20 {
-                                                    break;
-                                                }
-                                                rows.push(ChatSearchRow {
-                                                    title: title.clone().into(),
-                                                    detail: format!("{} · stored", hit.role).into(),
-                                                    excerpt: hit.excerpt.into(),
-                                                    conversation: summary.id.clone().into(),
-                                                    index: -1,
-                                                });
-                                                stored += 1;
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        if message.is_empty() {
-                                            message = error.message().to_owned();
-                                        }
-                                    }
-                                }
-                                if stored >= 20 {
-                                    break;
-                                }
+                                rows.push(ChatSearchRow {
+                                    title: hit.title.into(),
+                                    detail: format!("{} · {}", hit.bot, hit.role).into(),
+                                    excerpt: hit.excerpt.into(),
+                                    conversation: hit.id.into(),
+                                    index: hit.ordinal,
+                                });
                             }
                         }
-                        Err(error) => message = error.message().to_owned(),
+                        Err(error) => {
+                            message = format!("Stored history unavailable. {}", error.message())
+                        }
                     }
                 }
                 if rows.is_empty() && message.is_empty() {
@@ -2549,6 +2566,10 @@ fn wire_chat_chat_search(
                     {
                         return;
                     }
+                    if window.get_chat_search().trim() != query {
+                        return;
+                    }
+                    window.set_search_more(more);
                     window.set_chat_search_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
                     window.set_chat_search_message(message.into());
                 });
@@ -2574,11 +2595,7 @@ fn wire_chat_chat_search_chosen(
             };
             let id = conversation.to_string();
             if !id.is_empty() {
-                let bot = {
-                    let state = workspace.lock().expect("the workspace lock");
-                    conversation_name(&state)
-                };
-                open_conversation(&window, &slot, &workspace, bot, id);
+                open_conversation(&window, &slot, &workspace, id, usize::try_from(index).ok());
                 return;
             }
             if let Ok(index) = usize::try_from(index) {
@@ -2900,11 +2917,7 @@ fn wire_chat_chat_history_chosen(
             if id.is_empty() {
                 return;
             }
-            let bot = {
-                let state = workspace.lock().expect("the workspace lock");
-                conversation_name(&state)
-            };
-            open_conversation(&window, &slot, &workspace, bot, id);
+            open_conversation(&window, &slot, &workspace, id, None);
         }
     });
 }
@@ -3579,6 +3592,9 @@ fn apply_chat_turn(
     }
     paint_chat(window, &turn.workspace);
     paint_context(window, &turn.workspace);
+    if end == TurnEnd::Replied {
+        paint_history(window, &turn.address, &turn.bot);
+    }
     // A turn may have delegated subtasks; the tree is read again so they appear under the answer
     // without the person switching tabs to force a redraw.
     load_subtasks(window, &turn.slot, &turn.workspace);
@@ -3863,6 +3879,7 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let bot = conversation_name(&state);
     let key = history_key(&state, &bot);
     if state.shown != key {
+        state.search_generation += 1;
         composer::switch(window, &mut state, &key);
         state.chat_filter = None;
     }

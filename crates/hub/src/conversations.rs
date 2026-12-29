@@ -18,7 +18,7 @@
 use std::net::SocketAddr;
 
 use aerie_core::{AerieError, Result};
-use sqlx::AnyPool;
+use sqlx::{AnyPool, Row};
 
 use crate::admin_api::Answer;
 
@@ -90,6 +90,7 @@ pub async fn answer(
     };
     let outcome = match (method, id, messages) {
         ("GET", "", false) => list(pool, &owner, query).await,
+        ("POST", "search", false) => search(pool, &owner, body).await,
         ("POST", "", false) => create(pool, &owner, body).await,
         ("GET", id, false) => history(pool, &owner, id, query).await,
         ("POST", id, false) => rename(pool, &owner, id, body).await,
@@ -108,6 +109,62 @@ pub async fn answer(
             }
         }
     }
+}
+
+/// Page matches inside the same owner boundary as history. Search terms stay out of URLs.
+/// The ordinal counts user and assistant messages in the same order as the history reader.
+async fn search(pool: &AnyPool, owner: &str, body: &[u8]) -> Result<Answer> {
+    #[derive(serde::Deserialize)]
+    struct Search {
+        query: String,
+        #[serde(default)]
+        offset: i64,
+    }
+    let request: Search = serde_json::from_slice(body)
+        .map_err(|_| AerieError::Invalid("Expected a search query".into()))?;
+    let term = request.query.trim();
+    if term.is_empty() || term.chars().count() > 256 || request.offset < 0 {
+        return Err(AerieError::Invalid(
+            "Use 1 to 256 characters and a nonnegative offset".into(),
+        ));
+    }
+    let pattern = format!("%{}", like_prefix(term));
+    let rows = sqlx::query(
+        "WITH hits AS (
+            SELECT c.id AS conversation, c.title, m.id AS item, m.role, m.content, m.created_at,
+                   ROW_NUMBER() OVER (PARTITION BY c.id ORDER BY m.created_at, m.id) - 1 AS ordinal
+            FROM conversations c JOIN messages m ON m.conversation_id = c.id
+            WHERE c.owner_user_id = $1
+        ), results AS (
+            SELECT * FROM hits WHERE LOWER(content) LIKE LOWER($2) ESCAPE '\\'
+            UNION ALL
+            SELECT id, title, -1, 'title', title, created_at, -1 FROM conversations
+            WHERE owner_user_id = $1 AND LOWER(title) LIKE LOWER($2) ESCAPE '\\'
+        )
+        SELECT * FROM results ORDER BY created_at DESC, conversation DESC, item DESC LIMIT 31 OFFSET $3"
+    ).bind(owner).bind(pattern).bind(request.offset).fetch_all(pool).await?;
+    let mut hits = Vec::new();
+    for row in rows.iter().take(30) {
+        let title: String = row.try_get("title")?;
+        let (bot, subject) = split_title(&title);
+        let content: String = row.try_get("content")?;
+        let lower = content.to_lowercase();
+        let start = lower
+            .find(&term.to_lowercase())
+            .map_or(0, |i| lower[..i].chars().count().saturating_sub(40));
+        let excerpt: String = content.chars().skip(start).take(180).collect();
+        hits.push(serde_json::json!({
+            "bot":bot,"title":subject,"excerpt":excerpt,
+            "id":row.try_get::<String,_>("conversation")?,
+            "message_id":row.try_get::<i64,_>("item")?,
+            "ordinal":row.try_get::<i64,_>("ordinal")?,
+            "role":row.try_get::<String,_>("role")?
+        }));
+    }
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({"hits":hits,"more":rows.len()>30}),
+    })
 }
 
 /// Lists the owner's conversations, newest first, scoped to one bot.
@@ -455,6 +512,32 @@ mod tests {
 
     async fn ask(pool: &AnyPool, method: &str, target: &str, body: &[u8]) -> Answer {
         answer(pool, method, target, body, loopback()).await
+    }
+
+    #[tokio::test]
+    async fn search_pages_across_bots_and_treats_wildcards_literally() {
+        let (store, owner) = store_with_owner().await;
+        let pool = store.pool();
+        for n in 0..35 {
+            let id = aerie_store::conversations::create(pool, &owner, &format!("Bot {n} · notes"))
+                .await
+                .unwrap();
+            aerie_store::conversations::append(pool, &id, "user", "Needle 50%_", 0)
+                .await
+                .unwrap();
+        }
+        let route = format!("{PATH}/search");
+        let first = ask(pool, "POST", &route, br#"{"query":"needle 50%_"}"#).await;
+        assert_eq!(first.status, 200, "{}", first.body);
+        assert_eq!(first.body["hits"].as_array().unwrap().len(), 30);
+        assert_eq!(first.body["more"], true);
+        let tail = ask(pool, "POST", &route, br#"{"query":"50%_","offset":30}"#).await;
+        assert_eq!(tail.body["hits"].as_array().unwrap().len(), 5);
+        assert_eq!(tail.body["more"], false);
+        let none = search(pool, "another-owner", br#"{"query":"needle"}"#)
+            .await
+            .unwrap();
+        assert_eq!(none.body["hits"], serde_json::json!([]));
     }
 
     #[tokio::test]

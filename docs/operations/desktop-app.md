@@ -66,6 +66,14 @@ is the installation's owner in v1, turning either on is audited, and turning the
 the TV token. They are drawn from the hub's state and are shown disabled, with one line saying why,
 until the management route is wired.
 
+## Find earlier work
+
+Recent conversations lists chats across bots. Select a row to open it with its original bot.
+Search checks the current transcript and pages through the owner’s stored messages and titles.
+Use **Previous** and **Next** for more results. Select a message to focus its turn.
+The window loads the latest 200 messages. Older matches show an excerpt in the results.
+If the bot is unavailable, the window leaves the current conversation open.
+
 ## The composer
 
 Each conversation keeps its draft and files while the window stays open. Queue a follow-up
