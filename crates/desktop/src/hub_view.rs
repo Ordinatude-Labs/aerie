@@ -305,7 +305,7 @@ fn message_dot(message: &MessageInfo, bots: &[BotInfo], map: &Layout) -> Option<
     } else {
         let index = unique_bot(&message.from)?;
         (
-            format!("bot-{index}"),
+            bot_id(&bots[index], index),
             *map.bots.get(index)?,
             bots[index].color.clone(),
         )
@@ -314,7 +314,7 @@ fn message_dot(message: &MessageInfo, bots: &[BotInfo], map: &Layout) -> Option<
         ("hub".to_owned(), map.hub)
     } else {
         let index = unique_bot(&message.to)?;
-        (format!("bot-{index}"), *map.bots.get(index)?)
+        (bot_id(&bots[index], index), *map.bots.get(index)?)
     };
     let label = format!(
         "{} \u{2192} {}",
@@ -439,6 +439,10 @@ pub struct NodeData {
     pub cost_micros: i64,
     /// True when `cost_micros` is the hour's total rather than this run's.
     pub cost_hourly: bool,
+    /// Active input share and hourly priced spend share, as SVG arcs.
+    pub input_arc: String,
+    /// Share of the hour's priced cost.
+    pub spend_arc: String,
     /// True when the number is an estimate or an unpriced model.
     pub estimated: bool,
     /// How long the running call has been going, in seconds.
@@ -447,6 +451,16 @@ pub struct NodeData {
 
 /// The colour a machine or client node is drawn in: the hub's blue-grey, never a bot's identity.
 pub const CLIENT_COLOR: &str = "#7aa2c9";
+
+/// Stable across list changes. Older hubs can omit the identifier.
+#[must_use]
+pub fn bot_id(bot: &BotInfo, index: usize) -> String {
+    if bot.id.is_empty() {
+        format!("bot-{index}")
+    } else {
+        format!("bot:{}", bot.id)
+    }
+}
 
 /// Builds the data for one bot node.
 ///
@@ -471,7 +485,7 @@ pub fn bot_node(bot: &BotInfo, index: usize, messages: Option<&[ChatMessage]>) -
     );
     let detail = messages.map(current_task).unwrap_or_default();
     NodeData {
-        id: format!("bot-{index}"),
+        id: bot_id(bot, index),
         name: bot.name.clone(),
         role,
         state,
@@ -792,6 +806,10 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].command, "ls -1");
         assert_eq!(lines[0].detail, "run \u{b7} allowed");
+        let node = bot_node(&BotInfo::default(), 0, Some(&history));
+        assert_eq!(node.command, "summary.txt");
+        assert!(node.command_detail.contains("refused"));
+        assert_eq!(node.previous, "ls -1");
         assert_eq!(lines[1].command, "summary.txt");
         assert_eq!(lines[1].detail, "write_file \u{b7} refused");
     }

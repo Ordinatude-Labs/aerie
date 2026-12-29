@@ -4621,6 +4621,7 @@ notification channel, and where fuzzing runs — are decided in
 | 405 | The desktop agent kept dialing its enrolment port after the embedded hub restarted | Reconnect the local agent to the current desktop loopback port | reconnect review |
 | 406 | Desktop container tools failed on first use because the generated worker config supplied no image | Configure a pinned job image for the packaged desktop worker on demand | autocontainer review |
 | 407 | Desktop chat abandoned in-progress turns after ten seconds and mislabeled late tool errors as rejected API keys | Wait for desktop chat turns and surface the actual hub failure | chatwait review |
+| 410 | Hub View lacked recorded playback and could mix live activity with historical actions. | Isolate replay from live traffic and add squad, camera, usage and wallboard controls. | `docs/features/hub-view.md` |
 | 408 | An approved desktop project stayed invisible to container jobs because only the bot workspace was mounted | Mount the explicitly shared desktop project for session container jobs | foldermount review |
 
 
