@@ -2278,6 +2278,29 @@ fn wire_activity(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     });
 }
 
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+#[test]
+fn activity_prioritizes_real_failures_and_deduplicates_ids() {
+    let run = |id: &str, state: &str| hub::TraceRun {
+        run_id: id.to_owned(),
+        state: state.to_owned(),
+        ..Default::default()
+    };
+    let items = activity_rows(
+        &[
+            run("A", "done"),
+            run("B", "running"),
+            run("C", "failed"),
+            run("C", "failed"),
+        ],
+        100,
+    );
+    assert_eq!(
+        items.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["C", "B", "A"]
+    );
+}
+
 /// Wires the stored-run picker in the Context RUN area.
 ///
 /// Opening it lists recent persisted runs. Choosing one reads its stored events with
@@ -17608,27 +17631,4 @@ mod usability_tests {
         );
         assert_eq!(reduced_from_windows_minanimate("another value"), None);
     }
-}
-
-#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
-#[test]
-fn activity_prioritizes_real_failures_and_deduplicates_ids() {
-    let run = |id: &str, state: &str| hub::TraceRun {
-        run_id: id.to_owned(),
-        state: state.to_owned(),
-        ..Default::default()
-    };
-    let items = activity_rows(
-        &[
-            run("A", "done"),
-            run("B", "running"),
-            run("C", "failed"),
-            run("C", "failed"),
-        ],
-        100,
-    );
-    assert_eq!(
-        items.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-        ["C", "B", "A"]
-    );
 }
