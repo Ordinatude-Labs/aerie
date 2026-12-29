@@ -120,7 +120,9 @@ Each conversation keeps its draft and files while the window stays open. Queue a
 with Enter or **Queue**. The window keeps the text, selected model and attachment contents
 together. A reply can start the next message in that conversation if you are still there.
 If you switch away, return and select **Resume**. A failure or Stop pauses the queue.
-**Edit** moves the first item into an empty composer. **Remove** drops that item.
+Use the arrows to inspect waiting messages. Browsing pauses dispatch. **Edit** moves
+the selected item into an empty composer. **Remove** drops that item. Return to the
+first item to **Resume** in order.
 Queued messages and drafts are local to this window. Closing it discards unsent work.
 
 One box, because a message is often more than one line and often has a document behind it.

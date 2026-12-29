@@ -82,6 +82,7 @@ pub(super) fn switch(w: &AppWindow, s: &mut Workspace, key: &str) {
     s.open_groups = draft.groups;
     s.open_steps = draft.steps;
     s.shown = key.to_owned();
+    w.set_pending_index(0);
     restore(w, s, draft.request);
     w.set_chat_file_message("".into());
     w.set_chat_action_message("".into());
@@ -92,8 +93,12 @@ pub(super) fn paint(w: &AppWindow, s: &Workspace) {
     let items = s.composer.pending.get(&s.shown);
     let count = items.map_or(0, VecDeque::len);
     w.set_chat_queued(i32::try_from(count).unwrap_or_default());
+    let index = usize::try_from(w.get_pending_index())
+        .unwrap_or_default()
+        .min(count.saturating_sub(1));
+    w.set_pending_index(i32::try_from(index).unwrap_or_default());
     let summary = items
-        .and_then(|q| q.front())
+        .and_then(|q| q.get(index))
         .map(|r| {
             let files = r
                 .files
@@ -103,13 +108,14 @@ pub(super) fn paint(w: &AppWindow, s: &Workspace) {
                 .join(", ");
             let status = if r.error.is_some() {
                 "Failed"
-            } else if w.get_chat_busy() {
+            } else if w.get_chat_busy() && !s.composer.paused.contains(&s.shown) {
                 "Queued"
             } else {
                 "Paused"
             };
             format!(
-                "{status} · 1 of {count} · {} · {} · {files} · {}",
+                "{status} · {} of {count} · {} · {} · {files} · {}",
+                index + 1,
                 conversation_name(s),
                 r.model.as_deref().unwrap_or(AUTO_LABEL),
                 r.text.lines().next().unwrap_or_default()
@@ -191,7 +197,24 @@ pub(super) fn advance(
 fn action(w: &AppWindow, slot: &Arc<Mutex<Embedded>>, ws: &Arc<Mutex<Workspace>>, action: &str) {
     let mut s = ws.lock().expect("workspace");
     let key = s.shown.clone();
-    let Some(request) = s.composer.pending.get(&key).and_then(|q| q.front()) else {
+    let index = usize::try_from(w.get_pending_index()).unwrap_or_default();
+    if matches!(action, "previous" | "next") {
+        let next = if action == "previous" {
+            index.saturating_sub(1)
+        } else {
+            index + 1
+        };
+        if s.composer.pending.get(&key).is_some_and(|q| next < q.len()) {
+            s.composer.paused.insert(key);
+            w.set_pending_index(i32::try_from(next).unwrap_or_default());
+            paint(w, &s);
+        }
+        return;
+    }
+    if !matches!(action, "resume" | "edit" | "remove") || (action == "resume" && index != 0) {
+        return;
+    }
+    let Some(request) = s.composer.pending.get(&key).and_then(|q| q.get(index)) else {
         return;
     };
     if action == "edit" && (!w.get_chat_prompt().is_empty() || !s.files.is_empty()) {
@@ -221,10 +244,14 @@ fn action(w: &AppWindow, slot: &Arc<Mutex<Embedded>>, ws: &Arc<Mutex<Workspace>>
         .composer
         .pending
         .get_mut(&key)
-        .and_then(VecDeque::pop_front)
+        .and_then(|q| q.remove(index))
     else {
         return;
     };
+    if s.composer.pending.get(&key).is_some_and(VecDeque::is_empty) {
+        s.composer.pending.remove(&key);
+        s.composer.paused.remove(&key);
+    }
     if action == "resume" {
         let bot = conversation_name(&s);
         drop(s);
@@ -290,6 +317,28 @@ mod tests {
         switch(&w, &mut ws.lock().unwrap(), "B");
         assert_eq!(w.get_chat_prompt(), "draft B");
         assert!(ws.lock().unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn inspecting_a_later_item_pauses_dispatch_and_preserves_the_head() {
+        i_slint_backend_testing::init_no_event_loop();
+        let w = AppWindow::new().unwrap();
+        let ws = Arc::new(Mutex::new(Workspace::default()));
+        let slot = Arc::new(Mutex::new(Embedded::default()));
+        switch(&w, &mut ws.lock().unwrap(), "A");
+        queue(&w, &ws, "first".into());
+        queue(&w, &ws, "second".into());
+        queue(&w, &ws, "third".into());
+        action(&w, &slot, &ws, "next");
+        assert!(ws.lock().unwrap().composer.paused.contains("A"));
+        assert!(w.get_pending_summary().contains("2 of 3"));
+        action(&w, &slot, &ws, "edit");
+        assert_eq!(w.get_chat_prompt(), "second");
+        assert!(w.get_pending_summary().contains("third"));
+        action(&w, &slot, &ws, "remove");
+        assert_eq!(w.get_pending_index(), 0);
+        assert!(w.get_pending_summary().contains("first"));
+        assert_eq!(w.get_chat_queued(), 1);
     }
 
     #[test]
