@@ -14,6 +14,12 @@ to return from the full-width panel. **Open bot thread** opens Messages at any w
 Project suggestions show the destination before you switch. **Remember a preference**
 requires a second confirmation. Account mismatches never offer persistent approval.
 
+## Interrupted activity updates
+
+If a Hub View poll fails, the live strip warns that information may be stale.
+Each affected source keeps its last successful result until the next successful poll.
+An empty result from a successful poll clears the corresponding list.
+
 ## Starting it
 
 ```bash
