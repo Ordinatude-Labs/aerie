@@ -1559,6 +1559,7 @@ fn setup_finish(
                     // the line under it, where the person lands.
                     window.set_setup_message(notes.join("; ").into());
                     window.set_wizard_open(false);
+                    refresh(&window, &slot, &dir, &workspace_after);
                     // A first answer is one click away: leave a starter question in the composer
                     // when a model was connected and say so. Nothing is sent automatically.
                     if has_model {
@@ -1573,7 +1574,6 @@ fn setup_finish(
                                 .into(),
                         );
                     }
-                    refresh(&window, &slot, &dir, &workspace_after);
                 }
                 Err(error) => {
                     // A refusal keeps the card open on the last step, with the sentence.
@@ -16689,8 +16689,14 @@ mod conversation_tests {
                     .iter()
                     .any(|row| row.text.as_str() == expected)
             );
-            assert_eq!(window.get_chat_prompt().as_str(), "pending");
+            assert_eq!(
+                window.get_chat_prompt().as_str(),
+                if open { "" } else { "pending" }
+            );
         }
+        workspace.lock().unwrap().selected = 0;
+        paint_chat(&window, &workspace);
+        assert_eq!(window.get_chat_prompt().as_str(), "pending");
     }
 
     #[test]
