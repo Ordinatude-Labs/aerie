@@ -15,7 +15,8 @@ enum Action {
 }
 
 pub(super) fn chat_visible(w: &AppWindow) -> bool {
-    !w.get_wizard_open()
+    !w.get_activity_open()
+        && !w.get_wizard_open()
         && !w.get_customize_open()
         && !w.get_hub_open()
         && !w.get_manage_open()
@@ -24,7 +25,11 @@ pub(super) fn chat_visible(w: &AppWindow) -> bool {
 }
 
 pub(super) fn available(w: &AppWindow) -> bool {
-    !w.get_wizard_open() && !w.get_customize_open() && !w.get_hub_open() && !w.get_manage_open()
+    !w.get_activity_open()
+        && !w.get_wizard_open()
+        && !w.get_customize_open()
+        && !w.get_hub_open()
+        && !w.get_manage_open()
 }
 
 fn matches(w: &AppWindow, query: &str) -> Vec<(String, Action)> {
@@ -105,8 +110,7 @@ fn execute(w: &AppWindow, index: i32) {
             }
         }
         Action::Activity => {
-            w.set_context_tab(0);
-            w.set_context_visible(true);
+            w.set_activity_open(true);
         }
         Action::Hub => w.invoke_hub_open_request(),
         Action::Settings => w.invoke_settings_toggle(),

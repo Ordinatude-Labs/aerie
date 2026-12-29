@@ -2400,6 +2400,16 @@ export component AppWindow inherits Window {
     in-out property <string> trace-history-message: "";
     callback trace-history-toggle();
     callback trace-history-chosen(id: string);
+    in-out property <bool> activity-open;
+    in-out property <string> review-id;
+    in-out property <bool> activity-loading;
+    in-out property <bool> approvals-stale;
+    in-out property <bool> fit-stale;
+    in-out property <string> activity-status: "Loading recent runs…";
+    in-out property <[TraceRunRow]> activity-runs;
+    callback activity-refresh();
+    changed activity-open => { if root.activity-open { root.activity-refresh(); } }
+    Timer { interval: 3s; running: root.activity-open; triggered => { root.activity-refresh(); } }
     // How many messages are waiting behind the reply that is on its way.
     in-out property <int> chat-queued: 0;
     // What the conversation is estimated to cost in context tokens, and the model's window when the
@@ -6698,6 +6708,10 @@ export component AppWindow inherits Window {
                         icon-clicked => { root.bot-icon-clicked(idx); }
                     }
 
+                    Button {
+                        text: "Activity · \{root.privilege-rows.length + root.project-fit-rows.length} pending";
+                        clicked => { root.activity-open = true; }
+                    }
                     Text { text: "Recent conversations"; color: AerieTheme.text-secondary; font-size: 14px; }
                     recent-scroll := ScrollView {
                         vertical-stretch: 1;
@@ -7725,7 +7739,17 @@ export component AppWindow inherits Window {
 
                 // The project-fit card, above the composer: the request is parked until one of these
                 // is clicked, and the first project that declares the category is the switch offered.
+                if root.review-id != "" : Button {
+                    text: "Show all decisions";
+                    clicked => { root.review-id = ""; }
+                }
+                if root.approvals-stale || root.fit-stale : Text {
+                    text: "Decision updates interrupted. Waiting to reconnect…";
+                    color: AerieTheme.destructive-text;
+                    wrap: word-wrap;
+                }
                 for fit[i] in root.project-fit-rows : Rectangle {
+                    visible: !root.fit-stale && (root.review-id == "" || root.review-id == fit.id);
                     border-radius: 10px;
                     background: AerieTheme.surface-1;
                     border-width: 1px;
@@ -7825,6 +7849,7 @@ export component AppWindow inherits Window {
                 // Four answers and no default: a card that could time out into "allow" would be a
                 // permission nobody gave.
                 for privilege[i] in root.privilege-rows : Rectangle {
+                    visible: !root.approvals-stale && (root.review-id == "" || root.review-id == privilege.id);
                     border-radius: AerieTheme.radius-card;
                     background: AerieTheme.warning-surface;
                     border-width: 1px;
@@ -10614,6 +10639,71 @@ export component AppWindow inherits Window {
 
     // The wizard covers the whole window while it is open. `z` is not a thing in Slint, so it is
     // drawn last, which is the same as being on top.
+    if root.activity-open && !root.wizard-open : Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #00000080;
+        TouchArea {
+            accessible-role: button;
+            accessible-label: "Close activity";
+            clicked => { root.activity-open = false; }
+        }
+        Rectangle {
+            width: min(root.width - 24px, 560px);
+            height: parent.height * 0.82;
+            x: (parent.width - self.width) / 2;
+            y: parent.height * 0.09;
+            background: AerieTheme.surface-1;
+            border-radius: AerieTheme.radius-card;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 8px;
+                HorizontalLayout {
+                    Text { text: "Activity"; color: AerieTheme.text-primary; font-size: 18px; font-weight: 600; }
+                    Button { text: "Close"; clicked => { root.activity-open = false; } }
+                }
+                activity-list := ScrollView {
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        width: activity-list.visible-width;
+                        alignment: start;
+                        spacing: 8px;
+                        Text {
+                            text: root.approvals-stale || root.fit-stale ? "Decisions may be stale" : "Needs you · \{root.privilege-rows.length + root.project-fit-rows.length}";
+                            color: AerieTheme.text-primary;
+                            font-size: 16px;
+                        }
+                        for req in root.privilege-rows : Button {
+                            text: "Review · " + req.subject + " · " + req.tool;
+                            enabled: !root.approvals-stale;
+                            clicked => { root.review-id = req.id; root.context-visible = false; root.activity-open = false; }
+                        }
+                        for question in root.project-fit-rows : Button {
+                            text: "Review project · " + question.project;
+                            enabled: !root.fit-stale;
+                            clicked => { root.review-id = question.id; root.context-visible = false; root.activity-open = false; }
+                        }
+                        if root.chat-busy : HorizontalLayout {
+                            Text { text: "Current reply · \{root.chat-elapsed}s"; font-size: 14px; color: AerieTheme.text-primary; }
+                            Button { text: "Stop reply"; clicked => { root.chat-stop(); } }
+                        }
+                        Text { text: root.activity-status; color: AerieTheme.text-secondary; font-size: 14px; wrap: word-wrap; }
+                        for run in root.activity-runs : Button {
+                            text: run.title + " · " + run.detail;
+                            enabled: !root.trace-live;
+                            clicked => {
+                                root.activity-open = false;
+                                root.context-visible = true;
+                                root.context-tab = 0;
+                                root.trace-history-open = true;
+                                root.trace-history-chosen(run.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     command-overlay := Rectangle {
         visible: root.commands-open && !root.wizard-open && !root.customize-open;
         width: root.width;
