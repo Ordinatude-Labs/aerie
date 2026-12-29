@@ -8074,14 +8074,14 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // One slot, two meanings: Send when the window is free, Stop while a
-                            // turn is in flight. The stop is a real write on the hub, so the
-                            // control says what it does and is not a cancel of the composer text.
                             if !root.phone : Button {
                                 text: root.editor-expanded ? "−" : "↗";
                                 accessible-label: root.editor-expanded ? "Restore composer" : "Expand composer";
                                 clicked => { root.editor-expanded = !root.editor-expanded; chat-box.focus(); }
                             }
+                            // One slot, two meanings: Send when the window is free, Stop while a
+                            // turn is in flight. The stop is a real write on the hub, so the
+                            // control says what it does and is not a cancel of the composer text.
                             if root.chat-busy : Rectangle {
                                 width: root.touch-target;
                                 height: root.touch-target;
