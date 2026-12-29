@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use aerie_core::{AerieError, Result};
 
 /// The saved connection to a remote hub, with the key loaded from the platform store.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RemoteConfig {
     /// The hub address as the person typed it, for example `https://hub.example.lan:8443`.
     pub address: String,
@@ -21,6 +21,42 @@ pub struct RemoteConfig {
     pub api_key: String,
     /// Optional PEM certificate chain for a hub signed by a private CA or self-signed certificate.
     pub ca_pem: String,
+    /// Client certificate and key, held only for this session.
+    pub identity: std::sync::Arc<str>,
+}
+
+impl std::fmt::Debug for RemoteConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteConfig")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Build a session-only client identity from a PEM chain and the single-line base64
+/// body of an unencrypted PKCS#8 PEM key. Reject a partial entry before dialing.
+///
+/// # Errors
+///
+/// Returns a configuration error when one field is missing.
+pub fn client_identity(chain: &str, key: &str) -> Result<std::sync::Arc<str>> {
+    let chain = chain.trim();
+    let key = key.trim();
+    if chain.is_empty() && key.is_empty() {
+        return Ok("".into());
+    }
+    if !chain.contains("-----BEGIN CERTIFICATE-----")
+        || chain.contains("PRIVATE KEY")
+        || key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+    {
+        return Err(AerieError::Config(
+            "enter a client certificate chain and the base64 contents of its PKCS#8 key".into(),
+        ));
+    }
+    Ok(format!("{chain}\n-----BEGIN PRIVATE KEY-----\n{key}\n-----END PRIVATE KEY-----\n").into())
 }
 
 /// The on-disk part of the connection. The API key is not part of this file after migration.
@@ -115,6 +151,7 @@ pub fn load_config(data_dir: &Path) -> Option<RemoteConfig> {
         address: stored.address,
         api_key,
         ca_pem: stored.ca_pem,
+        identity: Default::default(),
     })
 }
 
@@ -124,6 +161,11 @@ pub fn load_config(data_dir: &Path) -> Option<RemoteConfig> {
 ///
 /// Returns [`AerieError::Storage`] when the key store, directory, or file cannot be written.
 pub fn save_config(data_dir: &Path, config: &RemoteConfig) -> Result<()> {
+    if config.ca_pem.contains("PRIVATE KEY") {
+        return Err(AerieError::Config(
+            "the private CA field takes public certificates only".into(),
+        ));
+    }
     let api_key = config.api_key.trim();
     if api_key.is_empty() {
         return Err(AerieError::Config("enter the hub API key".to_owned()));
@@ -308,9 +350,14 @@ pub async fn models(config: &RemoteConfig) -> Result<Vec<String>> {
         &[("Authorization", authorization.as_str())],
     )?;
     let limits = aerie_hub::http::Limits::default();
-    let answer =
-        aerie_hub::http::exchange_with_roots(&target, &limits, &request, config.ca_pem.as_bytes())
-            .await?;
+    let answer = aerie_hub::http::exchange_with_identity(
+        &target,
+        &limits,
+        &request,
+        config.ca_pem.as_bytes(),
+        config.identity.as_bytes(),
+    )
+    .await?;
     if answer.status != 200 {
         return Err(refusal(answer.status, &answer.body));
     }
@@ -377,9 +424,14 @@ pub async fn chat(config: &RemoteConfig, messages: &[Message]) -> Result<String>
         &bytes,
     )?;
     let limits = aerie_hub::http::Limits::default();
-    let answer =
-        aerie_hub::http::exchange_with_roots(&target, &limits, &request, config.ca_pem.as_bytes())
-            .await?;
+    let answer = aerie_hub::http::exchange_with_identity(
+        &target,
+        &limits,
+        &request,
+        config.ca_pem.as_bytes(),
+        config.identity.as_bytes(),
+    )
+    .await?;
     if answer.status != 200 {
         return Err(refusal(answer.status, &answer.body));
     }
@@ -451,6 +503,7 @@ mod tests {
         let config = RemoteConfig {
             address: "https://hub.example.lan:8443".to_owned(),
             api_key: "aer_test".to_owned(),
+            identity: Default::default(),
             ca_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_owned(),
         };
         save_config(dir.path(), &config).unwrap();
@@ -555,6 +608,7 @@ mod tests {
         let config = RemoteConfig {
             address,
             api_key: "test-key".to_owned(),
+            identity: Default::default(),
             ca_pem: String::new(),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -577,5 +631,28 @@ mod tests {
             .unwrap();
         assert_eq!(reply, "hello back");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn identity_is_session_only_and_never_in_debug() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RemoteConfig {
+            address: "https://hub.example".into(),
+            api_key: "fake-key".into(),
+            identity: "private material".into(),
+            ..Default::default()
+        };
+        save_config(dir.path(), &config).unwrap();
+        assert!(load_config(dir.path()).unwrap().identity.is_empty());
+        assert!(!format!("{config:?}").contains("private material"));
+        assert!(!format!("{config:?}").contains("fake-key"));
+        assert!(
+            !std::fs::read_to_string(config_path(dir.path()))
+                .unwrap()
+                .contains("private material")
+        );
+        assert!(client_identity("chain", "").is_err());
+        assert!(client_identity("", "secret").is_err());
+        assert!(client_identity("", "").unwrap().is_empty());
     }
 }

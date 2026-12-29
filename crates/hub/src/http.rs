@@ -269,7 +269,29 @@ pub async fn exchange_with_roots(
     request: &[u8],
     roots_pem: &[u8],
 ) -> Result<Response> {
-    let mut stream = connect(target, limits, roots_pem).await?;
+    exchange_with_identity(target, limits, request, roots_pem, &[]).await
+}
+
+/// Send one request with optional additional roots and a session-only client PEM bundle.
+/// The bundle contains a leaf-first certificate chain and one private key.
+///
+/// # Errors
+///
+/// Returns the errors of [`exchange_with_roots`] and rejects malformed or mismatched
+/// identities and attempts to use an identity over plaintext.
+pub async fn exchange_with_identity(
+    target: &Target,
+    limits: &Limits,
+    request: &[u8],
+    roots_pem: &[u8],
+    identity: &[u8],
+) -> Result<Response> {
+    if !identity.is_empty() && !target.tls {
+        return Err(AerieError::Config(
+            "a client certificate requires HTTPS".into(),
+        ));
+    }
+    let mut stream = connect(target, limits, roots_pem, identity).await?;
     timeout(limits.command_timeout, async {
         stream
             .write_all(request)
@@ -289,11 +311,16 @@ pub async fn exchange_with_roots(
 trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
 
-async fn connect(target: &Target, limits: &Limits, roots_pem: &[u8]) -> Result<Box<dyn IoStream>> {
+async fn connect(
+    target: &Target,
+    limits: &Limits,
+    roots_pem: &[u8],
+    identity: &[u8],
+) -> Result<Box<dyn IoStream>> {
     let host = target.host.clone();
     let port = target.port;
     let tls = target.tls;
-    let roots = roots_pem.to_vec();
+
     let attempt = async move {
         let tcp = TcpStream::connect((host.as_str(), port))
             .await
@@ -303,7 +330,7 @@ async fn connect(target: &Target, limits: &Limits, roots_pem: &[u8]) -> Result<B
             // The host is loopback, so the traffic never leaves the machine.
             return Ok(Box::new(tcp) as Box<dyn IoStream>);
         }
-        let connector = TlsConnector::from(Arc::new(client_config(&roots)?));
+        let connector = TlsConnector::from(Arc::new(client_config(roots_pem, identity)?));
         let name = ServerName::try_from(host.clone()).map_err(|error| {
             AerieError::Config(format!("{host} is not a TLS server name: {error}"))
         })?;
@@ -318,7 +345,7 @@ async fn connect(target: &Target, limits: &Limits, roots_pem: &[u8]) -> Result<B
         .map_err(|_| timeout_error("connect", limits))?
 }
 
-fn client_config(extra_roots_pem: &[u8]) -> Result<ClientConfig> {
+fn client_config(extra_roots_pem: &[u8], identity: &[u8]) -> Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if !extra_roots_pem.iter().all(u8::is_ascii_whitespace) {
@@ -338,9 +365,18 @@ fn client_config(extra_roots_pem: &[u8]) -> Result<ClientConfig> {
             ));
         }
     }
-    Ok(ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    let builder = ClientConfig::builder().with_root_certificates(roots);
+    if identity.is_empty() {
+        return Ok(builder.with_no_client_auth());
+    }
+    let chain = CertificateDer::pem_slice_iter(identity)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| AerieError::Config("invalid client certificate chain".into()))?;
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(identity)
+        .map_err(|_| AerieError::Config("invalid client private key".into()))?;
+    builder.with_client_auth_cert(chain, key).map_err(|_| {
+        AerieError::Config("check the client certificate and its matching private key".into())
+    })
 }
 
 /// Returns true when a host is the loopback address or `localhost`.
@@ -558,16 +594,19 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["hub.example.lan".to_owned()])
             .expect("generate a certificate");
         let pem = cert.cert.pem();
-        client_config(pem.as_bytes()).expect("a PEM certificate is a valid private root");
+        client_config(pem.as_bytes(), &[]).expect("a PEM certificate is a valid private root");
     }
 
     #[test]
     fn an_empty_or_broken_private_ca_is_refused() {
-        client_config(&[]).expect("no extra roots keeps the public roots");
-        assert!(client_config(b"not a certificate").is_err());
+        client_config(&[], &[]).expect("no extra roots keeps the public roots");
+        assert!(client_config(b"not a certificate", &[]).is_err());
         assert!(
-            client_config(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
-                .is_err()
+            client_config(
+                b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                &[]
+            )
+            .is_err()
         );
     }
 
@@ -615,5 +654,99 @@ mod tests {
         assert_eq!(answer.status, 200);
         assert_eq!(answer.body, b"ok");
         server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn direct_hub_requires_the_client_identity_on_models_and_chat() {
+        use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+        use tokio_rustls::TlsAcceptor;
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let authority = KeyPair::generate().unwrap();
+        let issuer = ca.self_signed(&authority).unwrap();
+        let mut params = CertificateParams::new(vec!["phone.local".into()]).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let phone = KeyPair::generate().unwrap();
+        let leaf = params.signed_by(&phone, &issuer, &authority).unwrap();
+        let identity = format!("{}{}", leaf.pem(), phone.serialize_pem());
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, pem: String| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, pem).unwrap();
+            path
+        };
+        let cfg = crate::tls::Config {
+            cert: write("hub.crt", server.cert.pem()),
+            key: write("hub.key", server.key_pair.serialize_pem()),
+            client_ca: write("ca.crt", issuer.pem()),
+        };
+        let acceptor = TlsAcceptor::from(Arc::new(crate::tls::load(&cfg).unwrap()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target {
+            host: "localhost".into(),
+            port: listener.local_addr().unwrap().port(),
+            tls: true,
+        };
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            assert!(acceptor.accept(tcp).await.is_err());
+            for start in ["GET /v1/models ", "POST /v1/chat/completions "] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(tls.read_u8().await.unwrap());
+                    assert!(head.len() < 4096);
+                }
+                assert!(head.starts_with(start.as_bytes()));
+                tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+                let _ = tls.shutdown().await;
+            }
+        });
+        let roots = server.cert.pem();
+        let limits = Limits::default();
+        let models = get_request(&target, "/v1/models", &[]).unwrap();
+        assert!(
+            exchange_with_roots(&target, &limits, &models, roots.as_bytes())
+                .await
+                .is_err()
+        );
+        let chat = post_request(
+            &target,
+            "/v1/chat/completions",
+            &[],
+            "application/json",
+            b"{}",
+        )
+        .unwrap();
+        for req in [&models, &chat] {
+            assert_eq!(
+                exchange_with_identity(
+                    &target,
+                    &limits,
+                    req,
+                    roots.as_bytes(),
+                    identity.as_bytes()
+                )
+                .await
+                .unwrap()
+                .status,
+                200
+            );
+        }
+        task.await.unwrap();
+        assert!(client_config(&[], leaf.pem().as_bytes()).is_err());
+        assert!(
+            client_config(
+                &[],
+                format!("{}{}", leaf.pem(), authority.serialize_pem()).as_bytes()
+            )
+            .is_err()
+        );
     }
 }

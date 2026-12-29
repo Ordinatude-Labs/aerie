@@ -32,8 +32,13 @@ sent in order after the next successful connection. The hub's OpenAI-compatible 
 per request, so each turn is answered from its own user prompt; the local list is the phone's
 history, not the hub's stored conversation list.
 
+Direct remote API listeners require mutual TLS. Settings → Hub takes a client PEM chain
+and a masked single-line PKCS#8 base64 key for this session. Enter them again after a restart.
+The phone uses that identity for both model discovery and chat. For setup and the HTTPS
+proxy option see [the mobile guide](../../installer/mobile/README.md).
+
 A private-CA or self-signed server certificate is trusted by pasting its PEM certificate in Settings
-→ Hub. `aerie_hub::http::exchange_with_roots` adds those certificates beside the public roots for
+→ Hub. `aerie_hub::http::exchange_with_identity` adds those certificates beside the public roots for
 that connection only; hostname and certificate validation still apply. Several certificates may
 be pasted as a chain.
 

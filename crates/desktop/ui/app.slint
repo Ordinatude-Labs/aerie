@@ -1983,6 +1983,8 @@ export component AppWindow inherits Window {
     in-out property <string> hub-address: "";
     in-out property <string> hub-key: "";
     in-out property <string> hub-ca: "";
+    in-out property <string> hub-client-chain: "";
+    in-out property <string> hub-client-key: "";
     in-out property <bool> hub-key-stored: false;
     in-out property <bool> hub-busy: false;
     in-out property <string> hub-message: "";
@@ -3721,6 +3723,27 @@ export component AppWindow inherits Window {
                                         font-size: 12px;
                                         placeholder-text: "-----BEGIN CERTIFICATE-----";
                                         accessible-label: "Private CA certificate PEM";
+                                    }
+                                    Text {
+                                        text: "Direct hub · client identity for this session. Leave both fields empty for a TLS proxy.";
+                                        color: AerieTheme.text-secondary;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                    TextEdit {
+                                        text <=> root.hub-client-chain;
+                                        height: 64px;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        placeholder-text: "Client certificate chain (PEM)";
+                                        accessible-label: "Client certificate chain PEM";
+                                    }
+                                    LineEdit {
+                                        text <=> root.hub-client-key;
+                                        input-type: password;
+                                        min-height: root.field-height;
+                                        placeholder-text: "PKCS#8 key (base64 only)";
+                                        accessible-label: "Client private key, base64 only";
                                     }
                                     HorizontalLayout {
                                         spacing: 8px;
