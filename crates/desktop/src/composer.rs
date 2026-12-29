@@ -307,4 +307,52 @@ mod tests {
         assert!(w.get_pending_summary().contains("two"));
         assert_eq!(w.get_chat_queued(), 1);
     }
+    #[test]
+    fn migrated_queue_stays_paused_and_rechecks_the_project_before_resume() {
+        i_slint_backend_testing::init_no_event_loop();
+        let w = AppWindow::new().unwrap();
+        let ws = Arc::new(Mutex::new(Workspace::default()));
+        let slot = Arc::new(Mutex::new(Embedded::default()));
+        wire(&w, &slot, &ws);
+        switch(&w, &mut ws.lock().unwrap(), "new");
+        w.set_shared_folder("original".into());
+        w.set_chat_busy(true);
+        queue(&w, &ws, "follow up".into());
+        w.invoke_pending_action("resume".into());
+        assert_eq!(w.get_chat_queued(), 1);
+        pause(&ws, "new");
+        {
+            let mut s = ws.lock().unwrap();
+            s.composer.migrate("new", "saved");
+            assert!(!s.composer.pending.contains_key("new"));
+            assert!(s.composer.paused.contains("saved"));
+            switch(&w, &mut s, "saved");
+        }
+        w.set_chat_busy(false);
+        w.set_shared_folder("".into());
+        w.invoke_pending_action("resume".into());
+        assert!(w.get_chat_message().contains("Project or model changed"));
+        assert_eq!(w.get_chat_queued(), 1);
+        w.invoke_pending_action("edit".into());
+        assert_eq!(w.get_chat_prompt(), "follow up");
+        assert_eq!(w.get_chat_queued(), 0);
+    }
+
+    #[test]
+    fn a_full_queue_preserves_the_unaccepted_draft_and_revision() {
+        i_slint_backend_testing::init_no_event_loop();
+        let w = AppWindow::new().unwrap();
+        let ws = Mutex::new(Workspace::default());
+        switch(&w, &mut ws.lock().unwrap(), "A");
+        for n in 0..32 {
+            queue(&w, &ws, n.to_string());
+        }
+        w.set_chat_prompt("still editing".into());
+        let revision = ticket(&ws);
+        queue(&w, &ws, w.get_chat_prompt().to_string());
+        assert_eq!(ticket(&ws), revision);
+        assert_eq!(w.get_chat_prompt(), "still editing");
+        assert_eq!(w.get_chat_queued(), 32);
+        assert!(w.get_chat_message().contains("Queue full"));
+    }
 }
