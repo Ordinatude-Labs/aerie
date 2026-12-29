@@ -7,6 +7,13 @@ service to install and no second command. This page is what a person does with i
 window can and cannot change. The visual review and the open usability work are in the
 [desktop usability review](../quality/desktop-usability-review.md).
 
+## Compact windows and decisions
+
+**Activity** opens the selected bot's context. Below 840 logical pixels, use **Back to chat**
+to return from the full-width panel. **Open bot thread** opens Messages at any width.
+Project suggestions show the destination before you switch. **Remember a preference**
+requires a second confirmation. Account mismatches never offer persistent approval.
+
 ## Starting it
 
 ```bash
@@ -70,8 +77,8 @@ until the management route is wired.
 
 One box, because a message is often more than one line and often has a document behind it.
 
-- **Enter sends, Shift+Enter is a new line.** The box scrolls rather than growing, so the transcript
-  keeps its height.
+- **Enter sends, Shift+Enter is a new line.** The box grows with the message. Expand it to review longer prompts.
+  In a narrow window expand the editor to show the latency picker.
 - **`+` attaches files**, through the desktop portal's own dialog. A chip shows each one with its
   size, and `×` takes it back. Text files only, at most 8 per message and 64 KiB each: a larger file
   is refused with a sentence rather than read in part, because a truncated document that looks whole
@@ -114,7 +121,13 @@ installation's data directory; no conversation leaves the machine.
 
 ## The first run: a wizard
 
-A hub with no owner opens a **modal wizard** over the window, in seven screens (ADR 0040). It is a
+When Solo is available, select **Quick setup on this computer** to enter your account,
+choose a provider or continue offline, and check the summary. This sets Solo and skips
+the network and team. Edit those choices in the summary to return to guided setup.
+No owner is created until you select **Finish setup**.
+
+
+A hub with no owner opens a **modal wizard** over the window, with seven guided screens (ADR 0040). It is a
 modal and not a page because there is nothing behind it yet: no owner, no provider, no conversation.
 
 | Step | What it asks | Skippable |
