@@ -11,7 +11,8 @@
 //! software view, which is the default and stays unaffected.
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use aerie_orbit::offscreen::{Edge, Frame, Node, Renderer};
 use slint::{ComponentHandle, Image, Model, SharedPixelBuffer};
@@ -35,79 +36,79 @@ struct Job {
     edges: Vec<Edge>,
 }
 
-/// The worker's handle.
+type Latest = Arc<Mutex<Option<Job>>>;
+
+/// Each wakeup consumes the newest camera, even if many pointer events arrived during drawing.
 #[derive(Clone)]
 pub struct GlOrbit {
-    jobs: Sender<()>,
-    pending: Arc<Mutex<Option<Job>>>,
+    wake: SyncSender<()>,
+    latest: Latest,
 }
 
 impl GlOrbit {
-    /// Starts the worker. The context is created on the worker's own thread, so a failed probe is
-    /// a sentence on the window rather than a failed click.
     fn start(window: slint::Weak<AppWindow>, workspace: Arc<Mutex<Workspace>>) -> Self {
-        let (jobs, receiver): (Sender<()>, Receiver<()>) = channel();
-        let pending = Arc::new(Mutex::new(None));
-        let worker = Arc::clone(&pending);
-        std::thread::spawn(move || run(window, receiver, worker, workspace));
-        Self { jobs, pending }
+        let (wake, receiver) = sync_channel(1);
+        let latest = Latest::default();
+        let jobs = latest.clone();
+        let weak = Arc::downgrade(&workspace);
+        std::thread::spawn(move || run(window, receiver, jobs, weak));
+        Self { wake, latest }
     }
 
-    /// Replace the one pending frame. Only an empty slot needs a wakeup.
     pub fn request(&self, nodes: Vec<Node>, edges: Vec<Edge>) {
-        let mut pending = self.pending.lock().expect("frame slot");
-        if pending.replace(Job { nodes, edges }).is_none() {
-            let _ = self.jobs.send(());
+        if let Ok(mut slot) = self.latest.lock() {
+            *slot = Some(Job { nodes, edges });
+            let _ = self.wake.try_send(());
         }
     }
 }
 
-/// Draws frames until the window closes.
 fn run(
     window: slint::Weak<AppWindow>,
-    jobs: Receiver<()>,
-    pending: Arc<Mutex<Option<Job>>>,
-    workspace: Arc<Mutex<Workspace>>,
+    wake: Receiver<()>,
+    jobs: Latest,
+    workspace: std::sync::Weak<Mutex<Workspace>>,
 ) {
-    let mut renderer = match Renderer::new(FRAME_SIZE, FRAME_SIZE) {
-        Ok(renderer) => renderer,
-        Err(error) => {
-            forget_worker(&workspace);
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(window) = window.upgrade() {
-                    window.set_hub_gl_active(false);
-                    window.set_hub_gl_message(
-                        format!("the GL frame could not start: {error}").into(),
-                    );
-                }
-            });
-            return;
-        }
-    };
-    while jobs.recv().is_ok() {
-        let Some(job) = pending.lock().expect("frame slot").take() else {
+    let mut renderer = Renderer::new(FRAME_SIZE, FRAME_SIZE);
+    while wake.recv().is_ok() {
+        let Some(job) = jobs.lock().ok().and_then(|mut s| s.take()) else {
             continue;
         };
-        let frame = renderer.draw(&job.nodes, &job.edges);
-
+        let frame = match &mut renderer {
+            Ok(r) => r.draw(&job.nodes, &job.edges).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let failed = frame.is_err();
         let weak = window.clone();
-        let forget = Arc::clone(&workspace);
+        let ws = workspace.clone();
+        let token = jobs.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            let Some(window) = weak.upgrade() else {
+            let (Some(w), Some(workspace)) = (weak.upgrade(), ws.upgrade()) else {
                 return;
             };
+            let current = workspace.lock().ok().is_some_and(|state| {
+                state
+                    .gl
+                    .as_ref()
+                    .is_some_and(|gl| Arc::ptr_eq(&gl.latest, &token))
+            });
+            if !current {
+                return;
+            }
             match frame {
                 Ok(frame) => {
-                    window.set_hub_gl_frame(image(frame));
-                    window.set_hub_gl_message(slint::SharedString::default());
+                    w.set_hub_gl_frame(image(frame));
+                    w.set_hub_gl_message(slint::SharedString::default());
                 }
                 Err(error) => {
-                    window.set_hub_gl_active(false);
-                    window.set_hub_gl_message(format!("the GL frame stopped: {error}").into());
-                    forget_worker(&forget);
+                    release(&w, &workspace);
+                    w.set_hub_gl_message(format!("the GL frame stopped: {error}").into());
                 }
             }
         });
+        if failed {
+            break;
+        }
     }
 }
 
@@ -117,11 +118,14 @@ impl std::fmt::Debug for GlOrbit {
     }
 }
 
-/// Drops the dead worker, so the next click starts a fresh context.
-fn forget_worker(workspace: &Arc<Mutex<Workspace>>) {
+/// Drop the sender to release the context. A late frame belongs to a different worker.
+pub fn release(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     if let Ok(mut state) = workspace.lock() {
         state.gl = None;
     }
+    window.set_hub_gl_active(false);
+    window.set_hub_gl_frame(Image::default());
+    window.set_hub_gl_message(slint::SharedString::default());
 }
 
 /// Turns one read-back frame into a Slint image.
@@ -134,8 +138,7 @@ fn image(frame: Frame) -> Image {
 /// The worker in the workspace, started on the first click.
 pub fn toggle(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     if window.get_hub_gl_active() {
-        window.set_hub_gl_active(false);
-        window.set_hub_gl_message(slint::SharedString::default());
+        release(window, workspace);
         return;
     }
     let worker = {
@@ -196,31 +199,34 @@ fn rgb(colour: slint::Color) -> [f32; 3] {
         f32::from(colour.blue()) / 255.0,
     ]
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn delayed_worker_gets_only_the_last_camera() {
-        let (jobs, rx) = channel();
+    fn a_busy_worker_receives_the_final_camera_position() {
+        let (wake, receiver) = sync_channel(1);
         let worker = GlOrbit {
-            jobs,
-            pending: Arc::default(),
+            wake,
+            latest: Latest::default(),
         };
-        for x in [0.1, 0.3, 0.7] {
+        // Hold the consumer until the entire drag is queued.
+        for x in 0..100 {
             worker.request(
                 vec![Node {
-                    x,
-                    y: 0.0,
+                    x: x as f32,
+                    y: 0.,
                     radius: 0.1,
-                    color: [0.0; 3],
-                    alpha: 1.0,
+                    color: [1.; 3],
+                    alpha: 1.,
                 }],
                 vec![],
             );
         }
-        rx.try_recv().unwrap();
-        let last = worker.pending.lock().unwrap().take().unwrap();
-        assert!((last.nodes[0].x - 0.7).abs() < f32::EPSILON);
-        assert!(rx.try_recv().is_err());
+        receiver.try_recv().unwrap();
+        let job = worker.latest.lock().unwrap().take().unwrap();
+        assert_eq!(job.nodes[0].x, 99.);
+        assert!(receiver.try_recv().is_err());
     }
 }

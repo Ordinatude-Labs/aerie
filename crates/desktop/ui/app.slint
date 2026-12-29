@@ -2197,6 +2197,23 @@ export component AppWindow inherits Window {
     in-out property <int> hub-selected-bot: -1;
     in-out property <int> hub-selected-calls: 0;
     callback hub-open-request();
+    in-out property <float> hub-unit: 280;
+    in-out property <[string]> hub-runs;
+    in-out property <[string]> hub-squads;
+    in-out property <int> hub-scope-index;
+    in-out property <int> hub-run-index;
+    in-out property <int> hub-cursor;
+    in-out property <int> hub-event-count;
+    in-out property <string> hub-event-label;
+    in-out property <bool> hub-follow;
+    in-out property <float> hub-focus-x;
+    in-out property <float> hub-focus-y;
+    in-out property <bool> hub-wallboard;
+    callback hub-choose(scope: bool, index: int);
+    callback hub-seek(index: int);
+    callback hub-toggle-follow();
+    callback hub-toggle-wallboard();
+    callback hub-resize-map(size: float);
     callback hub-close();
     callback hub-hit(float, float, float);
     callback hub-pick(index: int);
@@ -3175,7 +3192,7 @@ export component AppWindow inherits Window {
         padding-right: root.safe-area-insets.right;
         // The top bar: the menu, the installation's name, the window controls, and — on a phone,
         // where the bot column is folded away — which bot answers.
-        Rectangle {
+        if !root.hub-wallboard : Rectangle {
             width: root.width;
             height: compact ? 56px : 52px;
             horizontal-stretch: 1;
@@ -6539,6 +6556,22 @@ export component AppWindow inherits Window {
             HubView {
                 width: parent.width;
                 height: parent.height;
+                runs: root.hub-runs;
+                squads: root.hub-squads;
+                scope-index <=> root.hub-scope-index;
+                run-index <=> root.hub-run-index;
+                cursor: root.hub-cursor;
+                event-count: root.hub-event-count;
+                event-label: root.hub-event-label;
+                follow: root.hub-follow;
+                focus-x: root.hub-focus-x;
+                focus-y: root.hub-focus-y;
+                wallboard: root.hub-wallboard;
+                choose(scope, index) => { root.hub-choose(scope, index); }
+                seek(index) => { root.hub-seek(index); }
+                toggle-follow() => { root.hub-toggle-follow(); }
+                toggle-wallboard() => { root.hub-toggle-wallboard(); }
+                resize-map(size) => { root.hub-resize-map(size); }
                 nodes: root.hub-nodes;
                 edges: root.hub-edges;
                 dots: root.hub-dots;
@@ -6550,7 +6583,7 @@ export component AppWindow inherits Window {
                 mode: root.hub-mode;
                 motion: root.hub-motion && !root.reduced-motion;
                 motion-locked: root.reduced-motion;
-                live: root.chat-busy;
+                live: root.chat-busy && root.hub-event-count == 0;
                 compact: root.compact;
                 selected-name: root.hub-selected-name;
                 selected-role: root.hub-selected-role;

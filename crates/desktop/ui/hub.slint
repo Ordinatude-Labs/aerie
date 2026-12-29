@@ -1,14 +1,14 @@
 // The hub view: the installation drawn as a place.
 //
-// This is a view over data the window already has. It adds no read path, no write path, and no
-// graphics context: the nodes, edges, and camera are computed in `hub_view.rs` and drawn here with
+// A read-only view of the roster, mailbox, usage and trace. Rust projects the scene with
+// the same camera for both modes. The window draws the nodes and edges with
 // Slint primitives. The 2D map is the default; the 3D orbit is the same scene through a camera.
 //
 // Two rules shape the drawing:
 //   * a bot's terminal shows a command the transcript recorded, never one synthesised from a role;
 //   * every node is a focusable, labelled element, and its state is a word as well as a colour.
 
-import { Button } from "std-widgets.slint";
+import { Button, ComboBox, Slider } from "std-widgets.slint";
 import { AerieTheme } from "theme.slint";
 
 /// One node in the map. The position is already projected and normalised: `nx` and `ny` are in
@@ -41,6 +41,10 @@ export struct HubNode {
     // The compact cost/context line under a bot, and whether it is an estimate.
     metric: string,
     metric-note: string,
+    input-arc: string,
+    spend-arc: string,
+    show-label: bool,
+    show-detail: bool,
 }
 
 /// One edge from the hub to a node. The Rust projection turns the two scene points into an SVG
@@ -55,8 +59,9 @@ export struct HubEdge {
 /// One message travelling between two nodes. The points are projected scene units, and the view
 /// moves a dot between them while the message is recent.
 export struct HubDot {
+    trail: string,
     age: float,
-    blocked: bool,
+    stopped: bool,
     from-x: float,
     from-y: float,
     to-x: float,
@@ -153,6 +158,22 @@ export component HubView inherits Rectangle {
     in property <int> bot-count;
     in property <int> client-count;
 
+    in property <[string]> runs;
+    in property <[string]> squads;
+    in-out property <int> scope-index;
+    in-out property <int> run-index;
+    in property <int> cursor;
+    in property <int> event-count;
+    in property <string> event-label;
+    in property <bool> follow;
+    in property <float> focus-x;
+    in property <float> focus-y;
+    in property <bool> wallboard;
+    callback choose(scope: bool, index: int);
+    callback seek(index: int);
+    callback toggle-follow();
+    callback toggle-wallboard();
+    callback resize-map(size: float);
     callback close();
     callback hit(float, float, float);
     callback pick(index: int);
@@ -173,15 +194,35 @@ export component HubView inherits Rectangle {
 
     // One scene unit is the shorter half of the view, less a margin for labels and the inspector.
     // Everything projected through that unit keeps its aspect on a wide window.
-    property <length> map-width: root.width - (root.compact ? 0px : 284px);
-    property <length> map-height: max(0px, root.height - (root.compact ? 162px : 86px));
-    property <length> unit: min(map-width, map-height) * 0.45;
-    property <length> centre-x: map-width / 2;
-    property <length> centre-y: map-height / 2;
+    property <length> map-width: max(1px, map.width - (root.compact || root.wallboard ? 0px : 270px));
+    property <length> map-height: max(1px, map.height - (root.compact && !root.wallboard ? 76px : 0px));
+    property <bool> pinned: false;
+    property <bool> focused: root.follow || root.pinned;
+    property <length> unit: min(map-width, map-height) * (root.focused ? 0.63 : 0.47);
+    changed unit => { root.resize-map(root.unit / 1px); }
+    property <length> centre-x: map-width / 2 - (root.focused ? root.focus-x * unit : 0px);
+    property <length> centre-y: map-height / 2 - (root.focused ? root.focus-y * unit : 0px);
+    animate centre-x, centre-y, unit { duration: root.motion && !root.dragging ? 320ms : 0ms; easing: ease-in-out; }
+    property <bool> playing: false;
+    property <float> slider-value: root.cursor;
+    changed cursor => { root.slider-value = root.cursor; }
+    changed run-index => { root.playing = false; }
+    changed event-count => { root.playing = false; }
+    Timer {
+        interval: 1100ms;
+        running: root.playing && root.event-count > 0;
+        triggered => {
+            if root.cursor + 1 < root.event-count { root.seek(root.cursor + 1); }
+            else { root.playing = false; }
+        }
+    }
     property <float> pulse: 0;
 
     property <float> dot-elapsed: 0;
     property <bool> dragging: false;
+    property <bool> dragged: false;
+    property <length> start-x;
+    property <length> start-y;
     property <length> last-x: 0px;
     property <length> last-y: 0px;
 
@@ -217,7 +258,7 @@ export component HubView inherits Rectangle {
         spacing: 0px;
 
         // The hub's own bar: the way back is named, then the mode, the motion switch, and the facts.
-        Rectangle {
+        if !root.wallboard : Rectangle {
             height: root.compact ? 52px : 56px;
             background: AerieTheme.surface-0;
             HorizontalLayout {
@@ -279,7 +320,7 @@ export component HubView inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
 
                 if !root.compact : Text {
-                    text: root.bot-count + " bots · " + root.client-count + " clients";
+                    text: (root.event-count > 0 ? "replay · " : "live · ") + root.bot-count + " bots · " + root.client-count + " clients";
                     color: root.live ? #a7f3d0 : AerieTheme.text-secondary;
                     font-size: 12px;
                     vertical-alignment: center;
@@ -315,8 +356,111 @@ export component HubView inherits Rectangle {
             }
         }
 
-        // The map.
+        if !root.wallboard : Rectangle {
+            height: 48px;
+            background: AerieTheme.surface-1;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                if root.squads.length > 1 : ComboBox {
+                    model: root.squads;
+                    current-index <=> root.scope-index;
+                    accessible-label: "Squad";
+                    selected(value) => { root.choose(true,self.current-index); }
+                }
+                ComboBox {
+                    model: root.runs;
+                    current-index <=> root.run-index;
+                    accessible-label: "Live or recorded run";
+                    horizontal-stretch: 1;
+                    selected(value) => { root.choose(false,self.current-index); }
+                }
+                if root.width > 620px : HubToggle {
+                    label: "Focus";
+                    on: root.pinned;
+                    toggled => {
+                        if root.follow { root.toggle-follow(); }
+                        root.pinned = !root.pinned;
+                    }
+                }
+                HubToggle {
+                    label: "Follow";
+                    on: root.follow;
+                    toggled => { root.pinned = false; root.toggle-follow(); }
+                }
+                Button {
+                    text: "Wallboard";
+                    clicked => { root.toggle-wallboard(); }
+                }
+            }
+        }
+        if root.event-count > 0 && !root.wallboard : Rectangle {
+            height: 46px;
+            background: AerieTheme.surface-0;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                Button {
+                    text: root.playing ? "Pause" : "Play";
+                    clicked => {
+                        if root.cursor + 1 == root.event-count { root.seek(0); }
+                        root.playing = !root.playing;
+                    }
+                }
+                Button {
+                    text: "‹";
+                    accessible-label: "Previous event";
+                    enabled: root.cursor > 0;
+                    clicked => { root.playing = false; root.seek(root.cursor - 1); }
+                }
+                Slider {
+                    minimum: 0;
+                    maximum: max(1,root.event-count - 1);
+                    enabled: root.event-count > 1;
+                    value <=> root.slider-value;
+                    step: 1;
+                    accessible-label: "Replay event";
+                    changed(progress) => { root.playing = false; root.seek(round(progress)); }
+                }
+                Button {
+                    text: "›";
+                    accessible-label: "Next event";
+                    enabled: root.cursor + 1 < root.event-count;
+                    clicked => { root.playing = false; root.seek(root.cursor + 1); }
+                }
+            }
+        }
         Rectangle {
+            height: root.wallboard ? 54px : 34px;
+            background: AerieTheme.surface-0;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                spacing: 10px;
+                Text {
+                    text: root.event-label;
+                    color: AerieTheme.text-primary;
+                    font-size: root.wallboard ? 18px : 13px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if !root.compact && root.event-count == 0 : Text {
+                    text: "Share  ·  blue  active input   /   gold  hourly spend";
+                    color: AerieTheme.text-secondary;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                if root.wallboard : Button {
+                    text: "Exit wallboard";
+                    clicked => { root.toggle-wallboard(); }
+                }
+            }
+        }
+        // The map.
+        map := Rectangle {
             vertical-stretch: 1;
             clip: true;
             background: AerieTheme.ink-background;
@@ -355,17 +499,15 @@ export component HubView inherits Rectangle {
 
             // Resolve clicks against projected glyph centres on the drag surface.
             drag-area := TouchArea {
-                clicked => {
-                    if (abs(self.mouse-x - self.pressed-x) < 5px && abs(self.mouse-y - self.pressed-y) < 5px) {
-                        root.hit((self.mouse-x - root.centre-x) / 1px, (self.mouse-y - root.centre-y + (root.gl-drawn ? 0px : 10px)) / 1px, root.unit / 1px);
-                    }
-                }
                 width: parent.width;
                 height: parent.height;
                 accessible-role: none;
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
                         root.dragging = true;
+                        root.dragged = false;
+                        root.start-x = self.mouse-x;
+                        root.start-y = self.mouse-y;
                         root.last-x = self.mouse-x;
                         root.last-y = self.mouse-y;
                     }
@@ -374,8 +516,16 @@ export component HubView inherits Rectangle {
                     }
                     EventResult.accept
                 }
+                clicked => {
+                    if !root.wallboard && !root.dragged {
+                        root.hit((self.mouse-x - root.centre-x) / 1px, (self.mouse-y - root.centre-y) / 1px, root.unit / 1px);
+                    }
+                }
                 moved => {
-                    if (root.dragging && root.mode == "3d") {
+                    if root.dragging && (abs(self.mouse-x - root.start-x) + abs(self.mouse-y - root.start-y)) > 5px {
+                        root.dragged = true;
+                    }
+                    if (root.dragging && root.dragged && root.mode == "3d") {
                         root.orbit(self.mouse-x - root.last-x, self.mouse-y - root.last-y);
                         root.last-x = self.mouse-x;
                         root.last-y = self.mouse-y;
@@ -408,15 +558,28 @@ export component HubView inherits Rectangle {
             // A message dot, travelling from the sender's node towards the recipient's. It is drawn
             // under the nodes so a dot landing on a bot does not cover its name. The map stays
             // still when `dots-live` is false, which is what keeps the idle rule.
+            for dot in root.dots : Path {
+                x: root.centre-x - root.unit * 1.5;
+                y: root.centre-y - root.unit * 1.5;
+                width: root.unit * 3;
+                height: root.unit * 3;
+                viewbox-width: 3000;
+                viewbox-height: 3000;
+                commands: dot.trail;
+                stroke: dot.stopped ? #ffc065 : dot.accent;
+                stroke-width: 2px;
+                fill: transparent;
+                opacity: dot.stopped ? 0.92 : 0.56;
+            }
             for dot in root.dots : Rectangle {
-                property <float> progress: dot.blocked ? 0.75 : min(1, (dot.age + root.dot-elapsed) / 3);
-                visible: root.dots-live && dot.age + root.dot-elapsed < 20;
-                x: root.centre-x + (dot.from-x + (dot.to-x - dot.from-x) * self.progress) * root.unit - 3px;
-                y: root.centre-y + (dot.from-y + (dot.to-y - dot.from-y) * self.progress) * root.unit - 3px;
+                property <float> phase: dot.stopped ? 0.76 : min(1, (dot.age + root.dot-elapsed) / 3);
+                visible: dot.stopped || (root.dots-live && root.motion && self.phase < 1);
+                x: root.centre-x + (dot.from-x + (dot.to-x - dot.from-x) * self.phase) * root.unit - 3px;
+                y: root.centre-y + (dot.from-y + (dot.to-y - dot.from-y) * self.phase) * root.unit - 3px;
                 width: 6px;
                 height: 6px;
                 border-radius: 3px;
-                background: dot.accent;
+                background: dot.stopped ? #ffc065 : dot.accent;
                 opacity: 0.95;
                 for i in 8 : Rectangle {
                     width: 3px;
@@ -424,8 +587,8 @@ export component HubView inherits Rectangle {
                     border-radius: 2px;
                     opacity: 0.12 + i * 0.06;
                     background: dot.accent;
-                    x: 1px - (dot.to-x - dot.from-x) * parent.progress * root.unit * (8 - i) / 9;
-                    y: 1px - (dot.to-y - dot.from-y) * parent.progress * root.unit * (8 - i) / 9;
+                    x: 1px - (dot.to-x - dot.from-x) * parent.phase * root.unit * (8 - i) / 9;
+                    y: 1px - (dot.to-y - dot.from-y) * parent.phase * root.unit * (8 - i) / 9;
                 }
             }
 
@@ -433,10 +596,11 @@ export component HubView inherits Rectangle {
             // one and the depth order is the model's order.
             for node[index] in root.nodes : FocusScope {
                 x: root.centre-x + node.nx * root.unit - 80px;
-                y: root.centre-y + node.ny * root.unit - 52px;
+                y: root.centre-y + node.ny * root.unit - 42px;
                 width: 160px;
                 height: 136px;
                 accessible-role: button;
+                enabled: !root.wallboard;
                 accessible-label: node.name + ", " + node.kind + ", " + node.state;
                 key-pressed(event) => {
                     if (event.text == "\n" || event.text == " ") {
@@ -538,9 +702,33 @@ export component HubView inherits Rectangle {
                     height: 124px;
                     opacity: node.opacity;
 
-                    // A selected or hovered bot lifts, which is the only motion on the map.
+                    if node.spend-arc != "" : Path {
+                        x: 80px - node.radius * root.unit * 1.53;
+                        y: 42px - node.radius * root.unit * 1.53;
+                        width: node.radius * root.unit * 1.53 * 2;
+                        height: self.width;
+                        viewbox-width: 100;
+                        viewbox-height: 100;
+                        commands: node.spend-arc;
+                        fill: transparent;
+                        stroke: #f5b74e;
+                        stroke-width: 2px;
+                    }
+                    if node.input-arc != "" : Path {
+                        x: 80px - node.radius * root.unit * 1.36;
+                        y: 42px - node.radius * root.unit * 1.36;
+                        width: node.radius * root.unit * 1.36 * 2;
+                        height: self.width;
+                        viewbox-width: 100;
+                        viewbox-height: 100;
+                        commands: node.input-arc;
+                        fill: transparent;
+                        stroke: #65bbff;
+                        stroke-width: 2px;
+                    }
+                    // Keep a location cue for the selected actor even with GL enabled.
                     Rectangle {
-                        visible: node.selected && !root.gl-drawn;
+                        visible: node.selected;
                         x: 80px - node.radius * root.unit * 1.7;
                         y: 42px - node.radius * root.unit * 1.7;
                         width: node.radius * root.unit * 3.4;
@@ -568,11 +756,24 @@ export component HubView inherits Rectangle {
                         height: node.radius * root.unit * 2.4;
                         image-fit: contain;
                     }
-                    Text {
-                        visible: !node.selected;
+                    // State remains visible when labels collapse.
+                    Rectangle {
+                        x: 80px + node.radius * root.unit * 0.78 - 6px;
+                        y: 42px - node.radius * root.unit * 0.78 - 6px;
+                        width: 12px;
+                        height: 12px;
+                        border-radius: 6px;
+                        border-width: 2px;
+                        border-color: #101a27;
+                        background: node.state == "needs approval" ? #ffc065 :
+                            node.state == "failed" || node.state == "blocked" ? #ff818b :
+                            node.state == "thinking" ? #8fc8ff :
+                            node.state == "executing" || node.state == "running" ? #77e6c1 : #8595aa;
+                    }
+                    if node.show-label : Text {
                         text: node.name;
                         x: 0px;
-                        y: 42px + node.radius * root.unit * 1.35;
+                        y: 42px + node.radius * root.unit * 1.62;
                         width: parent.width;
                         color: node.selected ? #ffffff : AerieTheme.text-primary;
                         font-size: 12px;
@@ -580,21 +781,20 @@ export component HubView inherits Rectangle {
                         horizontal-alignment: center;
                         overflow: elide;
                     }
-                    Text {
-                        visible: !node.selected && root.nodes.length <= 7;
-                        text: node.role + " · " + node.state;
+                    if node.show-detail : Text {
+                        text: node.state;
                         x: 0px;
-                        y: 42px + node.radius * root.unit * 1.35 + 14px;
+                        y: 42px + node.radius * root.unit * 1.62 + 14px;
                         width: parent.width;
                         color: node.selected ? #cfd9e6 : #8c9eb4;
                         font-size: 12px;
                         horizontal-alignment: center;
                         overflow: elide;
                     }
-                    if !node.selected && root.nodes.length <= 7 && node.metric != "" : Text {
+                    if node.metric != "" && node.show-detail : Text {
                         text: node.metric + (node.metric-note != "" ? " · " + node.metric-note : "");
                         x: 0px;
-                        y: 42px + node.radius * root.unit * 1.35 + 28px;
+                        y: 42px + node.radius * root.unit * 1.62 + 28px;
                         width: parent.width;
                         color: node.selected ? #a9d1ff : #7fa8d7;
                         font-size: 12px;
@@ -623,8 +823,7 @@ export component HubView inherits Rectangle {
                         stroke: node.accent;
                         stroke-width: 1px;
                     }
-                    Text {
-                        visible: !node.selected;
+                    if node.show-label : Text {
                         text: node.name;
                         x: 0px;
                         y: 42px + node.radius * root.unit * 1.5;
@@ -635,8 +834,7 @@ export component HubView inherits Rectangle {
                         horizontal-alignment: center;
                         overflow: elide;
                     }
-                    Text {
-                        visible: !node.selected && root.nodes.length <= 7;
+                    if node.show-detail : Text {
                         text: node.role + " · " + node.state;
                         x: 0px;
                         y: 42px + node.radius * root.unit * 1.5 + 13px;
@@ -648,22 +846,11 @@ export component HubView inherits Rectangle {
                     }
                 }
 
-            }
 
-            // Keep the selected name above the other glyphs.
-            for node in root.nodes : Rectangle {
-                visible: node.selected;
-                width: 150px;
-                height: 20px;
-                x: max(0px, min(parent.width - self.width, root.centre-x + node.nx * root.unit - 75px));
-                y: max(0px, min(parent.height - self.height, root.centre-y + node.ny * root.unit + node.radius * root.unit * 1.35 - 10px));
-                background: #080d14;
-                border-radius: 5px;
-                Text { text: node.name; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
             }
 
             // The inspector. It is a card rather than a third column: the map keeps the width.
-            if !root.compact : Rectangle {
+            if !root.compact && !root.wallboard : Rectangle {
                 x: parent.width - 264px;
                 y: 12px;
                 width: 248px;
@@ -782,7 +969,7 @@ export component HubView inherits Rectangle {
                         accessible-role: button;
                         accessible-label: "Open the selected bot's conversation";
                         Text {
-                            text: root.selected-bot >= 0 ? "Open conversation  →" : "Select a bot to open its conversation";
+                            text: root.selected-bot >= 0 ? "Open conversation  →" : (root.selected-kind == "bot" ? "Outside the current chat squad" : "Select a bot to open its conversation");
                             width: parent.width;
                             height: parent.height;
                             color: root.selected-bot >= 0 ? #d6e6ff : AerieTheme.text-muted;
@@ -802,7 +989,7 @@ export component HubView inherits Rectangle {
 
             // On a narrow window the inspector becomes one strip at the bottom, so the map keeps its
             // width and the way back to the conversation is never hidden.
-            if root.compact : Rectangle {
+            if root.compact && !root.wallboard : Rectangle {
                 x: 8px;
                 y: parent.height - 72px;
                 width: parent.width - 16px;
@@ -834,7 +1021,7 @@ export component HubView inherits Rectangle {
                         accessible-role: button;
                         accessible-label: "Open conversation";
                         Text {
-                            text: root.selected-bot >= 0 ? "Open conversation" : "Select a bot";
+                            text: root.selected-bot >= 0 ? "Open conversation" : (root.selected-kind == "bot" ? "Outside chat squad" : "Select a bot");
                             width: parent.width;
                             height: parent.height;
                             color: root.selected-bot >= 0 ? #d6e6ff : AerieTheme.text-muted;
@@ -862,7 +1049,7 @@ export component HubView inherits Rectangle {
                 padding-right: 12px;
                 spacing: 10px;
                 Text {
-                    text: root.mode == "3d" ? "Drag to orbit · Scroll to zoom" : "Select a bot to see its activity";
+                    text: root.wallboard ? "Aerie · Hub" : (root.mode == "3d" ? "Drag to orbit · wheel to zoom" : "Select a bot to inspect");
                     color: AerieTheme.text-muted;
                     font-size: 12px;
                     vertical-alignment: center;
@@ -891,7 +1078,7 @@ export component HubView inherits Rectangle {
                     overflow: elide;
                 }
                 Text {
-                    text: root.live ? "Chat active" : "";
+                    text: root.event-count > 0 ? "Read-only replay" : (root.live ? "Turn in flight" : "Live map");
                     color: AerieTheme.text-muted;
                     font-size: 12px;
                     vertical-alignment: center;
