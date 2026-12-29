@@ -8389,12 +8389,12 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         Text { text: root.pending-summary; color: AerieTheme.text-secondary; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
                         if root.chat-queued > 1 : Button {
-                            text: "‹"; accessible-label: "Previous waiting message";
+                            text: "Previous"; accessible-label: "Previous waiting message";
                             enabled: root.pending-index > 0;
                             clicked => { root.pending-action("previous"); }
                         }
                         if root.chat-queued > 1 : Button {
-                            text: "›"; accessible-label: "Next waiting message";
+                            text: "Next"; accessible-label: "Next waiting message";
                             enabled: root.pending-index + 1 < root.chat-queued;
                             clicked => { root.pending-action("next"); }
                         }
