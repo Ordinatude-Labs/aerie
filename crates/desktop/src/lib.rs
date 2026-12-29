@@ -18,6 +18,8 @@ pub mod agent;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod attach;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod commands;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod composer;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod conversation;
@@ -527,7 +529,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         // The timer is what makes the footer follow a process that is not this one: the agent is a
         // child, its state changes without the window doing anything, and a line that only moved
         // when a person clicked something would be a line that lied.
-        window_zoom::install(window.window(), data_dir.join("zoom-percent"));
+        commands::wire(&window);
+        window_zoom::install(&window, data_dir.join("zoom-percent"));
         let local = start_local_agent(&window, &data_dir, &address);
         let privileges = start_privilege_watch(&window, &address, &workspace);
         let outcome = window.run();
@@ -590,12 +593,35 @@ mod window_zoom {
         }
     }
 
-    pub(super) fn install(window: &slint::Window, path: std::path::PathBuf) {
+    pub(super) fn install(app: &super::AppWindow, path: std::path::PathBuf) {
+        use slint::ComponentHandle as _;
+        let weak = app.as_weak();
+        let window = app.window();
         let mut percent = load(&path);
         let mut base = None;
         let mut modifiers = ModifiersState::empty();
         let mut remainder = 0.0;
         window.on_winit_window_event(move |window, event| {
+            if let Some(w) = weak.upgrade() {
+                if let WindowEvent::DroppedFile(path) = event
+                    && super::commands::chat_visible(&w) {
+                    if let Some(path) = path.to_str() {
+                        w.invoke_chat_attach_path(path.into());
+                    } else {
+                        w.set_chat_file_message("Select a file with a UTF-8 path.".into());
+                    }
+                    return EventResult::PreventDefault;
+                }
+                if let WindowEvent::KeyboardInput {event, ..} = event
+                    && event.state == ElementState::Pressed && !event.repeat
+                    && !modifiers.alt_key() && !modifiers.shift_key()
+                    && (if cfg!(target_os="macos") {modifiers.super_key()} else {modifiers.control_key()})
+                    && matches!(&event.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("k"))
+                    && super::commands::available(&w) {
+                    w.invoke_command_toggle();
+                    return EventResult::PreventDefault;
+                }
+            }
             let next = match event {
                 WindowEvent::ModifiersChanged(state) => {
                     modifiers = state.state();
@@ -11959,6 +11985,7 @@ fn render_files(window: &AppWindow, state: &Workspace) {
         .map(|file| AttachedFile {
             name: file.name.clone().into(),
             detail: format_bytes(file.bytes()).into(),
+            preview: file.text.chars().take(600).collect::<String>().into(),
         })
         .collect();
     window.set_chat_files(slint::ModelRc::new(slint::VecModel::from(rows)));

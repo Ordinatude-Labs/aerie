@@ -74,6 +74,13 @@ Use **Previous** and **Next** for more results. Select a message to focus its tu
 The window loads the latest 200 messages. Older matches show an excerpt in the results.
 If the bot is unavailable, the window leaves the current conversation open.
 
+## Commands and attachments
+
+Press **Ctrl+K** (**Command+K** on macOS) in chat or settings. Search by action or bot name.
+Use the arrow keys and Enter to choose a command, or Escape to close the list.
+Drop a text file onto chat or select it with the picker. Select its name to preview the
+first 600 characters. Previewing a file does not send it.
+
 ## The composer
 
 Each conversation keeps its draft and files while the window stays open. Queue a follow-up
