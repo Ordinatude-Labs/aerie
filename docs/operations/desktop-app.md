@@ -81,6 +81,15 @@ Use the arrow keys and Enter to choose a command, or Escape to close the list.
 Drop a text file onto chat or select it with the picker. Select its name to preview the
 first 600 characters. Previewing a file does not send it.
 
+## Compare answers
+
+**Retry** saves a separate conversation for the alternative. Open the original in Recent
+to compare the answers. **Edit in branch** copies the preceding turns and puts the selected
+question into the new draft. Reattach files before sending an edited question.
+**Branch** on a reply continues from that answer. The copy includes stored conversation
+text only. It does not execute past tools or transfer approvals. If the saved message count
+differs from the loaded transcript, Aerie refuses to guess which turns to copy.
+
 ## The composer
 
 Each conversation keeps its draft and files while the window stays open. Queue a follow-up

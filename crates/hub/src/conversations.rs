@@ -90,6 +90,7 @@ pub async fn answer(
     };
     let outcome = match (method, id, messages) {
         ("GET", "", false) => list(pool, &owner, query).await,
+        ("POST", "branch", false) => branch(pool, &owner, body).await,
         ("POST", "search", false) => search(pool, &owner, body).await,
         ("POST", "", false) => create(pool, &owner, body).await,
         ("GET", id, false) => history(pool, &owner, id, query).await,
@@ -109,6 +110,71 @@ pub async fn answer(
             }
         }
     }
+}
+
+/// Copy a transcript prefix in a single transaction. The original stays untouched.
+/// Count backwards so a window holding only the latest 200 messages can branch safely.
+async fn branch(pool: &AnyPool, owner: &str, body: &[u8]) -> Result<Answer> {
+    #[derive(serde::Deserialize)]
+    struct Branch {
+        id: String,
+        omit: i64,
+        expected: i64,
+    }
+    let request: Branch = serde_json::from_slice(body)
+        .map_err(|_| AerieError::Invalid("Expected a saved conversation and range".into()))?;
+    let source = aerie_store::conversations::get(pool, owner, &request.id)
+        .await?
+        .ok_or_else(|| AerieError::NotFound("conversation".into()))?;
+    if request.omit < 0
+        || request.omit > source.message_count
+        || request.expected != source.message_count
+    {
+        return Err(AerieError::Invalid(
+            "The conversation changed. Reopen it before branching.".into(),
+        ));
+    }
+    let (bot, subject) = split_title(&source.title);
+    let id = aerie_core::ConversationId::new().to_string();
+    let title = titled(
+        bot,
+        &format!(
+            "Branch {} · {}",
+            id.chars().rev().take(5).collect::<String>(),
+            subject
+        ),
+    );
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO conversations (id, owner_user_id, title, created_at) VALUES ($1,$2,$3,$4)",
+    )
+    .bind(&id)
+    .bind(owner)
+    .bind(&title)
+    .bind(aerie_core::now_unix())
+    .execute(&mut *tx)
+    .await?;
+    let count = request.expected - request.omit;
+    let copied = sqlx::query(
+        "INSERT INTO messages (conversation_id,role,content,tokens,created_at,sender,thread_id)
+        SELECT $1,role,content,tokens,created_at,sender,thread_id FROM messages
+        WHERE conversation_id=$2 ORDER BY created_at,id LIMIT $3",
+    )
+    .bind(&id)
+    .bind(&request.id)
+    .bind(count)
+    .execute(&mut *tx)
+    .await?;
+    if i64::try_from(copied.rows_affected()).ok() != Some(count) {
+        return Err(AerieError::Invalid(
+            "The conversation changed during branching.".into(),
+        ));
+    }
+    tx.commit().await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({"id":id,"title":title}),
+    })
 }
 
 /// Page matches inside the same owner boundary as history. Search terms stay out of URLs.
@@ -512,6 +578,43 @@ mod tests {
 
     async fn ask(pool: &AnyPool, method: &str, target: &str, body: &[u8]) -> Answer {
         answer(pool, method, target, body, loopback()).await
+    }
+
+    #[tokio::test]
+    async fn branch_preserves_the_source_and_only_copies_the_selected_prefix() {
+        let (store, owner) = store_with_owner().await;
+        let pool = store.pool();
+        let id = aerie_store::conversations::create(pool, &owner, "Planner · History")
+            .await
+            .unwrap();
+        for (role, text) in [
+            ("user", "first"),
+            ("assistant", "answer"),
+            ("user", "later"),
+        ] {
+            aerie_store::conversations::append(pool, &id, role, text, 0)
+                .await
+                .unwrap();
+        }
+        let body = serde_json::to_vec(&serde_json::json!({"id":id,"expected":3,"omit":1})).unwrap();
+        assert!(branch(pool, "someone-else", &body).await.is_err());
+        let reply = ask(pool, "POST", &format!("{PATH}/branch"), &body).await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let new = reply.body["id"].as_str().unwrap();
+        let prefix = aerie_store::conversations::messages(pool, &owner, new, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prefix.len(), 2);
+        assert_eq!(prefix[1].content, "answer");
+        assert_eq!(
+            aerie_store::conversations::messages(pool, &owner, &id, 5)
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[tokio::test]
