@@ -2454,6 +2454,7 @@ export component AppWindow inherits Window {
     // Ask the last question again, in place of the answer the transcript ends on.
     callback chat-retry();
     callback chat-branch(int);
+    in-out property <int> pending-index;
     in-out property <string> pending-summary;
     callback pending-action(string);
     // The same slot as Send while a reply is in flight: the one control a person reaches for next
@@ -8385,10 +8386,22 @@ export component AppWindow inherits Window {
                 }
 
                 if root.pending-summary != "" : VerticalLayout {
-                    Text { text: root.pending-summary; color: AerieTheme.text-secondary; overflow: elide; }
+                    HorizontalLayout {
+                        Text { text: root.pending-summary; color: AerieTheme.text-secondary; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                        if root.chat-queued > 1 : Button {
+                            text: "‹"; accessible-label: "Previous waiting message";
+                            enabled: root.pending-index > 0;
+                            clicked => { root.pending-action("previous"); }
+                        }
+                        if root.chat-queued > 1 : Button {
+                            text: "›"; accessible-label: "Next waiting message";
+                            enabled: root.pending-index + 1 < root.chat-queued;
+                            clicked => { root.pending-action("next"); }
+                        }
+                    }
                     HorizontalLayout {
                         alignment: start;
-                        Button { text: "Resume"; enabled: !root.chat-busy; clicked => { root.pending-action("resume"); } }
+                        Button { text: "Resume"; enabled: !root.chat-busy && root.pending-index == 0; clicked => { root.pending-action("resume"); } }
                         Button { text: "Edit"; clicked => { root.pending-action("edit"); } }
                         Button { text: "Remove"; clicked => { root.pending-action("remove"); } }
                     }
