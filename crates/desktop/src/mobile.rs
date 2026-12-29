@@ -268,21 +268,37 @@ fn wire_settings(window: &AppWindow, state: &Arc<PhoneState>) {
             }
             let address = address.trim().to_owned();
             let typed_key = api_key.trim().to_owned();
-            let saved_key = state
+            let saved = state
                 .config
                 .lock()
                 .ok()
                 .and_then(|slot| slot.clone())
-                .map(|config| config.api_key)
-                .unwrap_or_default();
+                .filter(|config| config.address == address);
             let api_key = if typed_key.is_empty() {
-                saved_key
+                saved
+                    .as_ref()
+                    .map(|config| config.api_key.clone())
+                    .unwrap_or_default()
             } else {
                 typed_key
             };
+            let key = window.get_hub_client_key();
+            window.set_hub_client_key("".into());
+            let identity = match remote::client_identity(&window.get_hub_client_chain(), &key) {
+                Ok(identity) if identity.is_empty() => {
+                    saved.map(|config| config.identity).unwrap_or_default()
+                }
+                Ok(identity) => identity,
+                Err(error) => {
+                    window.set_hub_message(error.message().into());
+                    return;
+                }
+            };
+            window.set_hub_client_chain("".into());
             let config = RemoteConfig {
                 address,
                 api_key,
+                identity,
                 ca_pem: ca_pem.trim().to_owned(),
             };
             if let Err(error) = remote::target(&config.address) {

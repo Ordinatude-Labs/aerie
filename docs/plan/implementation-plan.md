@@ -4622,6 +4622,7 @@ notification channel, and where fuzzing runs — are decided in
 | 406 | Desktop container tools failed on first use because the generated worker config supplied no image | Configure a pinned job image for the packaged desktop worker on demand | autocontainer review |
 | 407 | Desktop chat abandoned in-progress turns after ten seconds and mislabeled late tool errors as rejected API keys | Wait for desktop chat turns and surface the actual hub failure | chatwait review |
 | 408 | An approved desktop project stayed invisible to container jobs because only the bot workspace was mounted | Mount the explicitly shared desktop project for session container jobs | foldermount review |
+| 409 | The phone could trust a server but could not present the client certificate a direct API listener requires. | Pass a session identity to both HTTPS requests and test against the hub TLS configuration. | `installer/mobile/README.md` |
 
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |

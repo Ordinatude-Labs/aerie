@@ -40,16 +40,22 @@ A phone cannot host the hub. The desktop application starts a hub on loopback, a
 loopback that reaches another machine. So the mobile client is a **remote client**, and it needs a
 hub address that a person types into the window:
 
-- Run a standalone hub on loopback. Put a TLS reverse proxy on the same machine.
-  Forward only `GET /v1/models` and `POST /v1/chat/completions` to the loopback listener.
-  Preserve the Authorization header. Reject other routes and never inject owner credentials.
-  Use the proxy hostname in the server certificate. The direct remote listener requires a
-  client certificate. The phone can trust a private CA but cannot present a client certificate.
-- The proxy address in the **Hub address** field of Settings → Hub, for example
-  `https://hub.example.lan:8443`.
-- An API key for that hub, issued with `aerie-hub apikey new`, pasted into the **API key** field.
-- For a hub signed by a private CA or a self-signed certificate, its PEM certificate in **Private
-  CA certificate (PEM, optional)**.
+- A reachable HTTPS endpoint. A direct non-loopback `aerie-hub api` listener requires
+  `--tls-cert`, `--tls-key` and `--client-ca`. Have the operator issue a separate TLS client
+  identity for the phone from that client CA. Keep the CA signing key on the issuing system.
+- Enter the hub URL and its `aer_` API key. For a private server CA, paste its **public**
+  certificate in the private CA field. This is separate from the phone's identity.
+- For a direct listener paste the phone's PEM certificate chain, leaf first. In the masked
+  field enter the matching unencrypted PKCS#8 key's base64 body on one line. Omit the
+  BEGIN and END lines. These two fields are session-only. After restarting, enter both
+  again in Settings → Hub and reconnect. A saved key alone cannot complete mutual TLS.
+- Alternatively, terminate HTTPS on a trusted reverse proxy forwarding to the loopback
+  API as described in [Connecting a client](../../docs/operations/connecting-a-client.md).
+  Forward only `GET /v1/models` and `POST /v1/chat/completions`. Preserve the Authorization
+  header. Reject other routes and never inject owner credentials.
+  Leave the identity fields empty for a proxy that does not require a client identity.
+  The bearer key is required in either configuration.
+
 
 The mobile entry point (`crates/desktop/src/mobile.rs`) wires the shared window's callbacks to
 `crates/desktop/src/remote.rs`, `crates/desktop/src/secret.rs`, and `crates/desktop/src/mobile_store.rs`.
@@ -62,7 +68,7 @@ tests) use `remote.key` in the app data directory with mode `0600`.
 
 The address parser accepts `https://host[:port]` or a bare host (HTTPS by default); plain `http://`
 is accepted only for `localhost`, loopback IPs, and `[::1]` so a key does not cross the network in
-the clear. `aerie_hub::http::exchange_with_roots` adds pasted private CA certificates beside the
+the clear. `aerie_hub::http::exchange_with_identity` adds pasted private CA certificates beside the
 public roots for that connection only; hostname and certificate checks still apply.
 
 The phone keeps local conversations in `store.json` (mode `0600`): History lists them, Search
