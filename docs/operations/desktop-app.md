@@ -7,6 +7,12 @@ service to install and no second command. This page is what a person does with i
 window can and cannot change. The visual review and the open usability work are in the
 [desktop usability review](../quality/desktop-usability-review.md).
 
+## Interrupted activity updates
+
+If a Hub View poll fails, the live strip warns that information may be stale.
+Each affected source keeps its last successful result until the next successful poll.
+An empty result from a successful poll clears the corresponding list.
+
 ## Starting it
 
 ```bash

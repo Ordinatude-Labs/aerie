@@ -12,6 +12,7 @@ pub(super) struct Dashboard {
     pub cursor: usize,
     pub feed: Vec<hub::TraceEvent>,
     pub waiting: Vec<String>,
+    stale: bool,
     request: u64,
     pub follow: bool,
     pub notice: String,
@@ -166,6 +167,12 @@ impl Dashboard {
                 describe(event)
             );
         }
+        if self.stale {
+            return format!(
+                "Updates interrupted · information may be stale · {} last known approvals",
+                self.waiting.len()
+            );
+        }
         if !self.waiting.is_empty() {
             return format!("Needs approval · {}", self.waiting.join(", "));
         }
@@ -196,16 +203,23 @@ fn compact(events: Vec<hub::TraceEvent>) -> Vec<hub::TraceEvent> {
 pub(super) fn update_feed(
     state: &mut Workspace,
     page: Option<hub::TracePage>,
-    waiting: Vec<String>,
+    waiting: Option<Vec<String>>,
+    messages_available: bool,
 ) -> bool {
-    let events = page.map_or_else(Vec::new, |p| compact(p.events));
     let d = &mut state.hub.dashboard;
-    if d.feed == events && d.waiting == waiting {
-        return false;
+    let stale = page.is_none() || waiting.is_none() || !messages_available;
+    let mut changed = d.stale != stale;
+    d.stale = stale;
+    if let Some(page) = page {
+        let feed = compact(page.events);
+        changed |= d.feed != feed;
+        d.feed = feed;
     }
-    d.feed = events;
-    d.waiting = waiting;
-    d.replay().is_none()
+    if let Some(waiting) = waiting {
+        changed |= d.waiting != waiting;
+        d.waiting = waiting;
+    }
+    changed && d.replay().is_none()
 }
 
 fn names(labels: Vec<String>) -> slint::ModelRc<slint::SharedString> {
@@ -685,6 +699,25 @@ mod tests {
         d.cursor = 0;
         d.decorate(&mut n, &bot);
         assert!(n.command.is_empty());
+    }
+
+    #[test]
+    fn live_poll_failures_keep_pending_approvals_until_a_successful_empty_read() {
+        let mut state = Workspace::default();
+        let d = &mut state.hub.dashboard;
+        d.waiting.push("Builder".into());
+        assert!(update_feed(&mut state, None, None, false));
+        assert_eq!(state.hub.dashboard.waiting, ["Builder"]);
+        assert!(state.hub.dashboard.label().contains("stale"));
+        assert!(!update_feed(&mut state, None, None, false));
+        assert!(update_feed(
+            &mut state,
+            Some(hub::TracePage::default()),
+            Some(vec![]),
+            true
+        ));
+        assert!(state.hub.dashboard.waiting.is_empty());
+        assert!(!state.hub.dashboard.label().contains("stale"));
     }
 
     #[test]
