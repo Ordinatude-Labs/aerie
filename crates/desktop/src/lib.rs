@@ -15917,17 +15917,15 @@ fn poll_hub_dots(
         )
     });
     let waiting = pending
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| p.subject)
-        .collect();
+        .ok()
+        .map(|items| items.into_iter().map(|p| p.subject).collect());
     {
         let mut state = workspace.lock().expect("workspace");
         if !state.hub.open || state.hub.open_generation != generation {
             return;
         }
-        let activity = hub_dashboard::update_feed(&mut state, page.ok(), waiting);
-        let mut list = messages.unwrap_or_default();
+        let activity = hub_dashboard::update_feed(&mut state, page.ok(), waiting, messages.is_ok());
+        let mut list = messages.unwrap_or_else(|_| state.hub.recent.clone());
         for message in &mut list {
             message.body = String::new();
         }
