@@ -3021,6 +3021,18 @@ fn wire_chat_chat_retry(
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
 ) {
+    window.on_chat_branch({
+        let weak = window.as_weak();
+        let slot = slot.clone();
+        let workspace = workspace.clone();
+        move |index| {
+            if let Some(w) = weak.upgrade()
+                && let Ok(index) = usize::try_from(index)
+            {
+                branch_chat(&w, &slot, &workspace, Some(index));
+            }
+        }
+    });
     window.on_chat_retry({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -3029,6 +3041,9 @@ fn wire_chat_chat_retry(
             let Some(window) = weak.upgrade() else {
                 return;
             };
+            if !branch_chat(&window, &slot, &workspace, None) {
+                return;
+            }
             retry_chat(
                 window,
                 weak.clone(),
@@ -3037,6 +3052,88 @@ fn wire_chat_chat_retry(
             );
         }
     });
+}
+
+/// Branch only stored user/assistant rows. A provider failure or abandoned edit cannot
+/// destroy the old answer. Activity records and permission decisions stay with their run.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn branch_chat(
+    w: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    ws: &Arc<Mutex<Workspace>>,
+    at: Option<usize>,
+) -> bool {
+    if w.get_chat_busy() || waiting_for_project(w) {
+        return false;
+    }
+    let address = slot.lock().expect("address").address.clone();
+    let (bot, id, source, history, request) = {
+        let s = ws.lock().expect("workspace");
+        let bot = conversation_name(&s);
+        let Some(id) = s.current.get(&bot).cloned() else {
+            w.set_chat_message("Save the conversation before creating a branch.".into());
+            return false;
+        };
+        let key = history_key(&s, &bot);
+        let Some(history) = s.histories.get(&key) else {
+            return false;
+        };
+        (
+            bot,
+            id,
+            key.clone(),
+            history.clone(),
+            s.last_requests.get(&key).cloned(),
+        )
+    };
+    let (keep, prompt) = match at {
+        None if request.is_some() && history.last().is_some_and(|m| m.role == "assistant") => {
+            (history.len(), None)
+        }
+        Some(i) if i < history.len() && history[i].role == "user" => {
+            (i, Some(history[i].content.clone()))
+        }
+        Some(i) if i < history.len() && history[i].role == "assistant" => (i + 1, None),
+        _ => return false,
+    };
+    let visible = |m: &&hub::ChatMessage| m.role == "user" || m.role == "assistant";
+    let omitted = history[keep..].iter().filter(visible).count();
+    let expected = history.iter().filter(visible).count();
+    let branch = match block_on(hub::branch(&address, &id, omitted, expected)) {
+        Ok(row) if !row.id.is_empty() => row,
+        _ => {
+            w.set_chat_message(
+                "Could not verify the saved transcript. Reopen the conversation before branching."
+                    .into(),
+            );
+            return false;
+        }
+    };
+    let key = conversation::key(&bot, Some(&branch.id));
+    let model = w.get_chat_model();
+    {
+        let mut s = ws.lock().expect("workspace");
+        if s.shown != source {
+            return false;
+        }
+        s.titles.insert(branch.id.clone(), branch.title);
+        s.current.insert(bot, branch.id);
+        s.histories.insert(key.clone(), history[..keep].to_vec());
+        if at.is_none()
+            && let Some(request) = request
+        {
+            s.last_requests.insert(key, request);
+        }
+    }
+    paint_chat(w, ws);
+    w.set_chat_model(model);
+    if let Some(text) = prompt {
+        w.set_chat_prompt(text.into());
+        w.set_chat_action_message("Editing a copy. Reattach any files before sending.".into());
+    }
+    paint_context(w, ws);
+    paint_history(w, &address, "");
+    true
 }
 
 /// Asks the last question again, in place of the answer the transcript ends on.

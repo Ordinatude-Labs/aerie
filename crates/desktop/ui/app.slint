@@ -2435,6 +2435,7 @@ export component AppWindow inherits Window {
     callback chat-open-bot-thread(bot: string, thread: string);
     // Ask the last question again, in place of the answer the transcript ends on.
     callback chat-retry();
+    callback chat-branch(int);
     in-out property <string> pending-summary;
     callback pending-action(string);
     // The same slot as Send while a reply is in flight: the one control a person reaches for next
@@ -7591,6 +7592,11 @@ export component AppWindow inherits Window {
                                             accessible-label: "Quote message";
                                         }
                                     }
+                                    if root.command-shortcut != "" : Button {
+                                        text: row.mine ? "Edit in branch" : "Branch";
+                                        enabled: !root.chat-busy;
+                                        clicked => { root.chat-branch(row.index); }
+                                    }
                                     if row.open_thread : Rectangle {
                                         height: root.touch-target;
                                         min-width: root.touch-target;
@@ -7657,7 +7663,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Text {
-                                text: "Ask the last question again; the new answer replaces this one.";
+                                text: "Retry in a new branch. History keeps this answer.";
                                 color: AerieTheme.text-secondary;
                                 font-size: 12px;
                                 vertical-alignment: center;

@@ -8827,3 +8827,20 @@ pub(crate) async fn search_history(address: &str, query: &str, offset: i32) -> R
     serde_json::from_value(response)
         .map_err(|error| aerie_core::AerieError::Storage(error.to_string()))
 }
+
+pub(crate) async fn branch(
+    address: &str,
+    id: &str,
+    omit: usize,
+    expected: usize,
+) -> Result<ConversationSummary> {
+    setup_state(address).await?;
+    let response = post_json(
+        address,
+        &format!("{}/branch", aerie_hub::conversations::PATH),
+        &serde_json::json!({"id":id,"omit":omit,"expected":expected}),
+    )
+    .await?;
+    serde_json::from_value(response)
+        .map_err(|error| aerie_core::AerieError::Storage(error.to_string()))
+}
