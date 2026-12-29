@@ -43,7 +43,7 @@ Three columns around a conversation, and nothing to navigate to:
 | Where | What it is for |
 |---|---|
 | Left, **Bots** | The personas. A conversation is held with one, so this is the navigation; the box at the foot of the column adds one |
-| Middle, the **conversation** | Always there. Chat is not a page: it is the thing the window is for. A message sent while a reply is running waits in the hub's queue, and the line under the composer says how many and what the conversation costs in context tokens, red at 90 % of the model's window |
+| Middle, the **conversation** | Always there. Chat is not a page: it is the thing the window is for. A message sent while a reply is running waits in the window for that conversation, and the line under the composer says how many and what the conversation costs in context tokens, red at 90 % of the model's window |
 | Right, **Context** | The selected bot's context in five tabs: **Overview** (its computer and run, plus any squad, board, workspace, or routine surfaces), **Files**, **Secrets**, **Messages**, and **Subtasks**. Each tab carries a count when it has one. Files is the data directory and what is in it, with sizes, read from this machine. Secrets is every secret that bot may reach, each labelled with the vault it lives in. Subtasks is the open conversation's typed delegation tree, nested by depth, with each child's model, tokens, cost, and a redacted input/answer summary |
 | Top left, **☰** | Settings, with a left navigation: **Providers**, **Models**, **Work**, **Network**, **Teams**, **Security**, **Budgets and permissions**, **Management**, and **Advanced** |
 | Footer | Status, as a line: the hub's address, whether it has an owner, where the key lives, and where the data directory is |
@@ -67,6 +67,13 @@ the TV token. They are drawn from the hub's state and are shown disabled, with o
 until the management route is wired.
 
 ## The composer
+
+Each conversation keeps its draft and files while the window stays open. Queue a follow-up
+with Enter or **Queue**. The window keeps the text, selected model and attachment contents
+together. A reply can start the next message in that conversation if you are still there.
+If you switch away, return and select **Resume**. A failure or Stop pauses the queue.
+**Edit** moves the first item into an empty composer. **Remove** drops that item.
+Queued messages and drafts are local to this window. Closing it discards unsent work.
 
 One box, because a message is often more than one line and often has a document behind it.
 
